@@ -2377,3 +2377,103 @@ fn downed_body_falls_in_free_fall_time() -> Result[(), String] {
     require(10u32 * landed >= 9u32 * fall_ticks && 10u32 * landed <= 11u32 * fall_ticks + 20u32,
         "a predicted downed body must land in the free-fall time sqrt(2h/g)")
 }
+
+// The worst angle between a unit direction and its octahedral wire form, from the encoding alone:
+// each of the two words rounds by at most half of 1/32767, and the octahedral map stretches a
+// step by at most 3 (|dp| <= sqrt(3)|du|, |p| >= 1/sqrt(3)). A 1e-5 rad allowance covers f32.
+const REMOTE_TRACER_TOLERANCE_RAD: f32 = 3.0f32 * 0.70710678f32 / 32767.0f32 + 0.00001f32
+
+fn law_micro(rad: f32) -> u64 {
+    let r: Result[u64, FloatError] = float.to_int(float.round(rad * 1000000.0f32))
+    match r {
+        Ok(v) => v,
+        Error(_) => 0u64,
+    }
+}
+
+fn angle_between(a: math3d.Vec3, b: math3d.Vec3) -> f32 {
+    let na = math3d.vec3.normalize(a)
+    let nb = math3d.vec3.normalize(b)
+    let s = math3d.vec3.length(math3d.vec3.cross(na, nb))
+    let c = math3d.vec3.dot(na, nb)
+    physics.math.b3_atan2(s, c)
+}
+
+// Lane 14066g: a soldier's remote tracer flies the server round's launch direction. Two live
+// sessions over loopback UDP, Fog of War off: the shooter runs forward and taps one rifle round
+// from the hip, so the round leaves off the view by its spread. The observer's remote-shot event
+// for that round must point along the server round's direction (the shooter's own receipt) to
+// within the wire encoding's worst angle, and the fixture's spread must be far wider than that.
+@test
+fn law_remote_tracer_flies_the_server_round(clk: Clock, network: Net, tasks: Tasks, out: Stdout) ->
+    Result[(), String] waits {
+    let now_ms: u64 = 20000u64
+    let match_id: u64 = 14066u64
+    let key = b"ramshoot-client-core-law-ticket-key"
+    let cfg = server.MatchServerConfig(match_id: match_id, seed: LAW_SEED, zone: "eu-central",
+        tick_hz: 60u32, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, cookie_k0: 0x14066a1122334455u64,
+        cookie_k1: 0x99aabbccddeeff66u64, ticket_key: clone(key), enable_fow: false,
+        max_slots_per_source: 254u16)
+    let Ok(take srv_r) = server.new_match_server(network, clk, tasks, cfg) else {
+        return Error("failed to bind MatchServer for the remote tracer law")
+    }
+    let mut srv = take srv_r
+    let t0 = fleet_control.grant_join_ticket(key, match_id, 1u64, "assault-alpha", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 1u8))
+    let mut s0 = connect_session(network, clk, mut srv, take t0, 0xE661u64, game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT, now_ms)?
+    let t1 = fleet_control.grant_join_ticket(key, match_id, 2u64, "assault-bravo", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 2u8))
+    let mut s1 = connect_session(network, clk, mut srv, take t1, 0xE662u64, game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT, now_ms)?
+    game_rules.set_player_position(mut srv.rules, 0u64, 23.0f32, 4.0f32, 49.0f32)
+    game_rules.set_player_position(mut srv.rules, 1u64, 23.0f32, 4.0f32, 44.0f32)
+    let mut remote: Option[math3d.Vec3] = None
+    for t in 1u32 ..= 50u32 {
+        let fire = t == 24u32
+        let mut cmd = walk_cmd(t)
+        cmd.yaw_q16 = 16384u16
+        if fire {
+            cmd.buttons = netcode.types.BTN_FIRE
+        }
+        let _ = session_send_input(mut s0, clk, cmd)?
+        let _ = session_send_input(mut s1, clk, gadget_cmd(t, 0u16, false))?
+        let _ = server.server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
+        let rep = server.server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "remote tracer law tick tripped bound bytes 0")?
+        let _ = session_poll(mut s0, clk, 50000000u64)?
+        let _ = session_poll(mut s1, clk, 50000000u64)?
+        while let Some(event) = audio_event_pop(mut s1.audio) {
+            if let EvRemoteShot(id, _, _, dir) = event {
+                if id == s0.client_id && option.is_none(remote) {
+                    remote = Some(dir)
+                }
+            }
+        }
+    }
+    require(list.len(s0.shot_receipts) == 1u64, "the shooter must receive one shot receipt")?
+    let launch = s0.shot_receipts[0].launch
+    let Some(seen) = remote else {
+        return Error("the observer queued no remote shot for the round")
+    }
+    let (lx, ly, lz) = server.yaw_pitch_to_look(16384u16, 0i16)
+    let spread = angle_between(math3d.vec3.new(lx, ly, lz), launch.direction)
+    let error = angle_between(seen, launch.direction)
+    let mut line = string.from("remote tracer: spread_urad=")
+    string.push_u64(mut line, law_micro(spread))
+    string.push(mut line, " error_urad=")
+    string.push_u64(mut line, law_micro(error))
+    string.push(mut line, " bound_urad=")
+    string.push_u64(mut line, law_micro(REMOTE_TRACER_TOLERANCE_RAD))
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(float.gt(spread, 20.0f32 * REMOTE_TRACER_TOLERANCE_RAD),
+        "the fixture round carries no spread to tell it from the view")?
+    require(float.le(error, REMOTE_TRACER_TOLERANCE_RAD),
+        "the remote tracer must fly the server round's launch direction")?
+    close_session(take s0)
+    close_session(take s1)
+    server.close_match_server(take srv)
+    Ok(())
+}

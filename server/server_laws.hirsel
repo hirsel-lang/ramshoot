@@ -1311,7 +1311,7 @@ fn exercise_bot_wall_carve(mut srv: MatchServer) -> Result[(), String] {
     blind.yaw = 0.0f32
     let eye = bot_eye(srv, watcher)
     let mut los = BOT_LOS_PER_TICK
-    bot_perceive(srv, watcher, mut blind, eye, 60.0f32, mut los)
+    bot_perceive(srv, watcher, mut blind, eye, 60.0f32, false, mut los)
     require(blind.target == BOT_NO_TARGET, "a bot saw an enemy through a solid wall")?
     let wall_m: f32 = float.from_int(wall_x + 1i32)
     let hole = math3d.vec3.new(wall_m * half, eye.y, z_m)
@@ -1322,7 +1322,7 @@ fn exercise_bot_wall_carve(mut srv: MatchServer) -> Result[(), String] {
     let mut seeing = start
     seeing.yaw = 0.0f32
     let mut budget = BOT_LOS_PER_TICK
-    bot_perceive(srv, watcher, mut seeing, eye, 60.0f32, mut budget)
+    bot_perceive(srv, watcher, mut seeing, eye, 60.0f32, false, mut budget)
     require(int.widen(seeing.target) == enemy,
         "a bot did not see an enemy through the hole carved in the wall")?
     Ok(())
@@ -2978,6 +2978,186 @@ fn bot_lead_volleys(mut srv: MatchServer, range_m: f32, lead: bool) -> (u64, u64
     (hits, shots)
 }
 
+// A bot tank gunner fires HE at a jeep crossing its line at 12 m/s, 80, 115 and 150 m out, through
+// its own reaction, aim error and turn rate, for 3 s from the moment it may. Each shell flies the
+// server's `fire_tank_cannon` against the hulls as they stand. The shipped gunner (`bot_gun`,
+// perception and fire gate included) must engage the crewed jeep and hit it clearly more often
+// than the same aim laid on the hull centre, which the shell's drop (1.2 m at 150 m) carries under
+// the hull at range: more at every range, twice as many in all. Leading the jeep is printed for
+// comparison: the server freezes the hulls for the shell's flight, so lead only moves the shot off
+// them.
+@test
+fn law_bot_tank_gunner_holds_over_a_moving_jeep(clk: Clock, network: Net, tasks: Tasks,
+    out: Stdout) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(14066302u64, 0x14066c04u64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = observe_tank_gunner(mut srv, out)
+    close_match_server(take srv)
+    checked
+}
+
+fn observe_tank_gunner(mut srv: MatchServer, out: Stdout) -> Result[(), String] waits {
+    let mut tank = vehicles.NO_SLOT
+    let mut jeep = vehicles.NO_SLOT
+    for slot in 0u32 .. srv.battlefield.slot_count {
+        match srv.battlefield.slots[slot].kind {
+            Tank => if tank == vehicles.NO_SLOT {
+                tank = slot
+            },
+            Jeep => if jeep == vehicles.NO_SLOT {
+                jeep = slot
+            },
+            _ => {},
+        }
+    }
+    require(tank != vehicles.NO_SLOT && jeep != vehicles.NO_SLOT,
+        "the map spawned no tank or jeep")?
+    let gunner: u64 = 0u64
+    let driver: u64 = 1u64
+    place_admitted_player(mut srv, gunner, srv.battlefield.slots[tank].team,
+        game_rules.CLASS_ASSAULT, None)
+    let jeep_team = if srv.battlefield.slots[tank].team == game_rules.TEAM_A_U8 {
+        game_rules.TEAM_B_U8
+    } else {
+        game_rules.TEAM_A_U8
+    }
+    srv.battlefield.slots[jeep].team = jeep_team
+    place_admitted_player(mut srv, driver, jeep_team, game_rules.CLASS_ASSAULT, None)
+    srv.bots[driver] = Some(new_match_bot(srv, driver, 0u64))
+    require(vehicles.enter_seat(mut srv.battlefield, tank, int.truncate(gunner), 1u64) == Seated,
+        "the gunner could not take the tank gun")?
+    require(vehicles.enter_seat(mut srv.battlefield, jeep, int.truncate(driver), 0u64) == Seated,
+        "the driver could not take the jeep")?
+    let mut line = "tank gunner hits on a 12 m/s jeep, hull centre | shipped | led, of shells:"
+    let mut holds = true
+    let mut misses = true
+    let mut shipped_sum = 0u64
+    let mut centre_sum = 0u64
+    for range_m in [80.0f32, 115.0f32, 150.0f32] {
+        let (centre, centre_shots) = tank_gunner_volleys(mut srv, tank, jeep, range_m, 1u8)
+        let (shipped, shots) = tank_gunner_volleys(mut srv, tank, jeep, range_m, 0u8)
+        let (led, led_shots) = tank_gunner_volleys(mut srv, tank, jeep, range_m, 2u8)
+        string.push(mut line, " ")
+        string.push_u64(mut line, centre)
+        string.push(mut line, "/")
+        string.push_u64(mut line, centre_shots)
+        string.push(mut line, "|")
+        string.push_u64(mut line, shipped)
+        string.push(mut line, "/")
+        string.push_u64(mut line, shots)
+        string.push(mut line, "|")
+        string.push_u64(mut line, led)
+        string.push(mut line, "/")
+        string.push_u64(mut line, led_shots)
+        holds = holds && shipped > centre
+        shipped_sum += shipped
+        centre_sum += centre
+        misses = misses && shipped < shots
+    }
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(holds && shipped_sum > 2u64 * centre_sum,
+        "a bot tank gunner must engage a crewed jeep and hit it more often than a centre sight")?
+    require(misses, "a tank gunner must still miss through its aim error")
+}
+
+// 32 gunners, 3 s each, against a jeep crossing `range_m` off: (hull hits, shells fired). Mode 0
+// runs the shipped `bot_gun`; mode 1 lays the same aim on the hull centre and mode 2 on the hull
+// led by its velocity over the shell's flight, both with `bot_gun`'s fire gate.
+fn tank_gunner_volleys(mut srv: MatchServer, tank: u32, jeep: u32, range_m: f32, mode: u8) -> (u64,
+    u64) {
+    let gunner: u64 = 0u64
+    let driver: u64 = 1u64
+    let hz = srv.tick_hz
+    let dt = 1.0f32 / float.from_int(hz)
+    let speed = 12.0f32
+    let start_z = -18.0f32
+    let height = 40.0f32
+    let period = order.max(1u32, hz / BOT_THINK_HZ)
+    let tank_body = srv.battlefield.slots[tank].body
+    let jeep_body = srv.battlefield.slots[jeep].body
+    let jeep_entity = vehicles.VEHICLE_ENTITY_BASE + jeep
+    let mut hits = 0u64
+    let mut shots = 0u64
+    for trial in 0u64 .. 32u64 {
+        physics.body.set_transform(mut srv.battlefield.world.bodies, tank_body,
+            math3d.vec3.new(0.0f32, height, 0.0f32), math3d.quat.identity())
+        physics.body.set_velocity(mut srv.battlefield.world.bodies, tank_body,
+            physics.math.VEC3_ZERO, physics.math.VEC3_ZERO)
+        srv.battlefield.slots[tank].cannon_cooldown = 0u32
+        let mut bot = new_match_bot(srv, gunner, 0u64)
+        bot.rng = int.wrapping_mul(trial + 1u64, 0x9e3779b97f4a7c15u64) | 1u64
+        bot.skill = 0.35f32 + 0.6f32 * bot_rand(mut bot.rng)
+        let mut react_k = 0u32
+        for k in 0u32 ..= hz * 3u32 {
+            let k_f: f32 = float.from_int(k)
+            let at = math3d.vec3.new(range_m, height, start_z + speed * k_f * dt)
+            physics.body.set_transform(mut srv.battlefield.world.bodies, jeep_body, at,
+                math3d.quat.identity())
+            physics.body.set_velocity(mut srv.battlefield.world.bodies, jeep_body,
+                math3d.vec3.new(0.0f32, 0.0f32, speed), physics.math.VEC3_ZERO)
+            srv.battlefield.slots[jeep].hp = 1000000i32
+            game_rules.set_player_position(mut srv.rules, driver, at.x, at.y, at.z)
+            srv.server_tick += 1u32
+            srv.battlefield.tick += 1u32
+            vehicles.record_combat_frame(mut srv.combat_bridge, srv.battlefield, srv.rules)
+            let hull = vehicles.vehicle_position_m(srv.battlefield, tank)
+            let pivot = math3d.vec3.new(hull.x, hull.y + vehicles.kind_half_extents_m(Tank).y +
+                0.6f32, hull.z)
+            if k == 0u32 {
+                let first = physics.math.v3_sub(bot_target_point(srv, driver), pivot)
+                bot.yaw = bot_yaw_to(first)
+                bot.pitch = bot_pitch_to(first)
+                bot_acquire(srv, mut bot, driver)
+                react_k = bot.react_tick - srv.server_tick
+            }
+            let think = k % period == 0u32
+            let mut los = BOT_LOS_PER_TICK
+            let cmd = if mode == 0u8 {
+                bot_gun(srv, gunner, mut bot, tank, think, mut los)
+            } else {
+                let point = bot_target_point(srv, driver)
+                let sight = if mode == 1u8 {
+                    point
+                } else {
+                    let d = physics.math.v3_sub(point, pivot)
+                    let len = float.sqrt(physics.math.v3_len_sq(d))
+                    let muzzle = physics.math.v3_add(pivot, physics.math.v3_scale(4.5f32 / len, d))
+                    bot_lead_sight(srv, BotShell, muzzle, point,
+                        math3d.vec3.new(0.0f32, 0.0f32, speed))
+                }
+                let d = physics.math.v3_sub(sight, pivot)
+                bot_track_error(srv, gunner, mut bot, think)
+                bot_turn(mut bot, bot_yaw_to(d) + bot.err_yaw, bot_pitch_to(d) + bot.err_pitch, hz)
+                let mut c = bot_command(bot)
+                let off = float.abs(bot_wrap_pi(bot_yaw_to(d) - bot.yaw)) + float.abs(
+                    bot_pitch_to(d) - bot.pitch)
+                if k >= react_k && srv.battlefield.slots[tank].cannon_cooldown == 0u32 && float.lt(
+                    off, 3.0f32 * physics.math.DEG_TO_RAD) {
+                    c.buttons = netcode.types.BTN_FIRE
+                }
+                c
+            }
+            aim_tank_turret_from_cmd(mut srv.battlefield, tank, int.truncate(gunner), cmd.yaw_q16,
+                cmd.pitch_q16)
+            if srv.battlefield.slots[tank].cannon_cooldown > 0u32 {
+                srv.battlefield.slots[tank].cannon_cooldown -= 1u32
+            } else if cmd.buttons & netcode.types.BTN_FIRE != 0u16 {
+                let rewind = player_rewind_sample(srv, gunner)
+                let res = vehicles.fire_tank_cannon(mut srv.battlefield, srv.combat_bridge,
+                    mut srv.rules, tank, int.truncate(gunner), mut srv.map.world,
+                    mut srv.destruction, srv.map.mats, rewind)
+                shots += 1u64
+                if res.hit_entity == jeep_entity {
+                    hits += 1u64
+                }
+            }
+        }
+    }
+    (hits, shots)
+}
+
 // An RPG-7 round that meets a soldier or a hull before any wall bursts on it: the RPG row's
 // 140 impact plus the blast. A rifleman (100 HP, 50 armour, 30% absorbed per hit up to the
 // armour left) 3 m away keeps 2 HP from the impact alone and 16 HP from the blast alone, so only
@@ -3239,8 +3419,9 @@ fn observe_dated_udp(mut srv: MatchServer, clk: Clock, network: Net, match_id: u
             return Error("authenticated snapshot omitted the unacknowledged receipt")
         }
         require(list.len(pkt) == netcode.types.OUTER_HEADER_BYTES + snapshot_len +
-            SNAPSHOT_AIM_BYTES + SHOT_LAUNCH_BYTES + SHOT_IMPACT_BYTES + SNAPSHOT_WORLD_BYTES +
-            netcode.types.AEAD_TAG_BYTES && list.len(pkt) <= SERVER_MAX_DATAGRAM_BYTES,
+            SNAPSHOT_AIM_BYTES + SHOT_LAUNCH_BYTES + SHOT_IMPACT_BYTES + 1u64 +
+            SNAPSHOT_WORLD_BYTES + netcode.types.AEAD_TAG_BYTES && list.len(pkt) <=
+            SERVER_MAX_DATAGRAM_BYTES,
             "the authenticated snapshot must carry exactly one aim and impact trailer")?
         let other_pkt = recv_one_udp(mut target.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
         let _ = soak_decode_snapshot(mut target, other_pkt, host.mono_ns(clk), tick, mut open_plain,

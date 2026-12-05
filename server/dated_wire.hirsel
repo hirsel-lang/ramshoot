@@ -59,6 +59,26 @@ pub type SnapshotWorld: cross {
     driver: Option[DriverHull],
 }
 
+// The rounds soldiers on foot launched this tick, each as its shooter and the launch direction in
+// `wire_direction` form, offered to every viewer. A viewer's section carries the ones it may see.
+pub type TickShots: cross {
+    count: u64,
+    shooter: Inline[u8, 254],
+    direction: Inline[Inline[i16, 2], 254],
+}
+
+// A snapshot's remote shots as the viewer decodes them: shooter and unit launch direction.
+pub type RemoteShots: cross {
+    count: u64,
+    shooter: Inline[u8, 32],
+    direction: Inline[math3d.Vec3, 32],
+}
+
+// At most this many remote shots ride one snapshot.
+pub const SNAPSHOT_SHOTS_CAP: u64 = 32u64
+
+const REMOTE_SHOT_BYTES: u64 = 5u64
+
 pub const SHOT_IMPACT_VOXEL: u8 = 1u8
 
 pub const SHOT_IMPACT_PLAYER: u8 = 2u8
@@ -161,6 +181,114 @@ pub fn wire_normal(n: math3d.Vec3) -> Inline[i8, 3] noalloc {
     out
 }
 
+// A unit direction as two octahedral words: the direction scaled to |x|+|y|+|z| = 1, the lower
+// hemisphere folded over the diagonals, each coordinate rounded to 1/32767.
+pub fn wire_direction(d: math3d.Vec3) -> Inline[i16, 2] noalloc {
+    let l1 = float.abs(d.x) + float.abs(d.y) + float.abs(d.z)
+    if !float.gt(l1, 0.0f32) {
+        return [0i16, 0i16]
+    }
+    let mut u = d.x / l1
+    let mut v = d.y / l1
+    if float.lt(d.z, 0.0f32) {
+        let fu = (1.0f32 - float.abs(v)) * wire_sign(u)
+        let fv = (1.0f32 - float.abs(u)) * wire_sign(v)
+        u = fu
+        v = fv
+    }
+    [wire_unit_word(u), wire_unit_word(v)]
+}
+
+// The unit direction `wire_direction` encoded.
+pub fn read_wire_direction(q: Inline[i16, 2]) -> math3d.Vec3 noalloc {
+    let qu: f32 = float.from_int(q[0])
+    let qv: f32 = float.from_int(q[1])
+    let mut u = qu / 32767.0f32
+    let mut v = qv / 32767.0f32
+    let z = 1.0f32 - float.abs(u) - float.abs(v)
+    if float.lt(z, 0.0f32) {
+        let fu = (1.0f32 - float.abs(v)) * wire_sign(u)
+        let fv = (1.0f32 - float.abs(u)) * wire_sign(v)
+        u = fu
+        v = fv
+    }
+    math3d.vec3.normalize(math3d.vec3.new(u, v, z))
+}
+
+fn wire_sign(x: f32) -> f32 noalloc {
+    if float.lt(x, 0.0f32) {
+        -1.0f32
+    } else {
+        1.0f32
+    }
+}
+
+fn wire_unit_word(x: f32) -> i16 noalloc {
+    let q: Result[i32, FloatError] = float.to_int(float.round(x * 32767.0f32))
+    match q {
+        Ok(v) => int.truncate(order.min(32767i32, order.max(-32767i32, v))),
+        Error(_) => 0i16,
+    }
+}
+
+pub fn empty_tick_shots() -> TickShots noalloc {
+    TickShots(count: 0u64, shooter: [0u8; 254], direction: [[0i16; 2]; 254])
+}
+
+pub fn empty_remote_shots() -> RemoteShots noalloc {
+    RemoteShots(count: 0u64, shooter: [0u8; 32], direction: [math3d.vec3.zero(); 32])
+}
+
+// The remote shots section: `[shooter u8][direction 2 x i16] x count` then `[count u8]`. It
+// carries this tick's shots by other soldiers that `sees` admits, in shooter order, up to the cap.
+fn append_snapshot_shots(mut out: Bytes, shots: TickShots, viewer: u64, sees: scoped[view] fn(
+    u64) -> bool noalloc) noalloc {
+    let mut count = 0u8
+    for i in 0u64 .. shots.count {
+        let shooter: u64 = int.widen(shots.shooter[i])
+        if shooter == viewer || !sees(shooter) {
+            continue
+        }
+        let _ = list.push_within(mut out, shots.shooter[i])
+        push_u16_le(mut out, int.truncate(shots.direction[i][0]))
+        push_u16_le(mut out, int.truncate(shots.direction[i][1]))
+        count += 1u8
+        if (int.widen(count) : u64) == SNAPSHOT_SHOTS_CAP {
+            break
+        }
+    }
+    let _ = list.push_within(mut out, count)
+}
+
+fn snapshot_shots_bytes(src: Bytes, world_bytes: u64) -> Option[u64] noalloc {
+    let n = list.len(src)
+    if n <= world_bytes {
+        return None
+    }
+    let count: u64 = int.widen(src[n - world_bytes - 1u64])
+    let section = 1u64 + count * REMOTE_SHOT_BYTES
+    if count > SNAPSHOT_SHOTS_CAP || n - world_bytes < section {
+        return None
+    }
+    Some(section)
+}
+
+// Reads the remote shots section, which sits just before the world section.
+pub fn read_snapshot_shots(src: Bytes) -> Option[RemoteShots] noalloc {
+    let world_bytes = snapshot_world_bytes(src)?
+    let section = snapshot_shots_bytes(src, world_bytes)?
+    let at = list.len(src) - world_bytes - section
+    let mut shots = empty_remote_shots()
+    shots.count = (section - 1u64) / REMOTE_SHOT_BYTES
+    for i in 0u64 .. shots.count {
+        let p = at + i * REMOTE_SHOT_BYTES
+        shots.shooter[i] = src[p]
+        shots.direction[i] = read_wire_direction([int.truncate(read_u16_le(src, p + 1u64)),
+            int.truncate(read_u16_le(src, p + 3u64))])
+    }
+    Some(shots)
+}
+
 fn push_wire_position(mut out: Bytes, point: math3d.Vec3) noalloc {
     push_u32_le(mut out, float.to_bits32(point.x))
     push_u32_le(mut out, float.to_bits32(point.y))
@@ -231,15 +359,18 @@ fn append_snapshot_world(mut out: Bytes, world: SnapshotWorld) noalloc {
     let _ = list.push_within(mut out, flags)
 }
 
-// The trailer `encode_snapshots` seals after the netcode payload: receipt, aim footer, world.
+// The trailer `encode_snapshots` seals after the netcode payload: receipt, aim footer, remote
+// shots, world.
 fn append_snapshot_trailer(mut out: Bytes, aim: AimBaseline, receipt: Option[ShotReceipt],
+    shots: TickShots, viewer: u64, sees: scoped[view] fn(u64) -> bool noalloc,
     world: SnapshotWorld) noalloc {
     append_snapshot_aim(mut out, aim, receipt)
+    append_snapshot_shots(mut out, shots, viewer, sees)
     append_snapshot_world(mut out, world)
 }
 
 const SNAPSHOT_TRAILER_CAPACITY: u64 = SNAPSHOT_AIM_BYTES + SHOT_LAUNCH_BYTES + SHOT_IMPACT_BYTES +
-    SNAPSHOT_WORLD_BYTES + DRIVER_HULL_BYTES
+    1u64 + SNAPSHOT_SHOTS_CAP * REMOTE_SHOT_BYTES + SNAPSHOT_WORLD_BYTES + DRIVER_HULL_BYTES
 
 fn snapshot_world_bytes(src: Bytes) -> Option[u64] noalloc {
     let n = list.len(src)
@@ -266,8 +397,8 @@ pub fn empty_snapshot_world() -> SnapshotWorld noalloc {
         vehicle_generation: [0u8; 8], driver: None)
 }
 
-// Reads the world section that ends a snapshot. Call it before truncating to the payload length
-// `read_snapshot_aim` returns.
+// Reads the world section that ends a snapshot. Call it, and `read_snapshot_shots`, before
+// truncating to the payload length `read_snapshot_aim` returns.
 pub fn read_snapshot_world(src: Bytes) -> Option[SnapshotWorld] noalloc {
     let Some(section) = snapshot_world_bytes(src) else {
         return None
@@ -300,7 +431,10 @@ pub fn read_snapshot_aim(src: Bytes, epoch: u64, soldier: u16) -> Option[(u64, A
     let Some(world_bytes) = snapshot_world_bytes(src) else {
         return None
     }
-    let n = list.len(src) - world_bytes
+    let Some(shots_bytes) = snapshot_shots_bytes(src, world_bytes) else {
+        return None
+    }
+    let n = list.len(src) - world_bytes - shots_bytes
     if n <= SNAPSHOT_AIM_BYTES {
         return None
     }

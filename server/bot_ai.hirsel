@@ -20,6 +20,9 @@ const BOT_LOS_PER_THINK: u32 = 3u32
 
 const BOT_VIEW_RANGE_M: f32 = 72.0f32
 
+// A tank gunner's sight reaches across the field: the HE shell drops 1.2 m over 150 m.
+const BOT_GUN_RANGE_M: f32 = 160.0f32
+
 // Half-angle of the view cone (60 degrees); anything nearer than BOT_PERIPHERAL_M is noticed
 // in any direction.
 const BOT_VIEW_COS: f32 = 0.5f32
@@ -247,21 +250,57 @@ fn bot_aim_point(srv: MatchServer, pid: u64) -> math3d.Vec3 noalloc {
     math3d.vec3.new(pos.x, pos.y + physics.math.max_f32(0.25f32, chest), pos.z)
 }
 
+// What a bot sights to strike soldier `pid`: the hull of the vehicle he rides, or his chest.
+fn bot_target_point(srv: MatchServer, pid: u64) -> math3d.Vec3 noalloc {
+    let (slot, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(pid))
+    if slot != vehicles.NO_SLOT {
+        return vehicles.vehicle_position_m(srv.battlefield, slot)
+    }
+    bot_aim_point(srv, pid)
+}
+
+// A round a bot sights: a soldier's weapon flying `shot_flight_step`, or the tank cannon's HE
+// shell flying `vehicles.tank_shell_step`.
+type BotRound = BotBullet(u8) | BotShell
+
+fn bot_round_speed(round: BotRound) -> f32 noalloc {
+    match round {
+        BotBullet(weapon) => game_rules.weapon_spec(weapon).muzzle_velocity_mps,
+        BotShell => vehicles.TANK_HE_MUZZLE_SPEED_MPS,
+    }
+}
+
+fn bot_round_step(srv: MatchServer, round: BotRound, pos: math3d.Vec3, vel: math3d.Vec3) -> (
+    math3d.Vec3, math3d.Vec3) noalloc {
+    match round {
+        BotBullet(weapon) => shot_flight_step(pos, vel, weapon, srv.tick_hz),
+        BotShell => vehicles.tank_shell_step(srv.battlefield, pos, vel, srv.tick_hz),
+    }
+}
+
 // Where a bot holding `weapon` at `eye` sights to meet soldier `t`: the chest where the target's
 // ground velocity carries it while the round flies there, raised by the round's drop over that
-// flight. The round flies the server's own `shot_flight_step`. Carve weapons (RPG, C4, frag)
-// resolve as one instant straight ray, so they sight on the chest itself.
+// flight. Carve weapons (RPG, C4, frag) resolve as one instant straight ray, so they sight on the
+// chest itself.
 fn bot_shot_point(srv: MatchServer, eye: math3d.Vec3, t: u64, weapon: u8) -> math3d.Vec3 noalloc {
     let chest = bot_aim_point(srv, t)
     if game_rules.weapon_spec(weapon).carve.op != game_rules.CARVE_OP_NONE {
         return chest
     }
-    let mut meet = chest
-    let mut sight = chest
+    bot_lead_sight(srv, BotBullet(weapon), eye, chest,
+        math3d.vec3.new(srv.peer_vel_x[t], 0.0f32, srv.peer_vel_z[t]))
+}
+
+// Where a round fired from `eye` must be sighted to meet `point`, which moves at `vel` over the
+// ground: the meeting point where `vel` carries it over the round's flight there, raised by the
+// round's drop over that flight. The round flies the server's own step.
+fn bot_lead_sight(srv: MatchServer, round: BotRound, eye: math3d.Vec3, point: math3d.Vec3,
+    vel: math3d.Vec3) -> math3d.Vec3 noalloc {
+    let mut meet = point
+    let mut sight = point
     for _pass in 0u32 .. 3u32 {
-        let (flight_s, arrive_y) = bot_round_crossing(eye, sight, meet, weapon, srv.tick_hz)
-        meet = math3d.vec3.new(chest.x + srv.peer_vel_x[t] * flight_s, chest.y, chest.z +
-            srv.peer_vel_z[t] * flight_s)
+        let (flight_s, arrive_y) = bot_round_crossing(srv, round, eye, sight, meet)
+        meet = math3d.vec3.new(point.x + vel.x * flight_s, point.y, point.z + vel.z * flight_s)
         sight = math3d.vec3.new(meet.x, sight.y + (meet.y - arrive_y), meet.z)
     }
     sight
@@ -269,8 +308,9 @@ fn bot_shot_point(srv: MatchServer, eye: math3d.Vec3, t: u64, weapon: u8) -> mat
 
 // A round sighted from `eye` at `sight`: the seconds it takes to cover the horizontal range to
 // `meet`, and its height there. A round that never gets there reports where its flight ended.
-fn bot_round_crossing(eye: math3d.Vec3, sight: math3d.Vec3, meet: math3d.Vec3, weapon: u8,
-    hz: u32) -> (f32, f32) noalloc {
+fn bot_round_crossing(srv: MatchServer, round: BotRound, eye: math3d.Vec3, sight: math3d.Vec3,
+    meet: math3d.Vec3) -> (f32, f32) noalloc {
+    let hz = srv.tick_hz
     let reach = float.sqrt(horizontal_distance_sq(meet, eye))
     let aim = physics.math.v3_sub(sight, eye)
     let len = float.sqrt(physics.math.v3_len_sq(aim))
@@ -279,11 +319,10 @@ fn bot_round_crossing(eye: math3d.Vec3, sight: math3d.Vec3, meet: math3d.Vec3, w
     }
     let dt = 1.0f32 / float.from_int(hz)
     let mut pos = eye
-    let mut vel = physics.math.v3_scale(game_rules.weapon_spec(weapon).muzzle_velocity_mps / len,
-        aim)
+    let mut vel = physics.math.v3_scale(bot_round_speed(round) / len, aim)
     let mut covered = 0.0f32
-    for step in 0u32 .. 3u32 * hz {
-        let (next_pos, next_vel) = shot_flight_step(pos, vel, weapon, hz)
+    for step in 0u32 .. 4u32 * hz {
+        let (next_pos, next_vel) = bot_round_step(srv, round, pos, vel)
         let next_covered = float.sqrt(horizontal_distance_sq(next_pos, eye))
         if float.ge(next_covered, reach) {
             let f = (reach - covered) / physics.math.max_f32(0.0001f32, next_covered - covered)
@@ -294,7 +333,7 @@ fn bot_round_crossing(eye: math3d.Vec3, sight: math3d.Vec3, meet: math3d.Vec3, w
         vel = next_vel
         covered = next_covered
     }
-    (3.0f32, pos.y)
+    (4.0f32, pos.y)
 }
 
 fn bot_seated(srv: MatchServer, pid: u64) -> bool noalloc {
@@ -626,7 +665,7 @@ fn bot_note_alert(mut bot: MatchBot, at: math3d.Vec3, tick: u32) noalloc {
 // Choose and confirm a target: view cone and range, line of sight against the carved world
 // (bounded per tick), last-known position memory, and reactions to hits and nearby gunfire.
 fn bot_perceive(srv: MatchServer, pid: u64, mut bot: MatchBot, eye: math3d.Vec3, range: f32,
-    mut los: u32) {
+    crew: bool, mut los: u32) {
     let tick = srv.server_tick
     let hz = srv.tick_hz
     let hp = srv.rules.combatants.hp[pid]
@@ -643,11 +682,11 @@ fn bot_perceive(srv: MatchServer, pid: u64, mut bot: MatchBot, eye: math3d.Vec3,
     // Keep the current target while it stays visible or remembered.
     if bot.target != BOT_NO_TARGET {
         let t: u64 = int.widen(bot.target)
-        if !bot_enemy(srv, pid, t) || bot_seated(srv, t) {
+        if !bot_enemy(srv, pid, t) || (!crew && bot_seated(srv, t)) {
             bot.target = BOT_NO_TARGET
         } else if los > 0u32 {
             los -= 1u32
-            let point = bot_aim_point(srv, t)
+            let point = bot_target_point(srv, t)
             if float.lt(physics.math.v3_len_sq(physics.math.v3_sub(point, eye)), range * range) &&
                 bot_clear_line(srv.map.world, eye, point) {
                 bot.target_seen_tick = tick
@@ -691,7 +730,7 @@ fn bot_perceive(srv: MatchServer, pid: u64, mut bot: MatchBot, eye: math3d.Vec3,
         if float.lt(facing, BOT_VIEW_COS) && float.ge(d, BOT_PERIPHERAL_M) && !toward_alert {
             continue
         }
-        if bot_seated(srv, other) {
+        if !crew && bot_seated(srv, other) {
             continue
         }
         let score = d - (if toward_alert {
@@ -723,7 +762,7 @@ fn bot_perceive(srv: MatchServer, pid: u64, mut bot: MatchBot, eye: math3d.Vec3,
         }
         los -= 1u32
         spent += 1u32
-        let point = bot_aim_point(srv, other)
+        let point = bot_target_point(srv, other)
         if bot_clear_line(srv.map.world, eye, point) {
             bot_acquire(srv, mut bot, other)
             return
@@ -785,7 +824,7 @@ fn bot_foot_tick(srv: MatchServer, pid: u64, mut bot: MatchBot, think: bool, mut
     let range = physics.math.min_f32(BOT_VIEW_RANGE_M,
         physics.math.max_f32(40.0f32, spec.falloff_end_m))
     if think {
-        bot_perceive(srv, pid, mut bot, eye, range, mut los)
+        bot_perceive(srv, pid, mut bot, eye, range, false, mut los)
         bot_refresh_objective(srv, pid, mut bot)
         bot_plan_foot(srv, pid, mut bot, pos)
     }
@@ -1477,7 +1516,10 @@ fn bot_drive(srv: MatchServer, pid: u64, mut bot: MatchBot, slot: u32, think: bo
     cmd
 }
 
-// Lay the tank gun on a visible enemy through the turn limiter and fire HE when on target.
+// Lay the tank gun on a visible enemy, crew in their vehicles included, through the turn limiter
+// and fire HE when on target. The gun holds over for the shell's drop, solved with the cannon's own
+// step from the muzzle. It leads nothing: the server flies the whole shell on its firing tick
+// against the hulls and soldiers as they stand then.
 fn bot_gun(srv: MatchServer, pid: u64, mut bot: MatchBot, slot: u32, think: bool, mut los: u32) ->
     netcode.types.InputCmd {
     let tick = srv.server_tick
@@ -1486,7 +1528,7 @@ fn bot_gun(srv: MatchServer, pid: u64, mut bot: MatchBot, slot: u32, think: bool
     let pivot = math3d.vec3.new(hull.x, hull.y + vehicles.kind_half_extents_m(Tank).y + 0.6f32,
         hull.z)
     if think {
-        bot_perceive(srv, pid, mut bot, pivot, BOT_VIEW_RANGE_M, mut los)
+        bot_perceive(srv, pid, mut bot, pivot, BOT_GUN_RANGE_M, true, mut los)
     }
     let fwd = vehicles.vehicle_forward(srv.battlefield, slot)
     let visible = bot.target != BOT_NO_TARGET && tick - bot.target_seen_tick <= bot_ticks(hz,
@@ -1495,8 +1537,7 @@ fn bot_gun(srv: MatchServer, pid: u64, mut bot: MatchBot, slot: u32, think: bool
     let mut want_pitch = 0.0f32
     let mut aim_d = math3d.vec3.zero()
     if visible {
-        let t: u64 = int.widen(bot.target)
-        aim_d = physics.math.v3_sub(bot_aim_point(srv, t), pivot)
+        aim_d = physics.math.v3_sub(bot_gun_sight(srv, pivot, int.widen(bot.target)), pivot)
         bot_track_error(srv, pid, mut bot, think)
         want_yaw = bot_yaw_to(aim_d) + bot.err_yaw
         want_pitch = bot_pitch_to(aim_d) + bot.err_pitch
@@ -1511,6 +1552,19 @@ fn bot_gun(srv: MatchServer, pid: u64, mut bot: MatchBot, slot: u32, think: bool
         }
     }
     cmd
+}
+
+// Where a tank gun pivoting at `pivot` sights to strike soldier `t`: his hull or chest, raised by
+// the HE shell's drop over its flight from the muzzle, 4.5 m out along the barrel.
+fn bot_gun_sight(srv: MatchServer, pivot: math3d.Vec3, t: u64) -> math3d.Vec3 noalloc {
+    let point = bot_target_point(srv, t)
+    let d = physics.math.v3_sub(point, pivot)
+    let len = float.sqrt(physics.math.v3_len_sq(d))
+    if float.lt(len, 5.0f32) {
+        return point
+    }
+    let muzzle = physics.math.v3_add(pivot, physics.math.v3_scale(4.5f32 / len, d))
+    bot_lead_sight(srv, BotShell, muzzle, point, math3d.vec3.zero())
 }
 
 // Fly the heli on the stick: climb, cruise to a loiter circle over the objective and hold it,
