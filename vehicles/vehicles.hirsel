@@ -97,8 +97,11 @@ pub type Battlefield {
     tick: u32,
 }
 
-pub type TankShellResult {
-    detonated: bool,
+// Where and how an HE shell burst: on a hull or soldier (`hit_entity`), or on the voxels
+// (`explosion` carries the carve). `flight_ticks` counts the match ticks it flew, the burst tick
+// included.
+pub type TankShellBurst {
+    owner: u16,
     impact_m: math3d.Vec3,
     flight_ticks: u32,
     hit_entity: u32,
@@ -756,33 +759,75 @@ pub fn tank_shell_step(bf: Battlefield, pos: math3d.Vec3, vel: math3d.Vec3, tick
 }
 
 // ---------------------------------------------------------------- tank HE cannon
-// Cannon gunner fires one HE shell: fixed-step gravity+drag flight (`ballistics.integrate_
-// ballistic_step`). Each segment is tested against the hull/infantry hitboxes at the instant the
-// gunner saw (`rewind`) and the map voxels (`voxel_collide.raycast_voxels`), nearest first. A hull or infantry hit deals direct HE
+// The cannon gunner launches one HE shell; it flies at match Hz like a bullet. Each tick's
+// segment (`tank_shell_step`: gravity and drag) is tested against the hull and infantry hitboxes
+// of that tick and the map voxels (`voxel_collide.raycast_voxels`), nearest first. The launch
+// catches up from the instant the gunner saw (`rewind`) through the present against the
+// recorded `PoseRing` frames; later ticks meet the hulls where they then stand, so a shell aimed
+// at where a vehicle was misses it once it has moved on. A hull or infantry hit deals direct HE
 // damage; a voxel hit emits a 12-byte sphere `VoxelCarveCmd` through
 // `conquest_map.apply_terrain_edit` (carve, dirty chunks, A2 collapse notify).
-pub fn fire_tank_cannon(
-    mut bf: Battlefield,
-    cb: CombatBridge,
-    mut m: game_rules.ConquestMatch,
-    slot: u32,
-    player: u16,
-    mut grid: voxel.World,
-    mut d: conquest_map.DestructionState,
-    mats: voxel.MaterialTable,
-    rewind: RewindSample,
-) -> TankShellResult {
-    let none_cmd = voxel.VoxelCarveCmd(op: 0u8, param: 0u8, flags: 0u16, x: 0i16, y: 0i16, z: 0i16,
-        seq: 0u16)
-    let no_explosion = conquest_map.TerrainEditOutcome(deferred: false, refused: false,
-        carved: false, voxels_removed: 0u32, dirty_chunks_added: 0u8, cmd: none_cmd)
-    let dud = TankShellResult(
-        detonated: false,
-        impact_m: math3d.vec3.zero(),
-        flight_ticks: 0u32,
-        hit_entity: NO_ENTITY,
-        explosion: no_explosion,
-    )
+// A tank fires at most every half second and a shell flies at most `TANK_HE_MAX_FLIGHT_S`, so
+// eight slots per vehicle slot never run out.
+pub const SHELLS_PER_TANK: u64 = 8u64
+
+type Shell: cross {
+    live: bool,
+    owner: u16,
+    ignore: u32,
+    pos: math3d.Vec3,
+    vel: math3d.Vec3,
+    // The gunner's view sits `view_alpha` past each catch-up tick; `rewind_cap` is its policy's
+    // rewind window.
+    view_alpha: f32,
+    rewind_cap: u32,
+    first_tick: u32,
+    next_tick: u32,
+}
+
+const SHELL_NONE: Shell = Shell(live: false, owner: 0u16, ignore: 0u32,
+    pos: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0), vel: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0),
+    view_alpha: 0.0, rewind_cap: 0u32, first_tick: 0u32, next_tick: 0u32)
+
+// `SHELLS_PER_TANK` slots per vehicle slot.
+pub type ShellPool {
+    shells: List[Shell],
+    live_count: u32,
+}
+
+pub fn new_shell_pool() -> ShellPool {
+    let n = 8u64 * SHELLS_PER_TANK
+    let mut shells: List[Shell] = list.with_capacity(n)
+    list.fill(mut shells, n, SHELL_NONE)
+    ShellPool(shells: take shells, live_count: 0u32)
+}
+
+pub fn shell_pool_capacity(pool: ShellPool) -> u64 noalloc {
+    list.len(pool.shells)
+}
+
+fn retire_shell(mut pool: ShellPool, slot: u64) noalloc {
+    if pool.shells[slot].live {
+        pool.shells[slot].live = false
+        pool.live_count -= 1u32
+    }
+}
+
+// Drops a gunner's shells when its id passes to a new player.
+pub fn clear_owner_shells(mut pool: ShellPool, owner: u16) noalloc {
+    for slot in 0u64 .. list.len(pool.shells) {
+        if pool.shells[slot].owner == owner {
+            retire_shell(mut pool, slot)
+        }
+    }
+}
+
+// The cannon gunner `player` of tank `slot` fires one HE shell from the muzzle at the instant he
+// saw (server tick = `bf.tick`, whose frame is recorded) and the cannon reloads. False when he
+// may not fire: not the gunner of a live tank, reloading, or a view the ring cannot supply.
+// Callers step the shell to the present at once.
+pub fn fire_tank_cannon(mut bf: Battlefield, cb: CombatBridge, mut pool: ShellPool, slot: u32,
+    player: u16, tick_hz: u32, rewind: RewindSample) -> bool noalloc {
     let is_tank = match bf.slots[slot].kind {
         Tank => true,
         _ => false,
@@ -791,57 +836,106 @@ pub fn fire_tank_cannon(
         NO_OCCUPANT || bf.slots[slot].cannon_cooldown > 0u32 ||
         !physics.ballistics.historical_sample_ready(cb.ring, bf.tick, rewind.base_tick,
         rewind.alpha, rewind.max_rewind_ticks) {
-        return dud
+        return false
     }
-    bf.slots[slot].cannon_cooldown = tank_he_reload_ticks(m.tick_hz)
+    let base: u64 = int.widen(slot) * SHELLS_PER_TANK
+    let mut free = base + SHELLS_PER_TANK
+    for k in base .. base + SHELLS_PER_TANK {
+        if !pool.shells[k].live {
+            free = k
+            break
+        }
+    }
+    if free == base + SHELLS_PER_TANK {
+        return false
+    }
+    bf.slots[slot].cannon_cooldown = tank_he_reload_ticks(tick_hz)
     let (muzzle_m, dir) = tank_muzzle_m(bf, slot)
-    let mut pos = muzzle_m
-    let mut vel = physics.math.v3_scale(TANK_HE_MUZZLE_SPEED_MPS, dir)
-    let own_entity = VEHICLE_ENTITY_BASE + slot
-    let max_ticks: u32 = TANK_HE_MAX_FLIGHT_S * m.tick_hz
-    let mut t: u32 = 0u32
-    while t < max_ticks {
-        let (np, nv) = tank_shell_step(bf, pos, vel, m.tick_hz)
-        let seg = physics.math.v3_sub(np, pos)
-        let seg_len = physics.math.v3_len(seg)
-        let hit = physics.voxel_collide.raycast_voxels(grid, conquest_map.VOXEL_SIZE_M,
-            math3d.Ray(origin: pos, dir: seg), seg_len)
-        let voxel_t: f32 = if hit.hit {
-            hit.fraction
-        } else {
-            2.0
-        }
-        let (ent, ent_t) = match shell_segment_hit(cb, bf.tick, rewind, pos, np, own_entity) {
-            Some(found) => found,
-            None => (NO_ENTITY, 2.0f32),
-        }
-        if ent != NO_ENTITY && float.le(ent_t, 1.0) && float.le(ent_t, voxel_t) {
-            let impact_m = physics.math.v3_lerp(pos, np, ent_t)
-            if ent >= VEHICLE_ENTITY_BASE {
-                let _ = damage_vehicle(mut bf, mut m, ent - VEHICLE_ENTITY_BASE, player,
-                    WPN_TANK_HE, TANK_HE_DIRECT_DAMAGE)
-            } else {
-                // Infantry take the RPG-7 explosive profile (no tank weapon row in `game_rules`).
-                let _ = game_rules.apply_damage(mut m, player, int.truncate(ent),
-                    game_rules.WPN_RPG7, 0.0, HitTorso)
-            }
-            return TankShellResult(detonated: true, impact_m, flight_ticks: t + 1u32,
-                hit_entity: ent, explosion: no_explosion)
-        }
-        if hit.hit {
-            let impact_m = hit.point
-            let cmd = voxel.make_sphere_carve_cmd(int.truncate(hit.vx), int.truncate(hit.vy),
-                int.truncate(hit.vz), TANK_HE_CARVE_RADIUS_VOXELS, d.next_seq)
-            d.next_seq = int.wrapping_add(d.next_seq, 1u16)
-            let ex = conquest_map.apply_terrain_edit(mut grid, mut d, mats, cmd)
-            return TankShellResult(detonated: true, impact_m, flight_ticks: t + 1u32,
-                hit_entity: NO_ENTITY, explosion: ex)
-        }
-        pos = np
-        vel = nv
-        t += 1u32
+    pool.shells[free] = Shell(live: true, owner: player, ignore: VEHICLE_ENTITY_BASE + slot,
+        pos: muzzle_m, vel: physics.math.v3_scale(TANK_HE_MUZZLE_SPEED_MPS, dir),
+        view_alpha: rewind.alpha, rewind_cap: rewind.max_rewind_ticks, first_tick: rewind.base_tick,
+        next_tick: rewind.base_tick)
+    pool.live_count += 1u32
+    true
+}
+
+// Advances shell `slot` through its next match tick when that tick is at or before
+// `server_tick`. None when the slot is idle or already current; `Some(None)` when it flew on or
+// was spent (`TANK_HE_MAX_FLIGHT_S` up); `Some(Some(burst))` when it burst, its
+// damage and carve applied. A catch-up tick samples the hitboxes at the gunner's view fraction
+// past it; the present tick has no later frame, so it samples its own.
+pub fn step_shell(
+    mut pool: ShellPool,
+    slot: u64,
+    mut bf: Battlefield,
+    cb: CombatBridge,
+    mut m: game_rules.ConquestMatch,
+    mut grid: voxel.World,
+    mut d: conquest_map.DestructionState,
+    mats: voxel.MaterialTable,
+    server_tick: u32,
+) -> Option[Option[TankShellBurst]] {
+    let s = pool.shells[slot]
+    if !s.live || s.next_tick > server_tick {
+        return None
     }
-    dud
+    let tick = s.next_tick
+    let flight_ticks = tick - s.first_tick + 1u32
+    let (np, nv) = tank_shell_step(bf, s.pos, s.vel, m.tick_hz)
+    let seg = physics.math.v3_sub(np, s.pos)
+    let seg_len = physics.math.v3_len(seg)
+    let hit = physics.voxel_collide.raycast_voxels(grid, conquest_map.VOXEL_SIZE_M,
+        math3d.Ray(origin: s.pos, dir: seg), seg_len)
+    let voxel_t: f32 = if hit.hit {
+        hit.fraction
+    } else {
+        2.0
+    }
+    let alpha = if tick < server_tick {
+        s.view_alpha
+    } else {
+        0.0f32
+    }
+    // An Error is a tick the ring no longer holds: the segment flies on against voxels only.
+    let (ent, ent_t) = match physics.ballistics.historical_segment_hit(cb.ring, cb.hulls,
+        server_tick, tick, alpha, s.rewind_cap, s.pos, np, s.ignore) {
+        Ok(Some(h)) => (h.entity_id, h.fraction),
+        _ => (NO_ENTITY, 2.0f32),
+    }
+    let none_cmd = voxel.VoxelCarveCmd(op: 0u8, param: 0u8, flags: 0u16, x: 0i16, y: 0i16, z: 0i16,
+        seq: 0u16)
+    let no_explosion = conquest_map.TerrainEditOutcome(deferred: false, refused: false,
+        carved: false, voxels_removed: 0u32, dirty_chunks_added: 0u8, cmd: none_cmd)
+    if ent != NO_ENTITY && float.le(ent_t, 1.0) && float.le(ent_t, voxel_t) {
+        retire_shell(mut pool, slot)
+        let impact_m = physics.math.v3_lerp(s.pos, np, ent_t)
+        if ent >= VEHICLE_ENTITY_BASE {
+            let _ = damage_vehicle(mut bf, mut m, ent - VEHICLE_ENTITY_BASE, s.owner, WPN_TANK_HE,
+                TANK_HE_DIRECT_DAMAGE)
+        } else {
+            // Infantry take the RPG-7 explosive profile (no tank weapon row in `game_rules`).
+            let _ = game_rules.apply_damage(mut m, s.owner, int.truncate(ent), game_rules.WPN_RPG7,
+                0.0, HitTorso)
+        }
+        return Some(Some(TankShellBurst(owner: s.owner, impact_m, flight_ticks, hit_entity: ent,
+            explosion: no_explosion)))
+    }
+    if hit.hit {
+        retire_shell(mut pool, slot)
+        let cmd = voxel.make_sphere_carve_cmd(int.truncate(hit.vx), int.truncate(hit.vy),
+            int.truncate(hit.vz), TANK_HE_CARVE_RADIUS_VOXELS, d.next_seq)
+        d.next_seq = int.wrapping_add(d.next_seq, 1u16)
+        let ex = conquest_map.apply_terrain_edit(mut grid, mut d, mats, cmd)
+        return Some(Some(TankShellBurst(owner: s.owner, impact_m: hit.point, flight_ticks,
+            hit_entity: NO_ENTITY, explosion: ex)))
+    }
+    pool.shells[slot].pos = np
+    pool.shells[slot].vel = nv
+    pool.shells[slot].next_tick = tick + 1u32
+    if flight_ticks >= TANK_HE_MAX_FLIGHT_S * m.tick_hz {
+        retire_shell(mut pool, slot)
+    }
+    Some(None)
 }
 
 // ---------------------------------------------------------------- damage & destruction

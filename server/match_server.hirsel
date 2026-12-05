@@ -222,6 +222,7 @@ pub type MatchServer {
     peer_press_history: List[Inline[InputFire, 64]],
     shot_receipts: List[ShotReceiptQueue],
     bullets: vehicles.BulletPool,
+    shells: vehicles.ShellPool,
     peer_vel_x: Inline[f32, 254],
     peer_vel_y: Inline[f32, 254],
     peer_vel_z: Inline[f32, 254],
@@ -543,6 +544,7 @@ fn build_match(cfg: MatchServerConfig, start_ns: u64, bound_addr: Addr, take udp
         peer_press_history: take press_history,
         shot_receipts: take shot_receipts,
         bullets: vehicles.new_bullet_pool(SERVER_MAX_PLAYERS),
+        shells: vehicles.new_shell_pool(),
         peer_vel_x: [0.0f32; 254],
         peer_vel_y: [0.0f32; 254],
         peer_vel_z: [0.0f32; 254],
@@ -1461,6 +1463,7 @@ fn release_peer(mut srv: MatchServer, slot: u64) waits {
     let id: u16 = int.truncate(slot)
     let _ = vehicles.exit_seat(mut srv.battlefield, id)
     vehicles.clear_shooter_bullets(mut srv.bullets, id)
+    vehicles.clear_owner_shells(mut srv.shells, id)
     let sid: u64 = int.widen(srv.rules.combatants.squad_id[slot])
     game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
     if sid < 64u64 && srv.lobby_squad_map[sid] != 0u64 {
@@ -2147,6 +2150,42 @@ fn step_bullets(mut srv: MatchServer) {
     }
 }
 
+// Steps every live HE shell through the present tick in slot order, bursting each that meets a
+// hull, a soldier or the voxels: direct damage and the carve land in `step_shell`, the splash and
+// the events here. Fresh launches catch up from their rewind view. Returns the bursts.
+fn step_shells(mut srv: MatchServer) -> u32 {
+    let mut bursts = 0u32
+    if srv.shells.live_count == 0u32 {
+        return bursts
+    }
+    for slot in 0u64 .. vehicles.shell_pool_capacity(srv.shells) {
+        while let Some(step) = vehicles.step_shell(mut srv.shells, slot, mut srv.battlefield,
+            srv.combat_bridge, mut srv.rules, mut srv.map.world, mut srv.destruction, srv.map.mats,
+            srv.server_tick) {
+            let Some(burst) = step else {
+                continue
+            }
+            bursts += 1u32
+            let owner = burst.owner
+            record_explosion(mut srv, burst.explosion, TankImpact(burst.impact_m))
+            if burst.hit_entity != vehicles.NO_ENTITY {
+                let is_veh = burst.hit_entity >= vehicles.VEHICLE_ENTITY_BASE
+                let tid: u16 = if is_veh {
+                    int.truncate(burst.hit_entity - vehicles.VEHICLE_ENTITY_BASE)
+                } else {
+                    int.truncate(burst.hit_entity)
+                }
+                emit_hit_damage_event(mut srv, owner, tid, vehicles.WPN_TANK_HE,
+                    vehicles.TANK_HE_DIRECT_DAMAGE, false, is_veh, 0.0f32)
+            }
+            apply_explosion_splash(mut srv, int.widen(owner), game_rules.WPN_RPG7, burst.impact_m,
+                TANK_HE_SPLASH_RADIUS_M)
+            broadcast_explosion(mut srv, owner, vehicles.WPN_TANK_HE, burst.impact_m)
+        }
+    }
+    bursts
+}
+
 // Counts the step's cell contacts (once per shot per cell, shared across shooters) and, when the
 // bullet ended, applies its damage, emits the hit event and resolves the shooter's receipt.
 fn apply_bullet_step(mut srv: MatchServer, step: vehicles.BulletStep) {
@@ -2817,7 +2856,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         let pid16: u16 = int.truncate(pid)
         let (vslot, vseat) = player_seat(srv.battlefield, pid16, occupied)
         if vslot != vehicles.NO_SLOT {
-            // Seated Tank CannonGunner firing HE breach shell!
+            // The tank's cannon gunner launches an HE shell; it flies with the live shells below.
             let is_tank = match srv.battlefield.slots[vslot].kind {
                 Tank => true,
                 _ => false,
@@ -2826,35 +2865,10 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 game_rules.LIFE_ALIVE && srv.peer_cur_buttons[pid] & (netcode.types.BTN_FIRE |
                 BTN_FIRE_PRESS) != 0u16 {
                 let rewind = player_rewind_sample(srv, pid)
-                let res = vehicles.fire_tank_cannon(
-                    mut srv.battlefield,
-                    srv.combat_bridge,
-                    mut srv.rules,
-                    vslot,
-                    pid16,
-                    mut srv.map.world,
-                    mut srv.destruction,
-                    srv.map.mats,
-                    rewind,
-                )
-                if res.detonated {
+                if vehicles.fire_tank_cannon(mut srv.battlefield, srv.combat_bridge, mut srv.shells,
+                    vslot, pid16, srv.rules.tick_hz, rewind) {
                     srv.stats.tank_shells_fired += 1u64
-                    explosions_triggered += 1u32
                     srv.peer_fired_this_tick[pid] = true
-                    record_explosion(mut srv, res.explosion, TankImpact(res.impact_m))
-                    if res.hit_entity != vehicles.NO_ENTITY {
-                        let is_veh = res.hit_entity >= vehicles.VEHICLE_ENTITY_BASE
-                        let tid: u16 = if is_veh {
-                            int.truncate(res.hit_entity - vehicles.VEHICLE_ENTITY_BASE)
-                        } else {
-                            int.truncate(res.hit_entity)
-                        }
-                        emit_hit_damage_event(mut srv, pid16, tid, vehicles.WPN_TANK_HE,
-                            vehicles.TANK_HE_DIRECT_DAMAGE, false, is_veh, 0.0f32)
-                    }
-                    apply_explosion_splash(mut srv, pid, game_rules.WPN_RPG7, res.impact_m,
-                        TANK_HE_SPLASH_RADIUS_M)
-                    broadcast_explosion(mut srv, pid16, vehicles.WPN_TANK_HE, res.impact_m)
                 }
             }
             continue
@@ -2941,6 +2955,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         }
     }
     step_bullets(mut srv)
+    explosions_triggered += step_shells(mut srv)
     // 5. Advance structural collapse, record voxel changes and spawn Box3D rubble.
     if conquest_map.collapse_active(srv.destruction) {
         let collapse = conquest_map.step_destruction(mut srv.map.world, mut srv.destruction,
