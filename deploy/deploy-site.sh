@@ -8,4 +8,4 @@ site=target/site
 python3 web_demo/build_web.py --out "$site/srv"
 install -m644 deploy/site/Caddyfile deploy/site/Dockerfile deploy/site/fly.toml "$site/"
 cd "$site"
-fly deploy --config fly.toml --regions ams --remote-only --ha=false --yes
+flyctl deploy --config fly.toml --regions ams --remote-only --ha=false --yes
