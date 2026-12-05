@@ -1,11 +1,15 @@
-// Bot navigation over the carved voxel world: one-metre cells, each with the highest standing
-// surface at or below the bridge decks, and breadth-first distance fields toward every flag for
-// infantry and for ground vehicles. A carve marks the cells around it for a height refresh and
+// Bot navigation over the carved voxel world: one-metre cells in two layers, and breadth-first
+// distance fields toward every flag for infantry and for ground vehicles. A cell's top layer is
+// its highest standing surface at or below the bridge decks; its under layer is the next standing
+// surface beneath that one, such as the canal bed below a deck. A node is a cell in one layer. A carve marks the cells around it for a height refresh and
 // restarts the fields, so a breach becomes a route within about a second. All refresh work is
 // amortised per tick and allocation-free; only the first build in `fill_bots` allocates.
 const NAV_SIDE: u64 = 128u64
 
 const NAV_CELLS: u64 = 16384u64
+
+// Node `layer * NAV_CELLS + cell`: layer 0 is the top surface, layer 1 the one beneath it.
+const NAV_NODES: u64 = 32768u64
 
 // The grid in voxel columns: two per cell.
 const NAV_SIDE_VOXELS: i64 = 256i64
@@ -51,7 +55,7 @@ const NAV_PHASE_IDLE: u64 = 12u64
 
 type BotNav {
     ready: bool,
-    // Standing voxel height per cell, or NAV_BLOCKED.
+    // Standing voxel height per node, or NAV_BLOCKED.
     height: List[u8],
     vehicle_ok: List[bool],
     fields: List[u16],
@@ -90,12 +94,60 @@ fn nav_in_grid(x: i64, z: i64) -> bool noalloc {
     x >= 0i64 && z >= 0i64 && x < 128i64 && z < 128i64
 }
 
-fn nav_cell_x(cell: u64) -> i64 noalloc {
-    int.narrow(cell % NAV_SIDE)
+// The grid column of a cell or of a node in either layer.
+fn nav_cell_x(node: u64) -> i64 noalloc {
+    int.narrow(node % NAV_SIDE)
 }
 
-fn nav_cell_z(cell: u64) -> i64 noalloc {
-    int.narrow(cell / NAV_SIDE)
+fn nav_cell_z(node: u64) -> i64 noalloc {
+    int.narrow(node % NAV_CELLS / NAV_SIDE)
+}
+
+// The node of (x, z) whose surface lies within `up` voxels above and `down` below `h`, the
+// nearer of the two layers when both do. None when neither does, or (x, z) is off the grid.
+fn nav_node_near(nav: BotNav, x: i64, z: i64, h: i32, up: i32, down: i32) -> Option[u64] noalloc {
+    if !nav_in_grid(x, z) {
+        return None
+    }
+    let cell = nav_cell(x, z)
+    let mut best: Option[u64] = None
+    let mut best_gap = 1000i32
+    for layer in 0u64 .. 2u64 {
+        let node = layer * NAV_CELLS + cell
+        let n = nav.height[node]
+        if n != NAV_BLOCKED {
+            let hn: i32 = int.widen(n)
+            let gap = order.max(hn - h, h - hn)
+            if hn - h <= up && h - hn <= down && gap < best_gap {
+                best = Some(node)
+                best_gap = gap
+            }
+        }
+    }
+    best
+}
+
+// The node of `cell` a mover standing on voxel `feet` is on: the layer nearest its feet. The under
+// layer lies beneath an overhead, so a mover more than a drop above it stands on that overhead,
+// not on the under layer, even where the top layer is blocked.
+fn nav_node_at(nav: BotNav, cell: u64, feet: i32) -> u64 noalloc {
+    let under = cell + NAV_CELLS
+    if nav.height[under] == NAV_BLOCKED {
+        return cell
+    }
+    let h1: i32 = int.widen(nav.height[under])
+    if feet - h1 > NAV_DROP_VOXELS {
+        return cell
+    }
+    if nav.height[cell] == NAV_BLOCKED {
+        return under
+    }
+    let h0: i32 = int.widen(nav.height[cell])
+    if order.max(h1 - feet, feet - h1) < order.max(h0 - feet, feet - h0) {
+        under
+    } else {
+        cell
+    }
 }
 
 fn nav_cell_of(x: f32, z: f32) -> Option[u64] noalloc {
@@ -113,10 +165,10 @@ fn nav_cell_of(x: f32, z: f32) -> Option[u64] noalloc {
     Some(nav_cell(ix, iz))
 }
 
-fn nav_cell_center(nav: BotNav, cell: u64) -> math3d.Vec3 noalloc {
-    let fx: f32 = float.from_int(nav_cell_x(cell))
-    let fz: f32 = float.from_int(nav_cell_z(cell))
-    let h = nav.height[cell]
+fn nav_cell_center(nav: BotNav, node: u64) -> math3d.Vec3 noalloc {
+    let fx: f32 = float.from_int(nav_cell_x(node))
+    let fz: f32 = float.from_int(nav_cell_z(node))
+    let h = nav.height[node]
     let fy: f32 = if h == NAV_BLOCKED {
         0.0f32
     } else {
@@ -125,14 +177,14 @@ fn nav_cell_center(nav: BotNav, cell: u64) -> math3d.Vec3 noalloc {
     math3d.vec3.new(fx + 0.5f32, fy * conquest_map.VOXEL_SIZE_M, fz + 0.5f32)
 }
 
-// The highest voxel a player can stand on in one column: solid below, four voxels of air above,
-// and no higher than the bridge decks. None when the column has no such surface.
-fn nav_column_surface(world: voxel.World, vx: i32, vz: i32) -> Option[i32] noalloc {
+// The highest voxel a player can stand on in one column at or below `ceiling`: solid below and
+// four voxels of air above. None when the column has no such surface.
+fn nav_column_surface(world: voxel.World, vx: i32, vz: i32, ceiling: i32) -> Option[i32] noalloc {
     let mut air: i32 = 0i32
-    let mut y = NAV_SCAN_TOP_VOXEL
+    let mut y = order.min(NAV_SCAN_TOP_VOXEL, ceiling + NAV_HEADROOM_VOXELS - 1i32)
     while y >= 0i32 {
         if voxel.world_is_solid(world, vx, y, vz) {
-            if air >= NAV_HEADROOM_VOXELS && y + 1i32 <= NAV_TOP_SURFACE_VOXEL {
+            if air >= NAV_HEADROOM_VOXELS && y + 1i32 <= ceiling {
                 return Some(y + 1i32)
             }
             air = 0i32
@@ -144,33 +196,53 @@ fn nav_column_surface(world: voxel.World, vx: i32, vz: i32) -> Option[i32] noall
     None
 }
 
-// A cell stands at the highest of its four columns; it is blocked when any column is or when
-// the columns differ by more than one voxel.
-fn nav_cell_surface(world: voxel.World, x: i64, z: i64) -> u8 noalloc {
+// A cell's two layers. The top layer stands at the highest of its four columns' surfaces at or
+// below the bridge decks. The under layer stands on each column's surface beneath its top one, or
+// on the top one where nothing lies beneath, and exists only where some column has a surface
+// beneath: the bed under a deck, under its railings and beside its edge is one floor. Each layer
+// is blocked when any column has no surface in it or its columns differ by more than one voxel.
+fn nav_cell_surfaces(world: voxel.World, x: i64, z: i64) -> (u8, u8) noalloc {
     let vx0: i32 = int.narrow(x * 2i64)
     let vz0: i32 = int.narrow(z * 2i64)
     let mut lo: i32 = 1000i32
     let mut hi: i32 = -1i32
+    let mut ulo: i32 = 1000i32
+    let mut uhi: i32 = -1i32
+    let mut overhead = false
     for dz in 0i32 .. 2i32 {
         for dx in 0i32 .. 2i32 {
-            let Some(s) = nav_column_surface(world, vx0 + dx, vz0 + dz) else {
-                return NAV_BLOCKED
+            let Some(top) = nav_column_surface(world, vx0 + dx, vz0 + dz,
+                NAV_TOP_SURFACE_VOXEL) else {
+                return (NAV_BLOCKED, NAV_BLOCKED)
             }
-            lo = order.min(lo, s)
-            hi = order.max(hi, s)
+            lo = order.min(lo, top)
+            hi = order.max(hi, top)
+            let floor = match nav_column_surface(world, vx0 + dx, vz0 + dz, top - 1i32) {
+                Some(beneath) => {
+                    overhead = true
+                    beneath
+                },
+                None => top,
+            }
+            ulo = order.min(ulo, floor)
+            uhi = order.max(uhi, floor)
         }
     }
-    if hi - lo > 1i32 {
-        return NAV_BLOCKED
+    let top_layer = if hi - lo <= 1i32 {
+        int.narrow(hi)
+    } else {
+        NAV_BLOCKED
     }
-    int.narrow(hi)
+    let under_layer = if overhead && uhi - ulo <= 1i32 {
+        int.narrow(uhi)
+    } else {
+        NAV_BLOCKED
+    }
+    (top_layer, under_layer)
 }
 
-fn nav_height(nav: BotNav, x: i64, z: i64) -> i32 noalloc {
-    if !nav_in_grid(x, z) {
-        return -1i32
-    }
-    let h = nav.height[nav_cell(x, z)]
+fn nav_node_height(nav: BotNav, node: u64) -> i32 noalloc {
+    let h = nav.height[node]
     if h == NAV_BLOCKED {
         -1i32
     } else {
@@ -178,17 +250,18 @@ fn nav_height(nav: BotNav, x: i64, z: i64) -> i32 noalloc {
     }
 }
 
-fn nav_vehicle_clear(nav: BotNav, x: i64, z: i64) -> bool noalloc {
-    let h = nav_height(nav, x, z)
+fn nav_vehicle_clear(nav: BotNav, node: u64) -> bool noalloc {
+    let h = nav_node_height(nav, node)
     if h < 0i32 {
         return false
     }
+    let x = nav_cell_x(node)
+    let z = nav_cell_z(node)
     let mut dz = -NAV_VEHICLE_REACH
     while dz <= NAV_VEHICLE_REACH {
         let mut dx = -NAV_VEHICLE_REACH
         while dx <= NAV_VEHICLE_REACH {
-            let n = nav_height(nav, x + dx, z + dz)
-            if n < 0i32 || n - h > 1i32 || h - n > 1i32 {
+            if option.is_none(nav_node_near(nav, x + dx, z + dz, h, 1i32, 1i32)) {
                 return false
             }
             dx += 1i64
@@ -198,20 +271,29 @@ fn nav_vehicle_clear(nav: BotNav, x: i64, z: i64) -> bool noalloc {
     true
 }
 
-// Whether a mover may step from cell (ux, uz) to the neighbouring cell (vx, vz).
-fn nav_step_ok(nav: BotNav, vehicle: bool, ux: i64, uz: i64, vx: i64, vz: i64) -> bool noalloc {
-    let hu = nav_height(nav, ux, uz)
-    let hv = nav_height(nav, vx, vz)
+// Whether a mover may step from node `u` to node `v` in a neighbouring cell.
+fn nav_step_ok(nav: BotNav, vehicle: bool, u: u64, v: u64) -> bool noalloc {
+    let hu = nav_node_height(nav, u)
+    let hv = nav_node_height(nav, v)
     if hu < 0i32 || hv < 0i32 {
         return false
     }
+    let ux = nav_cell_x(u)
+    let uz = nav_cell_z(u)
+    let vx = nav_cell_x(v)
+    let vz = nav_cell_z(v)
     if vehicle {
-        if !nav.vehicle_ok[nav_cell(vx, vz)] || !nav.vehicle_ok[nav_cell(ux, uz)] || hv - hu >
-            1i32 || hu - hv > 1i32 {
+        if !nav.vehicle_ok[v] || !nav.vehicle_ok[u] || hv - hu > 1i32 || hu - hv > 1i32 {
             return false
         }
         if ux != vx && uz != vz {
-            return nav.vehicle_ok[nav_cell(vx, uz)] && nav.vehicle_ok[nav_cell(ux, vz)]
+            let Some(a) = nav_node_near(nav, vx, uz, hu, 1i32, 1i32) else {
+                return false
+            }
+            let Some(b) = nav_node_near(nav, ux, vz, hu, 1i32, 1i32) else {
+                return false
+            }
+            return nav.vehicle_ok[a] && nav.vehicle_ok[b]
         }
         return true
     }
@@ -220,10 +302,8 @@ fn nav_step_ok(nav: BotNav, vehicle: bool, ux: i64, uz: i64, vx: i64, vz: i64) -
     }
     if ux != vx && uz != vz {
         // Cut a corner only when both side cells are walkable at this height.
-        let ha = nav_height(nav, vx, uz)
-        let hb = nav_height(nav, ux, vz)
-        if ha < 0i32 || hb < 0i32 || ha - hu > NAV_CLIMB_VOXELS || hb - hu > NAV_CLIMB_VOXELS ||
-            hu - ha > NAV_DROP_VOXELS || hu - hb > NAV_DROP_VOXELS {
+        if option.is_none(nav_node_near(nav, vx, uz, hu, NAV_CLIMB_VOXELS, NAV_DROP_VOXELS)) ||
+            option.is_none(nav_node_near(nav, ux, vz, hu, NAV_CLIMB_VOXELS, NAV_DROP_VOXELS)) {
             return false
         }
     }
@@ -270,21 +350,23 @@ fn nav_field_sources(mut nav: BotNav, flags: Inline[conquest_map.FlagSpec, 5], f
         let mut x = cx - span
         while x <= cx + span {
             if nav_in_grid(x, z) {
-                let cell = nav_cell(x, z)
-                let center = nav_cell_center(nav, cell)
-                let ddx = center.x - flag.pos.x
-                let ddz = center.z - flag.pos.z
-                let near = float.le(ddx * ddx + ddz * ddz, reach * reach)
-                let level = vehicle || float.le(float.abs(center.y - flag.pos.y), 2.0f32)
-                let open = if vehicle {
-                    nav.vehicle_ok[cell]
-                } else {
-                    nav.height[cell] != NAV_BLOCKED
-                }
-                if near && level && open && nav.stage[cell] == NAV_UNREACHED {
-                    nav.stage[cell] = 0u16
-                    nav.queue[nav.tail] = int.narrow(cell)
-                    nav.tail += 1u64
+                for layer in 0u64 .. 2u64 {
+                    let node = layer * NAV_CELLS + nav_cell(x, z)
+                    let center = nav_cell_center(nav, node)
+                    let ddx = center.x - flag.pos.x
+                    let ddz = center.z - flag.pos.z
+                    let near = float.le(ddx * ddx + ddz * ddz, reach * reach)
+                    let level = vehicle || float.le(float.abs(center.y - flag.pos.y), 2.0f32)
+                    let open = if vehicle {
+                        nav.vehicle_ok[node]
+                    } else {
+                        nav.height[node] != NAV_BLOCKED
+                    }
+                    if near && level && open && nav.stage[node] == NAV_UNREACHED {
+                        nav.stage[node] = 0u16
+                        nav.queue[nav.tail] = int.narrow(node)
+                        nav.tail += 1u64
+                    }
                 }
             }
             x += 1i64
@@ -310,12 +392,14 @@ fn nav_expand(mut nav: BotNav, vehicle: bool, budget: u64) -> bool noalloc {
             if !nav_in_grid(ux, uz) {
                 continue
             }
-            let u = nav_cell(ux, uz)
-            // Distances flow backwards: u is one step from v when a mover may go u -> v.
-            if nav.stage[u] == NAV_UNREACHED && nav_step_ok(nav, vehicle, ux, uz, vx, vz) {
-                nav.stage[u] = next
-                nav.queue[nav.tail] = int.narrow(u)
-                nav.tail += 1u64
+            for layer in 0u64 .. 2u64 {
+                let u = layer * NAV_CELLS + nav_cell(ux, uz)
+                // Distances flow backwards: u is one step from v when a mover may go u -> v.
+                if nav.stage[u] == NAV_UNREACHED && nav_step_ok(nav, vehicle, u, v) {
+                    nav.stage[u] = next
+                    nav.queue[nav.tail] = int.narrow(u)
+                    nav.tail += 1u64
+                }
             }
         }
     }
@@ -379,7 +463,9 @@ fn nav_work(mut nav: BotNav, world: voxel.World, flags: Inline[conquest_map.Flag
                 nav.cursor = 0u64
                 return
             }
-            nav.height[nav_cell(x, z)] = nav_cell_surface(world, x, z)
+            let (top, under) = nav_cell_surfaces(world, x, z)
+            nav.height[nav_cell(x, z)] = top
+            nav.height[NAV_CELLS + nav_cell(x, z)] = under
             nav.cursor += 1u64
         }
         return
@@ -391,14 +477,17 @@ fn nav_work(mut nav: BotNav, world: voxel.World, flags: Inline[conquest_map.Flag
                 nav.seeded = false
                 return
             }
-            nav.vehicle_ok[nav_cell(x, z)] = nav_vehicle_clear(nav, x, z)
+            for layer in 0u64 .. 2u64 {
+                let node = layer * NAV_CELLS + nav_cell(x, z)
+                nav.vehicle_ok[node] = nav_vehicle_clear(nav, node)
+            }
             nav.cursor += 1u64
         }
         return
     }
     let field = nav.phase - NAV_PHASE_FIELD0
     if !nav.seeded {
-        list.fill_slice(mut nav.stage, 0u64, NAV_CELLS, NAV_UNREACHED)
+        list.fill_slice(mut nav.stage, 0u64, NAV_NODES, NAV_UNREACHED)
         nav.head = 0u64
         nav.tail = 0u64
         nav_field_sources(mut nav, flags, field)
@@ -406,7 +495,7 @@ fn nav_work(mut nav: BotNav, world: voxel.World, flags: Inline[conquest_map.Flag
         return
     }
     if nav_expand(mut nav, field >= NAV_FLAGS, bfs_budget) {
-        list.copy_from_slice(mut nav.fields, field * NAV_CELLS, nav.stage)
+        list.copy_from_slice(mut nav.fields, field * NAV_NODES, nav.stage)
         nav.seeded = false
         nav.phase += 1u64
     }
@@ -436,11 +525,11 @@ fn build_bot_nav(mut nav: BotNav, world: voxel.World, flags: Inline[conquest_map
     if nav.ready {
         return
     }
-    list.fill(mut nav.height, NAV_CELLS, NAV_BLOCKED)
-    list.fill(mut nav.vehicle_ok, NAV_CELLS, false)
-    list.fill(mut nav.fields, NAV_FIELDS * NAV_CELLS, NAV_UNREACHED)
-    list.fill(mut nav.stage, NAV_CELLS, NAV_UNREACHED)
-    list.fill(mut nav.queue, NAV_CELLS, 0u16)
+    list.fill(mut nav.height, NAV_NODES, NAV_BLOCKED)
+    list.fill(mut nav.vehicle_ok, NAV_NODES, false)
+    list.fill(mut nav.fields, NAV_FIELDS * NAV_NODES, NAV_UNREACHED)
+    list.fill(mut nav.stage, NAV_NODES, NAV_UNREACHED)
+    list.fill(mut nav.queue, NAV_NODES, 0u16)
     nav.journal_seen = journal_len
     nav.dirty_x0 = 0i64
     nav.dirty_x1 = 127i64
@@ -449,20 +538,20 @@ fn build_bot_nav(mut nav: BotNav, world: voxel.World, flags: Inline[conquest_map
     nav.phase = NAV_PHASE_IDLE
     nav_work(mut nav, world, flags, 0u64, 0u64, 0u64)
     while nav.phase != NAV_PHASE_IDLE {
-        nav_work(mut nav, world, flags, NAV_CELLS, NAV_CELLS, NAV_CELLS)
+        nav_work(mut nav, world, flags, NAV_CELLS, NAV_CELLS, NAV_NODES)
     }
     nav.ready = true
 }
 
-fn nav_distance(nav: BotNav, field: u64, cell: u64) -> u16 noalloc {
-    nav.fields[field * NAV_CELLS + cell]
+fn nav_distance(nav: BotNav, field: u64, node: u64) -> u16 noalloc {
+    nav.fields[field * NAV_NODES + node]
 }
 
-// Walk `steps` cells down the field from `cell`. Returns the cell reached, or `cell` itself when
+// Walk `steps` cells down the field from `node`. Returns the node reached, or `node` itself when
 // it has no route.
-fn nav_follow(nav: BotNav, field: u64, cell: u64, steps: u64) -> u64 noalloc {
+fn nav_follow(nav: BotNav, field: u64, node: u64, steps: u64) -> u64 noalloc {
     let vehicle = field >= NAV_FLAGS
-    let mut at = cell
+    let mut at = node
     for _ in 0u64 .. steps {
         let d = nav_distance(nav, field, at)
         if d == 0u16 || d == NAV_UNREACHED {
@@ -479,11 +568,13 @@ fn nav_follow(nav: BotNav, field: u64, cell: u64, steps: u64) -> u64 noalloc {
             if !nav_in_grid(nx, nz) {
                 continue
             }
-            let n = nav_cell(nx, nz)
-            let nd = nav_distance(nav, field, n)
-            if nd < best_d && nav_step_ok(nav, vehicle, ax, az, nx, nz) {
-                best = n
-                best_d = nd
+            for layer in 0u64 .. 2u64 {
+                let n = layer * NAV_CELLS + nav_cell(nx, nz)
+                let nd = nav_distance(nav, field, n)
+                if nd < best_d && nav_step_ok(nav, vehicle, at, n) {
+                    best = n
+                    best_d = nd
+                }
             }
         }
         if best == at {
@@ -494,12 +585,15 @@ fn nav_follow(nav: BotNav, field: u64, cell: u64, steps: u64) -> u64 noalloc {
     at
 }
 
-// The nearest cell within `reach` that has a route on `field`, for a mover standing off-grid
-// (on a rooftop, in the river, or pressed into a wall).
-fn nav_nearest_routed(nav: BotNav, field: u64, x: f32, z: f32, reach: i64) -> Option[u64] noalloc {
-    let Some(center) = nav_cell_of(x, z) else {
+// The nearest node within `reach` cells that has a route on `field`, for a mover standing on
+// voxel `feet` off-grid (on a rooftop, in the river, or pressed into a wall): in each cell, the
+// layer nearest the feet.
+fn nav_nearest_routed(nav: BotNav, field: u64, x: f32, z: f32, feet: i32, reach: i64) -> Option[
+    u64] noalloc {
+    let Some(cell) = nav_cell_of(x, z) else {
         return None
     }
+    let center = nav_node_at(nav, cell, feet)
     if nav_distance(nav, field, center) != NAV_UNREACHED {
         return Some(center)
     }
@@ -515,7 +609,7 @@ fn nav_nearest_routed(nav: BotNav, field: u64, x: f32, z: f32, reach: i64) -> Op
             while dx <= ring {
                 let edge = dx == -ring || dx == ring || dz == -ring || dz == ring
                 if edge && nav_in_grid(cx + dx, cz + dz) {
-                    let n = nav_cell(cx + dx, cz + dz)
+                    let n = nav_node_at(nav, nav_cell(cx + dx, cz + dz), feet)
                     let d = nav_distance(nav, field, n)
                     if d < best_d {
                         best = Some(n)
@@ -534,6 +628,16 @@ fn nav_nearest_routed(nav: BotNav, field: u64, x: f32, z: f32, reach: i64) -> Op
     None
 }
 
+// Whether `node` has a route on any of the first `fields` infantry fields.
+fn nav_routed_any(nav: BotNav, node: u64, fields: u64) -> bool noalloc {
+    for field in 0u64 .. order.min(fields, NAV_FLAGS) {
+        if nav_distance(nav, field, node) != NAV_UNREACHED {
+            return true
+        }
+    }
+    false
+}
+
 // Escape search reach, in voxel columns either side of the mover (eight metres).
 const NAV_ESCAPE_REACH: i64 = 16i64
 
@@ -547,28 +651,35 @@ const NAV_ESCAPE_LEAD: u64 = 3u64
 
 const NAV_ESCAPE_UNSEEN: u16 = 65535u16
 
-type NavEscape {
+type NavWay {
     goal: math3d.Vec3,
     // The way rises by more than a step within the lead: jump and vault it.
     climb: bool,
 }
+
+// Where the escape search left a mover: on a way out, in a hole with none, or in ground that runs
+// on past the search window, where no answer is known yet.
+type NavEscape = NavExit(NavWay) | NavSealed | NavUnbounded
 
 // For a mover off every route (a crater, a ditch, a carved pit) standing on voxel `stand`:
 // breadth-first search the voxel columns within eight metres for a way a player walks, steps,
 // or vaults (a rise of at most NAV_CLIMB_VOXELS, a drop of at most NAV_DROP_VOXELS) to a column
 // whose cell has a route on `field` at that column's height. Columns, not cells: a crater wall
 // terraces in half-metre steps that the one-metre cells, blocked wherever their four columns
-// differ by more than a voxel, cannot see. Returns a point a few columns along that way, or None
-// when no way out exists nearby.
-fn nav_escape(nav: BotNav, world: voxel.World, field: u64, x: f32, z: f32, stand: i32) -> Option[
-    NavEscape] noalloc {
+// differ by more than a voxel, cannot see. Each step stands on the highest surface within a climb
+// of the last, so the search walks the bed under a deck rather than the deck above it. NavExit
+// is a point a few columns along the way out. NavSealed means every column the mover can reach
+// lies inside the window and none is routed: a hole no player climbs out of. NavUnbounded means
+// the reachable ground runs past the window.
+fn nav_escape(nav: BotNav, world: voxel.World, field: u64, x: f32, z: f32, stand: i32) ->
+    NavEscape noalloc {
     let fx: Result[i64, FloatError] = float.to_int(float.floor(x / conquest_map.VOXEL_SIZE_M))
     let fz: Result[i64, FloatError] = float.to_int(float.floor(z / conquest_map.VOXEL_SIZE_M))
     let Ok(cvx) = fx else {
-        return None
+        return NavUnbounded
     }
     let Ok(cvz) = fz else {
-        return None
+        return NavUnbounded
     }
     let ox = cvx - NAV_ESCAPE_REACH
     let oz = cvz - NAV_ESCAPE_REACH
@@ -581,6 +692,7 @@ fn nav_escape(nav: BotNav, world: voxel.World, field: u64, x: f32, z: f32, stand
     queue[0u64] = int.narrow(start)
     let mut head = 0u64
     let mut tail = 1u64
+    let mut bounded = true
     while head < tail {
         let at: u64 = int.widen(queue[head])
         head += 1u64
@@ -591,44 +703,51 @@ fn nav_escape(nav: BotNav, world: voxel.World, field: u64, x: f32, z: f32, stand
             let (dx, dz) = nav_neighbour(k)
             let nlx = lx + dx
             let nlz = lz + dz
+            let vx = ox + nlx
+            let vz = oz + nlz
+            if vx < 0i64 || vz < 0i64 || vx >= NAV_SIDE_VOXELS || vz >= NAV_SIDE_VOXELS {
+                continue
+            }
+            let Some(h) = nav_column_surface(world, int.narrow(vx), int.narrow(vz),
+                order.min(NAV_TOP_SURFACE_VOXEL, h_at + NAV_CLIMB_VOXELS)) else {
+                continue
+            }
+            if h_at - h > NAV_DROP_VOXELS {
+                continue
+            }
             if nlx < 0i64 || nlz < 0i64 || nlx >= NAV_ESCAPE_SIDE || nlz >= NAV_ESCAPE_SIDE {
+                // A step out of the window: the ground goes on beyond what was searched.
+                bounded = false
                 continue
             }
             let local: u64 = int.narrow(nlz * NAV_ESCAPE_SIDE + nlx)
             if parent[local] != NAV_ESCAPE_UNSEEN {
                 continue
             }
-            let vx = ox + nlx
-            let vz = oz + nlz
-            if vx < 0i64 || vz < 0i64 || vx >= NAV_SIDE_VOXELS || vz >= NAV_SIDE_VOXELS {
-                continue
-            }
-            let Some(h) = nav_column_surface(world, int.narrow(vx), int.narrow(vz)) else {
-                continue
-            }
-            if h - h_at > NAV_CLIMB_VOXELS || h_at - h > NAV_DROP_VOXELS {
-                continue
-            }
             parent[local] = int.narrow(at)
             surface[local] = h
-            let cell = nav_cell(vx / 2i64, vz / 2i64)
-            let hc = nav_height(nav, vx / 2i64, vz / 2i64)
-            if hc >= 0i32 && h - hc <= 1i32 && hc - h <= 1i32 && nav_distance(nav, field, cell) !=
-                NAV_UNREACHED {
-                return Some(nav_escape_lead(nav, parent, surface, start, local, cell, ox, oz))
+            if let Some(node) = nav_node_near(nav, vx / 2i64, vz / 2i64, h, 1i32, 1i32) {
+                if nav_distance(nav, field, node) != NAV_UNREACHED {
+                    return NavExit(
+                        nav_escape_lead(nav, parent, surface, start, local, node, ox, oz))
+                }
             }
             queue[tail] = int.narrow(local)
             tail += 1u64
         }
     }
-    None
+    if bounded {
+        NavSealed
+    } else {
+        NavUnbounded
+    }
 }
 
 // The point NAV_ESCAPE_LEAD columns along the way from `start` to `exit`, and whether the way
 // rises by more than a step on the way there. A way shorter than that leads to the centre of the
 // exit's routed cell instead: its first column can lie a hand's width away, too near to walk at.
 fn nav_escape_lead(nav: BotNav, parent: Inline[u16, 1089], surface: Inline[i32, 1089], start: u64,
-    exit: u64, exit_cell: u64, ox: i64, oz: i64) -> NavEscape noalloc {
+    exit: u64, exit_node: u64, ox: i64, oz: i64) -> NavWay noalloc {
     let mut path: Inline[u16, 1089] = [0u16; 1089]
     let mut n = 0u64
     let mut at = exit
@@ -649,7 +768,7 @@ fn nav_escape_lead(nav: BotNav, parent: Inline[u16, 1089], surface: Inline[i32, 
         prev = surface[c]
     }
     if lead == n {
-        return NavEscape(goal: nav_cell_center(nav, exit_cell), climb: climb)
+        return NavWay(goal: nav_cell_center(nav, exit_node), climb: climb)
     }
     let goal_col: u64 = int.widen(path[n - lead])
     let lx: i64 = int.narrow(goal_col % 33u64)
@@ -657,6 +776,6 @@ fn nav_escape_lead(nav: BotNav, parent: Inline[u16, 1089], surface: Inline[i32, 
     let gx: f32 = float.from_int(ox + lx)
     let gz: f32 = float.from_int(oz + lz)
     let gy: f32 = float.from_int(surface[goal_col])
-    NavEscape(goal: math3d.vec3.new((gx + 0.5f32) * conquest_map.VOXEL_SIZE_M, gy *
+    NavWay(goal: math3d.vec3.new((gx + 0.5f32) * conquest_map.VOXEL_SIZE_M, gy *
         conquest_map.VOXEL_SIZE_M, (gz + 0.5f32) * conquest_map.VOXEL_SIZE_M), climb: climb)
 }

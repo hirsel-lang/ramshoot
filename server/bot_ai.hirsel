@@ -82,7 +82,7 @@ type MatchBot: cross {
     climb: bool,
     // Standing off the route (in a crater, a ditch, beside a ramp): getting out comes first.
     off_route: bool,
-    // Off the route with no walkable way out nearby.
+    // Off the route in a hole the escape search finds sealed: no way out a player climbs.
     trapped: bool,
     trapped_tick: u32,
     strafe: f32,
@@ -405,8 +405,8 @@ fn bot_think(srv: MatchServer, pid: u64, mut bot: MatchBot, mut los: u32) {
     if !bot.trapped {
         bot.trapped_tick = 0u32
     } else if think && tick - bot.trapped_tick > bot_ticks(hz, 8.0f32) {
-        // In a hole with no walkable way out (the canal, a deep crater): redeploy, as a player
-        // would from the menu.
+        // Eight seconds in a sealed hole (a deep crater, a wedging groove) or on ground a carved
+        // cliff has cut off from every flag: redeploy, as a player would from the menu.
         let mut req = bot_deploy_request(srv, pid, mut bot)
         req.flags = LOADOUT_VOLUNTARY_REDEPLOY
         bot.last_deploy = Some(req)
@@ -478,10 +478,11 @@ fn bot_pick_objective(srv: MatchServer, pid: u64, bot: MatchBot) -> u8 noalloc {
     let walking = bot.role == BOT_ROLE_INFANTRY && srv.rules.combatants.life_state[pid] ==
         game_rules.LIFE_ALIVE
     let pos = bot_position(srv, pid)
+    let feet = bot_stand_voxel(srv.map.world, pos)
     let mut reachable = 0u64
     if walking {
         for i in 0u64 .. n {
-            if option.is_some(nav_nearest_routed(srv.bot_nav, i, pos.x, pos.z, 6i64)) {
+            if option.is_some(nav_nearest_routed(srv.bot_nav, i, pos.x, pos.z, feet, 6i64)) {
                 reachable += 1u64
             }
         }
@@ -492,7 +493,7 @@ fn bot_pick_objective(srv: MatchServer, pid: u64, bot: MatchBot) -> u8 noalloc {
         if point.active == 0u8 {
             continue
         }
-        if filter && option.is_none(nav_nearest_routed(srv.bot_nav, i, pos.x, pos.z, 6i64)) {
+        if filter && option.is_none(nav_nearest_routed(srv.bot_nav, i, pos.x, pos.z, feet, 6i64)) {
             continue
         }
         if team_owns(point.owner, team) {
@@ -935,16 +936,22 @@ fn bot_edge_ahead(srv: MatchServer, bot: MatchBot, pos: math3d.Vec3, x: f32, z: 
     (false, false)
 }
 
-// The cell `dist` metres ahead stands lower than the feet and has a route to the bot's flag.
+// The cell `dist` metres ahead has a layer lower than the feet with a route to the bot's flag.
 fn bot_routed_landing(srv: MatchServer, bot: MatchBot, pos: math3d.Vec3, x: f32, z: f32,
     dist: f32) -> bool noalloc {
     let Some(cell) = nav_cell_of(pos.x + x * dist, pos.z + z * dist) else {
         return false
     }
     let nav = view srv.bot_nav
-    let h = nav_height(nav, nav_cell_x(cell), nav_cell_z(cell))
-    h >= 0i32 && h <= bot_feet_voxel(pos) && nav_distance(nav, int.widen(bot.objective), cell) !=
-        NAV_UNREACHED
+    let feet = bot_feet_voxel(pos)
+    for layer in 0u64 .. 2u64 {
+        let node = layer * NAV_CELLS + cell
+        let h = nav_node_height(nav, node)
+        if h >= 0i32 && h <= feet {
+            return nav_distance(nav, int.widen(bot.objective), node) != NAV_UNREACHED
+        }
+    }
+    false
 }
 
 fn bot_goal_dir(bot: MatchBot, pos: math3d.Vec3) -> (f32, f32) noalloc {
@@ -993,13 +1000,14 @@ fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3
     let field: u64 = int.widen(bot.objective)
     let nav = view srv.bot_nav
     let feet: i32 = bot_stand_voxel(srv.map.world, pos)
-    // The cell under the bot only describes it when the bot stands at that cell's height; beside
-    // a ramp or under a deck it does not, and the bot is treated as off the route.
+    // The node under the bot only describes it when the bot stands at that node's height; beside
+    // a ramp it does not, and the bot is treated as off the route.
     let here = match nav_cell_of(pos.x, pos.z) {
         Some(c) => {
-            let h = nav_height(nav, nav_cell_x(c), nav_cell_z(c))
+            let node = nav_node_at(nav, c, feet)
+            let h = nav_node_height(nav, node)
             if h >= 0i32 && h - feet <= 1i32 && feet - h <= 1i32 {
-                Some(c)
+                Some(node)
             } else {
                 None
             }
@@ -1028,51 +1036,65 @@ fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3
         return
     }
     bot.hold = false
-    if let Some(cell) = nav_nearest_routed(nav, field, pos.x, pos.z, 6i64) {
-        let routed_here = match here {
-            Some(c) => c == cell,
-            None => false,
+    let nearest = nav_nearest_routed(nav, field, pos.x, pos.z, feet, 6i64)
+    let routed_here = match (here, nearest) {
+        (Some(h), Some(n)) => h == n,
+        _ => false,
+    }
+    if routed_here {
+        let cell = option.unwrap(here)
+        let next = nav_follow(nav, field, cell, 1u64)
+        let ahead = nav_follow(nav, field, cell, 3u64)
+        let mut goal = nav_cell_center(nav, ahead)
+        // Spread a squad across the lane instead of a single file.
+        let dx = goal.x - pos.x
+        let dz = goal.z - pos.z
+        let d = float.sqrt(dx * dx + dz * dz)
+        if float.gt(d, 0.5f32) {
+            goal.x = goal.x - dz / d * bot.lateral * 0.6f32
+            goal.z = goal.z + dx / d * bot.lateral * 0.6f32
         }
-        if routed_here {
-            let next = nav_follow(nav, field, cell, 1u64)
-            let ahead = nav_follow(nav, field, cell, 3u64)
-            let mut goal = nav_cell_center(nav, ahead)
-            // Spread a squad across the lane instead of a single file.
-            let dx = goal.x - pos.x
-            let dz = goal.z - pos.z
-            let d = float.sqrt(dx * dx + dz * dz)
-            if float.gt(d, 0.5f32) {
-                goal.x = goal.x - dz / d * bot.lateral * 0.6f32
-                goal.z = goal.z + dx / d * bot.lateral * 0.6f32
-            }
-            bot.goal = goal
-            let h_here: i32 = int.widen(nav.height[cell])
-            let h_next: i32 = int.widen(nav.height[next])
-            bot.climb = next != cell && h_next != int.widen(NAV_BLOCKED) && h_next - h_here >= 2i32
-        } else {
-            // Off the route: climb out the way the ground allows, not straight at the rim.
-            bot.off_route = true
-            match nav_escape(nav, srv.map.world, field, pos.x, pos.z, feet) {
-                Some(way) => {
-                    bot.goal = way.goal
-                    bot.climb = way.climb
-                },
-                None => {
+        bot.goal = goal
+        let h_here: i32 = int.widen(nav.height[cell])
+        let h_next: i32 = int.widen(nav.height[next])
+        bot.climb = next != cell && h_next != int.widen(NAV_BLOCKED) && h_next - h_here >= 2i32
+    } else {
+        // Off the route: climb out the way the ground allows, not straight at the rim. Only a hole
+        // the search finds sealed, with no way out a player climbs, counts toward a redeploy.
+        bot.off_route = true
+        let toward = match nearest {
+            Some(n) => nav_cell_center(nav, n),
+            None => flag,
+        }
+        match nav_escape(nav, srv.map.world, field, pos.x, pos.z, feet) {
+            NavExit(way) => {
+                bot.goal = way.goal
+                bot.climb = way.climb
+            },
+            NavSealed => {
+                bot.trapped = true
+                if bot.trapped_tick == 0u32 {
+                    bot.trapped_tick = tick
+                }
+                bot.goal = toward
+            },
+            NavUnbounded => {
+                // Ground running past the search window is still a hole when the bot stands on a
+                // node the grid-wide search routes to no flag: a carved cliff has cut its region
+                // off from every flag on foot.
+                let n: u64 = int.widen(srv.rules.conquest.point_count)
+                let cut_off = match here {
+                    Some(node) => !nav_routed_any(nav, node, n),
+                    None => false,
+                }
+                if cut_off {
                     bot.trapped = true
                     if bot.trapped_tick == 0u32 {
                         bot.trapped_tick = tick
                     }
-                    bot.goal = nav_cell_center(nav, cell)
-                },
-            }
-        }
-    } else {
-        // No route to the flag from here at all: wait out a short while, then redeploy.
-        bot.goal = flag
-        bot.off_route = true
-        bot.trapped = true
-        if bot.trapped_tick == 0u32 {
-            bot.trapped_tick = tick
+                }
+                bot.goal = toward
+            },
         }
     }
     bot.has_goal = true
@@ -1334,7 +1356,8 @@ fn bot_drive(srv: MatchServer, pid: u64, mut bot: MatchBot, slot: u32, think: bo
         let field = NAV_FLAGS + int.widen(bot.objective)
         let nav = view srv.bot_nav
         bot.hold = false
-        if let Some(cell) = nav_nearest_routed(nav, field, pos.x, pos.z, 8i64) {
+        if let Some(cell) = nav_nearest_routed(nav, field, pos.x, pos.z, bot_feet_voxel(pos),
+            8i64) {
             if nav_distance(nav, field, cell) == 0u16 {
                 bot.hold = true
             }
