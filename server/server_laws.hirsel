@@ -1581,6 +1581,140 @@ fn exercise_crater_escape(mut srv: MatchServer, clk: Clock, blasts: u32, wpn: u8
     Ok(())
 }
 
+// A bot on ground a carved cliff has cut off from every flag redeploys. A 3.5 m moat, eight
+// voxels wide, is cut down to the floor around a 22 m plateau of plain field. The plateau runs past
+// the eight-metre escape window, so the escape search cannot call it sealed; only the grid-wide
+// nav, which routes no flag from the plateau once the moat is in, finds the bot cut off.
+@test
+fn law_bot_redeploys_from_a_cut_off_plateau(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut cfg = default_test_server_cfg(14050u64, 0x14051a09u64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = exercise_cut_off_plateau(mut srv, clk)
+    close_match_server(take srv)
+    checked
+}
+
+fn exercise_cut_off_plateau(mut srv: MatchServer, clk: Clock) -> Result[(), String] waits {
+    let _ = result.unwrap(fill_bots(mut srv, 1u16))
+    let mut bot = SERVER_MAX_PLAYERS
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(srv.bots[pid]) {
+            bot = pid
+        }
+    }
+    require(bot < SERVER_MAX_PLAYERS, "fill_bots placed no bot")?
+    // The plateau is voxel columns x 8..52, z 196..240; the moat is the 8-column ring around it.
+    let x0 = 8i32
+    let x1 = 52i32
+    let z0 = 196i32
+    let z1 = 240i32
+    let moat = 8i32
+    for z in z0 - moat .. z1 + moat {
+        for x in x0 - moat .. x1 + moat {
+            let surface = nav_column_surface(srv.map.world, x, z, NAV_TOP_SURFACE_VOXEL)
+            require(surface == Some(conquest_map.GROUND_TOP_Y),
+                "the plateau fixture is not plain open field")?
+        }
+    }
+    let n: u64 = int.widen(srv.rules.conquest.point_count)
+    let cx: i64 = int.widen((x0 + x1) / 4i32)
+    let cz: i64 = int.widen((z0 + z1) / 4i32)
+    let centre = nav_node_near(srv.bot_nav, cx, cz, conquest_map.GROUND_TOP_Y, 1i32, 1i32)
+    require(option.is_some(centre), "the plateau centre has no nav node")?
+    let node = option.unwrap(centre)
+    require(nav_routed_any(srv.bot_nav, node, n), "the field routes to no flag before the moat")?
+    // The moat goes in as 16-column blocks: the nav refreshes the cells around each command's
+    // origin, as it does after a blast.
+    let depth: u8 = int.narrow(conquest_map.GROUND_TOP_Y - 1i32)
+    let mut seq = 1u16
+    let mut z = z0 - moat
+    while z < z1 + moat {
+        let mut x = x0 - moat
+        while x < x1 + moat {
+            if x < x0 || x >= x1 || z < z0 || z >= z1 {
+                let w: u8 = int.narrow(order.min(16i32, if x < x0 || x >= x1 {
+                    moat
+                } else {
+                    x1 - x
+                }))
+                let d: u8 = int.narrow(order.min(16i32, if z < z0 || z >= z1 {
+                    moat
+                } else {
+                    z1 - z
+                }))
+                let cmd = voxel.make_box_carve_cmd(int.narrow(x), 1i16, int.narrow(z), w, depth, d,
+                    seq)
+                seq += 1u16
+                let edit = conquest_map.apply_terrain_edit(mut srv.map.world, mut srv.destruction,
+                    srv.map.mats, cmd)
+                require(edit.carved, "a moat cut carved nothing")?
+                record_explosion(mut srv, edit, NoImpactRubble)
+            }
+            x += if x < x0 || x >= x1 {
+                moat
+            } else {
+                order.min(16i32, x1 - x)
+            }
+        }
+        z += if z < z0 || z >= z1 {
+            moat
+        } else {
+            order.min(16i32, z1 - z)
+        }
+    }
+    // Let the nav take the moat in before the bot stands on the plateau.
+    let mut cut = false
+    for _ in 0u32 .. 10u32 * srv.tick_hz {
+        let rep = server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "the moat tick refused its zero-byte bound")?
+        if !nav_routed_any(srv.bot_nav, node, n) {
+            cut = true
+            break
+        }
+    }
+    require(cut, "the moat did not cut the plateau off from every flag")?
+    let half: f32 = conquest_map.VOXEL_SIZE_M
+    let at = math3d.vec3.new(float.from_int(cx) * 2.0f32 * half + half,
+        float.from_int(conquest_map.GROUND_TOP_Y) * half, float.from_int(cz) * 2.0f32 * half + half)
+    game_rules.set_player_position(mut srv.rules, bot, at.x, at.y, at.z)
+    srv.peer_chars[bot] = default_player_capsule(at, 0.0f32)
+    srv.peer_last_px[bot] = at.x
+    srv.peer_last_py[bot] = at.y
+    srv.peer_last_pz[bot] = at.z
+    if let Some(state) = srv.bots[bot] {
+        let mut fresh = state
+        fresh.anchor = at
+        fresh.anchor_tick = srv.server_tick
+        fresh.has_goal = false
+        fresh.role = BOT_ROLE_INFANTRY
+        srv.bots[bot] = Some(fresh)
+    }
+    let life = srv.rules.combatants.life_sequence[bot]
+    let hz = srv.tick_hz
+    let mut redeployed = false
+    let mut left = false
+    for _ in 0u32 .. 30u32 * hz {
+        let rep = server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "the cut-off plateau tick refused its zero-byte bound")?
+        if srv.rules.combatants.life_sequence[bot] != life {
+            redeployed = true
+            break
+        }
+        let p = bot_position(srv, bot)
+        let vx = p.x / half
+        let vz = p.z / half
+        if float.lt(p.y, float.from_int(conquest_map.GROUND_TOP_Y - 1i32) * half) || float.lt(vx,
+            float.from_int(x0)) || float.gt(vx, float.from_int(x1)) || float.lt(vz,
+            float.from_int(z0)) || float.gt(vz, float.from_int(z1)) {
+            left = true
+        }
+    }
+    require(!left, "a bot left a plateau the moat cut off")?
+    require(redeployed, "a bot on ground cut off from every flag did not redeploy")
+}
+
 // A walking bot never steps off an unsupported edge. Forced straight at the map border for two
 // seconds, the edge guard keeps it on the last metre of ground, and it does not fall.
 @test
