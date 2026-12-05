@@ -59,7 +59,7 @@ async function shot(local, z, checkPermission) {
       pos_m: local ? origin : { x: 2, y: 0, z }, local, gain: 1, enemy_aimed: false,
       dealt_damage: false };
     const refused = audio.observe({ listener: { pos_m: origin, yaw_rad: 0, pitch_rad: 0,
-      vel_mps: origin }, reverb, cues: [{ event, occlusion: clear }], vehicles: [], music: { tag: 'None' } });
+      vel_mps: origin }, levels: { weapons: 1, vehicles: 1, ambience: 1, interface: 1 }, reverb, cues: [{ event, occlusion: clear }], vehicles: [], music: { tag: 'None' } });
     if (refused || audio.pump() !== 7680 || audio.pump() !== 0)
       throw new Error('Audio did not fill exactly its playback watermark');
     const before = audio.playback.stats();

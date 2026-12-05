@@ -32,6 +32,55 @@ const STEAL_FADE: u64 = 192u64
 
 const DELAYED_CUES: u64 = 64u64
 
+/// Most voices sounding at once: effect voices plus vehicle engine loops. A 64-bot firefight
+/// reached 20 before the cap (16 of them gunshots).
+pub const VOICE_CAP: u64 = 16u64
+
+/// The four effect groups the Settings sliders set. Weapons: gunshots, reloads, near misses,
+/// blasts and the distant battle bed. Vehicles: engine loops and pulses. Ambience: footsteps,
+/// landings, collapses and breaking glass. Interface: combat and objective chimes.
+pub type MixCategory: key + send + cross = MixWeapons | MixVehicles | MixAmbience | MixInterface
+
+/// Linear gain per category, from the Settings sliders.
+pub type MixLevels: codec + send + cross {
+    weapons: f32,
+    vehicles: f32,
+    ambience: f32,
+    interface: f32,
+}
+
+pub fn full_mix_levels() -> MixLevels noalloc {
+    MixLevels(weapons: 1.0f32, vehicles: 1.0f32, ambience: 1.0f32, interface: 1.0f32)
+}
+
+pub fn mix_category(cue: SfxCue) -> MixCategory noalloc {
+    match cue {
+        Gunshot(_) | Reload(_, _) | NearMiss | Explosion(_) => MixWeapons,
+        EnginePulse => MixVehicles,
+        Footstep(_) | Landing | Collapse(_) | GlassBreak(_) => MixAmbience,
+        Chime(_) => MixInterface,
+    }
+}
+
+pub fn mix_level(levels: MixLevels, category: MixCategory) -> f32 noalloc {
+    match category {
+        MixWeapons => levels.weapons,
+        MixVehicles => levels.vehicles,
+        MixAmbience => levels.ambience,
+        MixInterface => levels.interface,
+    }
+}
+
+/// Most voices one category may hold. Vehicles count their engine loops too.
+pub fn category_voice_cap(category: MixCategory) -> u64 noalloc {
+    match category {
+        MixWeapons => 10u64,
+        MixVehicles => 4u64,
+        MixAmbience => 4u64,
+        MixInterface => 3u64,
+    }
+}
+
 /// The simple cues used by the current desktop client.
 pub type SfxKind: key + send + cross =
     SfxRifleCrack
@@ -65,6 +114,8 @@ pub type AudioMixer {
     delayed: SfxQueue,
     distant: DistantBattleBed,
     hdr: HdrMixer,
+    bank: Bytes,
+    levels: MixLevels,
     mono_scratch: Bytes,
     bus_dry: Bytes,
     bus_spatial: Bytes,
@@ -152,7 +203,7 @@ pub fn create_audio_mixer() -> Result[AudioMixer, miniaudio.Error] {
         reverb: default_reverb_env(), sfx_voices: [empty_sfx_voice(); 20],
         vehicle_voices: [empty_vehicle_voice(); 4],
         delayed: SfxQueue(voices: [empty_sfx_voice(); 64], write: 0u64, count: 0u64),
-        distant: new_distant_bed(), hdr: new_hdr(),
+        distant: new_distant_bed(), hdr: new_hdr(), bank: sfx_bank(), levels: full_mix_levels(),
         mono_scratch: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64),
         bus_dry: alloc_zero_bytes(STEREO_BLOCK_BYTES),
         bus_spatial: alloc_zero_bytes(STEREO_BLOCK_BYTES),
@@ -303,6 +354,94 @@ fn spatial_slot(eng: AudioMixer, voice: SfxVoice) -> u64 {
     best
 }
 
+pub fn mixer_set_levels(mut dsp: AudioMixer, levels: MixLevels) {
+    dsp.levels = levels
+}
+
+fn engine_voices(eng: AudioMixer) -> u64 noalloc {
+    let mut live = 0u64
+    for slot in 0u64 .. 4u64 {
+        if eng.vehicle_voices[slot].active {
+            live += 1u64
+        }
+    }
+    live
+}
+
+// Live voices in `category` and in all, engine loops included.
+fn live_voices(eng: AudioMixer, category: MixCategory) -> (u64, u64) noalloc {
+    let engines = engine_voices(eng)
+    let mut in_category = if category == MixVehicles {
+        engines
+    } else {
+        0u64
+    }
+    let mut total = engines
+    for slot in 0u64 .. SFX_VOICE_SLOTS {
+        let v = eng.sfx_voices[slot]
+        if v.active {
+            total += 1u64
+            if mix_category(v.cue) == category {
+                in_category += 1u64
+            }
+        }
+    }
+    (in_category, total)
+}
+
+// The voice to stop for a cue over a cap: the quietest and oldest (lowest score less 5 per second
+// of age) past `STEAL_HOLD`, from the cue's own category when that category is full, and never
+// one with a higher dry priority (gunfire never stops a chime or a near miss). It must rank under
+// the incoming cue's score; otherwise the incoming cue is the one dropped.
+fn cap_victim(eng: AudioMixer, category: Option[MixCategory], priority: u64, score: f64) ->
+    u64 noalloc {
+    let mut best = SFX_VOICE_SLOTS
+    let mut threshold = score
+    for slot in 0u64 .. SFX_VOICE_SLOTS {
+        let old = eng.sfx_voices[slot]
+        let allowed = if let Some(only) = category {
+            mix_category(old.cue) == only
+        } else {
+            dry_priority(old.cue) <= priority
+        }
+        if !old.active || !allowed || old.sample_cursor < STEAL_HOLD {
+            continue
+        }
+        let age: f64 = float.from_int(old.sample_cursor)
+        let rank = old.score - 5.0 * age / 48000.0
+        if float.lt(rank, threshold) {
+            best = slot
+            threshold = rank
+        }
+    }
+    best
+}
+
+// Stops the voice in `slot`: one that already sounded fades out over `STEAL_FADE` from `offset`.
+fn retire_voice(mut eng: AudioMixer, slot: u64, offset: u64) -> Result[(), miniaudio.Error] {
+    if eng.sfx_voices[slot].active && eng.sfx_voices[slot].starts_at < eng.frames_pumped {
+        let fade_at = order.min(AUDIO_BLOCK_FRAMES - STEAL_FADE, offset)
+        render_sfx(mut eng, slot, 0u64, fade_at, fade_at + STEAL_FADE)?
+    }
+    eng.sfx_voices[slot].active = false
+    Ok(())
+}
+
+// Engine loops that arrive while the effects fill the cap push the lowest-ranked effects out.
+fn trim_to_voice_cap(mut eng: AudioMixer) -> Result[(), miniaudio.Error] {
+    loop {
+        let (_, total) = live_voices(eng, MixWeapons)
+        if total <= VOICE_CAP {
+            return Ok(())
+        }
+        let victim = cap_victim(eng, None, 2u64, 1000000.0)
+        if victim == SFX_VOICE_SLOTS {
+            return Ok(())
+        }
+        retire_voice(mut eng, victim, 0u64)?
+    }
+}
+
 fn source_spl(base: f64, distance: f64, transmission: f32, gain: f32) -> f64 noalloc {
     base - 20.0 * std.float.log10(std.float.max(distance, 1.5)) + 20.0 * std.float.log10(
         std.float.max(0.0001, float.widen(transmission * gain)))
@@ -319,6 +458,10 @@ pub fn engine_queue_cue(mut eng: AudioEngine, world: voxel.World, mats: voxel.Ma
 
 pub fn mixer_queue_cue(mut eng: AudioMixer, event: SfxEvent, occlusion: scoped fn() ->
     AcousticOcclusion) -> Result[AcousticOcclusion, miniaudio.Error] {
+    // A muted category takes no slot, no HDR window and no share of the distant bed.
+    if float.le(mix_level(eng.levels, mix_category(event.cue)), 0.0f32) {
+        return Ok(clear_path())
+    }
     let relative = math3d.vec3.sub(event.pos_m, eng.listener_pos)
     let distance = float.widen(math3d.vec3.length(relative))
     let dry = is_dry(event)
@@ -358,7 +501,7 @@ pub fn mixer_queue_cue(mut eng: AudioMixer, event: SfxEvent, occlusion: scoped f
     }
     eng.sfx_sequence = int.wrapping_add(eng.sfx_sequence, 1u64)
     let mut seed = int.wrapping_add(0x14008c5f7u64, eng.sfx_sequence)
-    let jitter = 1.0 + 0.037 * next_noise(mut seed)
+    let rate = 1.0 + 0.037 * next_noise(mut seed)
     let pan: f64 = if event.local {
         0.0
     } else {
@@ -367,8 +510,8 @@ pub fn mixer_queue_cue(mut eng: AudioMixer, event: SfxEvent, occlusion: scoped f
     let voice = SfxVoice(active: true, dry: dry, cue: event.cue, pos_m: event.pos_m,
         distance: distance, gain: float.widen(event.gain), pan: pan, spl: spl, score: score,
         occlusion: occ.weighted_thickness, transmission: occ.transmission, sample_cursor: 0u64,
-        starts_at: eng.frames_pumped + delay, rng: seed, jitter: jitter, low: 0.0, high: 0.0,
-        air: 0.0, tame: 0.0, tame2: 0.0)
+        starts_at: eng.frames_pumped + delay, rng: seed, rate: rate, low: 0.0, high: 0.0, air: 0.0,
+        tame: 0.0, tame2: 0.0)
     if !queue_voice(mut eng.delayed, voice) {
         eng.rejected_voices += 1u64
         return Error(OutOfRange)
@@ -410,17 +553,34 @@ fn render_sfx(mut eng: AudioMixer, slot: u64, offset: u64, fade_start: u64, end:
     if spatial {
         clear_pcm_bytes(mut eng.mono_scratch)
     }
-    synth_voice(mut voice, mut eng.mono_scratch, mut eng.bus_dry, spatial, eng.reverb, hdr, offset,
+    let gain = voice.gain * float.widen(mix_level(eng.levels, mix_category(voice.cue)))
+    synth_voice(mut voice, eng.bank, mut eng.mono_scratch, mut eng.bus_dry, spatial, gain, offset,
         fade_start, end)
     if spatial {
         spatial_mix(mut eng.mixer, slot, eng.mono_scratch, mut eng.bus_spatial, voice.pos_m,
-            voice.occlusion, float.narrow(voice.gain * hdr) * voice.transmission)?
+            voice.occlusion, float.narrow(gain * hdr) * voice.transmission)?
     }
     eng.sfx_voices[slot] = voice
     Ok(())
 }
 
 fn begin_due_voice(mut eng: AudioMixer, voice: SfxVoice) -> Result[(), miniaudio.Error] {
+    let offset = voice.starts_at - eng.frames_pumped
+    let category = mix_category(voice.cue)
+    let (in_category, total) = live_voices(eng, category)
+    let full = in_category >= category_voice_cap(category)
+    if full || total >= VOICE_CAP {
+        let victim = cap_victim(eng, if full {
+            Some(category)
+        } else {
+            None
+        }, dry_priority(voice.cue), voice.score)
+        if victim == SFX_VOICE_SLOTS {
+            eng.rejected_voices += 1u64
+            return Ok(())
+        }
+        retire_voice(mut eng, victim, offset)?
+    }
     let slot = if voice.dry {
         dry_slot(eng, voice.cue)
     } else {
@@ -430,11 +590,7 @@ fn begin_due_voice(mut eng: AudioMixer, voice: SfxVoice) -> Result[(), miniaudio
         eng.rejected_voices += 1u64
         return Ok(())
     }
-    let offset = voice.starts_at - eng.frames_pumped
-    if eng.sfx_voices[slot].active && eng.sfx_voices[slot].starts_at < eng.frames_pumped {
-        let fade_at = order.min(AUDIO_BLOCK_FRAMES - STEAL_FADE, offset)
-        render_sfx(mut eng, slot, 0u64, fade_at, fade_at + STEAL_FADE)?
-    }
+    retire_voice(mut eng, slot, offset)?
     if !voice.dry {
         miniaudio.reset_voice(mut eng.mixer, slot)?
     }
@@ -478,6 +634,7 @@ fn mix_effects(mut eng: AudioMixer) -> Result[u64, miniaudio.Error] {
         eng.delayed.count -= 1u64
         begin_due_voice(mut eng, v)?
     }
+    trim_to_voice_cap(mut eng)?
     let mut top = HDR_FLOOR_DB
     for i in 0u64 .. SFX_VOICE_SLOTS {
         let v = eng.sfx_voices[i]
@@ -511,6 +668,7 @@ fn mix_effects(mut eng: AudioMixer) -> Result[u64, miniaudio.Error] {
     }
     mix_vehicle_voices(mut eng)?
     distant_render(mut eng.distant, eng.reverb, mut eng.bus_distant)
+    scale_pcm(mut eng.bus_distant, eng.levels.weapons)
     eng.frames_pumped = end
     Ok(mixed)
 }
