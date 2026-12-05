@@ -2850,6 +2850,134 @@ fn observe_fractional_rewind(mut srv: MatchServer, frac: u8, hits: bool) -> Resu
     }
 }
 
+// A bot sights a soldier running 6 m/s across its line at 50, 100 and 150 m with its assault
+// rifle, through its own reaction, aim error, turn rate and the rifle's spread (recoil left out),
+// and fires ten rounds a second for 1.5 s from the moment it may. Each round flies
+// `shot_flight_step` while the runner keeps running; it hits when it passes within the 0.35 m
+// capsule radius of his axis between his feet and 1.8 m. Sighting the chest itself trails the
+// runner by v x flight time (1.4 m at 150 m): leading him and holding over for the drop must hit
+// clearly more often, and the error model must still miss some.
+@test
+fn law_bots_lead_and_hold_over_a_running_soldier(clk: Clock, network: Net, tasks: Tasks,
+    out: Stdout) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(14066301u64, 0x14066c03u64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = observe_bot_lead(mut srv, out)
+    close_match_server(take srv)
+    checked
+}
+
+fn observe_bot_lead(mut srv: MatchServer, out: Stdout) -> Result[(), String] waits {
+    place_admitted_player(mut srv, 0u64, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    place_admitted_player(mut srv, 1u64, game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, None)
+    let mut line = "bot hits on a 6 m/s runner, chest sight | led sight, of rounds fired:"
+    let mut leads = true
+    let mut misses = true
+    for range_m in [50.0f32, 100.0f32, 150.0f32] {
+        let (chest_hits, shots) = bot_lead_volleys(mut srv, range_m, false)
+        let (led_hits, _) = bot_lead_volleys(mut srv, range_m, true)
+        string.push(mut line, " ")
+        string.push_u64(mut line, chest_hits)
+        string.push(mut line, "|")
+        string.push_u64(mut line, led_hits)
+        string.push(mut line, "/")
+        string.push_u64(mut line, shots)
+        leads = leads && led_hits > chest_hits + chest_hits / 2u64 + 10u64
+        misses = misses && led_hits * 2u64 < shots
+    }
+    let _ = stdout.write(out, line)
+    require(leads,
+        "a bot leading a runner must hit him clearly more often than one sighting his chest")?
+    require(misses, "a leading bot must still miss through its aim error")
+}
+
+// 64 bots, one volley each at a runner `range_m` off: (hits, rounds fired).
+fn bot_lead_volleys(mut srv: MatchServer, range_m: f32, lead: bool) -> (u64, u64) {
+    let shooter: u64 = 0u64
+    let runner: u64 = 1u64
+    let weapon = game_rules.WPN_ASSAULT_RIFLE
+    let hz = srv.tick_hz
+    let dt = 1.0f32 / float.from_int(hz)
+    let speed = 6.0f32
+    let start_z = -4.0f32
+    let period = order.max(1u32, hz / BOT_THINK_HZ)
+    let gap = order.max(1u32, hz / 10u32)
+    let ground = 40.0f32
+    let mut hits = 0u64
+    let mut shots = 0u64
+    for trial in 0u64 .. 64u64 {
+        game_rules.set_player_position(mut srv.rules, shooter, 0.0f32, ground, 0.0f32)
+        game_rules.set_player_position(mut srv.rules, runner, range_m, ground, start_z)
+        srv.rules.combatants.move_speed_mps[runner] = speed
+        srv.peer_vel_x[runner] = 0.0f32
+        srv.peer_vel_y[runner] = 0.0f32
+        srv.peer_vel_z[runner] = speed
+        let mut bot = new_match_bot(srv, shooter, 0u64)
+        bot.rng = int.wrapping_mul(trial + 1u64, 0x9e3779b97f4a7c15u64) | 1u64
+        bot.skill = 0.35f32 + 0.6f32 * bot_rand(mut bot.rng)
+        let eye = bot_eye(srv, shooter)
+        let first = physics.math.v3_sub(bot_aim_point(srv, runner), eye)
+        bot.yaw = bot_yaw_to(first)
+        bot.pitch = bot_pitch_to(first)
+        bot_acquire(srv, mut bot, runner)
+        let react_k = bot.react_tick - srv.server_tick
+        for k in 0u32 ..= react_k + hz * 3u32 / 2u32 {
+            let k_f: f32 = float.from_int(k)
+            game_rules.set_player_position(mut srv.rules, runner, range_m, ground, start_z + speed *
+                k_f * dt)
+            bot_track_error(srv, shooter, mut bot, k % period == 0u32)
+            let point = if lead {
+                bot_shot_point(srv, eye, runner, weapon)
+            } else {
+                bot_aim_point(srv, runner)
+            }
+            let d = physics.math.v3_sub(point, eye)
+            bot_turn(mut bot, bot_yaw_to(d) + bot.err_yaw, bot_pitch_to(d) + bot.err_pitch, hz)
+            if k < react_k || (k - react_k) % gap != 0u32 {
+                continue
+            }
+            shots += 1u64
+            let aim = game_rules.aim_sample(game_rules.AimInput(tick: srv.server_tick + k,
+                tick_fraction: 0u8, tick_hz: hz, raw_yaw_q16: rad_to_u16_angle(bot.yaw),
+                raw_pitch_q16: bot_pitch_q16(bot.pitch), weapon_id: weapon,
+                stance: game_rules.STANCE_STAND, move_speed_mps: 0.0f32, ads_phase: 1.0f32,
+                life_seed: aim_life_seed(srv.match_epoch, 0u16, int.truncate(trial)),
+                burst_index: 0u32, recoil_pitch_deg: 0.0f32, recoil_yaw_deg: 0.0f32))
+            let mut pos = eye
+            let mut vel = math3d.vec3.scale(
+                math3d.vec3.new(aim.forward_x, aim.forward_y, aim.forward_z),
+                game_rules.weapon_spec(weapon).muzzle_velocity_mps)
+            let mut leg = 0u32
+            while float.le(pos.x, range_m + 0.5f32) && leg < hz {
+                let (next_pos, next_vel) = shot_flight_step(pos, vel, weapon, hz)
+                let leg_f: f32 = float.from_int(k + leg)
+                let mut hit = false
+                for sub in 0u32 .. 64u32 {
+                    let sub_f: f32 = float.from_int(sub)
+                    let s = sub_f / 64.0f32
+                    let px = pos.x + (next_pos.x - pos.x) * s
+                    let py = pos.y + (next_pos.y - pos.y) * s
+                    let pz = pos.z + (next_pos.z - pos.z) * s
+                    let rz = start_z + speed * (leg_f + s) * dt
+                    if float.lt((px - range_m) * (px - range_m) + (pz - rz) * (pz - rz), 0.35f32 *
+                        0.35f32) && float.ge(py, ground) && float.le(py, ground + 1.8f32) {
+                        hit = true
+                    }
+                }
+                if hit {
+                    hits += 1u64
+                    break
+                }
+                pos = next_pos
+                vel = next_vel
+                leg += 1u32
+            }
+        }
+    }
+    (hits, shots)
+}
+
 // An RPG-7 round that meets a soldier or a hull before any wall bursts on it: the RPG row's
 // 140 impact plus the blast. A rifleman (100 HP, 50 armour, 30% absorbed per hit up to the
 // armour left) 3 m away keeps 2 HP from the impact alone and 16 HP from the blast alone, so only
