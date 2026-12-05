@@ -23,7 +23,7 @@ require_release_source() {
 if [[ $tag != --build-only ]]; then
     require_release_source
 fi
-HIRSEL="$HIRSEL" bash deploy/qualify-release.sh
+# The workflow's qualify job runs the laws at this SHA; do not run them again here.
 
 bundle=ramshoot-linux-x86_64
 target=x86_64-unknown-linux-gnu
