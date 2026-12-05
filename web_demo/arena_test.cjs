@@ -1,4 +1,4 @@
-// Run against a local server_app served under its allowed HTTPS origin.
+// Run against server_app behind web_demo/fly_proxy.cjs, served under its allowed HTTPS origin.
 // CHROMIUM may select a Chromium launcher with a loopback host mapping.
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');

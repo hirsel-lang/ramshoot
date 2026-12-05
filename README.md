@@ -42,7 +42,7 @@ To run a dedicated match and the local interactive homepage, start the server an
 ./target/ramshoot-client --connect http://127.0.0.1:8080
 ```
 
-Run `HIRSEL="$HIRSEL" python3 web_demo/build_web.py` with Binaryen 130 and Node to rebuild the WASM modules and embed them in the server. Pass `--embed-only` after edits to the poster or its assets.
+Run `HIRSEL="$HIRSEL" python3 web_demo/build_web.py` with Binaryen 130 and Node to build the poster, browser demo and icons into `target/site/srv`. Each push to `main` that touches the site or the packages its WASM builds from deploys it with `.github/workflows/site.yml`; see `deploy/README.md`.
 
 On the Ramshoot build host, set `HIRSEL=/workspace/code/ramshoot-toolchain/CURRENT/hirsel`
 to use the pinned toolchain. Run the tests from the repository root.

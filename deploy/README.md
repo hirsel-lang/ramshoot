@@ -16,6 +16,22 @@ The server exits successfully after 600 seconds of inactivity once no human
 is connected. If a client
 vanishes without disconnecting, the server releases its slot after 30 seconds
 without authenticated UDP. Fly restarts the Machine on failure. Its periodic
-`/readyz` check, health, status and poster routes leave the idle timer alone.
+`/readyz` check, health, status and site replays leave the idle timer alone.
 A stopped Machine still retains
 its dedicated IPv4 allocation.
+
+## Site
+
+The poster, browser demo and icons are a separate Fly app, `hirsel-ramshoot-site`
+(Caddy, `deploy/site`). The game server answers every GET it does not route itself
+with `fly-replay: app=hirsel-ramshoot-site`, and Fly Proxy replays the request to
+the site app, so the site shares the `ramshoot.hirsel.ai` origin with the lobby,
+`/status.json` and the `/ws/arena` WebSocket, and a site deploy never restarts a
+match. `.github/workflows/site.yml` runs `deploy/deploy-site.sh` on each push to
+`main` that touches the site or the packages its WASM builds from, using the
+`FLY_SITE_API_TOKEN` deploy token scoped to the site app, then checks that
+`ramshoot.hirsel.ai` serves the new `ramshoot_demo.wasm`.
+
+For the browser tests, run `server_app` locally, the site image on another port,
+and `node web_demo/fly_proxy.cjs PORT SERVER_URL SITE_URL [CERT KEY]` in front of
+both, which replays the same way.

@@ -1,5 +1,5 @@
-// Run against a local server_app with Playwright available on NODE_PATH.
-// node web_demo/browser_test.cjs http://127.0.0.1:8080 /tmp/ramshoot-web-14013b
+// Run against server_app behind web_demo/fly_proxy.cjs with Playwright available on NODE_PATH.
+// node web_demo/browser_test.cjs http://127.0.0.1:8443 /tmp/ramshoot-web-14013b
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
