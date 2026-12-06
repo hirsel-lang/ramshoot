@@ -102,6 +102,10 @@ float4 fs_fx(FxVertex i) : SV_Target0 {
         alpha *= (1-smoothstep(.78,.9,edge)) * saturate((1-i.age)*4);
         rgb = rgb*(.45+.35*abs(dot(n,l))) + f.sun_color_and_intensity.rgb*glint*1.6;
         alpha = saturate(alpha + glint*alpha*1.5);
+    } else if (i.kind==9) {
+        // Bullet mark: a dark pit with a soft rim, held, then faded over its last quarter.
+        alpha *= (1-smoothstep(.35,1,radius))*saturate((1-i.age)*4);
+        rgb *= .6+.4*smoothstep(.2,.9,radius);
     } else if (i.kind==3 || i.kind==4) {
         float edge = radius + .08*cos(6*atan2(i.uv.y,i.uv.x)+i.roll);
         alpha *= (1-smoothstep(.62,1,edge))*(1-i.age);
