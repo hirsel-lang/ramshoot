@@ -103,10 +103,16 @@ type Gpu {
     ctx: gfx.Context,
 }
 
-/// Presenter state the Video settings drive, and the measured interval between frame ends.
+/// Presenter state the Video settings drive, the window's remembered windowed size, and the
+/// measured interval between frame ends.
 type GpuDisplay: cross {
     vsync: bool,
-    borderless: bool,
+    window_mode: client_core.WindowMode,
+    /// The windowed size to reopen at, in logical units.
+    window: WindowSize,
+    /// The surface size last seen while borderless, in pixels.
+    fullscreen_w: u32,
+    fullscreen_h: u32,
     frame_cap_hz: u16,
     next_frame_ns: u64,
     last_frame_ns: u64,
@@ -135,8 +141,8 @@ fn new_targets(mut ctx: gfx.Context, surface: gfx.SurfaceInfo, headless: bool, c
     }
     let w = surface.pixel_w
     let h = surface.pixel_h
-    let sw: u32 = int.widen(client_render.scene_extent(int.narrow(w), video.scale_pct))
-    let sh: u32 = int.widen(client_render.scene_extent(int.narrow(h), video.scale_pct))
+    let sw: u32 = int.widen(client_core.scene_extent(int.narrow(w), video.scale_pct))
+    let sh: u32 = int.widen(client_core.scene_extent(int.narrow(h), video.scale_pct))
     let msaa = if video.samples == 4u32 {
         gfx.TEX_MSAA_4X
     } else {
@@ -312,6 +318,7 @@ fn use_scene_pipelines(mut ids: client_render.RenderResourceIds, p: ScenePipelin
     ids.pso_glass = gfx.pipeline_id(p.glass)
 }
 
+/// Opens a `width` x `height` window (logical units) or headless target.
 fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, capture: bool,
     pool: client_render.ChunkPagePool) -> Result[Gpu, gfx.GfxError] waits {
     let validation_flags = if capture {
@@ -436,7 +443,8 @@ fn new_gpu_with_validation(grant: Foreign[gfx.Gfx], width: u32, height: u32, hea
         encoder: client_render.new_frame_encoder(ids), scene: take scene, latch: take latch,
         uploads: list.with_capacity(client_render.PAGE_BYTES), frame_in_flight: false,
         eye_delta_m: 0.0f32, uploaded_pages: 0u64, display: GpuDisplay(vsync: false,
-        borderless: false, frame_cap_hz: 0u16, next_frame_ns: 0u64, last_frame_ns: 0u64,
+        window_mode: Windowed, window: WindowSize(width: width, height: height), fullscreen_w: 0u32,
+        fullscreen_h: 0u32, frame_cap_hz: 0u16, next_frame_ns: 0u64, last_frame_ns: 0u64,
         frame_interval_ns: 0u64), ctx: take ctx))
 }
 
@@ -518,9 +526,36 @@ fn gpu_begin(mut gpu: Gpu) -> Result[bool, gfx.GfxError] waits {
         Resized => {
             gpu_wait_for_shared_uploads(mut gpu)?
             gpu.surface = gfx.get_surface_info(mut gpu.ctx)?
+            if !gpu.headless {
+                note_window_resize(mut gpu.display, gpu.surface)
+            }
             rebuild_targets(mut gpu)?
             Ok(false)
         },
+    }
+}
+
+/// Remembers a resize: while borderless, the fullscreen surface size; while windowed, the new size
+/// in logical units, unless it is that fullscreen size (a compositor that restores no size when the
+/// window leaves fullscreen keeps the fullscreen one, which the player did not choose).
+fn note_window_resize(mut d: GpuDisplay, surface: gfx.SurfaceInfo) noalloc {
+    if d.window_mode == Borderless {
+        d.fullscreen_w = surface.pixel_w
+        d.fullscreen_h = surface.pixel_h
+        return
+    }
+    if surface.pixel_w == d.fullscreen_w && surface.pixel_h == d.fullscreen_h {
+        return
+    }
+    let scale = if surface.scale_x120 == 0u32 {
+        120u32
+    } else {
+        surface.scale_x120
+    }
+    let size = WindowSize(width: (surface.pixel_w * 120u32 + scale / 2u32) / scale,
+        height: (surface.pixel_h * 120u32 + scale / 2u32) / scale)
+    if valid_window_size(size) {
+        d.window = size
     }
 }
 
@@ -562,6 +597,36 @@ fn apply_video_passes(mut gpu: Gpu, v: client_render.VideoPasses) -> Result[(),
             gpu.frames[i].shadow = new_shadow_map(mut gpu.ctx, v.shadow_px)?
             gpu.frames[i].shadow_depth = new_shadow_depth(mut gpu.ctx, v.shadow_px)?
         }
+    }
+    gpu.video = v
+    gpu.encoder.video = v
+    rebuild_targets(mut gpu)
+}
+
+/// Applies the Video tab's scene passes. When the GPU cannot hold them (a supersampled scene on a
+/// large window, say) it rebuilds the passes it had and returns a notice instead; only a failed
+/// rebuild of those is an error.
+fn settle_video_passes(mut gpu: Gpu, v: client_render.VideoPasses) -> Result[Option[String],
+    String] waits {
+    let old = gpu.video
+    if let Ok(()) = apply_video_passes(mut gpu, v) {
+        return Ok(None)
+    }
+    gfx_result(restore_video_passes(mut gpu, old))?
+    Ok(Some("The GPU could not hold those video settings. Kept the previous ones."))
+}
+
+/// Rebuilds pipelines, shadow maps and targets for `v` whatever a failed apply left behind.
+fn restore_video_passes(mut gpu: Gpu, v: client_render.VideoPasses) -> Result[(),
+    gfx.GfxError] waits {
+    gfx.wait_idle(mut gpu.ctx)?
+    gpu.frame_in_flight = false
+    gpu.passes = new_scene_pipelines(mut gpu.ctx, gpu.metal, target_format(gpu.headless),
+        v.samples)?
+    use_scene_pipelines(mut gpu.encoder.res, gpu.passes)
+    for i in 0u64 .. list.len(gpu.frames) {
+        gpu.frames[i].shadow = new_shadow_map(mut gpu.ctx, v.shadow_px)?
+        gpu.frames[i].shadow_depth = new_shadow_depth(mut gpu.ctx, v.shadow_px)?
     }
     gpu.video = v
     gpu.encoder.video = v
@@ -692,7 +757,7 @@ fn pace_frame_cap(mut d: GpuDisplay, clk: Clock) waits {
 }
 
 /// Applies the Video tab: VSync picks FIFO presentation over the default paced low-latency mode,
-/// borderless asks the window system for a fullscreen window, and the cap feeds `pace_frame_cap`.
+/// Borderless asks the window system for a fullscreen window, and the cap feeds `pace_frame_cap`.
 fn apply_display_settings(mut gpu: Gpu, s: client_core.PlayerSettings) -> Result[(), String] waits {
     gpu.display.frame_cap_hz = s.frame_cap_hz
     if s.vsync != gpu.display.vsync {
@@ -706,11 +771,11 @@ fn apply_display_settings(mut gpu: Gpu, s: client_core.PlayerSettings) -> Result
         }
         gpu.display.vsync = s.vsync
     }
-    if s.borderless != gpu.display.borderless {
-        if let Error(_) = gfx.set_fullscreen(mut gpu.ctx, s.borderless) {
-            return Error("The window system refused the display mode.")
+    if s.window_mode != gpu.display.window_mode {
+        if let Error(_) = gfx.set_fullscreen(mut gpu.ctx, s.window_mode == Borderless) {
+            return Error("The window system refused the window mode.")
         }
-        gpu.display.borderless = s.borderless
+        gpu.display.window_mode = s.window_mode
     }
     Ok(())
 }

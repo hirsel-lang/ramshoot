@@ -873,11 +873,86 @@ type DesktopLobby {
     handshake: Option[LobbyHandshake],
     game: Option[LiveMatch],
     deploy: client_hud.DeployState,
+    display_trial: Option[DisplayTrial],
 }
+
+/// A window-mode change the player has not kept yet: at `deadline_ns` the window goes back to
+/// `previous`.
+type DisplayTrial: cross {
+    previous: client_core.WindowMode,
+    deadline_ns: u64,
+}
+
+const DISPLAY_TRIAL_NS: u64 = 15000000000u64
 
 fn new_desktop_lobby(take flow: LobbyFlow, take game: Option[LiveMatch]) -> DesktopLobby {
     DesktopLobby(flow: take flow, overlay: client_hud.new_lobby_overlay(), handshake: None,
-        game: take game, deploy: client_hud.new_deploy_state())
+        game: take game, deploy: client_hud.new_deploy_state(), display_trial: None)
+}
+
+/// Applies `input.settings`, which an edit changed from `before`. Video passes the GPU cannot hold
+/// fall back to the ones it has, a window mode the window system refuses stays as it was, and a
+/// window-mode change that took starts the 15 s trial.
+fn apply_lobby_settings(mut lobby: DesktopLobby, mut gpu: Gpu, mut input: client_core.ControlState,
+    before: client_core.PlayerSettings, now: u64) -> Result[(), String] waits {
+    if let Some(take notice) = settle_video_passes(mut gpu, settings_video_passes(
+        input.settings))? {
+        input.settings = settings_with_video(input.settings, gpu.video)
+        lobby.flow.model.desktop_settings_notice = take notice
+    }
+    match apply_display_settings(mut gpu, input.settings) {
+        Ok(()) => {
+            if input.settings.window_mode != before.window_mode && option.is_none(
+                lobby.display_trial) {
+                lobby.display_trial = Some(
+                    DisplayTrial(previous: before.window_mode, deadline_ns: now + DISPLAY_TRIAL_NS))
+                lobby.flow.model.display_trial = Some(DISPLAY_TRIAL_NS / 1000000000u64)
+            }
+        },
+        Error(take notice) => {
+            input.settings.vsync = gpu.display.vsync
+            input.settings.window_mode = gpu.display.window_mode
+            lobby.flow.model.desktop_settings_notice = take notice
+        },
+    }
+    lobby.flow.model.desktop_settings = input.settings
+    Ok(())
+}
+
+/// Ends the trial; unless kept, the window goes back to the mode it had before.
+fn end_display_trial(mut lobby: DesktopLobby, mut gpu: Gpu, mut input: client_core.ControlState,
+    keep: bool) waits {
+    let Some(trial) = lobby.display_trial else {
+        return
+    }
+    lobby.display_trial = None
+    lobby.flow.model.display_trial = None
+    if keep {
+        return
+    }
+    input.settings.window_mode = trial.previous
+    lobby.flow.model.desktop_settings_notice = match apply_display_settings(mut gpu,
+        input.settings) {
+        Ok(()) => "Display settings reverted.",
+        Error(take notice) => {
+            input.settings.window_mode = gpu.display.window_mode
+            take notice
+        },
+    }
+    lobby.flow.model.desktop_settings = input.settings
+}
+
+/// Counts the trial down in whole seconds and reverts it at its deadline.
+fn tick_display_trial(mut lobby: DesktopLobby, mut gpu: Gpu, mut input: client_core.ControlState,
+    now: u64) waits {
+    let Some(trial) = lobby.display_trial else {
+        return
+    }
+    if now >= trial.deadline_ns {
+        end_display_trial(mut lobby, mut gpu, mut input, false)
+        return
+    }
+    lobby.flow.model.display_trial = Some((trial.deadline_ns - now + 999999999u64) / 1000000000u64)
 }
 
 fn start_lobby_handshake(network: Net, rnd: Random, clk: Clock, tasks: Tasks,
@@ -954,12 +1029,9 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
         NoLobbyHostAction => {},
         EditDesktopSettings(edit) => {
             // Overlay actions arrive after the current input drain. The next drain uses these values.
+            let before = input.settings
             if client_core.edit_settings(mut input.settings, edit) {
-                lobby.flow.model.desktop_settings = input.settings
-                gfx_result(apply_video_passes(mut gpu, settings_video_passes(input.settings)))?
-                if let Error(take notice) = apply_display_settings(mut gpu, input.settings) {
-                    lobby.flow.model.desktop_settings_notice = take notice
-                }
+                apply_lobby_settings(mut lobby, mut gpu, mut input, before, now)?
             } else {
                 lobby.flow.model.desktop_settings_notice = "Desktop settings are out of range."
             }
@@ -968,6 +1040,7 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
             lobby.flow.model.desktop_settings_notice = request_desktop_settings_save(mut saver,
                 input.settings)
         },
+        ResolveDisplayTrial(keep) => end_display_trial(mut lobby, mut gpu, mut input, keep),
         StartPractice => {
             let options = Options(lobby: false, remote: None, bots: 8u16, frames: None,
                 headless: false, null_audio: false, capture_dir: None, capture_ui: false,
@@ -1090,10 +1163,17 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
     prepare_scene_map(mut gpu, layout)?
     let mut input = new_desktop_input()
     input.game.settings = lobby.flow.model.desktop_settings
-    gfx_result(apply_video_passes(mut gpu, settings_video_passes(input.game.settings)))?
-    if let Error(take notice) = apply_display_settings(mut gpu, input.game.settings) {
+    if let Some(take notice) = settle_video_passes(mut gpu,
+        settings_video_passes(input.game.settings))? {
+        input.game.settings = settings_with_video(input.game.settings, gpu.video)
         lobby.flow.model.desktop_settings_notice = take notice
     }
+    if let Error(take notice) = apply_display_settings(mut gpu, input.game.settings) {
+        input.game.settings.vsync = gpu.display.vsync
+        input.game.settings.window_mode = gpu.display.window_mode
+        lobby.flow.model.desktop_settings_notice = take notice
+    }
+    lobby.flow.model.desktop_settings = input.game.settings
     let mut hud = client_hud.new_hud_renderer()
     let mut locked = false
     let mut submitted = 0u64
@@ -1244,6 +1324,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         } else {
             std.clock.sleep_ns(clk, 2000000u64)
         }
+        tick_display_trial(mut lobby, mut gpu, mut input.game, now)
         let host_action = tick_lobby_flow(mut lobby.flow, worker,
             client_hud.lobby_quick_loadout(lobby.overlay), action, now)
         lobby_host_action(mut lobby, mut gpu, mut pool, mut input.game, mut saver, take host_action,
@@ -1305,8 +1386,14 @@ fn start_client(options: Options, network: Net, clk: Clock, rnd: Random, tasks: 
     config: DesktopSettingsStartup) -> Result[u64, String] waits {
     let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED)
+    // Headless runs keep the fixed size their captures and laws compare against.
+    let window = if options.headless {
+        default_window_size()
+    } else {
+        config.window
+    }
     let mut gpu = gfx_result(
-        new_gpu(graphics, WINDOW_WIDTH, WINDOW_HEIGHT, options.headless, false, pool))?
+        new_gpu(graphics, window.width, window.height, options.headless, false, pool))?
     let (take opened, take audio_notice) = prepare_audio(playback, opus, stereo_opus, cwd, options)
     let mut audio = take opened
     if audio_notice != "" {
@@ -1317,6 +1404,12 @@ fn start_client(options: Options, network: Net, clk: Clock, rnd: Random, tasks: 
         audio_notice, out, config)
     let idle = gfx_result(gfx.wait_idle(mut gpu.ctx))
     disable_audio(mut audio)
+    if !options.headless && gpu.display.window != config.window {
+        if let Error(take notice) = save_window_size(config.dir, gpu.display.window) {
+            let _ = stdout.write(out, notice)
+            let _ = stdout.write(out, "\n")
+        }
+    }
     let frames = result?
     idle?
     Ok(frames)
@@ -1356,7 +1449,8 @@ pub fn main(argv: Args, network: Net, clk: Clock, rnd: Random, tasks: Tasks, gra
             print_error(err, notice)
         }
         start_client(options, network, clk, rnd, tasks, graphics, playback, opus, stereo_opus, cwd,
-            out, DesktopSettingsStartup(values: settings, notice: take notice, dir: config))
+            out, DesktopSettingsStartup(values: settings, notice: take notice, dir: config,
+            window: load_window_size(config)))
     }
     match result {
         Ok(frames) => {
