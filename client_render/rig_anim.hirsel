@@ -187,6 +187,9 @@ pub opaque type SoldierAnimState {
     reload_time_s: f32,
     life_state: u8,
     planted: Inline[Option[math3d.Vec3], 2],
+    // Where the weapon in this soldier's hands sits after their last pose, or None while their
+    // hands are off it.
+    weapon_root: Option[PoseJoint],
 }
 
 pub type SoldierFootProbes: cross {
@@ -227,6 +230,7 @@ fn empty_soldier_anim_state() -> SoldierAnimState noalloc {
         reload_time_s: 0.0f32,
         life_state: game_rules.LIFE_DEAD,
         planted: [None; 2],
+        weapon_root: None,
     )
 }
 
@@ -254,6 +258,7 @@ fn reset_soldier_sample(sample: SoldierAnimSample) -> SoldierAnimState noalloc {
         reload_time_s: 0.0f32,
         life_state: sample.life_state,
         planted: [None; 2],
+        weapon_root: None,
     )
 }
 
@@ -429,6 +434,23 @@ fn anim_two_bone(target: math3d.Vec3, pole: math3d.Vec3, a: f32, b: f32) -> Anim
     AnimLimb(upper: upper, lower: math3d.quat.mul(math3d.quat.conjugate(upper), lower))
 }
 
+// A soldier carries their weapon in chest space before the aim pitch: the trigger wrist sits just
+// above the pistol grip and the support wrist above the magazine well, both in reach of the arms.
+fn soldier_trigger_wrist() -> math3d.Vec3 noalloc {
+    point(0.085f32, 0.02f32, -0.26f32)
+}
+
+fn soldier_support_wrist() -> math3d.Vec3 noalloc {
+    point(0.053f32, 0.062f32, -0.44f32)
+}
+
+// The carried weapon's origin in the same space: its grip, at (0.016, -0.090, 0.030) in weapon
+// space, sits 4 cm under the trigger wrist where the fist closes.
+fn soldier_weapon_origin() -> math3d.Vec3 noalloc {
+    let wrist = soldier_trigger_wrist()
+    point(wrist.x - 0.016f32, wrist.y - 0.04f32 + 0.090f32, wrist.z - 0.030f32)
+}
+
 fn pose_soldier_arm(
     mut joints: Inline[JointMotion, 16],
     catalog: RigCatalog,
@@ -455,17 +477,14 @@ fn pose_soldier_arm(
         return
     }
     let left = arm == 4u64
-    let mut x = if left {
-        -0.075f32
+    let wrist = if left {
+        soldier_support_wrist()
     } else {
-        0.085f32
+        soldier_trigger_wrist()
     }
-    let mut y = 0.02f32
-    let mut forward = if left {
-        -0.48f32
-    } else {
-        -0.30f32
-    }
+    let mut x = wrist.x
+    let mut y = wrist.y
+    let mut forward = wrist.z
     if reloading {
         // Matching third-person reload: support hand pulls mag from receiver to chest pouch and
         // seats a fresh mag while the trigger hand cants the rifle inward.
@@ -720,7 +739,55 @@ pub fn soldier_animation_pose(
             target,
         )
     }
+    // The weapon follows the chest and the aim pitch the arms reach along.
+    pool.states[sample.slot].weapon_root = if float.gt(aim, 0.0f32) && !seated && !downed {
+        let one = math3d.vec3.one()
+        let pelvis_spec = catalog.joints[first]
+        let chest_spec = catalog.joints[first + 1u64]
+        let hold = anim_rot_x(pitch - chest_pitch)
+        let root_m = math3d.mat4.from_trs(math3d.vec3.sub(position, origin), rotation, one)
+        let pelvis_m = math3d.mat4.from_trs(
+            pelvis_spec.pivot,
+            math3d.quat.mul(pelvis_spec.rest_rot, pose.joints[0].rotation),
+            one,
+        )
+        let chest_m = math3d.mat4.from_trs(
+            chest_spec.pivot,
+            math3d.quat.mul(chest_spec.rest_rot, pose.joints[1].rotation),
+            one,
+        )
+        let hold_m = math3d.mat4.from_trs(
+            math3d.quat.rotate_vec3(hold, soldier_weapon_origin()),
+            hold,
+            one,
+        )
+        Some(rig_affine(math3d.mat4.mul(
+            root_m,
+            math3d.mat4.mul(pelvis_m, math3d.mat4.mul(chest_m, hold_m)),
+        )))
+    } else {
+        None
+    }
     Some(pose)
+}
+
+// The weapon in a soldier's hands as `mesh_id`, placed by that soldier's pose this frame; None
+// while their hands are off it.
+pub fn soldier_weapon_pose(
+    pool: SoldierAnimPool,
+    slot: u64,
+    mesh_id: u32,
+) -> Option[AnimatedRigPose] noalloc {
+    if slot >= RIG_SOLDIER_SLOTS {
+        return None
+    }
+    let root = pool.states[slot].weapon_root?
+    Some(AnimatedRigPose(
+        mesh_id: mesh_id,
+        root: root,
+        joints: [rest_joint_motion(); 16],
+        aux: [0.0f32; 4],
+    ))
 }
 
 pub const HELD_NEAR_PLANE_M: f32 = 0.035f32
@@ -730,8 +797,11 @@ pub const HELD_HIP_FOV_Y_DEG: f32 = 88.0f32
 
 // Per-sight eye relief at full ADS: close enough to look cleanly through thin rear aperture rings
 // and notches while dropping the receiver, handguard, slide, and launcher tube below 35% height.
-pub fn held_eye_relief_m(weapon_id: u8) -> f32 noalloc {
-    if weapon_id == game_rules.WPN_ASSAULT_RIFLE {
+// A DMR wearing an open optic sits like the assault rifle; its own scope hands over to the scope
+// view.
+pub fn held_eye_relief_m(weapon_id: u8, optic: u8) -> f32 noalloc {
+    if weapon_id == game_rules.WPN_ASSAULT_RIFLE
+        || (weapon_id == game_rules.WPN_DMR && optic != game_rules.OPTIC_STOCK) {
         0.14f32
     } else if weapon_id == game_rules.WPN_SMG {
         0.15f32
@@ -747,8 +817,9 @@ pub fn held_eye_relief_m(weapon_id: u8) -> f32 noalloc {
 }
 
 // Separate viewmodel vertical FOV tuned per sight type at full ADS, independent of world zoom.
-pub fn held_fov_y_deg(weapon_id: u8, ads_blend: f32) -> f32 noalloc {
-    let ads_fov = if weapon_id == game_rules.WPN_ASSAULT_RIFLE {
+pub fn held_fov_y_deg(weapon_id: u8, optic: u8, ads_blend: f32) -> f32 noalloc {
+    let ads_fov = if weapon_id == game_rules.WPN_ASSAULT_RIFLE
+        || (weapon_id == game_rules.WPN_DMR && optic != game_rules.OPTIC_STOCK) {
         40.0f32
     } else if weapon_id == game_rules.WPN_SMG {
         42.0f32
@@ -768,6 +839,8 @@ pub fn held_fov_y_deg(weapon_id: u8, ads_blend: f32) -> f32 noalloc {
 pub type HeldAnimInput: cross {
     generation: u64,
     weapon_id: u8,
+    // The optic on the weapon in hand; the stock sight for anything but a primary.
+    optic: u8,
     class_id: u8,
     dt_s: f32,
     remaining_reload_ticks: u16,
@@ -1112,8 +1185,10 @@ pub fn held_animation_pose(
     timing: HeldReloadTiming,
     input: HeldAnimInput,
 ) -> Option[AnimatedHeldPose] noalloc {
+    // The optic variant only changes the sights; the stock mesh decides how the weapon handles.
     let mesh = rig_held_model(input.weapon_id)?
-    let model = rig_model(catalog, mesh)?
+    let drawn = rig_held_optic_model(input.weapon_id, input.optic)?
+    let model = rig_model(catalog, drawn)?
     let right_socket = model.sockets.right_grip?
     let left_socket = model.sockets.left_grip?
     let first: u64 = int.widen(model.first_joint)
@@ -1125,14 +1200,14 @@ pub fn held_animation_pose(
         state = new_held_anim_state()
         state.generation = input.generation
     }
-    let switched = state.mesh != Some(mesh)
+    let switched = state.mesh != Some(drawn)
     if switched {
         let rest = HeldSpring(displacement: 0.0f32, velocity: 0.0f32)
         state.recoil_z = rest
         state.recoil_pitch = rest
         state.flash_left = 0.0f32
     }
-    state.mesh = Some(mesh)
+    state.mesh = Some(drawn)
     let edge = anim_new_edge(state.shot_sequence, input.shot_sequence)
     if edge {
         state.shot_sequence = input.shot_sequence
@@ -1170,7 +1245,7 @@ pub fn held_animation_pose(
             let front = held_rest_socket(catalog, model, front_socket)
             let sight_direction = math3d.vec3.normalize(math3d.vec3.sub(front, rear))
             let aim_rotation = anim_turn_between(sight_direction, anim_neg_z())
-            let relief = held_eye_relief_m(input.weapon_id)
+            let relief = held_eye_relief_m(input.weapon_id, input.optic)
             let aim_position = math3d.vec3.sub(
                 point(0.0f32, 0.0f32, -relief),
                 math3d.quat.rotate_vec3(aim_rotation, rear),
@@ -1266,7 +1341,7 @@ pub fn held_animation_pose(
         ads_rotation,
         math3d.quat.mul(anim_rot_y(yaw), math3d.quat.mul(anim_rot_x(pitch), anim_rot_z(roll))),
     )
-    let mut pose = anim_pose(mesh, position, rotation, math3d.vec3.zero())
+    let mut pose = anim_pose(drawn, position, rotation, math3d.vec3.zero())
     pose.joints[3].rotation = reload.mag.rotation
     pose.joints[3].slide = reload.mag.slide
     pose.joints[12] = action_joint
@@ -1689,7 +1764,7 @@ fn append_animation(
         return Error(RigRootOverflow)
     }
     let mut base: Option[u32] = None
-    if pose.mesh_id != RIG_RUBBLE {
+    if !rig_shares_identity_pose(pose.mesh_id) {
         let count: u64 = int.widen(model.joint_count)
         if list.len(batch.motion) + count > MAX_RIG_POSE_JOINTS {
             return Error(RigPoseOverflow)
@@ -1720,7 +1795,7 @@ pub fn append_world_animation(
     pose: AnimatedRigPose,
     is_self: bool,
 ) -> Result[(), RigPackError] noalloc {
-    if pose.mesh_id >= RIG_ASSAULT_RIFLE && pose.mesh_id <= RIG_C4 {
+    if rig_is_held(pose.mesh_id) {
         return Error(InvalidRigMotion)
     }
     append_animation(mut batch, catalog, actor, pose, is_self)
@@ -1735,7 +1810,7 @@ pub fn append_held_animation(
     if let Some(_) = batch.held_mesh {
         return Error(RigHeldOverflow)
     }
-    if held.pose.mesh_id < RIG_ASSAULT_RIFLE || held.pose.mesh_id > RIG_C4 {
+    if !rig_is_held(held.pose.mesh_id) {
         return Error(InvalidRigMotion)
     }
     append_animation(mut batch, catalog, actor, held.pose, false)?
