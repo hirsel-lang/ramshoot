@@ -99,8 +99,6 @@ pub type Battlefield {
     char_inputs: List[physics.character.CharacterInput],
     rubble: RubbleRing,
     tick: u32,
-    // Consecutive ticks each hull has been idle (`hull_idle`); see `HULL_SLEEP_AFTER_S`.
-    idle_ticks: Inline[u32, 8],
 }
 
 fn v3(x: f32, y: f32, z: f32) -> math3d.Vec3 noalloc {
@@ -498,7 +496,6 @@ pub fn new_battlefield() -> Battlefield {
         char_inputs: take char_inputs,
         rubble: rubble,
         tick: 0u32,
-        idle_ticks: [0u32; 8],
     )
 }
 
@@ -626,7 +623,8 @@ pub fn remove_wreck(mut bf: Battlefield, slot: u32) noalloc {
     }
     physics.disable_body(mut bf.world, bf.slots[slot].body)
     bf.slots[slot].active = false
-    // A hull that came to rest on the wreck must not hang where the wreck was.
+    // A hull that came to rest on the wreck must not hang where the wreck was: Box3D wakes nothing
+    // that touched a body it disables.
     for other in 0u32 .. bf.slot_count {
         wake_vehicle(mut bf, other)
     }
@@ -668,7 +666,6 @@ pub fn respawn_on_pad(
     let pi: u64 = int.widen(prev.phys_index)
     bf.veh_inputs[pi] = physics.vehicle.VEHICLE_INPUT_ZERO
     bf.slots[slot] = fresh_slot(prev, pad.kind, prev.team, prev.body, prev.phys_index)
-    wake_vehicle(mut bf, slot)
     true
 }
 
@@ -695,15 +692,13 @@ pub fn spawn_vehicle_at(
     let mut def = physics.body.default_body_def(Dynamic, shape)
     def.position = pos_m
     def.rotation = xf.q
-    // Every hull may sleep; `step_battlefield` holds it awake until it has been idle
-    // `HULL_SLEEP_AFTER_S`.
     def.enable_sleep = true
+    def.time_to_sleep = HULL_SLEEP_AFTER_S
     def.angular_damping = 0.5
     let body = physics.create_body(mut bf.world, def)
     let phys_index = physics.add_vehicle(mut bf.world, kind_controller(kind, body.index))
     let idx = bf.slot_count
     bf.slots[idx] = fresh_slot(bf.slots[idx], kind, game_rules.team_to_u8(team), body, phys_index)
-    bf.idle_ticks[idx] = 0u32
     bf.slot_count = idx + 1u32
     Some(idx)
 }
@@ -1717,29 +1712,17 @@ pub fn damage_vehicle(
 }
 
 // ---------------------------------------------------------------- sleep
-// An unoccupied hull that has been idle this long sleeps: Box3D stops solving it and its
-// controller stops casting wheel rays, until a seat is taken, a hit lands, a moving body touches
-// it, the ground within `HULL_WAKE_CARVE_MARGIN_M` of its bounds is carved, or a charge is stuck
-// on it. Idle means unoccupied, still (`HULL_IDLE_SPEED_MPS`) and on static support: Box3D links a
-// hull into one island with a body only through chassis contacts, never through wheels, so a
-// hull whose wheels stand on another body stays awake rather than sleep on a support that moves.
+// A hull sleeps once it, and everything its chassis and grounded wheels touch, has rested this
+// long: Box3D stops solving it and its controller casts no wheel rays. Box3D wakes it when a moving
+// body touches it, its wheels' support moves, or a terrain edit meets its bounds or wheel rays;
+// Ramshoot wakes it when a hit lands, a charge sticks to it, a wreck under it is cleared, and on
+// every tick a seat is taken, so an occupied hull never sleeps.
 pub const HULL_SLEEP_AFTER_S: f32 = 2.0
 
-// A carve this close to a sleeping hull's bounds wakes it. A jeep or tank floor rides 0.55..0.6 m
-// over the ground and its bounds reach only 2 cm past the chassis, so a carve under its wheels
-// alone would not touch them.
-pub const HULL_WAKE_CARVE_MARGIN_M: f32 = 1.0
-
-// A hull is still while its speed plus its spin times its half-diagonal stays under Box3D's own
-// sleep threshold.
-const HULL_IDLE_SPEED_MPS: f32 = physics.math.SLEEP_THRESHOLD
-
-// Wakes hull `slot` and restarts its idle time.
 pub fn wake_vehicle(mut bf: Battlefield, slot: u32) noalloc {
     if slot >= bf.slot_count || !bf.slots[slot].active {
         return
     }
-    bf.idle_ticks[slot] = 0u32
     physics.wake_body(mut bf.world, bf.slots[slot].body)
 }
 
@@ -1747,6 +1730,21 @@ pub fn vehicle_sleeping(bf: Battlefield, slot: u32) -> bool noalloc {
     slot < bf.slot_count
         && bf.slots[slot].active
         && physics.body.is_sleeping(bf.world.bodies, bf.slots[slot].body.index)
+}
+
+// Whether a grounded wheel of hull `slot` stands on body `index`.
+fn hull_stands_on(bf: Battlefield, slot: u32, index: u32) -> bool noalloc {
+    let s = bf.slots[slot]
+    if s.kind == Heli || s.destroyed {
+        return false
+    }
+    let veh = physics.vehicle.get_vehicle(bf.world.vehicles, s.phys_index)
+    for wi in 0u32 .. veh.wheel_count {
+        if veh.tires[wi].grounded && veh.tires[wi].body_a == index {
+            return true
+        }
+    }
+    false
 }
 
 fn hull_occupied(bf: Battlefield, slot: u32) -> bool noalloc {
@@ -1758,81 +1756,17 @@ fn hull_occupied(bf: Battlefield, slot: u32) -> bool noalloc {
     false
 }
 
-fn hull_idle(bf: Battlefield, slot: u32) -> bool noalloc {
-    let s = bf.slots[slot]
-    if hull_occupied(bf, slot) {
-        return false
-    }
-    let v = vehicle_velocity_mps(bf, slot)
-    let w = physics.body.get_angular_velocity(bf.world.bodies, s.body)
-    let reach = physics.math.v3_len(kind_half_extents_m(s.kind))
-    if !float.lt(physics.math.v3_len(v) + physics.math.v3_len(w) * reach, HULL_IDLE_SPEED_MPS) {
-        return false
-    }
-    if s.destroyed {
-        // A wreck's controller is off and its tire state stale; chassis contacts link it.
-        return true
-    }
-    let veh = physics.vehicle.get_vehicle(bf.world.vehicles, s.phys_index)
-    for wi in 0u32 .. veh.wheel_count {
-        if veh.tires[wi].grounded && veh.tires[wi].body_a != physics.contact.BODY_INDEX_STATIC {
-            return false
-        }
-    }
-    true
-}
-
-// Before each step: count each awake hull's idle ticks and keep it awake (Box3D's sleep timer at
-// zero) until it has been idle `HULL_SLEEP_AFTER_S` less Box3D's own `TIME_TO_SLEEP`, which it
-// then serves. A hull that would sleep with nothing under it (`vehicle_supported`) starts over.
-// A sleeping jeep or tank's controller is off, so it neither casts rays nor pushes the body; an
-// occupied sleeper wakes here.
-fn hold_hulls_awake(mut bf: Battlefield, grid: voxel.World, dt: f32) noalloc {
-    let hold_s = HULL_SLEEP_AFTER_S - physics.math.TIME_TO_SLEEP
-    let hold_r: Result[u32, FloatError] = float.to_int(float.round(hold_s / dt))
-    let hold = match hold_r {
-        Ok(n) => n,
-        Error(_) => 0u32,
-    }
-    for slot in 0u32 .. bf.slot_count {
-        let s = bf.slots[slot]
-        if !s.active {
-            continue
-        }
-        let mut asleep = physics.body.is_sleeping(bf.world.bodies, s.body.index)
-        if asleep && hull_occupied(bf, slot) {
-            // Whoever boarded, by any path, wakes it before their first input.
-            wake_vehicle(mut bf, slot)
-            asleep = false
-        }
-        if !asleep {
-            if !hull_idle(bf, slot) {
-                bf.idle_ticks[slot] = 0u32
-            } else if bf.idle_ticks[slot] < hold {
-                bf.idle_ticks[slot] += 1u32
-                if bf.idle_ticks[slot] == hold && !vehicle_supported(bf, grid, slot) {
-                    bf.idle_ticks[slot] = 0u32
-                }
-            }
-            if bf.idle_ticks[slot] < hold {
-                physics.wake_body(mut bf.world, s.body)
-            }
-        }
-        if s.kind != Heli && !s.destroyed {
-            bf.world.vehicles.active[s.phys_index] = !asleep
-        }
-    }
-}
-
 // ---------------------------------------------------------------- tick
 // Wakes Box3D sleepers over every terrain edit `conquest_map` recorded since the last solve
-// (Physics 1.1.0 caller contract: notify after each direct or collapse edit, before the next step,
-// with the same half-open cell bounds), and every hull within `HULL_WAKE_CARVE_MARGIN_M` of one.
-// The server calls it before each `step_battlefield`.
-pub fn notify_terrain_edits(mut bf: Battlefield, mut d: conquest_map.DestructionState) noalloc {
+// (Physics caller contract: notify after each direct or collapse edit, before the next step, with
+// the same half-open cell bounds). The server calls it before each `step_battlefield`.
+pub fn notify_terrain_edits(
+    mut world: physics.World,
+    mut d: conquest_map.DestructionState,
+) noalloc {
     if conquest_map.pending_terrain_edits_overflowed(d) {
-        notify_terrain_edit(
-            mut bf,
+        physics.notify_voxel_edit(
+            mut world,
             0i32,
             0i32,
             0i32,
@@ -1843,46 +1777,22 @@ pub fn notify_terrain_edits(mut bf: Battlefield, mut d: conquest_map.Destruction
     } else {
         for i in 0u64 .. conquest_map.pending_terrain_edit_count(d) {
             let b = conquest_map.pending_terrain_edit(d, i)
-            notify_terrain_edit(mut bf, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1)
+            physics.notify_voxel_edit(mut world, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1)
         }
     }
     conquest_map.clear_pending_terrain_edits(mut d)
 }
 
-fn notify_terrain_edit(
-    mut bf: Battlefield,
-    x0: i32,
-    y0: i32,
-    z0: i32,
-    x1: i32,
-    y1: i32,
-    z1: i32,
-) noalloc {
-    physics.notify_voxel_edit(mut bf.world, x0, y0, z0, x1, y1, z1)
-    let size = conquest_map.VOXEL_SIZE_M
-    let edit = math3d.Aabb(
-        min: v3(float.from_int(x0) * size, float.from_int(y0) * size, float.from_int(z0) * size),
-        max: v3(float.from_int(x1) * size, float.from_int(y1) * size, float.from_int(z1) * size),
-    )
-    let near = physics.math.aabb_inflate(edit, HULL_WAKE_CARVE_MARGIN_M)
-    for slot in 0u32 .. bf.slot_count {
-        if vehicle_sleeping(bf, slot)
-            && physics.math.aabb_overlaps(
-                near,
-                bf.world.bodies.metas.aabb[bf.slots[slot].body.index],
-            ) {
-            wake_vehicle(mut bf, slot)
-        }
-    }
-}
-
 // One match tick: vehicle controllers and Box3D Soft Step against the map, then turret reload.
 // Allocation-free, so client prediction steps it in its frame loop.
 pub fn step_battlefield(mut bf: Battlefield, grid: voxel.World, dt: f32) noalloc {
-    hold_hulls_awake(mut bf, grid, dt)
     let mut pilot_inputs = [physics.vehicle.VEHICLE_INPUT_ZERO; 8]
     for slot in 0u32 .. bf.slot_count {
         let v = bf.slots[slot]
+        // Whoever boarded, by any path, wakes the hull before their first input.
+        if v.active && hull_occupied(bf, slot) {
+            wake_vehicle(mut bf, slot)
+        }
         // An empty heli's rotor is stopped: only a pilot's collective lifts it, so a parked or
         // abandoned heli falls and rests on its skids like any other body.
         if v.kind == Heli && !v.destroyed {
