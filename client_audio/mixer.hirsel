@@ -39,8 +39,8 @@ const DELAYED_CUES: u64 = 64u64
 /// reached 20 before the cap (16 of them gunshots).
 pub const VOICE_CAP: u64 = 16u64
 
-/// The four effect groups the Settings sliders set. Weapons: gunshots, reloads, near misses,
-/// blasts and the distant battle bed. Vehicles: engine loops and pulses. Ambience: footsteps,
+/// The four effect groups the Settings sliders set. Weapons: gunshots and their far reports,
+/// reloads, dry fire, near misses, bullet impacts, ricochets, blasts and the distant battle bed. Vehicles: engine loops and pulses. Ambience: footsteps,
 /// landings, collapses and breaking glass. Interface: combat and objective chimes.
 pub type MixCategory: key + send + cross = MixWeapons | MixVehicles | MixAmbience | MixInterface
 
@@ -58,7 +58,14 @@ pub fn full_mix_levels() -> MixLevels noalloc {
 
 pub fn mix_category(cue: SfxCue) -> MixCategory noalloc {
     match cue {
-        Gunshot(_) | Reload(_, _) | NearMiss | Explosion(_) => MixWeapons,
+        Gunshot(_)
+            | FarReport(_)
+            | Reload(_, _)
+            | DryFire
+            | NearMiss(_)
+            | Impact(_)
+            | Ricochet
+            | Explosion(_) => MixWeapons,
         EnginePulse => MixVehicles,
         Footstep(_) | Landing | Collapse(_) | GlassBreak(_) => MixAmbience,
         Chime(_) => MixInterface,
@@ -321,7 +328,7 @@ fn clear_path() -> AcousticOcclusion noalloc {
 fn is_dry(event: SfxEvent) -> bool noalloc {
     match event.cue {
         Chime(_) => true,
-        NearMiss => true,
+        NearMiss(_) => true,
         Explosion(_) => false,
         Collapse(_) => false,
         _ => event.local,
@@ -507,34 +514,37 @@ pub fn engine_queue_cue(
     )
 }
 
-pub fn mixer_queue_cue(
+/// Frames of 48 kHz sound it takes to travel `distance_m` at 343 m/s: a shot 343 m away is heard
+/// one second after its flash.
+pub fn sound_delay_frames(distance_m: f64) -> u64 noalloc {
+    let frames: Result[
+        u64,
+        FloatError,
+    ] = float
+        .to_int(float.round(
+        std.float.max(distance_m, 0.0) * 48000.0 / float.widen(SPEED_OF_SOUND_MPS),
+    ))
+    match frames {
+        Ok(value) => value,
+        Error(_) => 0u64,
+    }
+}
+
+// Shots beyond the bed's 55 m but inside this range also sound their own delayed report.
+const FAR_REPORT_RANGE_M: f64 = 400.0
+
+pub const FAR_REPORT_QUEUE: u64 = 32u64
+
+// The voice for `event` at `distance`, starting once its source sounds (`lead_s`) and the sound
+// has reached the listener. A dry or near (12 m) cue travels no time.
+fn cue_voice(
     mut eng: AudioMixer,
     event: SfxEvent,
-    occlusion: scoped fn() -> AcousticOcclusion,
-) -> Result[AcousticOcclusion, miniaudio.Error] {
-    // A muted category takes no slot, no HDR window and no share of the distant bed.
-    if float.le(mix_level(eng.levels, mix_category(event.cue)), 0.0f32) {
-        return Ok(clear_path())
-    }
-    let relative = math3d.vec3.sub(event.pos_m, eng.listener_pos)
-    let distance = float.widen(math3d.vec3.length(relative))
-    let dry = is_dry(event)
-    if !dry && float.gt(distance, 55.0) {
-        let (combat, heavy) = distant_cue(event.cue)
-        if combat {
-            distant_deposit(mut eng.distant, relative, eng.listener_dir, distance, heavy)
-            eng.distant_events += 1u64
-        }
-        return Ok(clear_path())
-    }
-    if !dry && is_step(event.cue) && float.gt(distance, 22.0) {
-        return Ok(clear_path())
-    }
-    let occ = if dry {
-        clear_path()
-    } else {
-        occlusion()
-    }
+    relative: math3d.Vec3,
+    distance: f64,
+    dry: bool,
+    occ: AcousticOcclusion,
+) -> SfxVoice {
     let (base, bias) = cue_spl(event.cue)
     let spl = source_spl(base, distance, occ.transmission, event.gain)
     let score = spl
@@ -553,13 +563,20 @@ pub fn mixer_queue_cue(
                 0.0
             }
         )
-    let mut delay = 0u64
-    if !dry && float.gt(distance, 12.0) {
-        let samples: Result[u64, FloatError] = float.to_int(float.round(distance * 48000.0 / 343.0))
-        if let Ok(value) = samples {
-            delay = order.min(value, 19200u64)
-        }
+    let travel = if !dry && float.gt(distance, 12.0) {
+        sound_delay_frames(distance)
+    } else {
+        0u64
     }
+    let lead: Result[
+        u64,
+        FloatError,
+    ] = float.to_int(float.round(std.float.max(float.widen(event.lead_s), 0.0) * 48000.0))
+    let delay = travel
+        + match lead {
+            Ok(value) => value,
+            Error(_) => 0u64,
+        }
     eng.sfx_sequence = int.wrapping_add(eng.sfx_sequence, 1u64)
     let mut seed = int.wrapping_add(0x14008c5f7u64, eng.sfx_sequence)
     let rate = 1.0 + 0.037 * next_noise(mut seed)
@@ -568,7 +585,7 @@ pub fn mixer_queue_cue(
     } else {
         stereo_pan(relative, eng.listener_dir)
     }
-    let voice = SfxVoice(
+    SfxVoice(
         active: true,
         dry: dry,
         cue: event.cue,
@@ -590,6 +607,53 @@ pub fn mixer_queue_cue(
         tame: 0.0,
         tame2: 0.0,
     )
+}
+
+pub fn mixer_queue_cue(
+    mut eng: AudioMixer,
+    event: SfxEvent,
+    occlusion: scoped fn() -> AcousticOcclusion,
+) -> Result[AcousticOcclusion, miniaudio.Error] {
+    // A muted category takes no slot, no HDR window and no share of the distant bed.
+    if float.le(mix_level(eng.levels, mix_category(event.cue)), 0.0f32) {
+        return Ok(clear_path())
+    }
+    let relative = math3d.vec3.sub(event.pos_m, eng.listener_pos)
+    let distance = float.widen(math3d.vec3.length(relative))
+    let dry = is_dry(event)
+    if !dry && float.gt(distance, 55.0) {
+        let (combat, heavy) = distant_cue(event.cue)
+        if combat {
+            distant_deposit(mut eng.distant, relative, eng.listener_dir, distance, heavy)
+            eng.distant_events += 1u64
+            // The bed carries the roar of the battle; a shot inside report range also lands as
+            // its own boom once sound has crossed the distance. Reports never take more than
+            // half the delay queue, so near cues always find room.
+            if float.le(distance, FAR_REPORT_RANGE_M) && eng.delayed.count < FAR_REPORT_QUEUE {
+                let report = SfxEvent(
+                    cue: FarReport(heavy),
+                    pos_m: event.pos_m,
+                    gain: event.gain,
+                    local: false,
+                    enemy_aimed: false,
+                    dealt_damage: false,
+                    lead_s: event.lead_s,
+                )
+                let voice = cue_voice(mut eng, report, relative, distance, false, clear_path())
+                let _ = queue_voice(mut eng.delayed, voice)
+            }
+        }
+        return Ok(clear_path())
+    }
+    if !dry && is_step(event.cue) && float.gt(distance, 22.0) {
+        return Ok(clear_path())
+    }
+    let occ = if dry {
+        clear_path()
+    } else {
+        occlusion()
+    }
+    let voice = cue_voice(mut eng, event, relative, distance, dry, occ)
     if !queue_voice(mut eng.delayed, voice) {
         eng.rejected_voices += 1u64
         return Error(OutOfRange)
@@ -627,6 +691,7 @@ pub fn engine_trigger_sfx(
             local: local,
             enemy_aimed: false,
             dealt_damage: false,
+            lead_s: 0.0f32,
         ),
     )
 }

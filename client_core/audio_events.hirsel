@@ -5,8 +5,12 @@ pub type AudioEvent =
 // aim sample for this shot (same life seed, same dated press), which its tracer flies.
     EvLocalShot(u8, math3d.Vec3, math3d.Vec3)
     | EvRemoteShot(u16, u8, math3d.Vec3, math3d.Vec3)
-    | EvNearMiss(math3d.Vec3)
+    // Where an enemy round passed the listener, and whether it was still faster than sound there.
+    | EvNearMiss(math3d.Vec3, bool)
     | EvReload(u16, u8, math3d.Vec3)
+    // Fire pressed on an empty magazine.
+    | EvDryFire(u8, math3d.Vec3)
+    | EvImpact(ShotImpact)
     | EvFootstep(u16, u8, math3d.Vec3)
     | EvExplosion(u8, math3d.Vec3, f32)
     | EvVoxelCollapse(math3d.Vec3, u32)
@@ -22,6 +26,220 @@ pub type GlassBreak: cross {
     hi: math3d.Vec3,
     cells: u32,
     seed: u32,
+}
+
+/// Where a round first meets a solid voxel: just in front of the face it struck, the struck
+/// voxel's material, the face's normal, the seconds the round flew and whether it came in grazing.
+/// Where a round strikes the voxel world on its flight: the point it enters the struck face, the
+/// face's material and outward normal, the seconds it flew, and whether it glanced off.
+pub type ShotImpact: cross {
+    pos: math3d.Vec3,
+    material: u8,
+    normal: math3d.Vec3,
+    flight_s: f32,
+    grazing: bool,
+}
+
+/// Impacts are heard and drawn as their own event within this range of the listener.
+pub const IMPACT_EVENT_RANGE_M: f32 = 48.0f32
+
+// A round that strikes a face at under 20 degrees glances off.
+const GRAZING_SINE: f32 = 0.34f32
+
+/// Steps a round from `origin` along `dir` through the server's flight model (`shot_flight_step`)
+/// and probes the replica's voxels every quarter metre of each tick's chord, as the server's hit
+/// ray does, for at most `reach_m` of flight.
+pub fn shot_impact(
+    world: voxel.World,
+    origin: math3d.Vec3,
+    dir: math3d.Vec3,
+    weapon_id: u8,
+    tick_hz: u32,
+    reach_m: f32,
+) -> Option[ShotImpact] noalloc {
+    let dt: f32 = 1.0f32 / float.from_int(tick_hz)
+    let mut pos = origin
+    let mut vel = math3d.vec3.scale(dir, game_rules.weapon_spec(weapon_id).muzzle_velocity_mps)
+    let mut flown = 0.0f32
+    let mut elapsed = 0.0f32
+    let (ox, oy, oz) = voxel_cell(origin)
+    let mut cx = ox
+    let mut cy = oy
+    let mut cz = oz
+    while float.lt(flown, reach_m) {
+        let (np, nv) = server.shot_flight_step(pos, vel, weapon_id, tick_hz)
+        let chord = math3d.vec3.sub(np, pos)
+        let length = math3d.vec3.length(chord)
+        if float.le(length, 0.0f32) {
+            return None
+        }
+        let reach: Result[i32, FloatError] = float.to_int(float.ceil(length * 4.0f32))
+        let samples: u32 = match reach {
+            Ok(n) if n > 1i32 => int.truncate(n),
+            _ => 1u32,
+        }
+        for k in 1u32 ..= samples {
+            let f: f32 = float.from_int(k) / float.from_int(samples)
+            let probe = math3d.vec3.add(pos, math3d.vec3.scale(chord, f))
+            let (nx, ny, nz) = voxel_cell(probe)
+            let material = voxel.world_material(world, nx, ny, nz)
+            if material != 0u8 {
+                let back: f32 = float.from_int(k - 1u32) / float.from_int(samples)
+                let prev = math3d.vec3.add(pos, math3d.vec3.scale(chord, back))
+                let (entry, face) = entry_face(prev, probe, (cx, cy, cz), (nx, ny, nz))
+                let along = math3d.vec3.scale(chord, 1.0f32 / length)
+                let sine = float.abs(math3d.vec3.dot(along, face))
+                return Some(ShotImpact(
+                    pos: entry,
+                    material: material,
+                    normal: face,
+                    flight_s: elapsed + f * dt,
+                    grazing: float.gt(math3d.vec3.length_squared(face), 0.0f32)
+                        && float.lt(sine, GRAZING_SINE),
+                ))
+            }
+            cx = nx
+            cy = ny
+            cz = nz
+        }
+        pos = np
+        vel = nv
+        flown += length
+        elapsed += dt
+    }
+    None
+}
+
+// Where the probe step from `prev` (in cell `from`) to `probe` (in cell `into`) enters `into`,
+// and the outward normal of the face it crosses there: of the cell boundaries the step crosses,
+// the one it meets last. A step that crosses none (a muzzle inside a solid) enters at `probe`
+// with no face.
+fn entry_face(
+    prev: math3d.Vec3,
+    probe: math3d.Vec3,
+    from: (i32, i32, i32),
+    into: (i32, i32, i32),
+) -> (math3d.Vec3, math3d.Vec3) noalloc {
+    let (fx, fy, fz) = from
+    let (ix, iy, iz) = into
+    let step = math3d.vec3.sub(probe, prev)
+    let tx = boundary_fraction(prev.x, step.x, fx, ix)
+    let ty = boundary_fraction(prev.y, step.y, fy, iy)
+    let tz = boundary_fraction(prev.z, step.z, fz, iz)
+    let zero = math3d.vec3.zero()
+    let (at, face) = if float.ge(tx, ty) && float.ge(tx, tz) {
+        (tx, math3d.vec3.new(face_sign(fx, ix), 0.0f32, 0.0f32))
+    } else if float.ge(ty, tz) {
+        (ty, math3d.vec3.new(0.0f32, face_sign(fy, iy), 0.0f32))
+    } else {
+        (tz, math3d.vec3.new(0.0f32, 0.0f32, face_sign(fz, iz)))
+    }
+    if float.lt(at, 0.0f32) {
+        (probe, zero)
+    } else {
+        (math3d.vec3.add(prev, math3d.vec3.scale(step, at)), face)
+    }
+}
+
+// The fraction of a step from `from_m` along `step_m` at which it crosses from cell `from_cell`
+// into the neighbouring `into_cell`, or -1 when it stays in its cell on this axis.
+fn boundary_fraction(from_m: f32, step_m: f32, from_cell: i32, into_cell: i32) -> f32 noalloc {
+    if from_cell == into_cell || float.eq(step_m, 0.0f32) {
+        return -1.0f32
+    }
+    let edge = if into_cell > from_cell {
+        into_cell
+    } else {
+        from_cell
+    }
+    let plane: f32 = float.from_int(edge) * conquest_map.VOXEL_SIZE_M
+    std.float.clamp_f32((plane - from_m) / step_m, 0.0f32, 1.0f32)
+}
+
+fn voxel_cell(p: math3d.Vec3) -> (i32, i32, i32) noalloc {
+    (
+        conquest_map.meters_to_voxel_floor(p.x),
+        conquest_map.meters_to_voxel_floor(p.y),
+        conquest_map.meters_to_voxel_floor(p.z),
+    )
+}
+
+// The struck face's normal component on one axis: back toward the cell the round came from.
+fn face_sign(from: i32, into: i32) -> f32 noalloc {
+    if into > from {
+        -1.0f32
+    } else if into < from {
+        1.0f32
+    } else {
+        0.0f32
+    }
+}
+
+/// Sound in air at 20 C: a round faster than this cracks as it passes, a slower one whizzes.
+pub const SOUND_SPEED_MPS: f32 = 343.0f32
+
+/// How fast a round is still flying once it has covered `distance_m`, by the server's flight
+/// model: a rifle round passes a listener 70 m out above the speed of sound, a pistol round never.
+pub fn round_speed_at(weapon_id: u8, tick_hz: u32, distance_m: f32) -> f32 noalloc {
+    let mut pos = math3d.vec3.zero()
+    let mut vel = math3d.vec3.new(
+        game_rules.weapon_spec(weapon_id).muzzle_velocity_mps,
+        0.0f32,
+        0.0f32,
+    )
+    for _ in 0u32 .. 4u32 * tick_hz {
+        if float.ge(pos.x, distance_m) {
+            break
+        }
+        let (np, nv) = server.shot_flight_step(pos, vel, weapon_id, tick_hz)
+        pos = np
+        vel = nv
+    }
+    math3d.vec3.length(vel)
+}
+
+// An impact event for a round that lands within `IMPACT_EVENT_RANGE_M` of `ears`.
+fn push_impact(
+    mut s: ClientSession,
+    ears: math3d.Vec3,
+    muzzle: math3d.Vec3,
+    dir: math3d.Vec3,
+    weapon: u8,
+) {
+    let from_ears = math3d.vec3.length(math3d.vec3.sub(muzzle, ears))
+    if weapon > game_rules.WPN_SIDEARM || float.gt(from_ears, 3.0f32 * IMPACT_EVENT_RANGE_M) {
+        return
+    }
+    let Some(
+        hit,
+    ) = shot_impact(
+        s.replica.map.world,
+        muzzle,
+        dir,
+        weapon,
+        s.tick_hz,
+        from_ears + IMPACT_EVENT_RANGE_M,
+    ) else {
+        return
+    }
+    if impact_event_covers(ears, muzzle, hit.pos, weapon) {
+        audio_event_push(mut s.audio, EvImpact(hit))
+    }
+}
+
+/// Whether a firearm round from `muzzle` striking at `impact` is reported as an `EvImpact` to a
+/// listener at `ears`: the impact lies within `IMPACT_EVENT_RANGE_M` of the ears and the shooter
+/// within three times that. The effects skip their generic sparks exactly where this holds.
+pub fn impact_event_covers(
+    ears: math3d.Vec3,
+    muzzle: math3d.Vec3,
+    impact: math3d.Vec3,
+    weapon: u8,
+) -> bool noalloc {
+    let range = IMPACT_EVENT_RANGE_M
+    weapon <= game_rules.WPN_SIDEARM
+        && float.le(math3d.vec3.length(math3d.vec3.sub(muzzle, ears)), 3.0f32 * range)
+        && float.le(math3d.vec3.length(math3d.vec3.sub(impact, ears)), range)
 }
 
 pub type AudioEventRing {
@@ -153,15 +371,26 @@ fn audio_local_input(
     if let Some(aim) = shot {
         if before.active_slot == after.active_slot
             && weapon_row_active_mag(after) < weapon_row_active_mag(before) {
-            audio_event_push(
-                mut s.audio,
-                EvLocalShot(
-                    weapon,
-                    pos,
-                    math3d.vec3.new(aim.forward_x, aim.forward_y, aim.forward_z),
-                ),
+            let dir = math3d.vec3.new(aim.forward_x, aim.forward_y, aim.forward_z)
+            audio_event_push(mut s.audio, EvLocalShot(weapon, pos, dir))
+            let stance = server.character_stance_to_u8(next.capsule.stance)
+            let ears = math3d.vec3.new(
+                pos.x,
+                pos.y + presented_eye_height_m(next.life_state, stance),
+                pos.z,
             )
+            push_impact(mut s, ears, ears, dir, weapon)
         }
+    }
+    // A trigger pulled on an empty magazine clicks.
+    if next.cmd.buttons & server.BTN_FIRE_PRESS != 0u16
+        && next.life_state == game_rules.LIFE_ALIVE
+        && next.vehicle_id == 0u16
+        && weapon <= game_rules.WPN_RPG7
+        && weapon_row_active_mag(before) == 0u16
+        && before.reload_ticks_remaining == 0u16
+        && before.switch_cooldown_ticks == 0u16 {
+        audio_event_push(mut s.audio, EvDryFire(weapon, pos))
     }
     if before.reload_ticks_remaining == 0u16 && after.reload_ticks_remaining != 0u16 {
         audio_event_push(mut s.audio, EvReload(s.client_id, weapon, pos))
@@ -206,23 +435,29 @@ fn audio_remote_snapshot(mut s: ClientSession, tick: u32, shots: server.RemoteSh
         if let Some(dir) = shot {
             let muzzle = math3d.vec3.new(pos.x, pos.y + server.stance_eye_height_m(stance), pos.z)
             audio_event_push(mut s.audio, EvRemoteShot(id, weapon, muzzle, dir))
+            let local_stance = server.character_stance_to_u8(s.predictor.current.capsule.stance)
+            let ears = math3d.vec3.new(
+                listener.x,
+                listener.y + presented_eye_height_m(s.predictor.current.life_state, local_stance),
+                listener.z,
+            )
+            if s.predictor.seeded {
+                push_impact(mut s, ears, muzzle, dir, weapon)
+            }
             if s.predictor.seeded
                 && team != s.hud.vm.local_team
                 && weapon <= game_rules.WPN_SIDEARM {
-                let local_stance = server.character_stance_to_u8(s.predictor.current.capsule.stance)
-                let ears = math3d.vec3.new(
-                    listener.x,
-                    listener.y
-                        + presented_eye_height_m(s.predictor.current.life_state, local_stance),
-                    listener.z,
-                )
                 let offset = math3d.vec3.sub(ears, muzzle)
                 let along = math3d.vec3.dot(offset, dir)
                 if float.gt(along, 0.0f32) && float.lt(along, server.MAX_RAYCAST_DIST_M) {
                     let nearest = math3d.vec3.add(muzzle, math3d.vec3.scale(dir, along))
                     let diff = math3d.vec3.sub(ears, nearest)
                     if float.lt(math3d.vec3.dot(diff, diff), 12.25f32) {
-                        audio_event_push(mut s.audio, EvNearMiss(nearest))
+                        let speed = round_speed_at(weapon, s.tick_hz, along)
+                        audio_event_push(
+                            mut s.audio,
+                            EvNearMiss(nearest, float.gt(speed, SOUND_SPEED_MPS)),
+                        )
                     }
                 }
             }
