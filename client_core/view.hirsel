@@ -260,11 +260,17 @@ pub type ShownMatch {
     view: ClientView,
     presented: PresentedReplica,
     camera: ViewCamera,
+    chase: ChaseCamera,
 }
 
 pub fn new_shown_match(take first: ClientView) -> ShownMatch {
     let presented = new_presented_replica(first.map_seed)
-    ShownMatch(view: take first, presented: take presented, camera: new_view_camera())
+    ShownMatch(
+        view: take first,
+        presented: take presented,
+        camera: new_view_camera(),
+        chase: new_chase_camera(),
+    )
 }
 
 /// Adopts a newly published view: applies its terrain changes, queues its inbound voice behind
@@ -279,4 +285,229 @@ pub fn adopt_client_view(mut shown: ShownMatch, take incoming: ClientView) {
     next.voip = shown.view.voip
     camera_adopt(mut shown.camera, next.camera)
     shown.view = take next
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vehicle seat views
+// ---------------------------------------------------------------------------------------------
+/// The chase camera looks this far down at the hull before the mouse orbits it.
+pub const CHASE_PITCH_RAD: f32 = -0.24f32
+
+/// Spring stiffness of the chase camera's swing round the hull, critically damped.
+const CHASE_SPRING_RAD_PER_S: f32 = 9.0f32
+
+/// The camera keeps this far off any voxel it is pulled in by, and comes back out at this speed.
+const CHASE_CLEARANCE_M: f32 = 0.35f32
+
+const CHASE_EASE_OUT_MPS: f32 = 8.0f32
+
+const CHASE_MIN_REACH_M: f32 = 0.5f32
+
+/// The third-person camera behind a vehicle: where it swings to round the hull, how far it may
+/// reach out before terrain or a wall pulls it in, and the seat it follows.
+pub type ChaseCamera {
+    vehicle_id: u16,
+    seat_idx: u8,
+    offset: math3d.Vec3,
+    velocity: math3d.Vec3,
+    reach_m: f32,
+    updated_ns: Option[u64],
+}
+
+pub fn new_chase_camera() -> ChaseCamera noalloc {
+    ChaseCamera(
+        vehicle_id: 0u16,
+        seat_idx: 0u8,
+        offset: math3d.vec3.zero(),
+        velocity: math3d.vec3.zero(),
+        reach_m: 0.0f32,
+        updated_ns: None,
+    )
+}
+
+/// The point the chase camera circles, above the hull's roof, and its distance from it, both
+/// scaled to the hull.
+pub fn chase_frame(kind: u8, hull: math3d.Vec3) -> (math3d.Vec3, f32) noalloc {
+    let h = vehicles.kind_half_extents_m(vehicle_kind_from_u8(kind))
+    let pivot = math3d.vec3.new(hull.x, hull.y + h.y + 1.1f32, hull.z)
+    (pivot, 2.0f32 * h.z + 3.2f32)
+}
+
+/// A view direction from yaw (0 along +X, turning toward +Z) and pitch (up).
+pub fn view_direction(yaw_rad: f32, pitch_rad: f32) -> math3d.Vec3 noalloc {
+    let (sy, cy) = std.float.sin_cos_f32(yaw_rad)
+    let (sp, cp) = std.float.sin_cos_f32(pitch_rad)
+    math3d.vec3.new(cy * cp, sp, sy * cp)
+}
+
+/// Moves the chase camera one frame toward `distance_m` behind `pivot` along the view, swinging
+/// on a critically damped spring, and returns the eye. A voxel between the pivot and the eye pulls
+/// the eye in front of it at once; it eases back out once clear. A new seat starts in place.
+pub fn step_chase_camera(
+    mut cam: ChaseCamera,
+    world: voxel.World,
+    vehicle_id: u16,
+    seat_idx: u8,
+    pivot: math3d.Vec3,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    distance_m: f32,
+    now: u64,
+) -> math3d.Vec3 noalloc {
+    let target = math3d.vec3.scale(view_direction(yaw_rad, pitch_rad), -distance_m)
+    let fresh = cam.vehicle_id != vehicle_id || cam.seat_idx != seat_idx
+    if fresh || option.is_none(cam.updated_ns) {
+        cam = new_chase_camera()
+        cam.vehicle_id = vehicle_id
+        cam.seat_idx = seat_idx
+        cam.offset = target
+        cam.reach_m = distance_m
+    } else if let Some(previous) = cam.updated_ns {
+        let elapsed = (float.from_int(now - order.min(now, previous)) : f32) * 0.000000001f32
+        let dt = std.float.clamp_f32(elapsed, 0.0f32, 0.1f32)
+        let w = CHASE_SPRING_RAD_PER_S
+        let x = math3d.vec3.sub(cam.offset, target)
+        let lead = math3d.vec3.scale(math3d.vec3.add(cam.velocity, math3d.vec3.scale(x, w)), dt)
+        let decay = std.float.exp2_f32(-w * dt * 1.442695f32)
+        cam
+            .velocity = math3d.vec3.scale(
+            math3d.vec3.sub(cam.velocity, math3d.vec3.scale(lead, w)),
+            decay,
+        )
+        // The spring swings the direction; the camera keeps its distance, so it circles the hull
+        // rather than cutting through it.
+        let swung = math3d.vec3.add(target, math3d.vec3.scale(math3d.vec3.add(x, lead), decay))
+        let swung_m = math3d.vec3.length(swung)
+        cam.offset = if float.gt(swung_m, 0.0001f32) {
+            math3d.vec3.scale(swung, distance_m / swung_m)
+        } else {
+            target
+        }
+        cam.reach_m = cam.reach_m + CHASE_EASE_OUT_MPS * dt
+    }
+    cam.updated_ns = Some(now)
+    let length = math3d.vec3.length(cam.offset)
+    if float.le(length, 0.00001f32) {
+        return pivot
+    }
+    let dir = math3d.vec3.scale(cam.offset, 1.0f32 / length)
+    let probe = length + CHASE_CLEARANCE_M
+    let hit = physics.voxel_collide.raycast_voxels(
+        world,
+        conquest_map.VOXEL_SIZE_M,
+        math3d.Ray(origin: pivot, dir: dir),
+        probe,
+    )
+    let open = if hit.hit {
+        std.float.max_f32(CHASE_MIN_REACH_M, hit.fraction * probe - CHASE_CLEARANCE_M)
+    } else {
+        length
+    }
+    cam.reach_m = std.float.min_f32(std.float.min_f32(cam.reach_m, open), length)
+    math3d.vec3.add(pivot, math3d.vec3.scale(dir, cam.reach_m))
+}
+
+/// The yaw a hull faces: its forward (physics +Z) flattened onto the ground.
+pub fn hull_heading_rad(rotation: math3d.Quat) -> f32 noalloc {
+    let forward = physics.math.q_rotate(rotation, math3d.vec3.new(0.0f32, 0.0f32, 1.0f32))
+    physics.math.b3_atan2(forward.z, forward.x)
+}
+
+/// The eye and view angles of a soldier in a vehicle seat. A driver or pilot looks along the
+/// hull's heading turned by the seat look; anyone else looks where they aim. In chase view the eye
+/// swings behind the hull. On foot, or with the hull out of view, the soldier's own eye and aim
+/// stand.
+pub fn seat_view(
+    mut shown: ShownMatch,
+    look: SeatLook,
+    eye: math3d.Vec3,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    now: u64,
+) -> (math3d.Vec3, f32, f32) noalloc {
+    let own = shown.view.own
+    if option.is_none(own_seat_role(own, shown.view.iv)) || look.vehicle_id != own.vehicle_id {
+        shown.chase = new_chase_camera()
+        return (eye, yaw_rad, pitch_rad)
+    }
+    let slot: u64 = int.widen(own.vehicle_id - server.SERVER_VEHICLE_ENTITY_BASE)
+    let hull = view shown.view.iv.vehicles[slot]
+    let (yaw, pitch) = if look.hull_seat {
+        let rest = if look.chase {
+            CHASE_PITCH_RAD
+        } else {
+            0.0f32
+        }
+        (hull_heading_rad(hull.rotation) + look.yaw_rad, rest + look.pitch_rad)
+    } else {
+        (yaw_rad, pitch_rad)
+    }
+    if !look.chase {
+        shown.chase = new_chase_camera()
+        return (eye, yaw, pitch)
+    }
+    let (pivot, distance) = chase_frame(hull.kind, math3d.vec3.new(hull.x, hull.y, hull.z))
+    // A gunner's camera rides a little above their line of fire so the hull does not hide it.
+    let swing_pitch = if look.hull_seat {
+        pitch
+    } else {
+        pitch + CHASE_PITCH_RAD
+    }
+    let at = step_chase_camera(
+        mut shown.chase,
+        shown.presented.replica.map.world,
+        own.vehicle_id,
+        own.seat_idx,
+        pivot,
+        yaw,
+        swing_pitch,
+        distance,
+        now,
+    )
+    (at, yaw, pitch)
+}
+
+const GUNNER_AIM_RANGE_M: f32 = 400.0f32
+
+/// Where a gunner's fire would land: the first voxel along the tank cannon's barrel as the hull
+/// holds it, or for any other seat along the aim from the seat, out to 400 m. Drivers and pilots
+/// aim nothing.
+pub fn gunner_aim_point(shown: ShownMatch, look: SeatLook) -> Option[math3d.Vec3] noalloc {
+    let own = shown.view.own
+    if look.hull_seat || option.is_none(own_seat_role(own, shown.view.iv)) {
+        return None
+    }
+    let slot: u64 = int.widen(own.vehicle_id - server.SERVER_VEHICLE_ENTITY_BASE)
+    let hull = view shown.view.iv.vehicles[slot]
+    let kind = vehicle_kind_from_u8(hull.kind)
+    let xf = physics.math.Transform(p: math3d.vec3.new(hull.x, hull.y, hull.z), q: hull.rotation)
+    let (origin, dir) = match vehicles.seat_role_for(kind, int.widen(own.seat_idx)) {
+        CannonGunner => vehicles.tank_muzzle_at(xf, hull.turret_yaw_rad, hull.turret_pitch_rad),
+        _ => {
+            let yaw: f32 = float.from_int(own.cmd.yaw_q16)
+            let pitch: f32 = float.from_int(own.cmd.pitch_q16)
+            (
+                physics.math.tf_point(
+                    xf,
+                    vehicles.seat_local_offset_m(kind, int.widen(own.seat_idx)),
+                ),
+                view_direction(
+                    yaw * (math3d.TAU / 65536.0f32),
+                    pitch * (math3d.FRAC_PI_2 / 32768.0f32),
+                ),
+            )
+        },
+    }
+    let hit = physics.voxel_collide.raycast_voxels(
+        shown.presented.replica.map.world,
+        conquest_map.VOXEL_SIZE_M,
+        math3d.Ray(origin: origin, dir: dir),
+        GUNNER_AIM_RANGE_M,
+    )
+    let reach = if hit.hit {
+        hit.fraction * GUNNER_AIM_RANGE_M
+    } else {
+        GUNNER_AIM_RANGE_M
+    }
+    Some(math3d.vec3.add(origin, math3d.vec3.scale(dir, reach)))
 }
