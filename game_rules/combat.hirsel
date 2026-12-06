@@ -55,7 +55,31 @@ pub const BANDAGE_HEAL_HP: i32 = 25i32
 
 pub const SCORE_BANDAGE_ALLY: u32 = 50u32
 
-pub const REVIVE_DURATION_S: f32 = 4.0f32
+// Only a medic revives: an uninterrupted hold of this long. Letting go restarts it.
+pub const REVIVE_DURATION_S: f32 = 2.5f32
+
+// A revived soldier gets up with this much health.
+pub const REVIVE_HP: i32 = 50i32
+
+// A blast that leaves a soldier this far below 0 HP kills outright instead of downing.
+pub const EXPLOSIVE_OVERKILL_HP: i32 = 25i32
+
+// An engineer's ammo box: allies within range get a resupply pulse every RESUPPLY_PULSE_S.
+pub const AMMO_BOX_RANGE_M: f32 = 3.0f32
+
+pub const AMMO_BOX_LIFETIME_S: f32 = 60.0f32
+
+// Time between two box placements by the same engineer.
+pub const AMMO_BOX_COOLDOWN_S: f32 = 20.0f32
+
+// Each pulse gives one magazine to the primary and the sidearm reserve.
+pub const RESUPPLY_PULSE_S: f32 = 1.5f32
+
+// A pulse gives one gadget round (RPG, frag, C4) only if this long has passed since the last.
+pub const GADGET_RESUPPLY_COOLDOWN_S: f32 = 10.0f32
+
+// The box owner's score for each pulse a teammate gets from the box.
+pub const SCORE_RESUPPLY: u32 = 10u32
 
 pub const DOWNED_DURATION_S: f32 = 15.0f32
 
@@ -115,6 +139,20 @@ pub type CombatantRow: cross {
     hits_body: u8,
     hits_limb: u8,
     hits_blast: u8,
+    // Downed and calling for a medic.
+    medic_call: u8,
+    // A medic held revive on this downed soldier this tick; cleared by the rules tick.
+    revive_held: u8,
+    // Ticks spent so far toward the next resupply pulse.
+    resupply_ticks: u16,
+    gadget_resupply_ticks: u16,
+    // This soldier's own placed ammo box (engineers only).
+    box_live: u8,
+    box_x: f32,
+    box_y: f32,
+    box_z: f32,
+    box_ticks: u16,
+    box_cooldown_ticks: u16,
 }
 
 pub type Squad: cross {
@@ -188,6 +226,7 @@ pub type ConquestMatch: shareable + send {
     total_shots_fired: u64,
     total_revives: u64,
     total_deaths: u64,
+    total_resupplies: u64,
 }
 
 pub fn event_kind_to_u8(k: CombatEventKind) -> u8 {
@@ -459,6 +498,16 @@ pub fn new_conquest_match(
                 hits_body: 0u8,
                 hits_limb: 0u8,
                 hits_blast: 0u8,
+                medic_call: 0u8,
+                revive_held: 0u8,
+                resupply_ticks: 0u16,
+                gadget_resupply_ticks: 0u16,
+                box_live: 0u8,
+                box_x: 0.0f32,
+                box_y: 0.0f32,
+                box_z: 0.0f32,
+                box_ticks: 0u16,
+                box_cooldown_ticks: 0u16,
             ),
         )
         init_player_weapons(mut weapons, i, class_id)
@@ -489,6 +538,7 @@ pub fn new_conquest_match(
         total_shots_fired: 0u64,
         total_revives: 0u64,
         total_deaths: 0u64,
+        total_resupplies: 0u64,
     )
 }
 
@@ -545,8 +595,8 @@ pub fn begin_combatant_life(mut m: ConquestMatch, pid: u64) {
     clear_damage_attribution(mut m, pid)
 }
 
-// A final death (bleed-out, give-up, or leaving the map) costs one ticket and starts the
-// respawn cooldown. Revivable downs never reach here.
+// A final death (bleed-out, give-up, a headshot, explosive overkill, or leaving the map) costs one
+// ticket and starts the respawn cooldown. Revivable downs never reach here.
 pub fn finalize_death(mut m: ConquestMatch, pid: u64) {
     if pid >= MAX_PLAYERS || m.combatants.life_state[pid] == LIFE_DEAD {
         return
@@ -556,6 +606,9 @@ pub fn finalize_death(mut m: ConquestMatch, pid: u64) {
     m.combatants.bleeding[pid] = 0u8
     m.combatants.downed_ticks[pid] = 0u16
     m.combatants.revive_progress[pid] = 0.0f32
+    m.combatants.medic_call[pid] = 0u8
+    m.combatants.revive_held[pid] = 0u8
+    m.combatants.resupply_ticks[pid] = 0u16
     m.combatants.deaths[pid] += 1u32
     m.combatants.respawn_cooldown_ticks[pid] = seconds_to_ticks(RESPAWN_COOLDOWN_S, m.tick_hz)
     m.total_deaths = int.wrapping_add(m.total_deaths, 1u64)
@@ -692,14 +745,21 @@ fn apply_wound(
     let head = is_head(zone)
     m.combatants.last_hit_weapon[vid] = weapon_id
     m.combatants.last_hit_head[vid] = head
-    if new_hp <= 0i32 {
-        // Transition to LIFE_DOWNED (revivable). Does NOT drain a team ticket yet!
+    let explosive = float.gt(weapon_spec(weapon_id).carve.splash_damage, 0.0f32)
+    if new_hp <= 0i32 && (head || (explosive && new_hp <= -EXPLOSIVE_OVERKILL_HP)) {
+        // A lethal headshot or a blast well past lethal kills outright: no downed state.
+        finalize_death(mut m, vid)
+    } else if new_hp <= 0i32 {
+        // Lethal body damage downs (revivable). Does NOT drain a team ticket yet.
         m.combatants.hp[vid] = 0i32
         m.combatants.life_state[vid] = LIFE_DOWNED
         m.combatants.bleeding[vid] = 0u8
         m.combatants.bandage_progress[vid] = 0.0f32
         m.combatants.downed_ticks[vid] = seconds_to_ticks(DOWNED_DURATION_S, m.tick_hz)
         m.combatants.revive_progress[vid] = 0.0f32
+        m.combatants.medic_call[vid] = 0u8
+        m.combatants.revive_held[vid] = 0u8
+        m.combatants.resupply_ticks[vid] = 0u16
         let att_team = if aid < MAX_PLAYERS {
             m.combatants.team[aid]
         } else {
@@ -826,7 +886,8 @@ pub fn step_revive(mut m: ConquestMatch, medic_id: u64, target_id: u64) -> bool 
     if m.combatants.life_state[target_id] != LIFE_DOWNED {
         return false
     }
-    if m.combatants.team[medic_id] != m.combatants.team[target_id] {
+    if m.combatants.team[medic_id] != m.combatants.team[target_id] ||
+        m.combatants.class_id[medic_id] != CLASS_MEDIC {
         return false
     }
     let dx = m.combatants.px[medic_id] - m.combatants.px[target_id]
@@ -835,19 +896,16 @@ pub fn step_revive(mut m: ConquestMatch, medic_id: u64, target_id: u64) -> bool 
     if float.gt(dx * dx + dy * dy + dz * dz, REVIVE_RANGE_M * REVIVE_RANGE_M) {
         return false
     }
-    let cs = class_spec(m.combatants.class_id[medic_id])
-    let delta = (m.dt / REVIVE_DURATION_S) * cs.revive_speed_mult
-    let next_p = m.combatants.revive_progress[target_id] + delta
+    m.combatants.revive_held[target_id] = 1u8
+    let next_p = m.combatants.revive_progress[target_id] + m.dt / REVIVE_DURATION_S
     if float.ge(next_p, 1.0f32) {
         m.combatants.life_state[target_id] = LIFE_ALIVE
-        m.combatants.hp[target_id] = if m.combatants.class_id[medic_id] == CLASS_MEDIC {
-            60i32
-        } else {
-            40i32
-        }
+        m.combatants.hp[target_id] = REVIVE_HP
         m.combatants.bleeding[target_id] = 0u8
         m.combatants.downed_ticks[target_id] = 0u16
         m.combatants.revive_progress[target_id] = 0.0f32
+        m.combatants.revive_held[target_id] = 0u8
+        m.combatants.medic_call[target_id] = 0u8
         clear_damage_attribution(mut m, target_id)
         m.combatants.revives[medic_id] += 1u32
         m.combatants.score[medic_id] += SCORE_REVIVE
@@ -867,6 +925,145 @@ pub fn step_revive(mut m: ConquestMatch, medic_id: u64, target_id: u64) -> bool 
         m.combatants.revive_progress[target_id] = next_p
         false
     }
+}
+
+// A downed soldier calls for a medic; the call lasts until they get up or die.
+pub fn call_medic(mut m: ConquestMatch, pid: u64) -> bool {
+    if pid >= MAX_PLAYERS || m.combatants.life_state[pid] != LIFE_DOWNED {
+        return false
+    }
+    m.combatants.medic_call[pid] = 1u8
+    true
+}
+
+// An alive engineer off cooldown sets their ammo box down at (x, y, z), replacing any earlier one.
+pub fn place_ammo_box(mut m: ConquestMatch, pid: u64, x: f32, y: f32, z: f32) -> bool {
+    if pid >= MAX_PLAYERS || m.combatants.life_state[pid] != LIFE_ALIVE ||
+        m.combatants.class_id[pid] != CLASS_ENGINEER || m.combatants.box_cooldown_ticks[pid] >
+        0u16 {
+        return false
+    }
+    m.combatants.box_live[pid] = 1u8
+    m.combatants.box_x[pid] = x
+    m.combatants.box_y[pid] = y
+    m.combatants.box_z[pid] = z
+    m.combatants.box_ticks[pid] = seconds_to_ticks(AMMO_BOX_LIFETIME_S, m.tick_hz)
+    m.combatants.box_cooldown_ticks[pid] = seconds_to_ticks(AMMO_BOX_COOLDOWN_S, m.tick_hz)
+    true
+}
+
+// A slot taken by a new player starts with no box, no cooldowns and no medic call.
+pub fn reset_support_state(mut m: ConquestMatch, pid: u64) noalloc {
+    if pid < MAX_PLAYERS {
+        m.combatants.medic_call[pid] = 0u8
+        m.combatants.revive_held[pid] = 0u8
+        m.combatants.resupply_ticks[pid] = 0u16
+        m.combatants.gadget_resupply_ticks[pid] = 0u16
+        m.combatants.box_live[pid] = 0u8
+        m.combatants.box_ticks[pid] = 0u16
+        m.combatants.box_cooldown_ticks[pid] = 0u16
+    }
+}
+
+// Removes a soldier's ammo box (the owner left, or changed team or class).
+pub fn clear_ammo_box(mut m: ConquestMatch, pid: u64) noalloc {
+    if pid < MAX_PLAYERS {
+        m.combatants.box_live[pid] = 0u8
+        m.combatants.box_ticks[pid] = 0u16
+    }
+}
+
+fn gadget_resupply_due(m: ConquestMatch, pid: u64) -> bool noalloc {
+    let g = weapon_spec(m.weapons.gadget_id[pid])
+    m.combatants.gadget_resupply_ticks[pid] == 0u16 && m.weapons.gadget_mag[pid] +
+        m.weapons.gadget_reserve[pid] < g.mag_size + g.reserve_max
+}
+
+// Whether an ammo box has anything to give this soldier right now: a reserve below its maximum,
+// or a missing gadget round once the gadget cooldown has run out.
+pub fn needs_resupply(m: ConquestMatch, pid: u64) -> bool noalloc {
+    if pid >= MAX_PLAYERS {
+        return false
+    }
+    m.weapons.primary_reserve[pid] < weapon_spec(m.weapons.primary_id[pid]).reserve_max ||
+        m.weapons.secondary_reserve[pid] < weapon_spec(m.weapons.secondary_id[pid]).reserve_max ||
+        gadget_resupply_due(m, pid)
+}
+
+// The owner of the nearest live friendly ammo box within AMMO_BOX_RANGE_M of `pid`.
+pub fn ammo_box_in_range(m: ConquestMatch, pid: u64) -> Option[u64] noalloc {
+    if pid >= MAX_PLAYERS {
+        return None
+    }
+    let team = m.combatants.team[pid]
+    let mut best: Option[u64] = None
+    let mut best_d_sq = AMMO_BOX_RANGE_M * AMMO_BOX_RANGE_M
+    for owner in 0u64 .. MAX_PLAYERS {
+        if m.combatants.box_live[owner] == 0u8 || m.combatants.team[owner] != team {
+            continue
+        }
+        let dx = m.combatants.box_x[owner] - m.combatants.px[pid]
+        let dy = m.combatants.box_y[owner] - m.combatants.py[pid]
+        let dz = m.combatants.box_z[owner] - m.combatants.pz[pid]
+        let d_sq = dx * dx + dy * dy + dz * dz
+        if float.le(d_sq, best_d_sq) {
+            best_d_sq = d_sq
+            best = Some(owner)
+        }
+    }
+    best
+}
+
+pub fn resupply_pulse_ticks(tick_hz: u32) -> u16 {
+    seconds_to_ticks(RESUPPLY_PULSE_S, tick_hz)
+}
+
+fn add_reserve(reserve: u16, amount: u16, cap: u16) -> u16 noalloc {
+    if reserve >= cap || cap - reserve <= amount {
+        cap
+    } else {
+        reserve + amount
+    }
+}
+
+// One tick of passive resupply for an alive soldier: in range of a friendly box and short of ammo,
+// progress fills over RESUPPLY_PULSE_S; each full pulse adds one magazine to the primary and the
+// sidearm reserve and, off gadget cooldown, one gadget round. Out of range, progress resets.
+fn step_resupply(mut m: ConquestMatch, pid: u64) {
+    if !needs_resupply(m, pid) {
+        m.combatants.resupply_ticks[pid] = 0u16
+        return
+    }
+    let Some(owner) = ammo_box_in_range(m, pid) else {
+        m.combatants.resupply_ticks[pid] = 0u16
+        return
+    }
+    let next_t = m.combatants.resupply_ticks[pid] + 1u16
+    if next_t < resupply_pulse_ticks(m.tick_hz) {
+        m.combatants.resupply_ticks[pid] = next_t
+        return
+    }
+    m.combatants.resupply_ticks[pid] = 0u16
+    let p = weapon_spec(m.weapons.primary_id[pid])
+    m.weapons.primary_reserve[pid] = add_reserve(m.weapons.primary_reserve[pid], p.mag_size,
+        p.reserve_max)
+    let s = weapon_spec(m.weapons.secondary_id[pid])
+    m.weapons.secondary_reserve[pid] = add_reserve(m.weapons.secondary_reserve[pid], s.mag_size,
+        s.reserve_max)
+    if gadget_resupply_due(m, pid) {
+        let g = weapon_spec(m.weapons.gadget_id[pid])
+        if m.weapons.gadget_mag[pid] < g.mag_size {
+            m.weapons.gadget_mag[pid] += 1u16
+        } else {
+            m.weapons.gadget_reserve[pid] += 1u16
+        }
+        m.combatants.gadget_resupply_ticks[pid] = seconds_to_ticks(GADGET_RESUPPLY_COOLDOWN_S,
+            m.tick_hz)
+    }
+    if owner != pid {
+        m.combatants.score[owner] += SCORE_RESUPPLY
+    }
+    m.total_resupplies = int.wrapping_add(m.total_resupplies, 1u64)
 }
 
 pub fn give_up(mut m: ConquestMatch, pid: u64) -> bool {
@@ -987,6 +1184,10 @@ pub fn spawn_player(mut m: ConquestMatch, pid: u64, target: SpawnTarget) -> Spaw
             m.combatants.bandages_left[pid] = cs.starting_bandages
             m.combatants.downed_ticks[pid] = 0u16
             m.combatants.revive_progress[pid] = 0.0f32
+            m.combatants.medic_call[pid] = 0u8
+            m.combatants.revive_held[pid] = 0u8
+            m.combatants.resupply_ticks[pid] = 0u16
+            m.combatants.gadget_resupply_ticks[pid] = 0u16
             m.combatants.in_combat_ticks[pid] = 0u16
             begin_combatant_life(mut m, pid)
             init_player_weapons(mut m.weapons, pid, m.combatants.class_id[pid])
@@ -1007,6 +1208,16 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
         m.accepted_fire[pid] = None
         if m.combatants.in_combat_ticks[pid] > 0u16 {
             m.combatants.in_combat_ticks[pid] -= 1u16
+        }
+        if m.combatants.box_cooldown_ticks[pid] > 0u16 {
+            m.combatants.box_cooldown_ticks[pid] -= 1u16
+        }
+        if m.combatants.box_live[pid] != 0u8 {
+            if m.combatants.box_ticks[pid] > 1u16 {
+                m.combatants.box_ticks[pid] -= 1u16
+            } else {
+                clear_ammo_box(mut m, pid)
+            }
         }
         let life = m.combatants.life_state[pid]
         if life == LIFE_ALIVE {
@@ -1044,7 +1255,11 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
                     }
                 }
             }
+            if m.combatants.gadget_resupply_ticks[pid] > 0u16 {
+                m.combatants.gadget_resupply_ticks[pid] -= 1u16
+            }
             if m.combatants.life_state[pid] == LIFE_ALIVE {
+                step_resupply(mut m, pid)
                 step_regeneration(mut m, pid)
                 conquest_accumulate_player_presence(
                     mut m.conquest,
@@ -1055,9 +1270,15 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
                 )
             }
         } else if life == LIFE_DOWNED {
-            if m.combatants.downed_ticks[pid] > 0u16 {
-                m.combatants.downed_ticks[pid] -= 1u16
+            // A revive only counts while a medic holds it: a tick without the hold restarts it.
+            // While held, the bleed-out clock waits.
+            if m.combatants.revive_held[pid] == 0u8 {
+                m.combatants.revive_progress[pid] = 0.0f32
+                if m.combatants.downed_ticks[pid] > 0u16 {
+                    m.combatants.downed_ticks[pid] -= 1u16
+                }
             }
+            m.combatants.revive_held[pid] = 0u8
             if m.combatants.downed_ticks[pid] == 0u16 {
                 finalize_death(mut m, pid)
             }
@@ -1178,6 +1399,7 @@ pub fn conquest_state_hash(m: ConquestMatch) -> Inline[u8, 32] {
     hash_u64(mut h, m.total_shots_fired)
     hash_u64(mut h, m.total_revives)
     hash_u64(mut h, m.total_deaths)
+    hash_u64(mut h, m.total_resupplies)
     hash_u64(mut h, m.events.total_pushed)
     let p_cnt: u64 = int.widen(m.conquest.point_count)
     for fi in 0u64 .. p_cnt {

@@ -640,6 +640,7 @@ fn player_present(srv: MatchServer, slot: u64) -> bool noalloc {
 fn remove_bot(mut srv: MatchServer, slot: u64) {
     let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
     game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
+    game_rules.clear_ammo_box(mut srv.rules, slot)
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     srv.bots[slot] = None
     srv.bot_count -= 1u16
@@ -1016,6 +1017,7 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
     srv.rules.combatants.captures[slot] = 0u32
     srv.rules.combatants.assists[slot] = 0u32
     srv.rules.combatants.score[slot] = 0u32
+    game_rules.reset_support_state(mut srv.rules, slot)
     game_rules.begin_combatant_life(mut srv.rules, slot)
     reset_dated_life(mut srv, slot)
     srv.voip_recv_talkers[slot] = [game_rules.INVALID_PLAYER_ID; 6]
@@ -1471,6 +1473,7 @@ fn release_peer(mut srv: MatchServer, slot: u64) waits {
     vehicles.clear_owner_rounds(mut srv.rounds, id)
     let sid: u64 = int.widen(srv.rules.combatants.squad_id[slot])
     game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
+    game_rules.clear_ammo_box(mut srv.rules, slot)
     if sid < 64u64 && srv.lobby_squad_map[sid] != 0u64 {
         let count: u64 = int.widen(srv.rules.squads.squads[sid].member_count)
         let mut occupied = false
@@ -1564,6 +1567,9 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     }
     let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
+    if srv.rules.combatants.class_id[slot] != req.class_id {
+        game_rules.clear_ammo_box(mut srv.rules, slot)
+    }
     srv.rules.combatants.class_id[slot] = req.class_id
     let _ = game_rules.spawn_player(mut srv.rules, slot, target)
     // `spawn_player` restores the target's nominal point; keep the supported column instead.
@@ -1958,7 +1964,63 @@ fn snapshot_world_common(srv: MatchServer) -> SnapshotWorld noalloc {
     SnapshotWorld(terrain_revision: int.truncate(list.len(srv.carve_journal)),
         rubble_live: rubble_live, vehicle_live: vehicle_live,
         vehicle_generation: vehicle_generation, bandages_left: 0u8, bandage_progress_q8: 0u8,
-        bandage_ally_prompt: false, driver: None)
+        bandage_ally_prompt: false, support: empty_support_view(), driver: None)
+}
+
+// What one viewer sees of resupply and revive: its pulse progress, its box and medic-call state,
+// and the live boxes of its own team nearest it.
+fn support_view(srv: MatchServer, pid: u64, box_owners: Inline[u16, 254], box_total: u64) ->
+    SupportView {
+    let mut v = empty_support_view()
+    if srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE &&
+        srv.rules.combatants.resupply_ticks[pid] > 0u16 {
+        let pulse: u32 = int.widen(game_rules.resupply_pulse_ticks(srv.tick_hz))
+        let t: u32 = int.widen(srv.rules.combatants.resupply_ticks[pid])
+        v.resupply_q8 = int.truncate(order.min(255u32, t * 255u32 / order.max(1u32, pulse)))
+    }
+    if srv.rules.combatants.class_id[pid] == game_rules.CLASS_ENGINEER &&
+        srv.rules.combatants.box_cooldown_ticks[pid] == 0u16 {
+        v.flags = v.flags | SUPPORT_BOX_READY
+    }
+    if srv.rules.combatants.box_live[pid] != 0u8 {
+        v.flags = v.flags | SUPPORT_BOX_LIVE
+    }
+    if srv.rules.combatants.life_state[pid] == game_rules.LIFE_DOWNED &&
+        srv.rules.combatants.medic_call[pid] != 0u8 {
+        v.flags = v.flags | SUPPORT_MEDIC_CALLED
+    }
+    // Keep the nearest SUPPORT_BOXES_CAP: insertion into a short list sorted by distance.
+    let mut dist: Inline[f32, 4] = [0.0f32; 4]
+    let mut n: u64 = 0u64
+    for k in 0u64 .. box_total {
+        let owner: u64 = int.widen(box_owners[k])
+        if srv.rules.combatants.team[owner] != srv.rules.combatants.team[pid] {
+            continue
+        }
+        let at = math3d.vec3.new(srv.rules.combatants.box_x[owner],
+            srv.rules.combatants.box_y[owner], srv.rules.combatants.box_z[owner])
+        let dx = at.x - srv.rules.combatants.px[pid]
+        let dz = at.z - srv.rules.combatants.pz[pid]
+        let d2 = dx * dx + dz * dz
+        let mut slot = n
+        while slot > 0u64 && float.lt(d2, dist[slot - 1u64]) {
+            slot -= 1u64
+        }
+        if slot >= SUPPORT_BOXES_CAP {
+            continue
+        }
+        let mut j = order.min(n, SUPPORT_BOXES_CAP - 1u64)
+        while j > slot {
+            dist[j] = dist[j - 1u64]
+            v.boxes[j] = v.boxes[j - 1u64]
+            j -= 1u64
+        }
+        dist[slot] = d2
+        v.boxes[slot] = at
+        n = order.min(n + 1u64, SUPPORT_BOXES_CAP)
+    }
+    v.box_count = int.truncate(n)
+    v
 }
 
 // The recipient's own hull when it drives (seat 0 of a live vehicle).
@@ -2651,6 +2713,83 @@ fn nearest_bandage_ally(srv: MatchServer, pid: u64, bleeding_only: bool) -> Opti
     }
 }
 
+// How far a medic bot out of the fight walks to revive a downed teammate, and how far above or
+// below it the teammate may lie (a body down in a canal or up on a roof is left alone).
+const BOT_REVIVE_SEEK_M: f32 = 10.0f32
+
+const BOT_REVIVE_SEEK_RISE_M: f32 = 1.0f32
+
+// The nearest downed teammate a medic bot on foot goes to revive.
+fn bot_revive_mate(srv: MatchServer, pid: u64) -> Option[u64] noalloc {
+    if srv.rules.combatants.class_id[pid] != game_rules.CLASS_MEDIC || srv.peer_veh_id[pid] !=
+        0u16 {
+        return None
+    }
+    let my_team = srv.rules.combatants.team[pid]
+    let mut best: Option[u64] = None
+    let mut best_d2 = BOT_REVIVE_SEEK_M * BOT_REVIVE_SEEK_M
+    for other in 0u64 .. SERVER_MAX_PLAYERS {
+        if other == pid || !player_present(srv, other) || srv.rules.combatants.life_state[other] !=
+            game_rules.LIFE_DOWNED || srv.rules.combatants.team[other] != my_team {
+            continue
+        }
+        let dy = srv.rules.combatants.py[other] - srv.rules.combatants.py[pid]
+        if float.gt(dy * dy, BOT_REVIVE_SEEK_RISE_M * BOT_REVIVE_SEEK_RISE_M) {
+            continue
+        }
+        let dx = srv.rules.combatants.px[other] - srv.rules.combatants.px[pid]
+        let dz = srv.rules.combatants.pz[other] - srv.rules.combatants.pz[pid]
+        let d2 = dx * dx + dz * dz
+        if float.le(d2, best_d2) {
+            best = Some(other)
+            best_d2 = d2
+        }
+    }
+    best
+}
+
+// Low on ammo: less than one spare primary magazine, or no gadget round left.
+fn low_on_ammo(srv: MatchServer, pid: u64) -> bool noalloc {
+    let row = option.unwrap(columns.get(srv.rules.weapons, pid))
+    row.primary_reserve < game_rules.weapon_spec(row.primary_id).mag_size || row.gadget_mag +
+        row.gadget_reserve == 0u16
+}
+
+// An engineer bot on foot sets a box down when it, or a squadmate on foot within a box's reach,
+// runs low on ammo and no friendly box already covers the spot.
+fn bot_wants_ammo_box(srv: MatchServer, pid: u64) -> bool noalloc {
+    if srv.rules.combatants.class_id[pid] != game_rules.CLASS_ENGINEER ||
+        srv.rules.combatants.box_cooldown_ticks[pid] != 0u16 || srv.peer_veh_id[pid] != 0u16 ||
+        option.is_some(game_rules.ammo_box_in_range(srv.rules, pid)) {
+        return false
+    }
+    if low_on_ammo(srv, pid) {
+        return true
+    }
+    let sid: u64 = int.widen(srv.rules.combatants.squad_id[pid])
+    if sid >= game_rules.MAX_SQUADS {
+        return false
+    }
+    let sq = srv.rules.squads.squads[sid]
+    let reach = game_rules.AMMO_BOX_RANGE_M * game_rules.AMMO_BOX_RANGE_M
+    let n: u64 = int.widen(sq.member_count)
+    for k in 0u64 .. n {
+        let mate: u64 = int.widen(sq.members[k])
+        if mate == pid || mate >= SERVER_MAX_PLAYERS || !player_present(srv, mate) ||
+            srv.rules.combatants.life_state[mate] != game_rules.LIFE_ALIVE ||
+            srv.peer_veh_id[mate] != 0u16 {
+            continue
+        }
+        let dx = srv.rules.combatants.px[mate] - srv.rules.combatants.px[pid]
+        let dy = srv.rules.combatants.py[mate] - srv.rules.combatants.py[pid]
+        let dz = srv.rules.combatants.pz[mate] - srv.rules.combatants.pz[pid]
+        if float.le(dx * dx + dy * dy + dz * dz, reach) && low_on_ammo(srv, mate) {
+            return true
+        }
+    }
+    false
+}
+
 fn choose_bandage_target(srv: MatchServer, pid: u64) -> Option[u64] noalloc {
     if srv.rules.combatants.bandages_left[pid] == 0u8 {
         return None
@@ -2672,7 +2811,7 @@ fn check_revive_prompt(srv: MatchServer, pid: u64) -> (bool, f32) noalloc {
         return (false, srv.rules.combatants.revive_progress[pid])
     }
     if srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE && srv.peer_veh_id[pid] ==
-        0u16 {
+        0u16 && srv.rules.combatants.class_id[pid] == game_rules.CLASS_MEDIC {
         if let Some(target) = nearest_revive_target(srv, pid) {
             return (true, srv.rules.combatants.revive_progress[target])
         }
@@ -2873,6 +3012,9 @@ fn prepare_movement(mut srv: MatchServer) {
             }
             let fire = srv.shot_receipts[pid].count < SHOT_RECEIPT_CAPACITY && flight_room &&
                 (option.is_some(press) || (fire_held && automatic_weapon(weapon)))
+            if cmd.buttons & BTN_AMMO_BOX != 0u16 && prev_btn & BTN_AMMO_BOX == 0u16 {
+                let _ = place_ammo_box_ahead(mut srv, pid, cmd.yaw_q16)
+            }
             game_rules.set_weapon_cmd(
                 mut srv.rules,
                 pid,
@@ -2891,6 +3033,7 @@ fn prepare_movement(mut srv: MatchServer) {
                 input: downed_character_input(srv.peer_chars[pid])))
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
             step_give_up(mut srv, pid, prev_btn, cmd.buttons)
+            step_medic_call(mut srv, pid, prev_btn, cmd.buttons)
         } else {
             srv.peer_vel_x[pid] = 0.0f32
             srv.peer_vel_y[pid] = 0.0f32
@@ -2898,8 +3041,27 @@ fn prepare_movement(mut srv: MatchServer) {
             srv.rules.combatants.move_speed_mps[pid] = 0.0f32
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
             step_give_up(mut srv, pid, prev_btn, cmd.buttons)
+            step_medic_call(mut srv, pid, prev_btn, cmd.buttons)
         }
     }
+}
+
+// A downed player calls for a medic with a fresh press of Bandage.
+fn step_medic_call(mut srv: MatchServer, pid: u64, prev_buttons: u16, buttons: u16) {
+    if buttons & BTN_BANDAGE != 0u16 && prev_buttons & BTN_BANDAGE == 0u16 {
+        let _ = game_rules.call_medic(mut srv.rules, pid)
+    }
+}
+
+// How far ahead of an engineer's feet a placed ammo box lands.
+const AMMO_BOX_AHEAD_M: f32 = 0.9f32
+
+// An engineer on foot sets an ammo box down just ahead of their feet, along their look heading.
+fn place_ammo_box_ahead(mut srv: MatchServer, pid: u64, yaw_q16: u16) -> bool {
+    let (ax, _, az) = yaw_pitch_to_look(yaw_q16, 0i16)
+    game_rules.place_ammo_box(mut srv.rules, pid, srv.rules.combatants.px[pid] + ax *
+        AMMO_BOX_AHEAD_M, srv.rules.combatants.py[pid], srv.rules.combatants.pz[pid] + az *
+        AMMO_BOX_AHEAD_M)
 }
 
 // A downed player who holds Interact for `GIVE_UP_HOLD_S` bleeds out at once; releasing restarts
@@ -3308,6 +3470,14 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     }
     // 7. Capture kinematics and quantized entity states for the snapshot encoders.
     let mut has_downed_players = false
+    let mut box_owners: Inline[u16, 254] = [0u16; 254]
+    let mut box_total: u64 = 0u64
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.rules.combatants.box_live[i] != 0u8 {
+            box_owners[box_total] = int.truncate(i)
+            box_total += 1u64
+        }
+    }
     let mut has_bleeding_players = false
     for i in 0u64 .. SERVER_MAX_PLAYERS {
         if !player_present(srv, i) {
@@ -3376,7 +3546,8 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         let ev_meta = pack_player_event_meta(
             srv.peer_fired_this_tick[i],
             srv.rules.combatants.squad_id[i],
-            srv.rules.combatants.bleeding[i] != 0u8,
+            srv.rules.combatants.bleeding[i] != 0u8 || (srv.rules.combatants.life_state[i] ==
+                game_rules.LIFE_DOWNED && srv.rules.combatants.medic_call[i] != 0u8),
             game_rules.active_weapon_id(srv.rules.weapons, i),
         )
         let reload_bit = if srv.rules.weapons.reload_ticks_remaining[i] != 0u16 {
@@ -3631,7 +3802,8 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             driver: driver_hull(srv, vid, seat_idx),
             bandages_left: srv.rules.combatants.bandages_left[pid],
             bandage_progress_q8: bandage_progress_to_q8(srv.rules.combatants.bandage_progress[pid]),
-            bandage_ally_prompt: ally_bandage))
+            bandage_ally_prompt: ally_bandage,
+            support: support_view(srv, pid, box_owners, box_total)))
     }
     HotTickReport(
         server_tick: tick,

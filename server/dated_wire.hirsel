@@ -46,7 +46,32 @@ pub type DriverHull: cross {
     ang_vel_mrads: Inline[i16, 3],
 }
 
-// Every snapshot's world section (match wire revision 3), at the snapshot's server tick.
+// At most this many friendly ammo boxes (the nearest) ride one viewer's snapshot.
+pub const SUPPORT_BOXES_CAP: u64 = 4u64
+
+// SupportView.flags: the viewer is an engineer whose next box is ready, has a box out, or is
+// downed and has called for a medic.
+pub const SUPPORT_BOX_READY: u8 = 1u8
+
+pub const SUPPORT_BOX_LIVE: u8 = 2u8
+
+pub const SUPPORT_MEDIC_CALLED: u8 = 4u8
+
+// The viewer's resupply and revive support state.
+pub type SupportView: cross {
+    // Progress toward the viewer's next ammo pulse (0..255 -> 0..1); 0 when no box feeds it.
+    resupply_q8: u8,
+    flags: u8,
+    // The live friendly ammo boxes nearest the viewer, at decimetre precision on the wire.
+    box_count: u8,
+    boxes: Inline[math3d.Vec3, 4],
+}
+
+pub fn empty_support_view() -> SupportView noalloc {
+    SupportView(resupply_q8: 0u8, flags: 0u8, box_count: 0u8, boxes: [math3d.vec3.zero(); 4])
+}
+
+// Every snapshot's world section (match wire revision 8), at the snapshot's server tick.
 pub type SnapshotWorld: cross {
     // Server carve-journal length: Ch 1 commands in journal order, wall chips included.
     terrain_revision: u32,
@@ -60,6 +85,7 @@ pub type SnapshotWorld: cross {
     bandages_left: u8,
     bandage_progress_q8: u8,
     bandage_ally_prompt: bool,
+    support: SupportView,
     driver: Option[DriverHull],
 }
 
@@ -95,7 +121,31 @@ const SHOT_LAUNCH_BYTES: u64 = 38u64
 
 const SHOT_IMPACT_BYTES: u64 = 22u64
 
-const SNAPSHOT_WORLD_BYTES: u64 = 18u64
+// The world section without its ammo boxes and driver block.
+const SNAPSHOT_WORLD_BYTES: u64 = 21u64
+
+const BOX_MARK_BYTES: u64 = 6u64
+
+fn box_dm(v: f32) -> u16 noalloc {
+    let r: Result[i32, FloatError] = float.to_int(float.round(v * 10.0f32))
+    let dm = match r {
+        Ok(x) => x,
+        Error(_) => 0i32,
+    }
+    let clamped = if dm > 32767i32 {
+        32767i32
+    } else if dm < -32768i32 {
+        -32768i32
+    } else {
+        dm
+    }
+    int.truncate(clamped)
+}
+
+fn read_box_dm(src: Bytes, at: u64) -> f32 noalloc {
+    let raw: i16 = int.truncate(read_u16_le(src, at))
+    float.from_int(raw) / 10.0f32
+}
 
 pub fn bandage_progress_to_q8(p: f32) -> u8 noalloc {
     let clamped = std.float.clamp_f32(p, 0.0f32, 1.0f32)
@@ -353,7 +403,8 @@ fn append_snapshot_aim(mut out: Bytes, aim: AimBaseline, receipt: Option[ShotRec
 
 // Ends the datagram: `[terrain_revision u32][rubble_live u64][vehicle_live u8]
 // [vehicle_generation u16, 2 bits per slot][bandages_and_ally u8][bandage_progress_q8 u8]
-// [driver block 10 B?][world_flags u8]`.
+// [resupply_q8 u8][support_flags u8][box x,y,z i16 dm x box_count][driver block 10 B?]
+// [box_count u8][world_flags u8]`.
 fn append_snapshot_world(mut out: Bytes, world: SnapshotWorld) noalloc {
     push_u32_le(mut out, world.terrain_revision)
     push_u32_le(mut out, int.truncate(world.rubble_live))
@@ -372,6 +423,16 @@ fn append_snapshot_world(mut out: Bytes, world: SnapshotWorld) noalloc {
     }
     let _ = list.push_within(mut out, (world.bandages_left & 127u8) | ally_bit)
     let _ = list.push_within(mut out, world.bandage_progress_q8)
+    let _ = list.push_within(mut out, world.support.resupply_q8)
+    let _ = list.push_within(mut out, world.support.flags)
+    let box_count = order.min(world.support.box_count, int.truncate(SUPPORT_BOXES_CAP))
+    let boxes: u64 = int.widen(box_count)
+    for k in 0u64 .. boxes {
+        let b = world.support.boxes[k]
+        push_u16_le(mut out, box_dm(b.x))
+        push_u16_le(mut out, box_dm(b.y))
+        push_u16_le(mut out, box_dm(b.z))
+    }
     let mut flags = 0u8
     if let Some(hull) = world.driver {
         push_u16_le(mut out, hull.rot_lo)
@@ -381,6 +442,7 @@ fn append_snapshot_world(mut out: Bytes, world: SnapshotWorld) noalloc {
         }
         flags = 1u8
     }
+    let _ = list.push_within(mut out, box_count)
     let _ = list.push_within(mut out, flags)
 }
 
@@ -395,7 +457,8 @@ fn append_snapshot_trailer(mut out: Bytes, aim: AimBaseline, receipt: Option[Sho
 }
 
 const SNAPSHOT_TRAILER_CAPACITY: u64 = SNAPSHOT_AIM_BYTES + SHOT_LAUNCH_BYTES + SHOT_IMPACT_BYTES +
-    1u64 + SNAPSHOT_SHOTS_CAP * REMOTE_SHOT_BYTES + SNAPSHOT_WORLD_BYTES + DRIVER_HULL_BYTES
+    1u64 + SNAPSHOT_SHOTS_CAP * REMOTE_SHOT_BYTES + SNAPSHOT_WORLD_BYTES + DRIVER_HULL_BYTES +
+    SUPPORT_BOXES_CAP * BOX_MARK_BYTES
 
 fn snapshot_world_bytes(src: Bytes) -> Option[u64] noalloc {
     let n = list.len(src)
@@ -403,13 +466,14 @@ fn snapshot_world_bytes(src: Bytes) -> Option[u64] noalloc {
         return None
     }
     let flags = src[n - 1u64]
-    if flags > 1u8 {
+    let box_count: u64 = int.widen(src[n - 2u64])
+    if flags > 1u8 || box_count > SUPPORT_BOXES_CAP {
         return None
     }
-    let section = if flags == 1u8 {
-        SNAPSHOT_WORLD_BYTES + DRIVER_HULL_BYTES
+    let section = SNAPSHOT_WORLD_BYTES + box_count * BOX_MARK_BYTES + if flags == 1u8 {
+        DRIVER_HULL_BYTES
     } else {
-        SNAPSHOT_WORLD_BYTES
+        0u64
     }
     if n < section {
         return None
@@ -420,7 +484,7 @@ fn snapshot_world_bytes(src: Bytes) -> Option[u64] noalloc {
 pub fn empty_snapshot_world() -> SnapshotWorld noalloc {
     SnapshotWorld(terrain_revision: 0u32, rubble_live: 0u64, vehicle_live: 0u8,
         vehicle_generation: [0u8; 8], bandages_left: 0u8, bandage_progress_q8: 0u8,
-        bandage_ally_prompt: false, driver: None)
+        bandage_ally_prompt: false, support: empty_support_view(), driver: None)
 }
 
 // Reads the world section that ends a snapshot. Call it, and `read_snapshot_shots`, before
@@ -441,8 +505,18 @@ pub fn read_snapshot_world(src: Bytes) -> Option[SnapshotWorld] noalloc {
     let bandages_left = bandage_byte & 127u8
     let bandage_ally_prompt = (bandage_byte & 128u8) != 0u8
     let bandage_progress_q8 = src[at + 16u64]
-    let driver = if section > SNAPSHOT_WORLD_BYTES {
-        let d = at + 17u64
+    let mut support = empty_support_view()
+    support.resupply_q8 = src[at + 17u64]
+    support.flags = src[at + 18u64]
+    support.box_count = src[list.len(src) - 2u64]
+    let boxes: u64 = int.widen(support.box_count)
+    for k in 0u64 .. boxes {
+        let b = at + 19u64 + k * BOX_MARK_BYTES
+        support.boxes[k] = math3d.vec3.new(read_box_dm(src, b), read_box_dm(src, b + 2u64),
+            read_box_dm(src, b + 4u64))
+    }
+    let driver = if section > SNAPSHOT_WORLD_BYTES + boxes * BOX_MARK_BYTES {
+        let d = at + 19u64 + boxes * BOX_MARK_BYTES
         Some(DriverHull(rot_lo: read_u16_le(src, d), rot_hi: read_u16_le(src, d + 2u64),
             ang_vel_mrads: [int.truncate(read_u16_le(src, d + 4u64)), int.truncate(
             read_u16_le(src, d + 6u64)), int.truncate(read_u16_le(src, d + 8u64))]))
@@ -452,7 +526,7 @@ pub fn read_snapshot_world(src: Bytes) -> Option[SnapshotWorld] noalloc {
     Some(SnapshotWorld(terrain_revision: read_u32_le(src, at), rubble_live: rubble_lo |
         (rubble_hi << 32u64), vehicle_live: src[at + 12u64], vehicle_generation: vehicle_generation,
         bandages_left: bandages_left, bandage_progress_q8: bandage_progress_q8,
-        bandage_ally_prompt: bandage_ally_prompt, driver: driver))
+        bandage_ally_prompt: bandage_ally_prompt, support: support, driver: driver))
 }
 
 // The authenticated connection supplies the match epoch and recipient. Each snapshot supplies
