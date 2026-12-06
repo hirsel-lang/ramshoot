@@ -54,6 +54,7 @@ fn default_test_server_cfg(match_id: u64, seed: u64, enable_fow: bool) -> MatchS
         ticket_key: law_ticket_key(),
         enable_fow: enable_fow,
         max_slots_per_source: 254u16,
+        friendly_fire: game_rules.FriendlyOff,
     )
 }
 
@@ -7161,6 +7162,7 @@ fn law_soldier_enters_drives_switches_and_exits_vehicles_over_real_input(
         ticket_key: clone(key),
         enable_fow: false,
         max_slots_per_source: 254u16,
+        friendly_fire: game_rules.FriendlyOff,
     )
     let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
     let ticket = fleet_control.sign_join_ticket(
@@ -8729,4 +8731,263 @@ fn law_squad_spawns_on_leader_beacon_and_vehicle(
     )?
     close_match_server(take srv)
     Ok(())
+}
+
+// The room's friendly-fire rule, through the one damage path. A shooter's SMG round meets a
+// teammate's and an enemy's torso 3 m out (21 HP raw, inside the SMG's 12 m falloff start), and
+// the shooter's own frag bursts 5 m from all three (115 x (7 - 5) / (7 - 2) = 46 HP raw). The
+// enemy takes 21 and 46 and the shooter 46 of their own blast under every rule; the teammate
+// takes nothing with the rule off, 35 % (7 and 16) reduced, and all of it full. Raw damage is the
+// health plus the armour a body lost. Each hit on the teammate reaches the shooter flagged
+// friendly, a harmless one too, and no other hit carries the flag.
+@test
+fn law_friendly_fire_off_spares_teammates(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    observe_friendly_fire(clk, network, tasks, game_rules.FriendlyOff, 0i32, 0i32)
+}
+
+@test
+fn law_friendly_fire_reduced_wounds_teammates_by_a_third(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    observe_friendly_fire(clk, network, tasks, game_rules.FriendlyReduced, 7i32, 16i32)
+}
+
+@test
+fn law_friendly_fire_full_wounds_teammates_like_enemies(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    observe_friendly_fire(clk, network, tasks, game_rules.FriendlyFull, 21i32, 46i32)
+}
+
+fn observe_friendly_fire(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+    rule: game_rules.FriendlyFire,
+    mate_bullet: i32,
+    mate_blast: i32,
+) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(14210101u64, 0x14210c01u64, false)
+    cfg.shards = 0u64
+    cfg.friendly_fire = rule
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = check_friendly_fire(mut srv, mate_bullet, mate_blast)
+    close_match_server(take srv)
+    checked
+}
+
+const FF_SHOOTER: u64 = 0u64
+
+const FF_MATE: u64 = 1u64
+
+const FF_ENEMY: u64 = 2u64
+
+fn place_friendly_fire_trio(mut srv: MatchServer) {
+    place_admitted_player(mut srv, FF_SHOOTER, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    place_admitted_player(mut srv, FF_MATE, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    place_admitted_player(mut srv, FF_ENEMY, game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, None)
+    for pid in [FF_SHOOTER, FF_MATE, FF_ENEMY] {
+        srv.peers[pid].active = true
+        srv.rules.combatants.spawn_protect_ticks[pid] = 0u16
+    }
+}
+
+// An SMG round from the shooter 3 m east of its origin into the victim, at `zone`.
+fn smg_round_into(tick: u32, victim: u64, zone: game_rules.HitZone) -> vehicles.BulletStep {
+    let origin = math3d.vec3.new(40.0f32, 10.0f32, 40.0f32)
+    let none = vehicles.BulletContact(
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        material_id: 0u8,
+        point_m: origin,
+        normal: physics.math.VEC3_AXIS_Y,
+    )
+    vehicles.BulletStep(
+        owner: int.truncate(FF_SHOOTER),
+        weapon_id: game_rules.WPN_SMG,
+        tag: 0u64,
+        origin_m: origin,
+        contact_count: 0u64,
+        contacts: [none; 4],
+        end: BulletEntity(
+            entity_id: int.truncate(victim),
+            zone: zone,
+            tick: tick,
+            point_m: math3d.vec3.new(43.0f32, 10.0f32, 40.0f32),
+            normal: physics.math.VEC3_AXIS_Y,
+        ),
+    )
+}
+
+fn raw_wound(srv: MatchServer, pid: u64, hp: i32, armor: i32) -> i32 noalloc {
+    let armor_now: i32 = int.widen(srv.rules.combatants.armor[pid])
+    hp - srv.rules.combatants.hp[pid] + armor - armor_now
+}
+
+// The flags of the hit event the shooter was sent for `target`, if any.
+fn shooter_hit_flags(srv: MatchServer, target: u64) -> Option[u8] noalloc {
+    for i in 0u64 .. int.widen(srv.peers[FF_SHOOTER].ch0_count) {
+        let ev = srv.peers[FF_SHOOTER].ch0_queue[i]
+        if ev.kind == CH0_EV_HIT_DAMAGE && int.widen(ev.target_id) == target {
+            return Some(ev.flags)
+        }
+    }
+    None
+}
+
+fn friendly_flagged(srv: MatchServer, target: u64) -> bool noalloc {
+    match shooter_hit_flags(srv, target) {
+        Some(flags) => (flags & HIT_FLAG_FRIENDLY) != 0u8,
+        None => false,
+    }
+}
+
+fn check_friendly_fire(
+    mut srv: MatchServer,
+    mate_bullet: i32,
+    mate_blast: i32,
+) -> Result[(), String] {
+    place_friendly_fire_trio(mut srv)
+    let tick = srv.server_tick
+    let mut hp = [0i32; 3]
+    let mut armor = [0i32; 3]
+    // Bullets.
+    for pid in [FF_SHOOTER, FF_MATE, FF_ENEMY] {
+        hp[pid] = srv.rules.combatants.hp[pid]
+        armor[pid] = int.widen(srv.rules.combatants.armor[pid])
+    }
+    srv.peers[FF_SHOOTER].ch0_count = 0u8
+    apply_bullet_step(mut srv, smg_round_into(tick, FF_MATE, HitTorso))
+    apply_bullet_step(mut srv, smg_round_into(tick, FF_ENEMY, HitTorso))
+    require(
+        raw_wound(srv, FF_ENEMY, hp[FF_ENEMY], armor[FF_ENEMY]) == 21i32,
+        "an SMG round at 3 m must wound an enemy 21",
+    )?
+    require(
+        raw_wound(srv, FF_MATE, hp[FF_MATE], armor[FF_MATE]) == mate_bullet,
+        "an SMG round wounded a teammate other than the room's rule allows",
+    )?
+    require(
+        friendly_flagged(srv, FF_MATE)
+            && option.is_some(shooter_hit_flags(srv, FF_ENEMY))
+            && !friendly_flagged(srv, FF_ENEMY),
+        "a round into a teammate must reach the shooter flagged friendly, and only that one",
+    )?
+    // The shooter's own frag, 5 m from each body's centre (1 m above its feet).
+    for pid in [FF_SHOOTER, FF_MATE, FF_ENEMY] {
+        hp[pid] = srv.rules.combatants.hp[pid]
+        armor[pid] = int.widen(srv.rules.combatants.armor[pid])
+    }
+    game_rules.set_player_position(mut srv.rules, FF_SHOOTER, 60.0f32, 10.0f32, 65.0f32)
+    game_rules.set_player_position(mut srv.rules, FF_MATE, 55.0f32, 10.0f32, 60.0f32)
+    game_rules.set_player_position(mut srv.rules, FF_ENEMY, 65.0f32, 10.0f32, 60.0f32)
+    srv.peers[FF_SHOOTER].ch0_count = 0u8
+    let r = game_rules.weapon_spec(game_rules.WPN_FRAG_GRENADE).carve.splash_radius_m
+    apply_explosion_splash(
+        mut srv,
+        FF_SHOOTER,
+        game_rules.WPN_FRAG_GRENADE,
+        math3d.vec3.new(60.0f32, 11.0f32, 60.0f32),
+        r,
+    )
+    require(
+        raw_wound(srv, FF_ENEMY, hp[FF_ENEMY], armor[FF_ENEMY]) == 46i32,
+        "a frag 5 m off must wound an enemy 46",
+    )?
+    require(
+        raw_wound(srv, FF_SHOOTER, hp[FF_SHOOTER], armor[FF_SHOOTER]) == 46i32,
+        "a frag 5 m off must wound its own thrower 46 under every rule",
+    )?
+    require(
+        raw_wound(srv, FF_MATE, hp[FF_MATE], armor[FF_MATE]) == mate_blast,
+        "a frag wounded a teammate other than the room's rule allows",
+    )?
+    require(
+        friendly_flagged(srv, FF_MATE)
+            && !friendly_flagged(srv, FF_ENEMY)
+            && !friendly_flagged(srv, FF_SHOOTER),
+        "a blast on a teammate must reach the shooter flagged friendly, and only that one",
+    )
+}
+
+// A teamkill scores nothing and takes one kill back, never below zero, and its kill event carries
+// the teamkill flag; an enemy kill still scores a kill. With friendly fire full, an SMG headshot
+// (21 x 1.5 = 32 raw, 23 past the armour) kills a teammate left at 5 HP outright.
+@test
+fn law_teamkill_takes_a_kill_back_and_scores_nothing(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(14210201u64, 0x14210c02u64, false)
+    cfg.shards = 0u64
+    cfg.friendly_fire = game_rules.FriendlyFull
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = check_teamkill_score(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+fn last_kill_flags(srv: MatchServer) -> u8 {
+    let ring = srv.rules.events
+    let last = ring.entries[
+        (ring.write_pos + game_rules.EVENT_RING_CAP - 1u64) % game_rules.EVENT_RING_CAP
+    ]
+    if last.kind == EvKill {
+        combat_event_to_control_event(last).flags
+    } else {
+        0u8
+    }
+}
+
+fn check_teamkill_score(mut srv: MatchServer) -> Result[(), String] {
+    place_friendly_fire_trio(mut srv)
+    let tick = srv.server_tick
+    let score = srv.rules.combatants.score[FF_SHOOTER]
+    srv.rules.combatants.kills[FF_SHOOTER] = 1u32
+    srv.rules.combatants.hp[FF_MATE] = 5i32
+    apply_bullet_step(mut srv, smg_round_into(tick, FF_MATE, HitHead))
+    require(
+        srv.rules.combatants.life_state[FF_MATE] == game_rules.LIFE_DEAD,
+        "a full friendly-fire headshot must kill the teammate",
+    )?
+    require(
+        srv.rules.combatants.kills[FF_SHOOTER] == 0u32
+            && srv.rules.combatants.score[FF_SHOOTER] == score,
+        "a teamkill must take one kill back and score nothing",
+    )?
+    require(
+        (last_kill_flags(srv) & KILL_FLAG_TEAMKILL) != 0u8,
+        "a teamkill's kill event must carry the teamkill flag",
+    )?
+    // A second teamkill at zero kills stays at zero.
+    place_admitted_player(mut srv, 3u64, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    srv.peers[3u64].active = true
+    srv.rules.combatants.spawn_protect_ticks[3u64] = 0u16
+    srv.rules.combatants.hp[3u64] = 5i32
+    apply_bullet_step(mut srv, smg_round_into(tick, 3u64, HitHead))
+    require(
+        srv.rules.combatants.life_state[3u64] == game_rules.LIFE_DEAD
+            && srv.rules.combatants.kills[FF_SHOOTER] == 0u32
+            && srv.rules.combatants.score[FF_SHOOTER] == score,
+        "a teamkill at zero kills must leave the count at zero",
+    )?
+    // An enemy kill scores as before, with no teamkill flag.
+    srv.rules.combatants.hp[FF_ENEMY] = 5i32
+    apply_bullet_step(mut srv, smg_round_into(tick, FF_ENEMY, HitHead))
+    require(
+        srv.rules.combatants.kills[FF_SHOOTER] == 1u32
+            && srv.rules.combatants.score[FF_SHOOTER] == score + game_rules.SCORE_KILL
+            && (last_kill_flags(srv) & KILL_FLAG_TEAMKILL) == 0u8,
+        "an enemy kill must score one kill with no teamkill flag",
+    )
 }

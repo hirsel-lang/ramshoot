@@ -208,6 +208,32 @@ pub type SpawnResult: cross =
     | DeniedNoBeacon
     | DeniedBeaconCooldown
 
+// A room's rule for hits on teammates. Off: they do no damage. Reduced: FRIENDLY_REDUCED_PERCENT
+// of it. Full: all of it. Harm from your own explosives always applies, whatever the rule.
+pub type FriendlyFire: codec + key + cross = FriendlyOff | FriendlyReduced | FriendlyFull
+
+pub const FRIENDLY_REDUCED_PERCENT: i32 = 35i32
+
+// The share of `raw_dmg` a teammate's hit deals under `rule`, rounded to the nearest hit point.
+pub fn friendly_damage(rule: FriendlyFire, raw_dmg: i32) -> i32 noalloc {
+    match rule {
+        FriendlyOff => 0i32,
+        FriendlyReduced => (raw_dmg * FRIENDLY_REDUCED_PERCENT + 50i32) / 100i32,
+        FriendlyFull => raw_dmg,
+    }
+}
+
+// Whether `attacker_id` and `victim_id` are two different soldiers on one team.
+pub fn teammates(m: ConquestMatch, attacker_id: u16, victim_id: u16) -> bool noalloc {
+    let aid: u64 = int.widen(attacker_id)
+    let vid: u64 = int.widen(victim_id)
+    aid < MAX_PLAYERS
+        && vid < MAX_PLAYERS
+        && aid != vid
+        && m.combatants.team[aid] != TEAM_NONE_U8
+        && m.combatants.team[aid] == m.combatants.team[vid]
+}
+
 pub type CombatEventKind: codec + key + cross =
     EvKill
     | EvDowned
@@ -226,6 +252,8 @@ pub type CombatEvent: cross {
     weapon_or_flag_id: u8,
     team: u8,
     headshot: bool,
+    // A down or kill dealt by the victim's own teammate (never set for self-inflicted harm).
+    teamkill: bool,
 }
 
 pub type CombatEventRing: cross {
@@ -254,6 +282,7 @@ pub type ConquestMatch: shareable + send {
     total_revives: u64,
     total_deaths: u64,
     total_resupplies: u64,
+    friendly_fire: FriendlyFire,
 }
 
 pub fn event_kind_to_u8(k: CombatEventKind) -> u8 {
@@ -278,6 +307,7 @@ pub fn empty_combat_event() -> CombatEvent {
         weapon_or_flag_id: 0u8,
         team: TEAM_NONE_U8,
         headshot: false,
+        teamkill: false,
     )
 }
 
@@ -300,6 +330,7 @@ pub fn event_ring_push(
     weapon_or_flag_id: u8,
     team: u8,
     headshot: bool,
+    teamkill: bool,
 ) {
     let idx = ring.write_pos
     ring.entries[
@@ -313,6 +344,7 @@ pub fn event_ring_push(
         weapon_or_flag_id: weapon_or_flag_id,
         team: team,
         headshot: headshot,
+        teamkill: teamkill,
     )
     ring.next_seq = int.wrapping_add(ring.next_seq, 1u32)
     ring.write_pos = (idx + 1u64) % EVENT_RING_CAP
@@ -662,6 +694,7 @@ pub fn new_conquest_match(
         total_revives: 0u64,
         total_deaths: 0u64,
         total_resupplies: 0u64,
+        friendly_fire: FriendlyOff,
     )
 }
 
@@ -742,14 +775,24 @@ pub fn finalize_death(mut m: ConquestMatch, pid: u64) {
     let killer_id = m.combatants.last_attacker[pid]
     let killer_u64: u64 = int.widen(killer_id)
     let mut killer_team = TEAM_NONE_U8
-    if killer_u64 < MAX_PLAYERS && killer_u64 != pid {
+    let teamkill = teammates(m, killer_id, int.truncate(pid))
+    if teamkill {
+        // A teamkill scores nothing and takes one kill back, never below zero.
+        if m.combatants.kills[killer_u64] > 0u32 {
+            m.combatants.kills[killer_u64] -= 1u32
+        }
+        killer_team = m.combatants.team[killer_u64]
+    } else if killer_u64 < MAX_PLAYERS && killer_u64 != pid {
         m.combatants.kills[killer_u64] += 1u32
         m.combatants.score[killer_u64] += SCORE_KILL
         killer_team = m.combatants.team[killer_u64]
     }
     let assister_id = m.combatants.assist_attacker[pid]
     let assister_u64: u64 = int.widen(assister_id)
-    if assister_u64 < MAX_PLAYERS && assister_u64 != pid && assister_u64 != killer_u64 {
+    if assister_u64 < MAX_PLAYERS
+        && assister_u64 != pid
+        && assister_u64 != killer_u64
+        && !teammates(m, assister_id, int.truncate(pid)) {
         m.combatants.assists[assister_u64] += 1u32
         m.combatants.score[assister_u64] += SCORE_ASSIST
     }
@@ -762,6 +805,7 @@ pub fn finalize_death(mut m: ConquestMatch, pid: u64) {
         m.combatants.last_hit_weapon[pid],
         killer_team,
         m.combatants.last_hit_head[pid],
+        teamkill,
     )
 }
 
@@ -846,7 +890,7 @@ fn apply_wound(
     attacker_id: u16,
     victim_id: u16,
     weapon_id: u8,
-    raw_dmg: i32,
+    base_dmg: i32,
     zone: HitZone,
     causes_bleed: bool,
 ) -> i32 {
@@ -855,8 +899,12 @@ fn apply_wound(
         return 0i32
     }
     let aid: u64 = int.widen(attacker_id)
-    if aid < MAX_PLAYERS && m.combatants.team[aid] == m.combatants.team[vid] && aid != vid {
-        return 0i32
+    // The room's friendly-fire rule scales a teammate's hit here, for every source alike.
+    let teamkill = teammates(m, attacker_id, victim_id)
+    let raw_dmg = if teamkill {
+        friendly_damage(m.friendly_fire, base_dmg)
+    } else {
+        base_dmg
     }
     if raw_dmg <= 0i32 {
         return 0i32
@@ -925,6 +973,7 @@ fn apply_wound(
             weapon_id,
             att_team,
             head,
+            teamkill,
         )
     } else {
         m.combatants.hp[vid] = new_hp
@@ -1071,6 +1120,7 @@ pub fn step_revive(mut m: ConquestMatch, medic_id: u64, target_id: u64) -> bool 
             int.truncate(target_id),
             0u8,
             m.combatants.team[medic_id],
+            false,
             false,
         )
         true
@@ -1251,6 +1301,7 @@ pub fn record_vehicle_destroyed(
         vehicle_id,
         weapon_id,
         team,
+        false,
         false,
     )
 }
@@ -1493,6 +1544,7 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
                 tr.flag_id,
                 team_to_u8(tr.old_owner),
                 false,
+                false,
             )
         } else if !team_eq(tr.new_owner, TeamNone) {
             let cap_team_u8 = team_to_u8(tr.new_owner)
@@ -1504,6 +1556,7 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
                 INVALID_PLAYER_ID,
                 tr.flag_id,
                 cap_team_u8,
+                false,
                 false,
             )
             // Award capture score to alive players of the capturing team inside the flag radius.
@@ -1541,6 +1594,7 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
                         INVALID_PLAYER_ID,
                         tr.flag_id,
                         cap_team_u8,
+                        false,
                         false,
                     )
                     m.squads.squads[sid].order_active = 0u8

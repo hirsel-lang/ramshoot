@@ -71,7 +71,7 @@ ramshoot/
 | `sim` | `std@1`, `math3d@1`, `voxel@1`, `physics@1`, `netcode@1` |
 | `bench_254` | `std@1`, `netcode@1`, `sim` |
 | `determinism` | `std@1`, `voxel@1`, `sim` |
-| `fleet_control` | `std@1`, `store@1`, `runner@1` |
+| `fleet_control` | `std@1`, `store@1`, `runner@1`, `game_rules` |
 | `game_rules` | `std@1` |
 | `conquest_map` | `std@1`, `math3d@1`, `voxel@1`, `game_rules` |
 | `vehicles` | `std@1`, `physics@1`, `math3d@1`, `voxel@1`, `game_rules`, `conquest_map` |
