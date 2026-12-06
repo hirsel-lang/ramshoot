@@ -23,8 +23,6 @@ pub const MAX_RAYCAST_DIST_M: f32 = 72.0f32
 
 pub const PLAYER_EYE_HEIGHT_M: f32 = 1.55f32
 
-pub const VEHICLE_ENTER_RADIUS_M: f32 = 6.5f32
-
 pub const TANK_HE_SPLASH_RADIUS_M: f32 = 7.0f32
 
 // How far a soldier reaches to set a C4 charge.
@@ -2349,26 +2347,60 @@ fn emit_hit_damage_event(
 
 fn find_nearest_boardable_vehicle(srv: MatchServer, px: f32, py: f32, pz: f32) -> (u32,
     u64) noalloc {
+    find_nearest_boardable_vehicle_for(srv, SERVER_MAX_PLAYERS, px, py, pz)
+}
+
+fn find_nearest_boardable_vehicle_for(srv: MatchServer, pid: u64, px: f32, py: f32, pz: f32) -> (
+    u32, u64) noalloc {
+    let human = pid < SERVER_MAX_PLAYERS && option.is_none(srv.bots[pid])
+    let my_team = if pid < SERVER_MAX_PLAYERS {
+        srv.rules.combatants.team[pid]
+    } else {
+        game_rules.TEAM_NONE_U8
+    }
+    let point = math3d.vec3.new(px, py + 0.9f32, pz)
     let mut best_slot: u32 = vehicles.NO_SLOT
     let mut best_seat: u64 = 0u64
-    let mut best_d_sq: f32 = VEHICLE_ENTER_RADIUS_M * VEHICLE_ENTER_RADIUS_M
+    let mut best_d: f32 = vehicles.VEHICLE_INTERACT_REACH_M
     let mut si: u32 = 0u32
     while si < srv.battlefield.slot_count {
         let s = srv.battlefield.slots[si]
         if s.active && !s.destroyed {
-            let vp = vehicles.vehicle_position_m(srv.battlefield, si)
-            let dx = vp.x - px
-            let dy = vp.y - py
-            let dz = vp.z - pz
-            let d_sq = dx * dx + dy * dy + dz * dz
-            if float.le(d_sq, best_d_sq) {
+            let xf = vehicles.vehicle_transform_phys(srv.battlefield, si)
+            let d = vehicles.hull_surface_distance_m(s.kind, xf, point)
+            if float.le(d, best_d) {
                 let n: u64 = int.widen(s.seat_count)
+                let mut occ_mask: u8 = 0u8
+                let mut enemy_crewed = false
                 for k in 0u64 .. n {
-                    if s.seats[k] == vehicles.NO_OCCUPANT {
-                        best_d_sq = d_sq
-                        best_slot = si
-                        best_seat = k
+                    let occ = s.seats[k]
+                    if occ == vehicles.NO_OCCUPANT {
+                        continue
+                    }
+                    let oid: u64 = int.widen(occ)
+                    let occ_team = if oid < SERVER_MAX_PLAYERS {
+                        srv.rules.combatants.team[oid]
+                    } else {
+                        game_rules.TEAM_NONE_U8
+                    }
+                    if human && my_team != game_rules.TEAM_NONE_U8 && occ_team !=
+                        game_rules.TEAM_NONE_U8 && occ_team != my_team {
+                        enemy_crewed = true
                         break
+                    }
+                    // A human boarding a friendly vehicle yields the bot's driver/pilot seat.
+                    let yieldable = human && k == 0u64 && oid < SERVER_MAX_PLAYERS &&
+                        option.is_some(srv.bots[oid])
+                    if !yieldable {
+                        occ_mask = occ_mask | (1u8 << int.truncate(k))
+                    }
+                }
+                if !enemy_crewed {
+                    if let Some(seat) = vehicles.choose_board_seat(s.kind, xf, s.seat_count,
+                        occ_mask, point) {
+                        best_d = d
+                        best_slot = si
+                        best_seat = seat
                     }
                 }
             }
@@ -2376,6 +2408,28 @@ fn find_nearest_boardable_vehicle(srv: MatchServer, px: f32, py: f32, pz: f32) -
         si += 1u32
     }
     (best_slot, best_seat)
+}
+
+fn vacate_bot_seat(mut srv: MatchServer, vslot: u32, seat: u64) {
+    let occ = srv.battlefield.slots[vslot].seats[seat]
+    if occ == vehicles.NO_OCCUPANT {
+        return
+    }
+    let oid: u64 = int.widen(occ)
+    if oid >= SERVER_MAX_PLAYERS || option.is_none(srv.bots[oid]) {
+        return
+    }
+    srv.battlefield.slots[vslot].seats[seat] = vehicles.NO_OCCUPANT
+    let n: u64 = int.widen(srv.battlefield.slots[vslot].seat_count)
+    for k in 0u64 .. n {
+        if k != seat && srv.battlefield.slots[vslot].seats[k] == vehicles.NO_OCCUPANT {
+            srv.battlefield.slots[vslot].seats[k] = occ
+            return
+        }
+    }
+    let pos = vehicles.exit_point_m(srv.battlefield, vslot)
+    let yaw = capsule_yaw(srv.peer_yaw[oid])
+    merge_capsule(mut srv, oid, default_player_capsule(pos, yaw))
 }
 
 pub fn vehicle_input_from_cmd(bf: vehicles.Battlefield, slot: u32, cmd: netcode.types.InputCmd) ->
@@ -2642,8 +2696,12 @@ fn prepare_movement(mut srv: MatchServer) {
                         default_player_capsule(pos, capsule_yaw(cmd.yaw_q16)))
                 }
             } else {
-                let (nslot, nseat) = find_nearest_boardable_vehicle(srv, cur_px, cur_py, cur_pz)
+                let (nslot, nseat) = find_nearest_boardable_vehicle_for(srv, pid, cur_px, cur_py,
+                    cur_pz)
                 if nslot != vehicles.NO_SLOT {
+                    if option.is_none(srv.bots[pid]) {
+                        vacate_bot_seat(mut srv, nslot, nseat)
+                    }
                     if vehicles.enter_seat(mut srv.battlefield, nslot, pid16, nseat) == Seated {
                         srv.peer_prev_seat_slot[pid] = cmd.weapon_slot
                         occupied = true
@@ -2656,7 +2714,15 @@ fn prepare_movement(mut srv: MatchServer) {
             // Seat switch when player explicitly changes `weapon_slot` (`0..seat_count-1`).
             let sc_u8 = srv.battlefield.slots[vslot].seat_count
             if cmd.weapon_slot != srv.peer_prev_seat_slot[pid] && cmd.weapon_slot < sc_u8 {
-                let _ = vehicles.switch_seat(mut srv.battlefield, pid16, int.widen(cmd.weapon_slot))
+                let target: u64 = int.widen(cmd.weapon_slot)
+                let target_occ = srv.battlefield.slots[vslot].seats[target]
+                if option.is_none(srv.bots[pid]) && target_occ != vehicles.NO_OCCUPANT &&
+                    target_occ != pid16 && int.widen(target_occ) < SERVER_MAX_PLAYERS &&
+                    option.is_some(srv.bots[int.widen(target_occ)]) {
+                    let _ = vehicles.swap_seats(mut srv.battlefield, vslot, vseat, target)
+                } else {
+                    let _ = vehicles.switch_seat(mut srv.battlefield, pid16, target)
+                }
                 srv.peer_prev_seat_slot[pid] = cmd.weapon_slot
             }
             let (vs2, seat2) = vehicles.find_player_seat(srv.battlefield, pid16)

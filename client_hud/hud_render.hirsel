@@ -15,6 +15,8 @@ pub const HUD_QUAD_CAP: u64 = 24576u64
 
 pub const HUD_CMD_CAP: u64 = 1024u64
 
+pub const SPAWN_HINT_DURATION_S: f32 = 8.0f32
+
 pub type HudLayout: codec {
     u: f32,
     margin: f32,
@@ -32,7 +34,11 @@ pub type HudLayout: codec {
     killfeed_row_h: f32,
     status: ui_im.Rect,
     weapon: ui_im.Rect,
+    loadout: ui_im.Rect,
     vehicle: ui_im.Rect,
+    prompt: ui_im.Rect,
+    controls: ui_im.Rect,
+    spawn_hint: ui_im.Rect,
     net: ui_im.Rect,
     scoreboard: ui_im.Rect,
     // Downed panel and its bleed-out, revive and give-up bars; empty unless downed (the revive
@@ -64,8 +70,11 @@ pub type HudRenderer {
     self_talking: bool,
     // Smoothed frame interval for the FPS readout; 0 until the host reports one.
     frame_ns: f32,
-    // First key bound to Interact, named on the downed panel.
-    interact_key: u16,
+    // Live settings keybindings; every HUD prompt reads from this table.
+    bindings: Inline[u16, 44],
+    // First-spawn controls hint timer (seconds remaining; fades over the final 2 s).
+    spawn_hint_seen: bool,
+    spawn_hint_s: f32,
     // Seconds Interact has been held while downed, mirroring the server's give-up hold: it starts
     // only on a press made while downed.
     give_up_s: f32,
@@ -92,11 +101,12 @@ pub fn new_hud_renderer() -> HudRenderer {
     let layout = HudLayout(u: 1.0f32, margin: 0.0f32, minimap: none, minimap_band: 0.0f32,
         strip: none, strip_side_w: 0.0f32, chips: none, chip: 0.0f32, chip_gap: 0.0f32,
         compass: none, contested: none, killfeed: none, killfeed_row_h: 0.0f32, status: none,
-        weapon: none, vehicle: none, net: none, scoreboard: none, downed: none, downed_bleed: none,
-        downed_revive: none, downed_hold: none)
+        weapon: none, loadout: none, vehicle: none, prompt: none, controls: none, spawn_hint: none,
+        net: none, scoreboard: none, downed: none, downed_bleed: none, downed_revive: none,
+        downed_hold: none)
     HudRenderer(
         ctx: take ctx,
-        text: list.with_capacity(128u64),
+        text: list.with_capacity(192u64),
         minimap_shapes: list.with_capacity(64u64),
         minimap_markers: list.with_capacity(128u64),
         input: ui_im.empty_input(),
@@ -112,7 +122,9 @@ pub fn new_hud_renderer() -> HudRenderer {
         show_ping: false,
         self_talking: false,
         frame_ns: 0.0f32,
-        interact_key: client_core.default_bindings()[INTERACT_SLOT],
+        bindings: client_core.default_bindings(),
+        spawn_hint_seen: false,
+        spawn_hint_s: 0.0f32,
         give_up_s: 0.0f32,
         give_up_armed: true,
         layout: layout,
@@ -129,16 +141,9 @@ fn apply_hud_settings(mut hud: HudRenderer, s: client_core.PlayerSettings, frame
     hud.show_minimap = s.minimap
     hud.show_fps = s.show_fps
     hud.show_ping = s.show_ping
-    hud.interact_key = if s.bindings[INTERACT_SLOT] != 0u16 {
-        s.bindings[INTERACT_SLOT]
-    } else {
-        s.bindings[INTERACT_SLOT + 1u64]
-    }
+    hud.bindings = s.bindings
     note_frame_interval(mut hud, frame_ns)
 }
-
-// First binding slot of Interact (action 11 in `client_core.action_name`).
-const INTERACT_SLOT: u64 = 22u64
 
 /// Advances the give-up hold by one host frame of `frame_ns`. Like the server, a hold counts only
 /// from a press made while downed; Interact carried over from a revive or a seat never does.
@@ -226,6 +231,152 @@ fn letter_into(mut t: Bytes, c: u8) {
     list.push(mut t, c)
 }
 
+fn append_str(mut t: Bytes, s: String) {
+    list.append(mut t, string.as_bytes(s))
+}
+
+fn append_key_bracket(mut t: Bytes, code: u16) {
+    list.push(mut t, b'[')
+    menu_binding_text(mut t, code)
+    list.push(mut t, b']')
+}
+
+fn binding_width(face: Typeface, st: TextStyle, code: u16) -> f32 noalloc {
+    if code == 0u16 {
+        str_width(face, st, "None")
+    } else if code >= client_core.BIND_MOUSE {
+        str_width(face, st, "Mouse 8")
+    } else {
+        let name = menu_key_name(code)
+        if name != "" {
+            str_width(face, st, name)
+        } else {
+            str_width(face, st, "Key 127")
+        }
+    }
+}
+
+fn bracket_key_width(face: Typeface, st: TextStyle, code: u16) -> f32 noalloc {
+    str_width(face, st, "[") + binding_width(face, st, code) + str_width(face, st, "]") +
+        st.tracking * st.size * 2.0f32
+}
+
+fn bound_key(b: Inline[u16, 44], action: u64) -> u16 noalloc {
+    client_core.action_primary_binding(b, action)
+}
+
+fn seat_action_for(seat: u64) -> u64 noalloc {
+    if seat == 0u64 {
+        client_core.ACT_PRIMARY
+    } else if seat == 1u64 {
+        client_core.ACT_SECONDARY
+    } else if seat == 2u64 {
+        client_core.ACT_GADGET
+    } else {
+        client_core.ACT_GRENADE
+    }
+}
+
+fn vehicle_title(kind: u8) -> String noalloc {
+    if kind == 1u8 {
+        "Tank"
+    } else if kind == 2u8 {
+        "Heli"
+    } else {
+        "Jeep"
+    }
+}
+
+fn seat_role_name(kind: u8, seat: u8) -> String noalloc {
+    if kind == 1u8 {
+        if seat == 0u8 {
+            "Driver"
+        } else if seat == 1u8 {
+            "Gunner"
+        } else {
+            "Passenger"
+        }
+    } else if kind == 2u8 {
+        if seat == 0u8 {
+            "Pilot"
+        } else if seat == 1u8 {
+            "Port Gun"
+        } else if seat == 2u8 {
+            "Stbd Gun"
+        } else {
+            "Passenger"
+        }
+    } else {
+        if seat == 0u8 {
+            "Driver"
+        } else if seat == 1u8 {
+            "Shotgun"
+        } else if seat == 2u8 {
+            "Rear L"
+        } else {
+            "Rear R"
+        }
+    }
+}
+
+fn gadget_short(weapon_id: u8) -> String noalloc {
+    if weapon_id == game_rules.WPN_RPG7 {
+        "RPG"
+    } else if weapon_id == game_rules.WPN_C4_CHARGE {
+        "C4"
+    } else {
+        "FRAG"
+    }
+}
+
+fn gadget_action_label(weapon_id: u8) -> String noalloc {
+    if weapon_id == game_rules.WPN_RPG7 {
+        "Fire RPG-7"
+    } else if weapon_id == game_rules.WPN_C4_CHARGE {
+        "Place C4"
+    } else {
+        "Throw Frag"
+    }
+}
+
+const PROMPT_NONE: u8 = 0u8
+
+const PROMPT_REVIVE: u8 = 1u8
+
+const PROMPT_VEHICLE: u8 = 2u8
+
+const PROMPT_BLEED: u8 = 3u8
+
+const PROMPT_RELOAD: u8 = 4u8
+
+const PROMPT_GADGET: u8 = 5u8
+
+fn context_prompt_kind(vm: client_core.HudViewModel) -> u8 noalloc {
+    if vm.life_state != game_rules.LIFE_ALIVE || vm.scoreboard_open || vm.controls_open {
+        return PROMPT_NONE
+    }
+    if vm.revive_prompt {
+        return PROMPT_REVIVE
+    }
+    if !vm.vehicle.embarked && vm.nearby_vehicle.valid {
+        return PROMPT_VEHICLE
+    }
+    if !vm.vehicle.embarked && vm.bleeding {
+        return PROMPT_BLEED
+    }
+    if !vm.vehicle.embarked && !vm.reloading && vm.active_slot != game_rules.SLOT_GADGET &&
+        vm.reserve > 0u16 {
+        let cap = game_rules.weapon_spec(vm.weapon_id).mag_size
+        if vm.mag == 0u16 || (cap > 0u16 && vm.mag * 4u16 <= cap) {
+            return PROMPT_RELOAD
+        }
+    }
+    if !vm.vehicle.embarked && vm.active_slot == game_rules.SLOT_GADGET && vm.gadget_count > 0u16 {
+        return PROMPT_GADGET
+    }
+    PROMPT_NONE
+}
+
 // ---------------------------------------------------------------------------------------------
 // Layout (one source of truth for drawing and for the laws)
 // ---------------------------------------------------------------------------------------------
@@ -281,21 +432,174 @@ fn weapon_chip_h(u: f32) -> f32 noalloc {
     px(24.0f32 * u)
 }
 
-fn frag_chip_w(face: Typeface, u: f32) -> f32 noalloc {
-    px(str_width(face, ts_caption(u), "FRAG") + sp(u, 8.0f32) * 3.0f32 + str_width(face,
-        ts_caption(u), "00"))
+fn frag_chip_w(face: Typeface, u: f32, weapon_id: u8, b: Inline[u16, 44]) -> f32 noalloc {
+    let cap = ts_caption(u)
+    let key = bound_key(b, client_core.ACT_GADGET)
+    px(bracket_key_width(face, cap, key) + sp(u, 4.0f32) + str_width(face, cap,
+        gadget_short(weapon_id)) + sp(u, 8.0f32) * 3.0f32 + str_width(face, cap, "00"))
 }
 
-fn fire_chip_w(face: Typeface, u: f32) -> f32 noalloc {
-    px(str_width(face, ts_caption(u), "BURST") + sp(u, 8.0f32) * 2.0f32)
+fn fire_chip_w(face: Typeface, u: f32, weapon_id: u8, b: Inline[u16, 44]) -> f32 noalloc {
+    let cap = ts_caption(u)
+    let base = str_width(face, cap, "BURST")
+    if client_core.weapon_has_fire_mode_switch(weapon_id) {
+        let key = bound_key(b, client_core.ACT_FIRE_MODE)
+        px(bracket_key_width(face, cap, key) + sp(u, 4.0f32) + base + sp(u, 8.0f32) * 2.0f32)
+    } else {
+        px(base + sp(u, 8.0f32) * 2.0f32)
+    }
 }
 
 fn ammo_width(face: Typeface, u: f32) -> f32 noalloc {
     str_width(face, ts_display(u), "000") + sp(u, 8.0f32) + str_width(face, ts_title(u), "/ 000")
 }
 
+fn loadout_row_h(u: f32) -> f32 noalloc {
+    px(20.0f32 * u)
+}
+
+fn loadout_cell_w(face: Typeface, u: f32, b: Inline[u16, 44]) -> f32 noalloc {
+    let cap = ts_caption(u)
+    let mut kw = bracket_key_width(face, cap, bound_key(b, client_core.ACT_PRIMARY))
+    kw = std.float.max_f32(kw,
+        bracket_key_width(face, cap, bound_key(b, client_core.ACT_SECONDARY)))
+    kw = std.float.max_f32(kw, bracket_key_width(face, cap, bound_key(b, client_core.ACT_GADGET)))
+    kw = std.float.max_f32(kw, bracket_key_width(face, cap, bound_key(b, client_core.ACT_BANDAGE)))
+    let pad = sp(u, 6.0f32)
+    px(pad * 2.0f32 + kw + sp(u, 4.0f32) + str_width(face, cap, "SMG") + sp(u, 6.0f32) + str_width(
+        face, cap, "000/000"))
+}
+
+fn vehicle_seat_chip_w(face: Typeface, u: f32, kind: u8, seat: u64, b: Inline[u16, 44]) ->
+    f32 noalloc {
+    let cap = ts_caption(u)
+    let key = bound_key(b, seat_action_for(seat))
+    px(sp(u, 6.0f32) * 2.0f32 + bracket_key_width(face, cap, key) + sp(u, 4.0f32) + str_width(face,
+        cap, seat_role_name(kind, int.truncate(seat))))
+}
+
+fn vehicle_controls_w(face: Typeface, u: f32, vh: client_core.VehicleHud, b: Inline[u16, 44]) ->
+    f32 noalloc {
+    let cap = ts_caption(u)
+    let sp4 = sp(u, 4.0f32)
+    let sp8 = sp(u, 8.0f32)
+    let ke = bracket_key_width(face, cap, bound_key(b, client_core.ACT_INTERACT))
+    let exit_w = ke + sp4 + str_width(face, cap, "Exit")
+    if vh.kind == 2u8 && vh.seat == 0u8 {
+        let kj = bracket_key_width(face, cap, bound_key(b, client_core.ACT_JUMP))
+        let kc = bracket_key_width(face, cap, bound_key(b, client_core.ACT_CROUCH))
+        let kw = bracket_key_width(face, cap, bound_key(b, client_core.ACT_FORWARD))
+        let ks = bracket_key_width(face, cap, bound_key(b, client_core.ACT_BACK))
+        px(kj + str_width(face, cap, "/") + kc + sp4 + str_width(face, cap, "Lift") + sp8 + kw +
+            str_width(face, cap, "/") + ks + sp4 + str_width(face, cap, "Tilt") + sp8 + exit_w)
+    } else if vh.seat == 0u8 {
+        let kw = bracket_key_width(face, cap, bound_key(b, client_core.ACT_FORWARD))
+        let ks = bracket_key_width(face, cap, bound_key(b, client_core.ACT_BACK))
+        let ka = bracket_key_width(face, cap, bound_key(b, client_core.ACT_LEFT))
+        let kd = bracket_key_width(face, cap, bound_key(b, client_core.ACT_RIGHT))
+        px(kw + str_width(face, cap, "/") + ks + sp4 + str_width(face, cap, "Drive") + sp8 + ka +
+            str_width(face, cap, "/") + kd + sp4 + str_width(face, cap, "Steer") + sp8 + exit_w)
+    } else if vh.kind == 1u8 && vh.seat == 1u8 {
+        let kf = bracket_key_width(face, cap, bound_key(b, client_core.ACT_FIRE))
+        px(str_width(face, cap, "Mouse Turret") + sp8 + kf + sp4 + str_width(face, cap, "Fire") +
+            sp8 + exit_w)
+    } else {
+        let k1 = bracket_key_width(face, cap, bound_key(b, client_core.ACT_PRIMARY))
+        let k4 = bracket_key_width(face, cap, bound_key(b, client_core.ACT_GRENADE))
+        px(k1 + str_width(face, cap, "-") + k4 + sp4 + str_width(face, cap, "Seats") + sp8 + exit_w)
+    }
+}
+
+fn prompt_layout(face: Typeface, vm: client_core.HudViewModel, b: Inline[u16, 44], u: f32, vw: f32,
+    vh: f32, net: ui_im.Rect) -> ui_im.Rect noalloc {
+    let kind = context_prompt_kind(vm)
+    if kind == PROMPT_NONE {
+        return ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let body = ts_body_bold(u)
+    let pad = sp(u, 12.0f32)
+    let sp8 = sp(u, 8.0f32)
+    let inner_w = if kind == PROMPT_REVIVE {
+        bracket_key_width(face, body, bound_key(b, client_core.ACT_INTERACT)) + sp8 + str_width(
+            face, body, "Hold to revive")
+    } else if kind == PROMPT_VEHICLE {
+        let nv = vm.nearby_vehicle
+        bracket_key_width(face, body, bound_key(b, client_core.ACT_INTERACT)) + sp8 + str_width(
+            face, body, "Enter ") + str_width(face, body, vehicle_title(nv.kind)) + str_width(face,
+            body, " — ") + str_width(face, body, seat_role_name(nv.kind, nv.seat))
+    } else if kind == PROMPT_BLEED {
+        bracket_key_width(face, body, bound_key(b, client_core.ACT_BANDAGE)) + sp8 + str_width(face,
+            body, "Bandage")
+    } else if kind == PROMPT_RELOAD {
+        bracket_key_width(face, body, bound_key(b, client_core.ACT_RELOAD)) + sp8 + str_width(face,
+            body, "Reload")
+    } else {
+        bracket_key_width(face, body, bound_key(b, client_core.ACT_FIRE)) + sp8 + str_width(face,
+            body, gadget_action_label(vm.weapon_id))
+    }
+    let w = px(std.float.min_f32(inner_w + pad * 2.0f32 + sp(u, 4.0f32), vw - sp(u, 48.0f32)))
+    let h = px(32.0f32 * u)
+    let top = std.float.min_f32(vh * 0.5f32 + 128.0f32 * u, net.y - sp(u, 12.0f32) - h)
+    ui_im.rect(px((vw - w) * 0.5f32), px(top), w, h)
+}
+
+fn controls_layout(vm: client_core.HudViewModel, strip: ui_im.Rect, u: f32, vw: f32, vh: f32,
+    m: f32) -> ui_im.Rect noalloc {
+    if !vm.controls_open || vm.scoreboard_open {
+        return ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let pad = sp(u, 14.0f32)
+    let row_h = px(22.0f32 * u)
+    let w = px(std.float.min_f32(640.0f32 * u, vw - m * 2.0f32))
+    let h = px(pad * 2.0f32 + px(28.0f32 * u) + sp(u, 8.0f32) + px(18.0f32 * u) + sp(u, 6.0f32) +
+        row_h * 8.0f32)
+    let top = std.float.max_f32(strip.y + strip.h + sp(u, 16.0f32), px((vh - h) * 0.5f32))
+    let clamped_y = std.float.min_f32(top, vh - m - h)
+    ui_im.rect(px((vw - w) * 0.5f32), px(std.float.max_f32(m, clamped_y)), w,
+        std.float.min_f32(h, vh - m * 2.0f32))
+}
+
+fn spawn_hint_layout(face: Typeface, vm: client_core.HudViewModel, b: Inline[u16, 44],
+    minimap: ui_im.Rect, status: ui_im.Rect, show_minimap: bool, u: f32, vw: f32, m: f32) ->
+    ui_im.Rect noalloc {
+    if !float.gt(vm.spawn_hint_s, 0.0f32) || vm.controls_open || vm.scoreboard_open ||
+        vm.life_state != game_rules.LIFE_ALIVE {
+        return ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let cap = ts_caption(u)
+    let pad = sp(u, 10.0f32)
+    let row_h = px(18.0f32 * u)
+    let sp4 = sp(u, 4.0f32)
+    let l1 = bracket_key_width(face, cap, bound_key(b, client_core.ACT_INTERACT)) + sp4 + str_width(
+        face, cap, "Enter vehicle · Revive")
+    let l2 = bracket_key_width(face, cap, bound_key(b, client_core.ACT_PRIMARY)) + str_width(face,
+        cap, "-") + bracket_key_width(face, cap, bound_key(b, client_core.ACT_GADGET)) + sp4 +
+        str_width(face, cap, "Loadout · ") + bracket_key_width(face, cap,
+        bound_key(b, client_core.ACT_BANDAGE)) + sp4 + str_width(face, cap, "Bandage")
+    let l3 = bracket_key_width(face, cap, bound_key(b, client_core.ACT_FIRE_MODE)) + sp4 +
+        str_width(face, cap, "Fire mode · Hold ") + bracket_key_width(face, cap,
+        bound_key(b, client_core.ACT_CONTROLS)) + sp4 + str_width(face, cap, "Controls")
+    let inner_w = std.float.max_f32(std.float.max_f32(l1, l2), l3)
+    let w = px(std.float.min_f32(inner_w + pad * 2.0f32 + sp(u, 4.0f32), vw - m * 2.0f32))
+    let h = px(pad * 2.0f32 + row_h * 4.0f32 + sp(u, 2.0f32) * 3.0f32)
+    let top = if show_minimap {
+        minimap.y + minimap.h + sp(u, 10.0f32)
+    } else {
+        m
+    }
+    if float.gt(top + h + sp(u, 10.0f32), status.y) {
+        return ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    ui_im.rect(m, px(top), w, h)
+}
+
 pub fn hud_layout(face: Typeface, vm: client_core.HudViewModel, u: f32, vw: f32, vh: f32) ->
     HudLayout noalloc {
+    hud_layout_for(face, vm, client_core.default_bindings(), true, u, vw, vh)
+}
+
+pub fn hud_layout_for(face: Typeface, vm: client_core.HudViewModel, b: Inline[u16, 44],
+    show_minimap: bool, u: f32, vw: f32, vh: f32) -> HudLayout noalloc {
     let m = sp(u, 24.0f32)
     let pad = sp(u, 12.0f32)
     // Minimap: square well under a title band, always whole inside the viewport.
@@ -319,7 +623,8 @@ pub fn hud_layout(face: Typeface, vm: client_core.HudViewModel, u: f32, vw: f32,
     let chips = ui_im.rect(px((vw - chips_w) * 0.5f32), strip.y + strip.h + chip_gap, chips_w,
         chip + sp(u, 4.0f32) + bar_h(u))
     let compass = ui_im.rect(strip.x, chips.y + chips.h + chip_gap, strip_w, px(44.0f32 * u))
-    let contested_w = px(str_width(face, ts_caption(u), "CONTESTED") + sp(u, 8.0f32) * 2.0f32)
+    let contested_w = px(str_width(face, ts_caption(u), "CAPTURING A 100%") + sp(u, 8.0f32) *
+        2.0f32)
     let contested = ui_im.rect(px((vw - contested_w) * 0.5f32),
         compass.y + compass.h + sp(u, 4.0f32), contested_w, px(22.0f32 * u))
     // Killfeed: right column; drops below the centre cluster when the window is too narrow.
@@ -360,28 +665,57 @@ pub fn hud_layout(face: Typeface, vm: client_core.HudViewModel, u: f32, vw: f32,
     let status_h = pad * 2.0f32 + status_row_h(u) + sp(u, 8.0f32) + bar_h(u) + sp(u, 4.0f32) +
         std.float.max_f32(1.0f32, px(2.0f32 * u)) + squad_h
     let status = ui_im.rect(m, vh - m - status_h, status_inner + pad * 2.0f32, status_h)
-    // Weapon (bottom-right): name, ammo, fire mode and grenade chips, reload bar.
+    // Weapon (bottom-right): name, ammo, fire mode and gadget chips, reload bar.
     let name_w = str_width(face, ts_caption(u), weapon_name(vm.weapon_id)) + sp(u, 16.0f32) +
         str_width(face, ts_caption(u), "RELOADING")
-    let chips_row_w = fire_chip_w(face, u) + sp(u, 8.0f32) + frag_chip_w(face, u)
+    let chips_row_w = fire_chip_w(face, u, vm.weapon_id, b) + sp(u, 8.0f32) + frag_chip_w(face, u,
+        vm.loadout[2].weapon_id, b)
     let weapon_inner = px(std.float.max_f32(std.float.max_f32(name_w, ammo_width(face, u)),
         std.float.max_f32(chips_row_w, 180.0f32 * u)))
     let weapon_h = pad * 2.0f32 + px(16.0f32 * u) + sp(u, 4.0f32) + px(40.0f32 * u) + sp(u,
         8.0f32) + weapon_chip_h(u) + sp(u, 8.0f32) + bar_h(u)
     let weapon_w = weapon_inner + pad * 2.0f32
     let weapon = ui_im.rect(vw - m - weapon_w, vh - m - weapon_h, weapon_w, weapon_h)
-    let vehicle_h = if vm.vehicle.embarked {
-        pad * 2.0f32 + px(20.0f32 * u) + sp(u, 4.0f32) + bar_h(u) + sp(u, 8.0f32) + px(12.0f32 * u)
+    // Loadout bar (2x2 slots: primary, sidearm, gadget, bandage) above weapon when alive on foot.
+    let lpad = sp(u, 6.0f32)
+    let lgap = sp(u, 4.0f32)
+    let loadout = if vm.life_state == game_rules.LIFE_ALIVE && !vm.vehicle.embarked {
+        let lw = px(std.float.max_f32(weapon_w, loadout_cell_w(face, u, b) * 2.0f32 + lgap + lpad *
+            2.0f32))
+        let lh = px(lpad * 2.0f32 + loadout_row_h(u) * 2.0f32 + lgap)
+        ui_im.rect(vw - m - lw, weapon.y - sp(u, 6.0f32) - lh, lw, lh)
     } else {
-        0.0f32
+        ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
     }
-    let vehicle = ui_im.rect(weapon.x, weapon.y - sp(u, 8.0f32) - vehicle_h, weapon_w, vehicle_h)
+    // Vehicle block (hull, seat list with keys, controls strip) above weapon when embarked.
+    let vehicle = if vm.vehicle.embarked {
+        let seats: u64 = int.widen(order.min(vm.vehicle.seats, 4u8))
+        let mut seats_w = 0.0f32
+        for s in 0u64 .. seats {
+            if s > 0u64 {
+                seats_w = seats_w + sp(u, 4.0f32)
+            }
+            seats_w = seats_w + vehicle_seat_chip_w(face, u, vm.vehicle.kind, s, b)
+        }
+        let ctrl_w = vehicle_controls_w(face, u, vm.vehicle, b)
+        let vw_need = px(std.float.max_f32(weapon_w, std.float.max_f32(seats_w, ctrl_w) + pad *
+            2.0f32))
+        let vw_clamped = std.float.min_f32(vw_need, vw - m * 2.0f32)
+        let vh_need = px(pad * 2.0f32 + px(20.0f32 * u) + sp(u, 4.0f32) + bar_h(u) + sp(u, 8.0f32) +
+            px(22.0f32 * u) + sp(u, 6.0f32) + px(18.0f32 * u))
+        ui_im.rect(vw - m - vw_clamped, weapon.y - sp(u, 8.0f32) - vh_need, vw_clamped, vh_need)
+    } else {
+        ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
     // Net telemetry: bottom centre, sized from its widest readout.
     let net_w = px(str_width(face, ts_small(u),
         "RTT 000 ms   Jitter 00.0   Loss 00.0%   Slew +0.0%   P3 00") + pad * 2.0f32 + sp(u,
         8.0f32))
     let net_h = px(24.0f32 * u)
     let net = ui_im.rect(px((vw - net_w) * 0.5f32), vh - m - net_h, net_w, net_h)
+    let prompt = prompt_layout(face, vm, b, u, vw, vh, net)
+    let controls = controls_layout(vm, strip, u, vw, vh, m)
+    let spawn_hint = spawn_hint_layout(face, vm, b, minimap, status, show_minimap, u, vw, m)
     let (downed, downed_bleed, downed_revive, downed_hold) = downed_layout(face, vm, u, vw, vh, net)
     // Scoreboard: centred table under the strip.
     let sb_w = px(std.float.min_f32(1120.0f32 * u, vw - m * 2.0f32))
@@ -399,7 +733,8 @@ pub fn hud_layout(face: Typeface, vm: client_core.HudViewModel, u: f32, vw: f32,
     HudLayout(u: u, margin: m, minimap: minimap, minimap_band: band, strip: strip,
         strip_side_w: side_w, chips: chips, chip: chip, chip_gap: chip_gap, compass: compass,
         contested: contested, killfeed: killfeed, killfeed_row_h: row_h, status: status,
-        weapon: weapon, vehicle: vehicle, net: net, scoreboard: scoreboard, downed: downed,
+        weapon: weapon, loadout: loadout, vehicle: vehicle, prompt: prompt, controls: controls,
+        spawn_hint: spawn_hint, net: net, scoreboard: scoreboard, downed: downed,
         downed_bleed: downed_bleed, downed_revive: downed_revive, downed_hold: downed_hold)
 }
 
@@ -505,10 +840,24 @@ pub fn compose_match_hud(mut hud: HudRenderer, vm: client_core.HudViewModel,
     vh: f32) -> Result[(), String] {
     let mut model = vm
     model.scoreboard_open = input.scoreboard
+    model.controls_open = input.controls_overlay
+    if input.semi_auto && client_core.weapon_has_fire_mode_switch(model.weapon_id) {
+        model.fire_mode = client_core.FIRE_SEMI
+    }
     hud.show_telemetry = input.telemetry
     apply_hud_settings(mut hud, input.settings, frame_ns)
     track_give_up(mut hud, vm.life_state, input.buttons & netcode.types.BTN_USE_SEAT != 0u16,
         frame_ns)
+    if !hud.spawn_hint_seen && vm.life_state == game_rules.LIFE_ALIVE {
+        hud.spawn_hint_seen = true
+        hud.spawn_hint_s = SPAWN_HINT_DURATION_S
+    } else if float.gt(hud.spawn_hint_s, 0.0f32) {
+        let dt: f32 = float.from_int(order.min(frame_ns, 250000000u64)) * 1.0e-9f32
+        hud.spawn_hint_s = std.float.max_f32(0.0f32, hud.spawn_hint_s - dt)
+    }
+    if !float.gt(model.spawn_hint_s, 0.0f32) {
+        model.spawn_hint_s = hud.spawn_hint_s
+    }
     let rendered = bound bytes 0 {
         render_hud_frame(mut hud, model, map, vw, vh)
     }
@@ -522,7 +871,7 @@ pub fn render_hud_frame(mut r: HudRenderer, vm: client_core.HudViewModel,
     map: conquest_map.ConquestMapLayout, vw: f32, vh: f32) {
     r.frames += 1u64
     let u = ui_unit(vw, vh, r.ui_scale)
-    r.layout = hud_layout(r.face, vm, u, vw, vh)
+    r.layout = hud_layout_for(r.face, vm, r.bindings, r.show_minimap, u, vw, vh)
     let l = r.layout
     let pal = r.palette
     ui_im.begin_frame(mut r.ctx, vw, vh, r.input)
@@ -540,12 +889,18 @@ pub fn render_hud_frame(mut r: HudRenderer, vm: client_core.HudViewModel,
     draw_killfeed(mut r.ctx, mut r.text, r.face, pal, l, vm)
     draw_reticle(mut r.ctx, r.face, l, vm, vw, vh, r.crosshair,
         crosshair_colour(r.crosshair_colour))
+    draw_context_prompt(mut r.ctx, mut r.text, r.face, l, vm, r.bindings)
     draw_status_panel(mut r.ctx, mut r.text, r.face, l, vm, r.self_talking)
     // A downed soldier has no weapon in hand; the downed panel speaks instead.
     if vm.life_state == game_rules.LIFE_DOWNED {
-        draw_downed_panel(mut r.ctx, mut r.text, r.face, l, vm, r.interact_key, r.give_up_s)
+        draw_downed_panel(mut r.ctx, mut r.text, r.face, l, vm,
+            bound_key(r.bindings, client_core.ACT_INTERACT), r.give_up_s)
     } else {
-        draw_weapon_panel(mut r.ctx, mut r.text, r.face, l, vm)
+        draw_loadout_bar(mut r.ctx, mut r.text, r.face, l, vm, r.bindings)
+        draw_weapon_panel(mut r.ctx, mut r.text, r.face, l, vm, r.bindings)
+    }
+    if float.gt(l.spawn_hint.w, 0.0f32) {
+        draw_spawn_hint(mut r.ctx, mut r.text, r.face, l, vm, r.bindings)
     }
     if client_core.world_stale(vm.net) {
         draw_stale_notice(mut r.ctx, r.face, u, reticle_center(vw, vh))
@@ -556,6 +911,9 @@ pub fn render_hud_frame(mut r: HudRenderer, vm: client_core.HudViewModel,
     if r.show_fps || r.show_ping {
         draw_perf_chip(mut r.ctx, mut r.text, r.face, l, vm, r.show_fps, r.show_ping, r.frame_ns,
             r.show_telemetry)
+    }
+    if vm.controls_open && !vm.scoreboard_open {
+        draw_controls_overlay(mut r.ctx, mut r.text, r.face, l, r.bindings)
     }
     if vm.scoreboard_open {
         draw_scoreboard(mut r.ctx, mut r.text, r.face, pal, l, vm, vw, vh)
@@ -675,12 +1033,28 @@ fn draw_conquest_strip(
             } else {
                 team_base(pal, vm.capture_team)
             }
-            ui_im.draw.progress_bar(mut ctx, bar, clamp01(vm.capture_progress), col_plate(), fill)
+            let frac = clamp01(vm.capture_progress)
+            ui_im.draw.progress_bar(mut ctx, bar, frac, col_plate(), fill)
+            let p = l.contested
             if vm.contested {
-                let p = l.contested
                 ui_im.draw.rect_filled(mut ctx, p, col_red_deep())
-                let _ = draw_str(mut ctx, face, ts_caption(u), "CONTESTED", p.x + p.w * 0.5f32,
+                list.clear(mut t)
+                append_str(mut t, "CONTESTED ")
+                list.push(mut t, flag_letter(f.id))
+                let _ = draw_text(mut ctx, face, ts_caption(u), t, p.x + p.w * 0.5f32,
                     baseline_in(p.y, p.h, ts_caption(u)), ALIGN_CENTER, col_paper())
+            } else {
+                ui_im.draw.rect_filled(mut ctx, p, col_plate())
+                ui_im.draw.progress_bar(mut ctx, ui_im.rect(p.x, p.y + p.h - bh, p.w, bh), frac,
+                    ui_im.color_with_alpha(col_paper(), 40u8), fill)
+                list.clear(mut t)
+                append_str(mut t, "CAPTURING ")
+                list.push(mut t, flag_letter(f.id))
+                list.push(mut t, b' ')
+                ui_im.draw.fmt_u64_into(mut t, round_u64(frac * 100.0f32))
+                list.push(mut t, b'%')
+                let _ = draw_text(mut ctx, face, ts_caption(u), t, p.x + p.w * 0.5f32,
+                    baseline_in(p.y, p.h - bh, ts_caption(u)), ALIGN_CENTER, col_paper())
             }
         }
     }
@@ -973,20 +1347,302 @@ fn draw_reticle(mut ctx: ui_im.UiContext, face: Typeface, l: HudLayout,
             math3d.Vec2(x: c.x + sx * ring1, y: c.y + sy * ring1), px(6.0f32 * u) + 1.0f32,
             ui_im.color_scale_alpha(col_signal_red(), clamp01(d.intensity)))
     }
-    // Revive / bleeding banner below the reticle, sized to its words.
-    if vm.revive_prompt {
-        let b = draw_banner(mut ctx, face, u, c, c.y + 150.0f32 * u, "Revive", "Hold E",
-            col_plate(), col_paper())
-        ui_im.draw.rect_filled(mut ctx, ui_im.rect(b.x, b.y, std.float.max_f32(2.0f32, px(3.0f32 *
-            u)), b.h), col_enamel_green())
-        if float.gt(vm.revive_progress, 0.0f32) {
-            ui_im.draw.progress_bar(mut ctx, ui_im.rect(b.x, b.y + b.h, b.w, bar_h(u)),
-                vm.revive_progress, col_plate(), col_enamel_green())
-        }
-    } else if vm.bleeding {
-        let _ = draw_banner(mut ctx, face, u, c, c.y + 150.0f32 * u, "Bleeding", "Bandage 4",
-            col_ochre(), col_ink())
+}
+
+// --- Context action prompt (below reticle, driven by live keybinds) ---------------------------
+fn draw_context_prompt(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: HudLayout,
+    vm: client_core.HudViewModel, b: Inline[u16, 44]) {
+    let p = l.prompt
+    if !float.gt(p.w, 0.0f32) {
+        return
     }
+    let kind = context_prompt_kind(vm)
+    if kind == PROMPT_NONE {
+        return
+    }
+    let u = l.u
+    let pad = sp(u, 12.0f32)
+    let body = ts_body_bold(u)
+    let accent_w = std.float.max_f32(2.0f32, px(3.0f32 * u))
+    let (fill, fg, accent) = if kind == PROMPT_REVIVE {
+        (col_plate(), col_paper(), col_enamel_green())
+    } else if kind == PROMPT_VEHICLE {
+        (col_plate(), col_paper(), col_swiss_blue())
+    } else if kind == PROMPT_BLEED {
+        (col_ochre(), col_ink(), col_ink())
+    } else if kind == PROMPT_RELOAD && vm.mag == 0u16 {
+        (col_plate(), col_paper(), col_ochre())
+    } else {
+        (col_plate(), col_paper(), col_paper())
+    }
+    ui_im.draw.rect_filled(mut ctx, p, fill)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(p.x, p.y, accent_w, p.h), accent)
+    list.clear(mut t)
+    if kind == PROMPT_REVIVE {
+        append_key_bracket(mut t, bound_key(b, client_core.ACT_INTERACT))
+        append_str(mut t, " Hold to revive")
+    } else if kind == PROMPT_VEHICLE {
+        let nv = vm.nearby_vehicle
+        append_key_bracket(mut t, bound_key(b, client_core.ACT_INTERACT))
+        append_str(mut t, " Enter ")
+        append_str(mut t, vehicle_title(nv.kind))
+        append_str(mut t, " — ")
+        append_str(mut t, seat_role_name(nv.kind, nv.seat))
+    } else if kind == PROMPT_BLEED {
+        append_key_bracket(mut t, bound_key(b, client_core.ACT_BANDAGE))
+        append_str(mut t, " Bandage")
+    } else if kind == PROMPT_RELOAD {
+        append_key_bracket(mut t, bound_key(b, client_core.ACT_RELOAD))
+        append_str(mut t, " Reload")
+    } else {
+        append_key_bracket(mut t, bound_key(b, client_core.ACT_FIRE))
+        list.push(mut t, b' ')
+        append_str(mut t, gadget_action_label(vm.weapon_id))
+    }
+    let _ = draw_text(mut ctx, face, body, t, p.x + accent_w + pad, baseline_in(p.y, p.h, body),
+        ALIGN_LEFT, fg)
+    if kind == PROMPT_REVIVE && float.gt(vm.revive_progress, 0.0f32) {
+        ui_im.draw.progress_bar(mut ctx, ui_im.rect(p.x, p.y + p.h, p.w, bar_h(u)),
+            clamp01(vm.revive_progress), col_plate(), col_enamel_green())
+    }
+}
+
+// --- Loadout bar (2x2 slots: primary, sidearm, gadget, bandage) -------------------------------
+fn draw_loadout_cell(
+    mut ctx: ui_im.UiContext,
+    mut t: Bytes,
+    face: Typeface,
+    r: ui_im.Rect,
+    key: u16,
+    label: String,
+    a: u16,
+    b_count: Option[u16],
+    selected: bool,
+    alert: bool,
+    u: f32,
+) {
+    let cap = ts_caption(u)
+    let pad = sp(u, 6.0f32)
+    let (fill, key_c, fg) = if alert {
+        (col_ochre(), col_ink(), col_ink())
+    } else if selected {
+        (col_paper(), col_ink(), col_ink())
+    } else {
+        (ui_im.color_with_alpha(col_paper(), 18u8), col_paper(), col_paper_muted())
+    }
+    ui_im.draw.rect_filled(mut ctx, r, fill)
+    let base = baseline_in(r.y, r.h, cap)
+    let mut pen = r.x + pad
+    list.clear(mut t)
+    append_key_bracket(mut t, key)
+    pen += draw_text(mut ctx, face, cap, t, pen, base, ALIGN_LEFT, key_c) + sp(u, 4.0f32)
+    let _ = draw_str(mut ctx, face, cap, label, pen, base, ALIGN_LEFT, fg)
+    list.clear(mut t)
+    ui_im.draw.fmt_u64_into(mut t, int.widen(a))
+    if let Some(res) = b_count {
+        list.push(mut t, b'/')
+        ui_im.draw.fmt_u64_into(mut t, int.widen(res))
+    }
+    let _ = draw_text(mut ctx, face, cap, t, r.x + r.w - pad, base, ALIGN_RIGHT, fg)
+}
+
+fn draw_loadout_bar(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: HudLayout,
+    vm: client_core.HudViewModel, b: Inline[u16, 44]) {
+    let p = l.loadout
+    if !float.gt(p.w, 0.0f32) {
+        return
+    }
+    let u = l.u
+    let pad = sp(u, 6.0f32)
+    let gap = sp(u, 4.0f32)
+    let rh = loadout_row_h(u)
+    let cw = px((p.w - pad * 2.0f32 - gap) * 0.5f32)
+    let x0 = p.x + pad
+    let x1 = x0 + cw + gap
+    let y0 = p.y + pad
+    let y1 = y0 + rh + gap
+    ui_im.draw.rect_filled(mut ctx, p, col_plate())
+    let s0 = vm.loadout[0]
+    let s1 = vm.loadout[1]
+    let s2 = vm.loadout[2]
+    draw_loadout_cell(mut ctx, mut t, face, ui_im.rect(x0, y0, cw, rh),
+        bound_key(b, client_core.ACT_PRIMARY), weapon_tag(s0.weapon_id), s0.mag, Some(s0.reserve),
+        vm.active_slot == game_rules.SLOT_PRIMARY, false, u)
+    draw_loadout_cell(mut ctx, mut t, face, ui_im.rect(x1, y0, cw, rh),
+        bound_key(b, client_core.ACT_SECONDARY), weapon_tag(s1.weapon_id), s1.mag, Some(s1.reserve),
+        vm.active_slot == game_rules.SLOT_SECONDARY, false, u)
+    draw_loadout_cell(mut ctx, mut t, face, ui_im.rect(x0, y1, cw, rh),
+        bound_key(b, client_core.ACT_GADGET), weapon_tag(s2.weapon_id), s2.mag + s2.reserve, None,
+        vm.active_slot == game_rules.SLOT_GADGET, false, u)
+    draw_loadout_cell(mut ctx, mut t, face, ui_im.rect(x1, y1, cw, rh),
+        bound_key(b, client_core.ACT_BANDAGE), "BDG", int.widen(vm.bandages), None, false,
+        vm.bleeding, u)
+}
+
+// --- First-spawn fading hint card -------------------------------------------------------------
+fn draw_spawn_hint(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: HudLayout,
+    vm: client_core.HudViewModel, b: Inline[u16, 44]) {
+    let p = l.spawn_hint
+    if !float.gt(p.w, 0.0f32) {
+        return
+    }
+    let alpha = clamp01(vm.spawn_hint_s / 2.0f32)
+    if !float.gt(alpha, 0.004f32) {
+        return
+    }
+    let u = l.u
+    let pad = sp(u, 10.0f32)
+    let rh = px(18.0f32 * u)
+    let gap = sp(u, 2.0f32)
+    let cap = ts_caption(u)
+    let accent_w = std.float.max_f32(2.0f32, px(3.0f32 * u))
+    let plate = ui_im.color_scale_alpha(col_plate(), alpha)
+    let blue = ui_im.color_scale_alpha(col_swiss_blue(), alpha)
+    let paper = ui_im.color_scale_alpha(col_paper(), alpha)
+    let muted = ui_im.color_scale_alpha(col_paper_muted(), alpha)
+    ui_im.draw.rect_filled(mut ctx, p, plate)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(p.x, p.y, accent_w, p.h), blue)
+    let x = p.x + accent_w + pad
+    let mut y = p.y + pad
+    let _ = draw_str(mut ctx, face, cap, "QUICK CONTROLS", x, baseline_in(y, rh, cap), ALIGN_LEFT,
+        muted)
+    y = y + rh + gap
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_INTERACT))
+    append_str(mut t, " Enter vehicle · Revive")
+    let _ = draw_text(mut ctx, face, cap, t, x, baseline_in(y, rh, cap), ALIGN_LEFT, paper)
+    y = y + rh + gap
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_PRIMARY))
+    list.push(mut t, b'-')
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_GADGET))
+    append_str(mut t, " Loadout · ")
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_BANDAGE))
+    append_str(mut t, " Bandage")
+    let _ = draw_text(mut ctx, face, cap, t, x, baseline_in(y, rh, cap), ALIGN_LEFT, paper)
+    y = y + rh + gap
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_FIRE_MODE))
+    append_str(mut t, " Fire mode · Hold ")
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_CONTROLS))
+    append_str(mut t, " Controls")
+    let _ = draw_text(mut ctx, face, cap, t, x, baseline_in(y, rh, cap), ALIGN_LEFT, paper)
+}
+
+// --- Hold-key controls reference overlay ------------------------------------------------------
+fn draw_control_row(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, x: f32, y: f32, w: f32,
+    h: f32, label: String, u: f32) {
+    let cap = ts_caption(u)
+    let base = baseline_in(y, h, cap)
+    let _ = draw_str(mut ctx, face, cap, label, x, base, ALIGN_LEFT, col_paper_muted())
+    let _ = draw_text(mut ctx, face, cap, t, x + w, base, ALIGN_RIGHT, col_paper())
+}
+
+fn draw_controls_overlay(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: HudLayout,
+    b: Inline[u16, 44]) {
+    let p = l.controls
+    if !float.gt(p.w, 0.0f32) {
+        return
+    }
+    let u = l.u
+    let pad = sp(u, 14.0f32)
+    let cap = ts_caption(u)
+    let head = ts_title(u)
+    ui_im.draw.rect_filled(mut ctx, p, col_plate())
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(p.x, p.y, p.w, rule_px(u) * 2.0f32),
+        col_signal_red())
+    let x0 = p.x + pad
+    let x1 = p.x + p.w - pad
+    let hh = px(28.0f32 * u)
+    let _ = draw_str(mut ctx, face, head, "CONTROLS", x0, baseline_in(p.y + pad, hh, head),
+        ALIGN_LEFT, col_paper())
+    list.clear(mut t)
+    append_str(mut t, "HOLD ")
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_CONTROLS))
+    let _ = draw_text(mut ctx, face, cap, t, x1, baseline_in(p.y + pad, hh, cap), ALIGN_RIGHT,
+        col_paper_muted())
+    let col_gap = sp(u, 24.0f32)
+    let col_w = px((p.w - pad * 2.0f32 - col_gap) * 0.5f32)
+    let lx = x0
+    let rx = x0 + col_w + col_gap
+    let sec_y = p.y + pad + hh + sp(u, 8.0f32)
+    let sec_h = px(18.0f32 * u)
+    let _ = draw_str(mut ctx, face, cap, "MOVEMENT & COMBAT", lx, baseline_in(sec_y, sec_h, cap),
+        ALIGN_LEFT, col_ochre())
+    let _ = draw_str(mut ctx, face, cap, "LOADOUT, VEHICLES & TEAM", rx,
+        baseline_in(sec_y, sec_h, cap), ALIGN_LEFT, col_ochre())
+    let row_h = px(22.0f32 * u)
+    let mut y = sec_y + sec_h + sp(u, 6.0f32)
+    // Left column (8 rows)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_FORWARD))
+    list.push(mut t, b'/')
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_LEFT))
+    list.push(mut t, b'/')
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_BACK))
+    list.push(mut t, b'/')
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_RIGHT))
+    draw_control_row(mut ctx, mut t, face, lx, y, col_w, row_h, "Move / Drive", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_JUMP))
+    draw_control_row(mut ctx, mut t, face, lx, y + row_h, col_w, row_h, "Jump / Heli Climb", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_SPRINT))
+    draw_control_row(mut ctx, mut t, face, lx, y + row_h * 2.0f32, col_w, row_h, "Sprint", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_CROUCH))
+    draw_control_row(mut ctx, mut t, face, lx, y + row_h * 3.0f32, col_w, row_h, "Crouch / Descend",
+        u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_PRONE))
+    draw_control_row(mut ctx, mut t, face, lx, y + row_h * 4.0f32, col_w, row_h, "Prone", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_FIRE))
+    draw_control_row(mut ctx, mut t, face, lx, y + row_h * 5.0f32, col_w, row_h,
+        "Fire / Use Gadget", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_AIM))
+    draw_control_row(mut ctx, mut t, face, lx, y + row_h * 6.0f32, col_w, row_h, "Aim Down Sights",
+        u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_RELOAD))
+    append_str(mut t, " / ")
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_FIRE_MODE))
+    draw_control_row(mut ctx, mut t, face, lx, y + row_h * 7.0f32, col_w, row_h,
+        "Reload / Fire Mode", u)
+    // Right column (8 rows)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_PRIMARY))
+    append_str(mut t, " / ")
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_SECONDARY))
+    draw_control_row(mut ctx, mut t, face, rx, y, col_w, row_h, "Primary / Sidearm", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_GADGET))
+    append_str(mut t, " / ")
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_GRENADE))
+    draw_control_row(mut ctx, mut t, face, rx, y + row_h, col_w, row_h, "Gadget / Grenade", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_BANDAGE))
+    draw_control_row(mut ctx, mut t, face, rx, y + row_h * 2.0f32, col_w, row_h, "Bandage Bleed", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_INTERACT))
+    draw_control_row(mut ctx, mut t, face, rx, y + row_h * 3.0f32, col_w, row_h,
+        "Enter / Exit / Revive", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_PRIMARY))
+    list.push(mut t, b'-')
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_GRENADE))
+    draw_control_row(mut ctx, mut t, face, rx, y + row_h * 4.0f32, col_w, row_h, "Vehicle Seats", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_SCOREBOARD))
+    draw_control_row(mut ctx, mut t, face, rx, y + row_h * 5.0f32, col_w, row_h, "Scoreboard", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_PTT))
+    draw_control_row(mut ctx, mut t, face, rx, y + row_h * 6.0f32, col_w, row_h, "Push to Talk", u)
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_TELEMETRY))
+    draw_control_row(mut ctx, mut t, face, rx, y + row_h * 7.0f32, col_w, row_h, "Net Telemetry", u)
+    let _ = y
 }
 
 fn draw_banner(
@@ -1238,7 +1894,7 @@ fn draw_status_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: 
 
 // --- Bottom-right weapon & vehicle ------------------------------------------------------------
 fn draw_weapon_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: HudLayout,
-    vm: client_core.HudViewModel) {
+    vm: client_core.HudViewModel, b: Inline[u16, 44]) {
     let u = l.u
     let p = l.weapon
     let pad = sp(u, 12.0f32)
@@ -1270,16 +1926,27 @@ fn draw_weapon_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: 
     ui_im.draw.fmt_u64_into(mut t, int.widen(vm.reserve))
     let _ = draw_text(mut ctx, face, ts_title(u), t, x0 + mw + sp(u, 8.0f32), base, ALIGN_LEFT,
         col_paper_muted())
-    // Chips: fire mode (outline) and grenades (paper fill).
+    // Chips: fire mode (with switch key when switchable) and equipped class gadget (with key).
     let chip_y = ammo_y + ammo_h + sp(u, 8.0f32)
     let ch = weapon_chip_h(u)
-    let fm = ui_im.rect(x0, chip_y, fire_chip_w(face, u), ch)
+    let fm = ui_im.rect(x0, chip_y, fire_chip_w(face, u, vm.weapon_id, b), ch)
     draw_frame(mut ctx, fm, rule_px(u), col_paper_muted())
-    let _ = draw_str(mut ctx, face, cap, fire_mode_name(vm.fire_mode), fm.x + fm.w * 0.5f32,
-        baseline_in(fm.y, ch, cap), ALIGN_CENTER, col_paper())
-    let gd = ui_im.rect(fm.x + fm.w + sp(u, 8.0f32), chip_y, frag_chip_w(face, u), ch)
+    list.clear(mut t)
+    if client_core.weapon_has_fire_mode_switch(vm.weapon_id) {
+        append_key_bracket(mut t, bound_key(b, client_core.ACT_FIRE_MODE))
+        list.push(mut t, b' ')
+    }
+    append_str(mut t, fire_mode_name(vm.fire_mode))
+    let _ = draw_text(mut ctx, face, cap, t, fm.x + fm.w * 0.5f32, baseline_in(fm.y, ch, cap),
+        ALIGN_CENTER, col_paper())
+    let gwid = vm.loadout[2].weapon_id
+    let gd = ui_im.rect(fm.x + fm.w + sp(u, 8.0f32), chip_y, frag_chip_w(face, u, gwid, b), ch)
     ui_im.draw.rect_filled(mut ctx, gd, col_paper())
-    let _ = draw_str(mut ctx, face, cap, "FRAG", gd.x + sp(u, 8.0f32), baseline_in(gd.y, ch, cap),
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, client_core.ACT_GADGET))
+    list.push(mut t, b' ')
+    append_str(mut t, gadget_short(gwid))
+    let _ = draw_text(mut ctx, face, cap, t, gd.x + sp(u, 8.0f32), baseline_in(gd.y, ch, cap),
         ALIGN_LEFT, col_ink())
     let _ = draw_u64(mut ctx, mut t, face, cap, int.widen(vm.gadget_count),
         gd.x + gd.w - sp(u, 8.0f32), baseline_in(gd.y, ch, cap), ALIGN_RIGHT, col_ink())
@@ -1291,8 +1958,8 @@ fn draw_weapon_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: 
     } else {
         ui_im.draw.rect_filled(mut ctx, rb, ui_im.color_with_alpha(col_paper(), 40u8))
     }
-    // Vehicle block above the weapon panel when embarked.
-    if vm.vehicle.embarked {
+    // Vehicle block above the weapon panel when embarked: hull, seat list with keys, controls.
+    if vm.vehicle.embarked && float.gt(l.vehicle.w, 0.0f32) {
         let vr = l.vehicle
         ui_im.draw.rect_filled(mut ctx, vr, col_plate())
         let vx0 = vr.x + pad
@@ -1318,23 +1985,76 @@ fn draw_weapon_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: 
         } else {
             col_paper()
         })
-        // Seat pips: own seat filled paper, others outlined.
-        let pip = px(12.0f32 * u)
-        let seats: u64 = int.widen(if vm.vehicle.seats > 8u8 {
-            8u8
-        } else {
-            vm.vehicle.seats
-        })
+        // Seat list with bound keys (1-4).
+        let seat_y = hb.y + hb.h + sp(u, 8.0f32)
+        let seat_h = px(22.0f32 * u)
+        let seats: u64 = int.widen(order.min(vm.vehicle.seats, 4u8))
+        let mut sx = vx0
         for s in 0u64 .. seats {
-            let sf: f32 = float.from_int(s)
-            let pr = ui_im.rect(vx0 + sf * (pip + sp(u, 4.0f32)), hb.y + hb.h + sp(u, 8.0f32), pip,
-                pip)
-            if s == int.widen(vm.vehicle.seat) {
-                ui_im.draw.rect_filled(mut ctx, pr, col_paper())
-            } else {
-                draw_frame(mut ctx, pr, rule_px(u), col_paper_muted())
+            let sw = vehicle_seat_chip_w(face, u, vm.vehicle.kind, s, b)
+            if float.gt(sx + sw, vx1 + 0.5f32) {
+                break
             }
+            let sr = ui_im.rect(sx, seat_y, sw, seat_h)
+            let is_mine = s == int.widen(vm.vehicle.seat)
+            let occ = (vm.vehicle.occupied_mask & (1u8 << int.truncate(s))) != 0u8
+            let fg = if is_mine {
+                ui_im.draw.rect_filled(mut ctx, sr, col_paper())
+                col_ink()
+            } else if occ {
+                ui_im.draw.rect_filled(mut ctx, sr, ui_im.color_with_alpha(col_paper(), 36u8))
+                ui_im.draw.rect_filled(mut ctx,
+                    ui_im.rect(sr.x, sr.y, std.float.max_f32(2.0f32, px(2.0f32 * u)), sr.h),
+                    col_enamel_green())
+                col_paper()
+            } else {
+                draw_frame(mut ctx, sr, rule_px(u), col_paper_muted())
+                col_paper_muted()
+            }
+            list.clear(mut t)
+            append_key_bracket(mut t, bound_key(b, seat_action_for(s)))
+            list.push(mut t, b' ')
+            append_str(mut t, seat_role_name(vm.vehicle.kind, int.truncate(s)))
+            let _ = draw_text(mut ctx, face, cap, t, sr.x + sr.w * 0.5f32,
+                baseline_in(sr.y, sr.h, cap), ALIGN_CENTER, fg)
+            sx = sx + sw + sp(u, 4.0f32)
         }
+        // Vehicle controls line for the current seat with bound keys.
+        let ctrl_y = seat_y + seat_h + sp(u, 6.0f32)
+        let ctrl_h = px(18.0f32 * u)
+        list.clear(mut t)
+        if vm.vehicle.kind == 2u8 && vm.vehicle.seat == 0u8 {
+            append_key_bracket(mut t, bound_key(b, client_core.ACT_JUMP))
+            list.push(mut t, b'/')
+            append_key_bracket(mut t, bound_key(b, client_core.ACT_CROUCH))
+            append_str(mut t, " Lift  ")
+            append_key_bracket(mut t, bound_key(b, client_core.ACT_FORWARD))
+            list.push(mut t, b'/')
+            append_key_bracket(mut t, bound_key(b, client_core.ACT_BACK))
+            append_str(mut t, " Tilt  ")
+        } else if vm.vehicle.seat == 0u8 {
+            append_key_bracket(mut t, bound_key(b, client_core.ACT_FORWARD))
+            list.push(mut t, b'/')
+            append_key_bracket(mut t, bound_key(b, client_core.ACT_BACK))
+            append_str(mut t, " Drive  ")
+            append_key_bracket(mut t, bound_key(b, client_core.ACT_LEFT))
+            list.push(mut t, b'/')
+            append_key_bracket(mut t, bound_key(b, client_core.ACT_RIGHT))
+            append_str(mut t, " Steer  ")
+        } else if vm.vehicle.kind == 1u8 && vm.vehicle.seat == 1u8 {
+            append_str(mut t, "Mouse Turret  ")
+            append_key_bracket(mut t, bound_key(b, client_core.ACT_FIRE))
+            append_str(mut t, " Fire  ")
+        } else {
+            append_key_bracket(mut t, bound_key(b, client_core.ACT_PRIMARY))
+            list.push(mut t, b'-')
+            append_key_bracket(mut t, bound_key(b, client_core.ACT_GRENADE))
+            append_str(mut t, " Seats  ")
+        }
+        append_key_bracket(mut t, bound_key(b, client_core.ACT_INTERACT))
+        append_str(mut t, " Exit")
+        let _ = draw_text(mut ctx, face, cap, t, vx0, baseline_in(ctrl_y, ctrl_h, cap), ALIGN_LEFT,
+            col_paper_muted())
     }
 }
 

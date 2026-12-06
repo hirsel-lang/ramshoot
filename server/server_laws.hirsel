@@ -4859,3 +4859,196 @@ fn bot_frag_trial(mut srv: MatchServer, x0: i32, z0: i32, range_m: f32, trial: u
     vehicles.clear_owner_rounds(mut srv.rounds, int.truncate(thrower))
     Ok((order.min(thrown, 1u64), landed))
 }
+
+// Vehicle entry over the real UDP input path:
+// 1. A soldier next to an empty Jeep presses enter, becomes the driver (seat 0), accelerates
+//    forward with throttle, switches to seat 3 (4th seat) and back, and exits.
+// 2. A soldier standing 3.8 m clear of a Tank's rear face or a Heli's nose (outside the old
+//    6.5 m center radius, inside `VEHICLE_INTERACT_REACH_M` from the hull surface) enters seat 0
+//    and moves the vehicle.
+// 3. A human boarding a friendly Tank whose driver seat is held by a bot takes seat 0 while the
+//    bot yields to a free seat, and the human moves the Tank with throttle.
+@test
+fn law_soldier_enters_drives_switches_and_exits_vehicles_over_real_input(clk: Clock, network: Net,
+    tasks: Tasks) -> Result[(), String] waits {
+    let hz = 60u32
+    let match_id = 14080u64
+    let now_ms = 28000u64
+    let key = b"ramshoot-vehicle-entry-law-key"
+    let cfg = MatchServerConfig(match_id: match_id, seed: 14080u64, zone: "eu-central", tick_hz: hz,
+        shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: DEFAULT_UDP_KERNEL_BUFFER_BYTES, cookie_k0: 0x14080u64,
+        cookie_k1: 0x7701u64, ticket_key: clone(key), enable_fow: false,
+        max_slots_per_source: 254u16)
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "driver", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 20u8))
+    let mut driver = handshake_one_client(network, clk, mut srv, take ticket, 0x1408001u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER, now_ms)?
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let empty_extra: Bytes = list.new()
+    let pid: u64 = int.widen(driver.net_cli.client_id)
+    let pid16 = driver.net_cli.client_id
+    let mut tick: u32 = 0u32
+    // Settle hulls on their pads.
+    for _ in 0u32 .. 30u32 {
+        tick += 1u32
+        let cmd = netcode.types.empty_input_cmd(tick)
+        driver.net_cli.client_tick = tick - 1u32
+        let _ = soak_send_input(mut driver, srv.bound_addr, host.mono_ns(clk), cmd, mut tx_meta)?
+        let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+        let _ = server_step_and_send_tick(mut srv, clk)
+        let pkt = recv_one_udp(mut driver.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+        let _ = soak_decode_snapshot(mut driver, pkt, host.mono_ns(clk), tick, mut open_plain,
+            empty_extra)?
+    }
+    // 1. Empty Jeep: enter from side, drive forward, switch to seat 3 (4th seat), exit.
+    let jeep_pos0 = vehicles.vehicle_position_m(srv.battlefield, 0u32)
+    game_rules.set_player_position(mut srv.rules, pid, jeep_pos0.x - 2.0f32, 4.0f32, jeep_pos0.z)
+    for step in 0u32 .. 50u32 {
+        tick += 1u32
+        let mut cmd = netcode.types.empty_input_cmd(tick)
+        if step == 0u32 {
+            cmd.buttons = netcode.types.BTN_USE_SEAT
+        } else if step <= 40u32 {
+            cmd.move_y = 127i8
+        } else if step == 42u32 {
+            cmd.weapon_slot = 3u8
+        } else if step == 46u32 {
+            cmd.buttons = netcode.types.BTN_USE_SEAT
+            cmd.weapon_slot = 3u8
+        }
+        driver.net_cli.client_tick = tick - 1u32
+        let _ = soak_send_input(mut driver, srv.bound_addr, host.mono_ns(clk), cmd, mut tx_meta)?
+        let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+        let _ = server_step_and_send_tick(mut srv, clk)
+        let pkt = recv_one_udp(mut driver.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+        let _ = soak_decode_snapshot(mut driver, pkt, host.mono_ns(clk), tick, mut open_plain,
+            empty_extra)?
+        if step == 0u32 {
+            let (vs, seat) = vehicles.find_player_seat(srv.battlefield, pid16)
+            require(vs == 0u32 && seat == 0u64,
+                "pressing enter next to an empty jeep must seat the soldier as driver")?
+        } else if step == 40u32 {
+            let jeep_pos1 = vehicles.vehicle_position_m(srv.battlefield, 0u32)
+            require(float.gt(jeep_pos1.z - jeep_pos0.z, 1.5f32),
+                "throttle from the driver seat must move the jeep forward")?
+        } else if step == 42u32 {
+            let (vs, seat) = vehicles.find_player_seat(srv.battlefield, pid16)
+            require(vs == 0u32 && seat == 3u64, "seat key 4 must move the occupant into seat 3")?
+        } else if step == 46u32 {
+            let (vs, _) = vehicles.find_player_seat(srv.battlefield, pid16)
+            require(vs == vehicles.NO_SLOT, "pressing enter while seated must exit the jeep")?
+        }
+    }
+    // 2. Tank rear face (3.8 m behind hull rear, 7.0 m from center): enters as driver and drives.
+    let tank_xf = vehicles.vehicle_transform_phys(srv.battlefield, 1u32)
+    let tank_h = vehicles.kind_half_extents_m(Tank)
+    let behind_tank = physics.math.tf_point(tank_xf, math3d.vec3.new(0.0f32, 0.0f32, -(tank_h.z +
+        3.8f32)))
+    game_rules.set_player_position(mut srv.rules, pid, behind_tank.x, 4.0f32, behind_tank.z)
+    for step in 0u32 .. 5u32 {
+        tick += 1u32
+        let mut cmd = netcode.types.empty_input_cmd(tick)
+        if step == 0u32 || step == 3u32 {
+            cmd.buttons = netcode.types.BTN_USE_SEAT
+        } else if step < 3u32 {
+            cmd.move_y = 127i8
+        }
+        driver.net_cli.client_tick = tick - 1u32
+        let _ = soak_send_input(mut driver, srv.bound_addr, host.mono_ns(clk), cmd, mut tx_meta)?
+        let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+        let _ = server_step_and_send_tick(mut srv, clk)
+        let pkt = recv_one_udp(mut driver.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+        let _ = soak_decode_snapshot(mut driver, pkt, host.mono_ns(clk), tick, mut open_plain,
+            empty_extra)?
+        if step == 0u32 {
+            let (vs, seat) = vehicles.find_player_seat(srv.battlefield, pid16)
+            require(vs == 1u32 && seat == 0u64,
+                "a soldier behind a tank within hull reach must enter as driver")?
+        }
+    }
+    // 3. Heli nose (3.8 m ahead of hull nose, 7.3 m from center): enters as pilot and lifts off.
+    let heli_xf = vehicles.vehicle_transform_phys(srv.battlefield, 2u32)
+    let heli_h = vehicles.kind_half_extents_m(Heli)
+    let before_heli = physics.math.tf_point(heli_xf, math3d.vec3.new(0.0f32, 0.0f32, heli_h.z +
+        3.8f32))
+    game_rules.set_player_position(mut srv.rules, pid, before_heli.x, 4.0f32, before_heli.z)
+    let heli_y0 = heli_xf.p.y
+    for step in 0u32 .. 43u32 {
+        tick += 1u32
+        let mut cmd = netcode.types.empty_input_cmd(tick)
+        if step == 0u32 || step == 41u32 {
+            cmd.buttons = netcode.types.BTN_USE_SEAT
+        } else if step < 41u32 {
+            cmd.buttons = netcode.types.BTN_JUMP
+        }
+        driver.net_cli.client_tick = tick - 1u32
+        let _ = soak_send_input(mut driver, srv.bound_addr, host.mono_ns(clk), cmd, mut tx_meta)?
+        let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+        let _ = server_step_and_send_tick(mut srv, clk)
+        let pkt = recv_one_udp(mut driver.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+        let _ = soak_decode_snapshot(mut driver, pkt, host.mono_ns(clk), tick, mut open_plain,
+            empty_extra)?
+        if step == 0u32 {
+            let (vs, seat) = vehicles.find_player_seat(srv.battlefield, pid16)
+            require(vs == 2u32 && seat == 0u64,
+                "a soldier ahead of a heli within hull reach must enter as pilot")?
+        } else if step == 40u32 {
+            let heli_y1 = vehicles.vehicle_position_m(srv.battlefield, 2u32).y
+            require(float.gt(heli_y1 - heli_y0, 0.5f32),
+                "holding jump in the pilot seat must lift the heli off its pad")?
+        } else if step == 41u32 {
+            let (vs, _) = vehicles.find_player_seat(srv.battlefield, pid16)
+            require(vs == vehicles.NO_SLOT, "pressing enter while piloting must exit the heli")?
+        }
+    }
+    // 4. Bot-crewed friendly Tank: human takes seat 0 while the bot yields to a free seat.
+    let Ok(_) = fill_bots(mut srv, 2u16) else {
+        return Error("bots must join")
+    }
+    let mut bot_a: u64 = SERVER_MAX_PLAYERS
+    for slot in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(srv.bots[slot]) && srv.rules.combatants.team[slot] ==
+            game_rules.TEAM_A_U8 {
+            bot_a = slot
+            break
+        }
+    }
+    require(bot_a < SERVER_MAX_PLAYERS, "Team A bot must exist")?
+    let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(bot_a))
+    require(vehicles.enter_seat(mut srv.battlefield, 1u32, int.truncate(bot_a), 0u64) == Seated,
+        "bot must occupy tank driver seat first")?
+    let tank_p0 = vehicles.vehicle_position_m(srv.battlefield, 1u32)
+    game_rules.set_player_position(mut srv.rules, pid, tank_p0.x - 2.5f32, 4.0f32, tank_p0.z)
+    for step in 0u32 .. 42u32 {
+        tick += 1u32
+        let mut cmd = netcode.types.empty_input_cmd(tick)
+        if step == 0u32 {
+            cmd.buttons = netcode.types.BTN_USE_SEAT
+        } else {
+            cmd.move_y = 127i8
+        }
+        driver.net_cli.client_tick = tick - 1u32
+        let _ = soak_send_input(mut driver, srv.bound_addr, host.mono_ns(clk), cmd, mut tx_meta)?
+        let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+        let _ = server_step_and_send_tick(mut srv, clk)
+        let pkt = recv_one_udp(mut driver.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+        let _ = soak_decode_snapshot(mut driver, pkt, host.mono_ns(clk), tick, mut open_plain,
+            empty_extra)?
+        if step == 0u32 {
+            let (vs, seat) = vehicles.find_player_seat(srv.battlefield, pid16)
+            let (bvs, bseat) = vehicles.find_player_seat(srv.battlefield, int.truncate(bot_a))
+            require(vs == 1u32 && seat == 0u64 && bvs == 1u32 && bseat != 0u64,
+                "a human boarding a bot-driven tank must take seat 0 while the bot moves seats")?
+        }
+    }
+    let tank_p1 = vehicles.vehicle_position_m(srv.battlefield, 1u32)
+    let moved = math3d.vec3.length(math3d.vec3.sub(tank_p1, tank_p0))
+    close_match_server(take srv)
+    require(float.gt(moved, 0.8f32),
+        "human driver must move the tank with throttle after taking over from a bot")
+}
