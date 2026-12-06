@@ -257,6 +257,8 @@ pub type PredictedFrame {
     life_state: u8,
     weapon: game_rules.WeaponStateRow,
     pre_kick_aim: Option[game_rules.AimWeaponState],
+    // Bail-out state on foot (`server.AirState`).
+    air: server.AirState,
 }
 
 pub type InputHistory {
@@ -278,6 +280,7 @@ pub fn empty_predicted_frame() -> PredictedFrame {
         life_state: game_rules.LIFE_ALIVE,
         weapon: empty_weapon_row(),
         pre_kick_aim: None,
+        air: server.AIR_STATE_NONE,
     )
 }
 
@@ -387,6 +390,7 @@ fn simulate_frame(
     mut wp: WeaponPredictor,
     bodies: physics.body.BodyStore,
     gravity: physics.math.Vec3,
+    tick_hz: u32,
     dt: f32,
 ) -> PredictedFrame {
     let mut next = prev
@@ -394,19 +398,26 @@ fn simulate_frame(
     next.cmd = cmd
     next.pre_kick_aim = None
     if prev.vehicle_id == 0u16 && prev.life_state == game_rules.LIFE_ALIVE {
-        next
-            .capsule = server.step_soldier(
+        let (
+            bail_ch,
+            bail_input,
+            air,
+        ) = server.bail_pre_step(
             prev.capsule,
             server.character_input_from_cmd(cmd),
-            world,
-            bodies,
+            prev.air,
             gravity,
+            tick_hz,
             dt,
         )
+        next.air = air
+        next.capsule = server.step_soldier(bail_ch, bail_input, world, bodies, gravity, dt)
         let vel = next.capsule.velocity
         let move_speed = float.sqrt(vel.x * vel.x + vel.z * vel.z)
-        // Mid vault the server idles the weapon (no shot, aim, reload or switch); so does this.
-        let weapon_cmd = if server.soldier_vaulting(prev.capsule) {
+        // Mid vault, falling from a bail or under a chute the server idles the weapon (no shot,
+        // aim, reload or switch); so does this.
+        let weapon_cmd = if server.soldier_vaulting(prev.capsule)
+            || server.air_stows_weapons(air.state) {
             let mut lowered = cmd
             lowered.buttons = 0u16
             lowered.weapon_slot = game_rules.SWITCH_NONE
@@ -447,7 +458,16 @@ pub fn predictor_step(
     world: voxel.World,
     cmd: netcode.types.InputCmd,
 ) -> PredictedFrame {
-    let next = simulate_frame(p.current, cmd, world, mut p.weapon, p.bodies, p.gravity, p.dt_s)
+    let next = simulate_frame(
+        p.current,
+        cmd,
+        world,
+        mut p.weapon,
+        p.bodies,
+        p.gravity,
+        p.tick_hz,
+        p.dt_s,
+    )
     history_record(mut p.history, next)
     p.current = next
     next
@@ -491,6 +511,16 @@ pub fn apply_authoritative(
         own.seat_idx
     } else {
         0u8
+    }
+    // On foot the seat carries the bail-out state; its free-fall clock is not on the wire, so a
+    // frame already in that state keeps its own.
+    let air_state = if own.vehicle_id != 0u16 {
+        server.AIR_NONE
+    } else {
+        own.seat_idx
+    }
+    if f.air.state != air_state {
+        out.air = server.AirState(state: air_state, bail_ticks: 0u16)
     }
     let (
         stance_u8,
@@ -641,6 +671,7 @@ fn predictor_seed_with_replay(
                     mut p.weapon,
                     p.bodies,
                     p.gravity,
+                    p.tick_hz,
                     p.dt_s,
                 )
                 history_record(mut p.history, next)
@@ -722,7 +753,14 @@ pub fn reconcile_with_snapshot(
         && float.to_bits32(state.ads_phase) == float.to_bits32(aim.state.ads_phase)
         && float.to_bits32(state.recoil_pitch_deg) == float.to_bits32(aim.state.recoil_pitch_deg)
         && float.to_bits32(state.recoil_yaw_deg) == float.to_bits32(aim.state.recoil_yaw_deg)
-    if seat_ok && life_ok && stance_ok && !float.gt(err, RECONCILE_EPSILON_M) && ammo_ok && aim_ok {
+    let air_ok = predicted.air.state == own.seat_idx
+    if seat_ok
+        && air_ok
+        && life_ok
+        && stance_ok
+        && !float.gt(err, RECONCILE_EPSILON_M)
+        && ammo_ok
+        && aim_ok {
         p.stats.in_sync += 1u64
         p.stats.last_post_error_m = err
         return InSync
@@ -748,6 +786,7 @@ pub fn reconcile_with_snapshot(
                 mut p.weapon,
                 p.bodies,
                 p.gravity,
+                p.tick_hz,
                 p.dt_s,
             )
             history_record(mut p.history, next)

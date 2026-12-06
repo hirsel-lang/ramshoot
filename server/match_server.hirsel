@@ -241,6 +241,8 @@ pub type MatchServer {
     peer_prev_seat_slot: Inline[u8, 254],
     // Consecutive ticks a downed player has held Interact; `GIVE_UP_HOLD_S` of them gives up.
     peer_give_up_ticks: Inline[u16, 254],
+    // Each soldier's bail-out state after leaving a helicopter high up (`AirState`).
+    peer_air: Inline[AirState, 254],
     // True after a bandage completes while BTN_BANDAGE is still held, preventing back-to-back spend.
     peer_bandage_hold_used: Inline[bool, 254],
     peer_veh_id: Inline[u16, 254],
@@ -632,6 +634,7 @@ fn build_match(
         peer_cur_buttons: [0u16; 254],
         peer_prev_seat_slot: [0u8; 254],
         peer_give_up_ticks: [0u16; 254],
+        peer_air: [AIR_STATE_NONE; 254],
         peer_bandage_hold_used: [false; 254],
         peer_veh_id: [0u16; 254],
         peer_seat_idx: [0u8; 254],
@@ -1171,6 +1174,7 @@ fn place_admitted_player(
     srv.peer_cur_buttons[slot] = 0u16
     srv.peer_prev_seat_slot[slot] = game_rules.SLOT_PRIMARY
     srv.peer_give_up_ticks[slot] = 0u16
+    srv.peer_air[slot] = AIR_STATE_NONE
     srv.peer_veh_id[slot] = 0u16
     srv.peer_seat_idx[slot] = 0u8
     srv.peer_fired_this_tick[slot] = false
@@ -3197,7 +3201,42 @@ fn vacate_bot_seat(mut srv: MatchServer, vslot: u32, seat: u64) {
     }
     let pos = vehicles.exit_point_m(srv.battlefield, vslot)
     let yaw = capsule_yaw(srv.peer_yaw[oid])
-    merge_capsule(mut srv, oid, default_player_capsule(pos, yaw))
+    leave_vehicle_at(mut srv, oid, vslot, pos, yaw)
+}
+
+// How far below a helicopter exit the ground is looked for; anything further counts as high.
+const BAIL_GROUND_PROBE_M: f32 = 64.0f32
+
+// A soldier leaves vehicle `vslot` at `pos`: they keep the hull's velocity, and out of a helicopter
+// more than `BAIL_MIN_AGL_M` above the ground they start falling freely toward a chute.
+fn leave_vehicle_at(mut srv: MatchServer, pid: u64, vslot: u32, pos: math3d.Vec3, yaw: f32) {
+    let mut ch = default_player_capsule(pos, yaw)
+    ch.velocity = vehicles.vehicle_velocity_mps(srv.battlefield, vslot)
+    let air = match srv.battlefield.slots[vslot].kind {
+        Heli => air_after_heli_exit(height_above_ground_m(srv.map.world, pos)),
+        _ => AIR_STATE_NONE,
+    }
+    if air.state != AIR_NONE {
+        ch.ground_state = InAir
+    }
+    merge_capsule(mut srv, pid, ch)
+    srv.peer_air[pid] = air
+}
+
+// Height of `pos` above the first voxel straight below it, or `BAIL_GROUND_PROBE_M` past it.
+pub fn height_above_ground_m(world: voxel.World, pos: math3d.Vec3) -> f32 noalloc {
+    let ray = math3d.Ray(origin: pos, dir: math3d.vec3.new(0.0f32, -1.0f32, 0.0f32))
+    let hit = physics.voxel_collide.raycast_voxels(
+        world,
+        conquest_map.VOXEL_SIZE_M,
+        ray,
+        BAIL_GROUND_PROBE_M,
+    )
+    if hit.hit {
+        pos.y - hit.point.y
+    } else {
+        BAIL_GROUND_PROBE_M + 1.0f32
+    }
 }
 
 pub fn vehicle_input_from_cmd(
@@ -3788,8 +3827,13 @@ fn prepare_movement(mut srv: MatchServer) {
             srv.peer_last_px[pid] = cur_px
             srv.peer_last_py[pid] = cur_py
             srv.peer_last_pz[pid] = cur_pz
+            srv.peer_air[pid] = AIR_STATE_NONE
         }
         let alive = srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
+        // A soldier downed or killed mid air falls as a body; the chute goes with them.
+        if !alive {
+            srv.peer_air[pid] = AIR_STATE_NONE
+        }
         // Handle rising-edge BTN_USE_SEAT (enter nearest vehicle or exit current vehicle).
         let use_edge = (cmd.buttons & netcode.types.BTN_USE_SEAT) != 0u16
             && (prev_btn & netcode.types.BTN_USE_SEAT) == 0u16
@@ -3800,11 +3844,7 @@ fn prepare_movement(mut srv: MatchServer) {
                 if let Some(
                     pos,
                 ) = vehicles.try_exit_seat(mut srv.battlefield, srv.map.world, pid16) {
-                    merge_capsule(
-                        mut srv,
-                        pid,
-                        default_player_capsule(pos, capsule_yaw(cmd.yaw_q16)),
-                    )
+                    leave_vehicle_at(mut srv, pid, cur_vs, pos, capsule_yaw(cmd.yaw_q16))
                 }
             } else {
                 let (
@@ -3817,6 +3857,7 @@ fn prepare_movement(mut srv: MatchServer) {
                     }
                     if vehicles.enter_seat(mut srv.battlefield, nslot, pid16, nseat) == Seated {
                         srv.peer_prev_seat_slot[pid] = cmd.weapon_slot
+                        srv.peer_air[pid] = AIR_STATE_NONE
                         occupied = true
                     }
                 }
@@ -3832,6 +3873,7 @@ fn prepare_movement(mut srv: MatchServer) {
             let _ = game_rules.squad_place_beacon(mut srv.rules, pid)
         }
         if alive && vslot != vehicles.NO_SLOT {
+            srv.peer_air[pid] = AIR_STATE_NONE
             // Seat switch when player explicitly changes `weapon_slot` (`0..seat_count-1`).
             let sc_u8 = srv.battlefield.slots[vslot].seat_count
             if cmd.weapon_slot != srv.peer_prev_seat_slot[pid] && cmd.weapon_slot < sc_u8 {
@@ -3871,13 +3913,22 @@ fn prepare_movement(mut srv: MatchServer) {
             }
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
         } else if alive {
-            // Unified `hirsel.ai/physics` kinematic swept-capsule step (bit-identical to client_core).
-            srv.movement[
-                pid
-            ] = Some(CapsuleStep(
-                character: srv.peer_chars[pid],
-                input: character_input_from_cmd(cmd),
-            ))
+            // Unified `hirsel.ai/physics` kinematic swept-capsule step (bit-identical to client_core),
+            // after the bail-out rules of a soldier dropping from a helicopter.
+            let (
+                bail_ch,
+                bail_input,
+                air,
+            ) = bail_pre_step(
+                srv.peer_chars[pid],
+                character_input_from_cmd(cmd),
+                srv.peer_air[pid],
+                soldier_gravity(),
+                srv.tick_hz,
+                srv.rules.dt,
+            )
+            srv.peer_air[pid] = air
+            srv.movement[pid] = Some(CapsuleStep(character: bail_ch, input: bail_input))
             let sw_slot = if cmd.weapon_slot <= game_rules.SLOT_CHARGE {
                 cmd.weapon_slot
             } else {
@@ -3902,8 +3953,9 @@ fn prepare_movement(mut srv: MatchServer) {
                 && flight_room
                 && (option.is_some(press) || (fire_held && automatic_weapon(weapon)))
             // Mid vault the hands are on the ledge and the weapon is lowered: no shot, no aim, no
-            // reload or switch begins, and no ammo box goes down.
-            let vaulting = soldier_vaulting(srv.peer_chars[pid])
+            // reload or switch begins, and no ammo box goes down. Falling from a bail or under a
+            // chute the weapon stays stowed the same way until the soldier lands.
+            let vaulting = soldier_vaulting(srv.peer_chars[pid]) || air_stows_weapons(air.state)
             if !vaulting && cmd.buttons & BTN_AMMO_BOX != 0u16 && prev_btn & BTN_AMMO_BOX == 0u16 {
                 let _ = place_ammo_box_ahead(mut srv, pid, cmd.yaw_q16)
             }
@@ -4512,7 +4564,8 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         let veh_seat_u16 = if vslot != vehicles.NO_SLOT {
             pack_soldier_seat(vid, seat_u8, srv.rules.weapons.primary_optic[i])
         } else {
-            pack_soldier_seat(0u16, 0u8, srv.rules.weapons.primary_optic[i])
+            // On foot the seat carries the bail-out air state, so others see an open chute.
+            pack_soldier_seat(0u16, srv.peer_air[i].state, srv.rules.weapons.primary_optic[i])
         }
         let ev_meta = pack_player_event_meta(
             srv.peer_fired_this_tick[i],
@@ -4742,9 +4795,10 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                     0u16
                 },
             vehicle_id: vid,
+            // On foot the seat carries the bail-out air state (`AIR_*`).
             seat_idx: pack_own_seat(
                 if vid == 0u16 {
-                    0u8
+                    srv.peer_air[pid].state
                 } else {
                     seat_idx
                 },

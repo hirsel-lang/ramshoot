@@ -495,3 +495,148 @@ pub fn step_soldier(
         },
     )
 }
+
+// ---------------------------------------------------------------------------------------------
+// Bail-out: a soldier who leaves a helicopter more than `BAIL_MIN_AGL_M` above the ground falls
+// freely, may open a chute with jump once `CHUTE_ARM_S` of free fall has passed, then sinks at
+// most `CHUTE_MAX_FALL_MPS` and steers at `CHUTE_STEER_MPS`, weapons stowed, until touching down.
+// The server, its shards and the owning client's prediction all run `bail_pre_step` on the capsule
+// and input before `step_soldier`, so a bail is predicted bit for bit like any other step.
+// ---------------------------------------------------------------------------------------------
+// On foot as usual.
+pub const AIR_NONE: u8 = 0u8
+
+// Chute open.
+pub const AIR_CHUTE: u8 = 1u8
+
+// Free fall after a bail with the chute ready: jump opens it.
+pub const AIR_FREE_FALL_ARMED: u8 = 2u8
+
+// Free fall after a bail, before the chute is ready.
+pub const AIR_FREE_FALL: u8 = 3u8
+
+pub const BAIL_MIN_AGL_M: f32 = 6.0f32
+
+pub const CHUTE_ARM_S: f32 = 1.0f32
+
+pub const CHUTE_MAX_FALL_MPS: f32 = 5.0f32
+
+pub const CHUTE_STEER_MPS: f32 = 3.0f32
+
+// How fast an open chute bleeds speed down to `CHUTE_MAX_FALL_MPS`, net of gravity. A second of
+// free fall from a hover (21 m/s) takes about 4.5 m to slow, so a chute opened lower than about
+// 5 m still lands hard.
+pub const CHUTE_BRAKE_MPS2: f32 = 46.0f32
+
+// How fast an open chute turns horizontal speed toward the steering wish.
+pub const CHUTE_STEER_ACCEL_MPS2: f32 = 6.0f32
+
+pub type AirState: shareable + cross {
+    state: u8,
+    // Ticks of free fall since the bail; counts only until the chute is ready.
+    bail_ticks: u16,
+}
+
+pub const AIR_STATE_NONE: AirState = AirState(state: AIR_NONE, bail_ticks: 0u16)
+
+// The air state just after leaving a helicopter `agl_m` above the ground.
+pub fn air_after_heli_exit(agl_m: f32) -> AirState noalloc {
+    if float.gt(agl_m, BAIL_MIN_AGL_M) {
+        AirState(state: AIR_FREE_FALL, bail_ticks: 0u16)
+    } else {
+        AIR_STATE_NONE
+    }
+}
+
+// Whether `state` holds the soldier's weapons stowed and their stance standing.
+pub fn air_stows_weapons(state: u8) -> bool noalloc {
+    state != AIR_NONE
+}
+
+fn chute_arm_ticks(tick_hz: u32) -> u16 noalloc {
+    let hz: f32 = float.from_int(tick_hz)
+    let r: Result[u16, FloatError] = float.to_int(float.ceil(CHUTE_ARM_S * hz))
+    match r {
+        Ok(v) => v,
+        Error(_) => 65535u16,
+    }
+}
+
+fn approach(v: f32, target: f32, step: f32) -> f32 noalloc {
+    if float.gt(v, target + step) {
+        v - step
+    } else if float.lt(v, target - step) {
+        v + step
+    } else {
+        target
+    }
+}
+
+/// One tick of the bail rules on `ch` and `input`, before `step_soldier`. A capsule that stood
+/// on ground after its last step has landed. Free fall keeps the soldier's air control but no
+/// jump; jump held once the chute is ready opens it. An open chute replaces the input with its
+/// own steering: horizontal speed eases toward `CHUTE_STEER_MPS` along the stick, and the fall
+/// eases to `CHUTE_MAX_FALL_MPS`, the velocity set so that this step's `gravity` lands on it.
+pub fn bail_pre_step(
+    ch: physics.character.Character,
+    input: physics.character.CharacterInput,
+    air: AirState,
+    gravity: physics.math.Vec3,
+    tick_hz: u32,
+    dt: f32,
+) -> (physics.character.Character, physics.character.CharacterInput, AirState) noalloc {
+    if air.state == AIR_NONE {
+        return (ch, input, air)
+    }
+    let grounded = match ch.ground_state {
+        InAir => false,
+        _ => true,
+    }
+    if grounded {
+        return (ch, input, AIR_STATE_NONE)
+    }
+    let mut next_air = air
+    if air.state == AIR_FREE_FALL {
+        next_air.bail_ticks = air.bail_ticks + 1u16
+        if next_air.bail_ticks >= chute_arm_ticks(tick_hz) {
+            next_air.state = AIR_FREE_FALL_ARMED
+        }
+    } else if air.state == AIR_FREE_FALL_ARMED && input.jump {
+        next_air.state = AIR_CHUTE
+    }
+    let mut stowed = input
+    stowed.jump = false
+    stowed.sprint = false
+    stowed.desired_stance = Stand
+    if next_air.state != AIR_CHUTE {
+        return (ch, stowed, next_air)
+    }
+    // Open chute: steer along the stick in the soldier's facing (physics' wish axes).
+    let mx: f32 = float.from_int(input.move_x)
+    let my: f32 = float.from_int(input.move_y)
+    let nx = mx / 127.0f32
+    let ny = my / 127.0f32
+    let mag = float.sqrt(nx * nx + ny * ny)
+    let scale = if float.gt(mag, 1.0f32) {
+        1.0f32 / mag
+    } else {
+        1.0f32
+    }
+    let cs = physics.math.b3_compute_cos_sin(input.yaw)
+    let wish_x = (nx * cs.cosine + ny * cs.sine) * scale * CHUTE_STEER_MPS
+    let wish_z = (ny * cs.cosine - nx * cs.sine) * scale * CHUTE_STEER_MPS
+    let steer = CHUTE_STEER_ACCEL_MPS2 * dt
+    let mut out = ch
+    out.yaw = input.yaw
+    out.velocity.x = approach(ch.velocity.x, wish_x, steer)
+    out.velocity.z = approach(ch.velocity.z, wish_z, steer)
+    let fall_after = if float.lt(ch.velocity.y, -CHUTE_MAX_FALL_MPS) {
+        float.min_f32(-CHUTE_MAX_FALL_MPS, ch.velocity.y + CHUTE_BRAKE_MPS2 * dt)
+    } else {
+        float.max_f32(-CHUTE_MAX_FALL_MPS, ch.velocity.y + gravity.y * dt)
+    }
+    out.velocity.y = fall_after - gravity.y * dt
+    stowed.move_x = 0i8
+    stowed.move_y = 0i8
+    (out, stowed, next_air)
+}

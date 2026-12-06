@@ -6580,6 +6580,191 @@ fn exercise_downed_fall(mut srv: MatchServer) -> Result[(), String] {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Lane veh-b: leaving a helicopter high up is a bail-out: free fall, a chute on jump after 1 s
+// ---------------------------------------------------------------------------------------------
+fn law_bail_step(mut srv: MatchServer, slot: u64, buttons: u16) -> Result[(), String] {
+    let mut cmd = netcode.types.empty_input_cmd(0u32)
+    cmd.buttons = buttons
+    let (bundle, aim) = bot_input_packet(srv, slot, cmd, 0u32)
+    require(deliver_input(mut srv, slot, bundle, aim), "the bail command was refused at ingest")?
+    law_sim_tick(mut srv)
+    Ok(())
+}
+
+// A passenger stepping out of a helicopter 30 m up while it slides sideways at 6 m/s keeps the
+// 6 m/s and falls freely: jump half a second in opens nothing, jump after the 1 s arming opens the
+// chute, and within 0.4 s of opening the fall is no faster than 5 m/s, so the landing costs no
+// HP (5 m/s is a 0.6 m drop, under the 4 m that landing damage spares). Held fire shoots nothing
+// from the bail to the ground and shoots again once landed. Stepping out 3 m up is no bail.
+@test
+fn law_server_heli_bail_free_falls_then_chutes_down(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(1406701u64, 0x14067c01u64, false)
+    cfg.tick_hz = 60u32
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, take cfg))
+    let hz = srv.tick_hz
+    let slot: u64 = 0u64
+    place_admitted_player(mut srv, slot, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    srv.peers[slot].active = true
+    let mut heli = vehicles.NO_SLOT
+    for v in 0u32 .. srv.battlefield.slot_count {
+        if srv.battlefield.slots[v].kind == Heli && heli == vehicles.NO_SLOT {
+            heli = v
+        }
+    }
+    require(heli != vehicles.NO_SLOT, "the map has no helicopter")?
+    let body = srv.battlefield.slots[heli].body
+    let pad = vehicles.vehicle_transform_phys(srv.battlefield, heli)
+    let aloft = math3d.vec3.new(pad.p.x, pad.p.y + 30.0f32, pad.p.z)
+    physics.body.set_transform(mut srv.battlefield.world.bodies, body, aloft, pad.q)
+    physics.body.set_velocity(
+        mut srv.battlefield.world.bodies,
+        body,
+        math3d.vec3.new(6.0f32, 0.0f32, 0.0f32),
+        physics.math.VEC3_ZERO,
+    )
+    require(
+        vehicles.enter_seat(mut srv.battlefield, heli, int.truncate(slot), 1u64) == Seated,
+        "the soldier could not take the helicopter's passenger seat",
+    )?
+    law_bail_step(mut srv, slot, netcode.types.BTN_USE_SEAT)?
+    let (seat_slot, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(slot))
+    require(seat_slot == vehicles.NO_SLOT, "the passenger did not step out")?
+    require(
+        srv.peer_air[slot].state == AIR_FREE_FALL,
+        "stepping out 30 m up must start a free fall",
+    )?
+    require(
+        float.lt(float.abs(srv.peer_chars[slot].velocity.x - 6.0f32), 0.01f32),
+        "a soldier stepping out must keep the helicopter's 6 m/s",
+    )?
+    let fire = netcode.types.BTN_FIRE
+    let mut opened_at = 0u32
+    let mut fired_aloft = false
+    let mut fastest_under_chute = 0.0f32
+    let mut landed = false
+    for t in 1u32 .. 20u32 * hz {
+        let jump = t == hz / 2u32 || t == hz + 5u32
+        law_bail_step(
+            mut srv,
+            slot,
+            if jump {
+                fire | netcode.types.BTN_JUMP
+            } else {
+                fire
+            },
+        )?
+        let air = srv.peer_air[slot].state
+        if t == hz / 2u32 {
+            require(air == AIR_FREE_FALL, "jump before the chute is ready must open nothing")?
+        }
+        if air == AIR_CHUTE && opened_at == 0u32 {
+            opened_at = t
+        }
+        if air == AIR_NONE {
+            landed = true
+            break
+        }
+        fired_aloft = fired_aloft || srv.rules.weapon_cmds[slot].fire
+        if opened_at != 0u32 && t >= opened_at + (hz * 2u32) / 5u32 {
+            fastest_under_chute = float.max_f32(
+                fastest_under_chute,
+                -srv.peer_chars[slot].velocity.y,
+            )
+        }
+    }
+    require(opened_at == hz + 5u32, "jump after the 1 s arming must open the chute")?
+    require(landed, "the chuted soldier never landed")?
+    require(!fired_aloft, "a falling or chuted soldier must not fire")?
+    require(
+        !float.gt(fastest_under_chute, 5.001f32) && float.gt(fastest_under_chute, 4.0f32),
+        "an open chute must hold the fall to 5 m/s",
+    )?
+    require(srv.rules.combatants.hp[slot] == game_rules.MAX_HP, "a chute landing must cost no HP")?
+    law_bail_step(mut srv, slot, fire)?
+    require(srv.rules.weapon_cmds[slot].fire, "a landed soldier must fire again")?
+    // Stepping out 3 m above the ground is no bail.
+    let floor = srv.peer_chars[slot].position
+    let low = math3d.vec3.new(floor.x + 3.0f32, floor.y + 3.0f32, floor.z)
+    physics.body.set_transform(mut srv.battlefield.world.bodies, body, low, pad.q)
+    physics.body.set_velocity(
+        mut srv.battlefield.world.bodies,
+        body,
+        physics.math.VEC3_ZERO,
+        physics.math.VEC3_ZERO,
+    )
+    require(
+        vehicles.enter_seat(mut srv.battlefield, heli, int.truncate(slot), 1u64) == Seated,
+        "the soldier could not take the passenger seat again",
+    )?
+    law_bail_step(mut srv, slot, 0u16)?
+    law_bail_step(mut srv, slot, netcode.types.BTN_USE_SEAT)?
+    let (again, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(slot))
+    require(again == vehicles.NO_SLOT, "the passenger did not step out low")?
+    require(srv.peer_air[slot].state == AIR_NONE, "stepping out 3 m up must not be a bail")?
+    // A bot passenger stays aboard a helicopter at 30 % health and bails at 20 %, then opens its
+    // chute once it is ready and lands on it.
+    let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
+    let Ok(_) = fill_bots(mut srv, 2u16) else {
+        return Error("bots must join")
+    }
+    let mut bot: u64 = SERVER_MAX_PLAYERS
+    for b in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(srv.bots[b]) && bot == SERVER_MAX_PLAYERS {
+            bot = b
+        }
+    }
+    require(bot < SERVER_MAX_PLAYERS, "a bot must exist")?
+    let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(bot))
+    require(srv.rules.combatants.life_state[bot] == game_rules.LIFE_ALIVE, "the bot must be alive")?
+    physics.body.set_transform(mut srv.battlefield.world.bodies, body, aloft, pad.q)
+    physics.body.set_velocity(
+        mut srv.battlefield.world.bodies,
+        body,
+        physics.math.VEC3_ZERO,
+        physics.math.VEC3_ZERO,
+    )
+    require(
+        vehicles.enter_seat(mut srv.battlefield, heli, int.truncate(bot), 1u64) == Seated,
+        "the bot could not take the passenger seat",
+    )?
+    let max_hp = srv.battlefield.slots[heli].max_hp
+    srv.battlefield.slots[heli].hp = (max_hp * 3i32) / 10i32
+    for _ in 0u32 .. hz / 2u32 {
+        law_sim_tick(mut srv)
+    }
+    let (kept, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(bot))
+    require(kept == heli, "a bot must stay aboard a helicopter at 30 % health")?
+    physics.body.set_transform(mut srv.battlefield.world.bodies, body, aloft, pad.q)
+    srv.battlefield.slots[heli].hp = (max_hp * 2i32) / 10i32
+    let mut bot_left = false
+    let mut bot_chuted = false
+    let mut bot_landed = false
+    for _ in 0u32 .. 20u32 * hz {
+        law_sim_tick(mut srv)
+        let (seat_now, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(bot))
+        bot_left = bot_left || seat_now == vehicles.NO_SLOT
+        bot_chuted = bot_chuted || srv.peer_air[bot].state == AIR_CHUTE
+        if bot_chuted && srv.peer_air[bot].state == AIR_NONE {
+            bot_landed = true
+            break
+        }
+    }
+    require(bot_left, "a bot must bail from a helicopter below 25 % health")?
+    require(bot_chuted, "a bailing bot must open its chute")?
+    require(bot_landed, "a chuted bot must land")?
+    require(
+        srv.rules.combatants.life_state[bot] == game_rules.LIFE_ALIVE,
+        "a chuted bot must land alive",
+    )?
+    close_match_server(take srv)
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
 // Lane 14066: landing from a drop costs 10 HP per metre above 4 m, through the authoritative tick
 // ---------------------------------------------------------------------------------------------
 @test
