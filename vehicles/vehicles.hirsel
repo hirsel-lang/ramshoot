@@ -509,8 +509,167 @@ pub fn spawn_vehicle_on_pad(
     grid: voxel.World,
     pad: conquest_map.VehicleSpawnPad,
 ) -> Option[u32] {
-    let pos_m = v3(pad.pos.x, pad.pos.y + kind_rest_height_m(pad.kind) + SPAWN_DROP_M, pad.pos.z)
+    let pos_m = pad_spawn_position_m(pad)
     spawn_vehicle_at(mut bf, grid, pad.kind, pad.team, pos_m, pad.yaw_rad)
+}
+
+// Where `pad`'s hull spawns: standing on the pad at rest height, dropped a hair.
+fn pad_spawn_position_m(pad: conquest_map.VehicleSpawnPad) -> math3d.Vec3 noalloc {
+    v3(pad.pos.x, pad.pos.y + kind_rest_height_m(pad.kind) + SPAWN_DROP_M, pad.pos.z)
+}
+
+// A fresh `kind` hull of `team` on `body`, full health and empty, one generation past `prev`.
+fn fresh_slot(
+    prev: VehicleSlot,
+    kind: conquest_map.VehicleKind,
+    team: u8,
+    body: physics.body.BodyId,
+    phys_index: u32,
+) -> VehicleSlot noalloc {
+    let mut s = empty_slot()
+    s.generation = int.wrapping_add(prev.generation, 1u8)
+    s.active = true
+    s.kind = kind
+    s.team = team
+    s.body = body
+    s.phys_index = phys_index
+    s.max_hp = kind_max_hp(kind)
+    s.hp = s.max_hp
+    s.armor = kind_armor(kind)
+    s.seat_count = kind_seat_count(kind)
+    s.seat_roles = kind_seat_roles(kind)
+    s
+}
+
+// A wreck stays on the battlefield this long after it is destroyed, then is removed.
+pub const WRECK_LINGER_S: u32 = 20u32
+
+// Seconds from a hull's destruction until its pad builds a new one.
+pub fn kind_respawn_s(kind: conquest_map.VehicleKind) -> u32 noalloc {
+    match kind {
+        Jeep => 30u32,
+        Tank => 90u32,
+        Heli => 120u32,
+    }
+}
+
+// Whole seconds (rounded up, 1 at least) until destroyed `slot`'s pad is due to build its next
+// hull at `hz` ticks a second, or 0 for a slot that holds a live hull. A pad held up past its due
+// time reads 1 until it is clear.
+pub fn respawn_seconds_left(bf: Battlefield, slot: u32, hz: u32) -> u8 noalloc {
+    if slot >= bf.slot_count || !bf.slots[slot].destroyed || hz == 0u32 {
+        return 0u8
+    }
+    let age = int.wrapping_sub(bf.tick, bf.slots[slot].destroyed_tick)
+    let due = kind_respawn_s(bf.slots[slot].kind) * hz
+    if age >= due {
+        return 1u8
+    }
+    let secs = (due - age + hz - 1u32) / hz
+    int.truncate(order.min(secs, 254u32))
+}
+
+// Whether a soldier (alive or downed) or another hull stands on `pad` within the footprint of the
+// hull it builds plus 1 m. Another hull counts by its centre, the footprint grown by its own
+// half length.
+pub fn pad_blocked(
+    bf: Battlefield,
+    m: game_rules.ConquestMatch,
+    slot: u32,
+    pad: conquest_map.VehicleSpawnPad,
+) -> bool noalloc {
+    let h = kind_half_extents_m(pad.kind)
+    let q = yaw_to_rotation(pad.yaw_rad)
+    let centre = pad_spawn_position_m(pad)
+    for pid in 0u64 .. game_rules.MAX_PLAYERS {
+        if m.combatants.life_state[pid] == game_rules.LIFE_DEAD {
+            continue
+        }
+        let p = v3(m.combatants.px[pid], m.combatants.py[pid], m.combatants.pz[pid])
+        if on_footprint(q, centre, h, 1.0f32, p) {
+            return true
+        }
+    }
+    for si in 0u32 .. bf.slot_count {
+        if si == slot || !bf.slots[si].active {
+            continue
+        }
+        let oh = kind_half_extents_m(bf.slots[si].kind)
+        let grow = 1.0f32 + float.max_f32(oh.x, oh.z)
+        if on_footprint(q, centre, h, grow, vehicle_position_m(bf, si)) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether `p` lies over the box of half extents `h` at `centre` turned by `q`, grown `grow` m
+// sideways and lengthways, from 2 m below its floor to 2 m above its roof.
+fn on_footprint(
+    q: math3d.Quat,
+    centre: math3d.Vec3,
+    h: math3d.Vec3,
+    grow: f32,
+    p: math3d.Vec3,
+) -> bool noalloc {
+    let local = physics.math.q_inv_rotate(q, physics.math.v3_sub(p, centre))
+    float.le(float.abs(local.x), h.x + grow)
+        && float.le(float.abs(local.z), h.z + grow)
+        && float.le(float.abs(local.y), h.y + 2.0f32)
+}
+
+// Takes wreck `slot` off the battlefield: its body leaves the world and the slot holds nothing
+// until `respawn_on_pad` refills it.
+pub fn remove_wreck(mut bf: Battlefield, slot: u32) noalloc {
+    if slot >= bf.slot_count || !bf.slots[slot].active || !bf.slots[slot].destroyed {
+        return
+    }
+    physics.disable_body(mut bf.world, bf.slots[slot].body)
+    bf.slots[slot].active = false
+    // A hull that came to rest on the wreck must not hang where the wreck was.
+    for other in 0u32 .. bf.slot_count {
+        wake_vehicle(mut bf, other)
+    }
+}
+
+// Refills removed `slot` with `pad`'s hull, new, on the pad: its own body back in the world at
+// rest and a fresh controller. False, changing nothing, while the hull would overlap the map
+// voxels or another body.
+pub fn respawn_on_pad(
+    mut bf: Battlefield,
+    grid: voxel.World,
+    slot: u32,
+    pad: conquest_map.VehicleSpawnPad,
+) -> bool noalloc {
+    if slot >= bf.slot_count || bf.slots[slot].active {
+        return false
+    }
+    let prev = bf.slots[slot]
+    let shape = chassis_shape(bf.hulls, pad.kind)
+    let xf = physics.math.Transform(p: pad_spawn_position_m(pad), q: yaw_to_rotation(pad.yaw_rad))
+    let center = physics.math.tf_point(xf, physics.shape.shape_mass_properties(shape).center)
+    if !battlefield_pose_clear(bf.world, grid, shape.kind, xf, center, prev.body.index) {
+        return false
+    }
+    physics.enable_body(mut bf.world, prev.body)
+    physics.body.set_transform(mut bf.world.bodies, prev.body, xf.p, xf.q)
+    physics.body.set_velocity(
+        mut bf.world.bodies,
+        prev.body,
+        physics.math.VEC3_ZERO,
+        physics.math.VEC3_ZERO,
+    )
+    physics.wake_body(mut bf.world, prev.body)
+    physics.vehicle.set_vehicle(
+        mut bf.world.vehicles,
+        prev.phys_index,
+        kind_controller(pad.kind, prev.body.index),
+    )
+    let pi: u64 = int.widen(prev.phys_index)
+    bf.veh_inputs[pi] = physics.vehicle.VEHICLE_INPUT_ZERO
+    bf.slots[slot] = fresh_slot(prev, pad.kind, prev.team, prev.body, prev.phys_index)
+    wake_vehicle(mut bf, slot)
+    true
 }
 
 // Spawns a `kind` hull at `pos_m` facing `yaw_rad`. Refuses (None) when every slot is taken or
@@ -543,19 +702,7 @@ pub fn spawn_vehicle_at(
     let body = physics.create_body(mut bf.world, def)
     let phys_index = physics.add_vehicle(mut bf.world, kind_controller(kind, body.index))
     let idx = bf.slot_count
-    let mut s = empty_slot()
-    s.generation = int.wrapping_add(bf.slots[idx].generation, 1u8)
-    s.active = true
-    s.kind = kind
-    s.team = game_rules.team_to_u8(team)
-    s.body = body
-    s.phys_index = phys_index
-    s.max_hp = kind_max_hp(kind)
-    s.hp = s.max_hp
-    s.armor = kind_armor(kind)
-    s.seat_count = kind_seat_count(kind)
-    s.seat_roles = kind_seat_roles(kind)
-    bf.slots[idx] = s
+    bf.slots[idx] = fresh_slot(bf.slots[idx], kind, game_rules.team_to_u8(team), body, phys_index)
     bf.idle_ticks[idx] = 0u32
     bf.slot_count = idx + 1u32
     Some(idx)
@@ -1464,11 +1611,18 @@ pub fn damage_vehicle(
         return 0i32
     }
     wake_vehicle(mut bf, slot)
+    // A hit on a hull of the attacker's own team follows the room's friendly-fire rule, as a hit
+    // on a soldier does.
     let aid: u64 = int.widen(attacker)
-    if aid < game_rules.MAX_PLAYERS && m.combatants.team[aid] == bf.slots[slot].team {
+    let raw = if aid < game_rules.MAX_PLAYERS && m.combatants.team[aid] == bf.slots[slot].team {
+        game_rules.friendly_damage(m.friendly_fire, raw_damage)
+    } else {
+        raw_damage
+    }
+    if raw <= 0i32 {
         return 0i32
     }
-    let raw_f: f32 = float.from_int(raw_damage)
+    let raw_f: f32 = float.from_int(raw)
     let absorbed = raw_f * (1.0 - bf.slots[slot].armor)
     let dmg_r: Result[i32, FloatError] = float.to_int(float.round(absorbed))
     let Ok(after_armor) = dmg_r else {

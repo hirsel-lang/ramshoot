@@ -245,6 +245,9 @@ pub type MatchServer {
     peer_air: Inline[AirState, 254],
     // True after a bandage completes while BTN_BANDAGE is still held, preventing back-to-back spend.
     peer_bandage_hold_used: Inline[bool, 254],
+    // The vehicle slots (one bit each) whose hull touched this soldier last tick. A strike lands
+    // once, on the tick a hull first touches him.
+    peer_hull_contact: Inline[u8, 254],
     peer_veh_id: Inline[u16, 254],
     peer_seat_idx: Inline[u8, 254],
     peer_fired_this_tick: Inline[bool, 254],
@@ -255,6 +258,8 @@ pub type MatchServer {
     destruction: conquest_map.DestructionState,
     rules: game_rules.ConquestMatch,
     battlefield: vehicles.Battlefield,
+    // The pad each vehicle slot was built on and rebuilds on (`NO_PAD` for none).
+    vehicle_pad: Inline[u8, 8],
     combat_bridge: vehicles.CombatBridge,
     char_bodies: physics.body.BodyStore,
     fow_engine: netcode.fow.FowEngine,
@@ -489,14 +494,15 @@ fn build_match(
     }
     // Initialize Box3D battlefield with all 6 `SWISS WORKS` (`A3`) + `RIVET FIELD` vehicle pads!
     let mut battlefield = vehicles.new_battlefield()
+    let mut vehicle_pad: Inline[u8, 8] = [NO_PAD; 8]
     for pi in 0u64 .. conquest_map.VEHICLE_PAD_COUNT {
         // Conquest map law 1 keeps every pad clear, so no pad is refused; a refused pad would
         // stay empty rather than start a hull inside another.
-        let _ = vehicles.spawn_vehicle_on_pad(
-            mut battlefield,
-            map.world,
-            map.layout.vehicle_pads[pi],
-        )
+        if let Some(
+            slot,
+        ) = vehicles.spawn_vehicle_on_pad(mut battlefield, map.world, map.layout.vehicle_pads[pi]) {
+            vehicle_pad[slot] = int.truncate(pi)
+        }
     }
     let combat_bridge = vehicles.new_combat_bridge(battlefield)
     let char_bodies = physics.body.new_body_store(1u32)
@@ -636,6 +642,7 @@ fn build_match(
         peer_give_up_ticks: [0u16; 254],
         peer_air: [AIR_STATE_NONE; 254],
         peer_bandage_hold_used: [false; 254],
+        peer_hull_contact: [0u8; 254],
         peer_veh_id: [0u16; 254],
         peer_seat_idx: [0u8; 254],
         peer_fired_this_tick: [false; 254],
@@ -645,6 +652,7 @@ fn build_match(
         destruction: take destruction,
         rules: take rules,
         battlefield: take battlefield,
+        vehicle_pad: vehicle_pad,
         combat_bridge: take combat_bridge,
         char_bodies: take char_bodies,
         fow_engine: take fow_engine,
@@ -2290,7 +2298,19 @@ fn snapshot_world_common(srv: MatchServer) -> SnapshotWorld noalloc {
         bandage_ally_prompt: false,
         support: empty_support_view(),
         driver: None,
+        vehicle_respawn_s: [0u8; 8],
     )
+}
+
+// Seconds until each destroyed hull of `team` is rebuilt on its pad, 0 for the rest.
+fn team_vehicle_respawns(srv: MatchServer, team: u8) -> Inline[u8, 8] noalloc {
+    let mut out: Inline[u8, 8] = [0u8; 8]
+    for si in 0u32 .. srv.battlefield.slot_count {
+        if srv.battlefield.slots[si].team == team {
+            out[si] = vehicles.respawn_seconds_left(srv.battlefield, si, srv.rules.tick_hz)
+        }
+    }
+    out
 }
 
 // What one viewer sees of resupply and revive: its pulse progress, its box and medic-call state,
@@ -4086,6 +4106,113 @@ fn merge_capsule(mut srv: MatchServer, pid: u64, next_ch: physics.character.Char
     srv.rules.combatants.stance[pid] = character_stance_to_u8(next_ch.stance)
 }
 
+// Roadkill: a hull closing on a live soldier on foot at `game_rules.ROADKILL_MIN_MPS` or more
+// strikes him once per contact through the one damage path (`game_rules.apply_roadkill`), credited to its driver or pilot, or to nobody when no
+// one is at the controls. The driver gets the hit marker. Seated soldiers ride inside their hull.
+fn strike_soldiers_with_hulls(mut srv: MatchServer) {
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        let was = srv.peer_hull_contact[pid]
+        srv.peer_hull_contact[pid] = 0u8
+        if !player_present(srv, pid)
+            || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE
+            || srv.battlefield.slot_count == 0u32 {
+            continue
+        }
+        let pid16: u16 = int.truncate(pid)
+        let (seated, _) = vehicles.find_player_seat(srv.battlefield, pid16)
+        if seated != vehicles.NO_SLOT {
+            continue
+        }
+        let feet = math3d.vec3.new(
+            srv.rules.combatants.px[pid],
+            srv.rules.combatants.py[pid],
+            srv.rules.combatants.pz[pid],
+        )
+        let vel = math3d.vec3.new(srv.peer_vel_x[pid], srv.peer_vel_y[pid], srv.peer_vel_z[pid])
+        for vi in 0u32 .. srv.battlefield.slot_count {
+            if !srv.battlefield.slots[vi].active {
+                continue
+            }
+            let Some(
+                closing,
+            ) = vehicles.hull_strike_closing_mps(
+                srv.battlefield,
+                vi,
+                feet,
+                srv.rules.combatants.stance[pid],
+                vel,
+            ) else {
+                continue
+            }
+            // One strike per contact: a hull that already struck him and still touches him
+            // waits until they part.
+            let bit: u8 = 1u8 << int.truncate(vi)
+            if (was & bit) != 0u8 {
+                srv.peer_hull_contact[pid] = srv.peer_hull_contact[pid] | bit
+                continue
+            }
+            if float.lt(closing, game_rules.ROADKILL_MIN_MPS)
+                || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE {
+                continue
+            }
+            srv.peer_hull_contact[pid] = srv.peer_hull_contact[pid] | bit
+            let seat0 = srv.battlefield.slots[vi].seats[0]
+            let driver = if srv.battlefield.slots[vi].destroyed || seat0 == vehicles.NO_OCCUPANT {
+                game_rules.INVALID_PLAYER_ID
+            } else {
+                seat0
+            }
+            let dmg = game_rules.apply_roadkill(mut srv.rules, driver, pid16, closing)
+            if driver != game_rules.INVALID_PLAYER_ID {
+                let hull = vehicles.vehicle_position_m(srv.battlefield, vi)
+                let bearing = physics.math.b3_atan2(hull.z - feet.z, hull.x - feet.x)
+                emit_hit_damage_event(
+                    mut srv,
+                    driver,
+                    pid16,
+                    game_rules.DAMAGE_ROADKILL,
+                    dmg,
+                    false,
+                    false,
+                    bearing,
+                )
+            }
+        }
+    }
+}
+
+// No pad for a vehicle slot.
+const NO_PAD: u8 = 0xFFu8
+
+// Wrecks leave the battlefield `WRECK_LINGER_S` after they are destroyed. A removed hull's pad
+// builds a new one once the kind's respawn time from its destruction has passed, and while a
+// soldier or hull holds the pad it tries again each second.
+fn step_vehicle_respawns(mut srv: MatchServer) {
+    let hz = srv.rules.tick_hz
+    for slot in 0u32 .. srv.battlefield.slot_count {
+        let v = srv.battlefield.slots[slot]
+        if !v.destroyed || hz == 0u32 {
+            continue
+        }
+        let age = int.wrapping_sub(srv.battlefield.tick, v.destroyed_tick)
+        if v.active {
+            if age >= vehicles.WRECK_LINGER_S * hz {
+                vehicles.remove_wreck(mut srv.battlefield, slot)
+            }
+            continue
+        }
+        let pi: u64 = int.widen(srv.vehicle_pad[slot])
+        let due = vehicles.kind_respawn_s(v.kind) * hz
+        if pi >= conquest_map.VEHICLE_PAD_COUNT || age < due || (age - due) % hz != 0u32 {
+            continue
+        }
+        let pad = srv.map.layout.vehicle_pads[pi]
+        if !vehicles.pad_blocked(srv.battlefield, srv.rules, slot, pad) {
+            let _ = vehicles.respawn_on_pad(mut srv.battlefield, srv.map.world, slot, pad)
+        }
+    }
+}
+
 fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     let tick = srv.server_tick
     // 2. Step Box3D vehicles + rubble + sync seated occupant positions + record 262-slot PoseRing.
@@ -4097,6 +4224,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         tick,
         srv.rules.tick_hz,
     )
+    step_vehicle_respawns(mut srv)
     vehicles.sync_occupant_positions(srv.battlefield, mut srv.rules)
     let occupied = any_vehicle_crew(srv.battlefield)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
@@ -4139,6 +4267,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         srv.peer_vel_y[pid] = 0.0f32
         srv.peer_vel_z[pid] = 0.0f32
     }
+    strike_soldiers_with_hulls(mut srv)
     vehicles.record_combat_frame(mut srv.combat_bridge, srv.battlefield, srv.rules)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         if !player_present(srv, pid)
@@ -4853,6 +4982,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             bandage_progress_q8: bandage_progress_to_q8(srv.rules.combatants.bandage_progress[pid]),
             bandage_ally_prompt: ally_bandage,
             support: support_view(srv, pid, box_owners, box_total, charge_marks),
+            vehicle_respawn_s: team_vehicle_respawns(srv, srv.rules.combatants.team[pid]),
         ))
     }
     HotTickReport(

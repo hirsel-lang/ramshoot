@@ -2974,9 +2974,13 @@ fn exercise_bot_match(mut srv: MatchServer) -> Result[BotMatchTally, String] wai
             jeep_far = jeep_far || float.gt(horizontal_distance_sq(jeep, jeep_start[k]), 900.0f32)
         }
         // A hull at rest for a quarter second, wreck or not, stands on something; only a heli
-        // with a pilot may hold still in the air.
+        // with a pilot may hold still in the air. A cleared wreck has left the world.
         for si in 0u32 .. srv.battlefield.slot_count {
             let hull = srv.battlefield.slots[si]
+            if !hull.active {
+                hull_still[si] = 0u32
+                continue
+            }
             let speed = math3d.vec3.length(vehicles.vehicle_velocity_mps(srv.battlefield, si))
             hull_still[si] = if float.lt(speed, 0.05f32) {
                 hull_still[si] + 1u32
@@ -8949,14 +8953,17 @@ fn law_squad_spawns_on_leader_beacon_and_vehicle(
 // enemy takes 21 and 46 and the shooter 46 of their own blast under every rule; the teammate
 // takes nothing with the rule off, 35 % (7 and 16) reduced, and all of it full. Raw damage is the
 // health plus the armour a body lost. Each hit on the teammate reaches the shooter flagged
-// friendly, a harmless one too, and no other hit carries the flag.
+// friendly, a harmless one too, and no other hit carries the flag. Vehicles follow the same rule:
+// the shooter drives a jeep into the teammate and the enemy at 8 m/s (150 x (8 - 4) / 8 = 75 raw;
+// reduced (75 x 35 + 50) / 100 = 26), and lands an RPG-7 on a tank of each team (750 raw, 300 HP
+// through the tank's 60 % armour; reduced 263 raw, 105 HP).
 @test
 fn law_friendly_fire_off_spares_teammates(
     clk: Clock,
     network: Net,
     tasks: Tasks,
 ) -> Result[(), String] waits {
-    observe_friendly_fire(clk, network, tasks, game_rules.FriendlyOff, 0i32, 0i32)
+    observe_friendly_fire(clk, network, tasks, game_rules.FriendlyOff, 0i32, 0i32, 0i32, 0i32)
 }
 
 @test
@@ -8965,7 +8972,16 @@ fn law_friendly_fire_reduced_wounds_teammates_by_a_third(
     network: Net,
     tasks: Tasks,
 ) -> Result[(), String] waits {
-    observe_friendly_fire(clk, network, tasks, game_rules.FriendlyReduced, 7i32, 16i32)
+    observe_friendly_fire(
+        clk,
+        network,
+        tasks,
+        game_rules.FriendlyReduced,
+        7i32,
+        16i32,
+        26i32,
+        105i32,
+    )
 }
 
 @test
@@ -8974,7 +8990,7 @@ fn law_friendly_fire_full_wounds_teammates_like_enemies(
     network: Net,
     tasks: Tasks,
 ) -> Result[(), String] waits {
-    observe_friendly_fire(clk, network, tasks, game_rules.FriendlyFull, 21i32, 46i32)
+    observe_friendly_fire(clk, network, tasks, game_rules.FriendlyFull, 21i32, 46i32, 75i32, 300i32)
 }
 
 fn observe_friendly_fire(
@@ -8984,14 +9000,118 @@ fn observe_friendly_fire(
     rule: game_rules.FriendlyFire,
     mate_bullet: i32,
     mate_blast: i32,
+    mate_roadkill: i32,
+    team_hull: i32,
 ) -> Result[(), String] waits {
     let mut cfg = default_test_server_cfg(14210101u64, 0x14210c01u64, false)
     cfg.shards = 0u64
     cfg.friendly_fire = rule
     let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
-    let checked = check_friendly_fire(mut srv, mate_bullet, mate_blast)
+    let checked = match check_friendly_fire(mut srv, mate_bullet, mate_blast) {
+        Ok(()) => check_friendly_fire_vehicles(mut srv, mate_roadkill, team_hull),
+        Error(e) => Error(e),
+    }
     close_match_server(take srv)
     checked
+}
+
+// The first live tank of `team`.
+fn team_tank(srv: MatchServer, team: u8) -> Option[u32] noalloc {
+    for vi in 0u32 .. srv.battlefield.slot_count {
+        let v = srv.battlefield.slots[vi]
+        if v.active && !v.destroyed && v.kind == Tank && v.team == team {
+            return Some(vi)
+        }
+    }
+    None
+}
+
+// Puts hull `slot` level with `victim`, its nose 0.2 m short of the soldier's axis and moving at
+// `speed_mps` straight at him, as a fresh contact, and runs one tick's hull strikes.
+fn drive_hull_into(mut srv: MatchServer, slot: u32, victim: u64, speed_mps: f32) {
+    let xf = vehicles.vehicle_transform_phys(srv.battlefield, slot)
+    let f = vehicles.vehicle_forward(srv.battlefield, slot)
+    let flat = physics.math.v3_normalize(math3d.vec3.new(f.x, 0.0f32, f.z))
+    let reach = vehicles.kind_half_extents_m(srv.battlefield.slots[slot].kind).z + 0.2f32
+    let feet = math3d.vec3.new(
+        srv.rules.combatants.px[victim],
+        srv.rules.combatants.py[victim],
+        srv.rules.combatants.pz[victim],
+    )
+    let centre = math3d.vec3.new(feet.x - flat.x * reach, feet.y + 0.9f32, feet.z - flat.z * reach)
+    let body = srv.battlefield.slots[slot].body
+    physics.body.set_transform(mut srv.battlefield.world.bodies, body, centre, xf.q)
+    physics.body.set_velocity(
+        mut srv.battlefield.world.bodies,
+        body,
+        physics.math.v3_scale(speed_mps, flat),
+        physics.math.VEC3_ZERO,
+    )
+    srv.peer_hull_contact[victim] = 0u8
+    strike_soldiers_with_hulls(mut srv)
+}
+
+fn check_friendly_fire_vehicles(
+    mut srv: MatchServer,
+    mate_roadkill: i32,
+    team_hull: i32,
+) -> Result[(), String] {
+    let jeep = first_vehicle(srv, Jeep)
+    require(jeep != vehicles.NO_SLOT, "the map needs a jeep")?
+    require(
+        vehicles.enter_seat(mut srv.battlefield, jeep, int.truncate(FF_SHOOTER), 0u64) == Seated,
+        "the shooter must take the jeep's wheel",
+    )?
+    for pid in [FF_MATE, FF_ENEMY] {
+        srv.rules.combatants.hp[pid] = game_rules.MAX_HP
+        srv.rules.combatants.armor[pid] = 50u16
+    }
+    game_rules.set_player_position(mut srv.rules, FF_MATE, 100.0f32, 10.0f32, 100.0f32)
+    game_rules.set_player_position(mut srv.rules, FF_ENEMY, 140.0f32, 10.0f32, 100.0f32)
+    drive_hull_into(mut srv, jeep, FF_MATE, 8.0f32)
+    drive_hull_into(mut srv, jeep, FF_ENEMY, 8.0f32)
+    require(
+        raw_wound(srv, FF_ENEMY, game_rules.MAX_HP, 50i32) == 75i32,
+        "a jeep at 8 m/s must strike an enemy for 75",
+    )?
+    require(
+        raw_wound(srv, FF_MATE, game_rules.MAX_HP, 50i32) == mate_roadkill,
+        "a jeep struck a teammate other than the room's rule allows",
+    )?
+    let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(FF_SHOOTER))
+    let (
+        Some(own),
+        Some(foe),
+    ) = (team_tank(srv, game_rules.TEAM_A_U8), team_tank(srv, game_rules.TEAM_B_U8)) else {
+        return Error("the map needs a tank on each team")
+    }
+    let own_hp = srv.battlefield.slots[own].hp
+    let foe_hp = srv.battlefield.slots[foe].hp
+    let rpg = vehicles.RPG_DIRECT_VEHICLE_DAMAGE
+    let _ = vehicles.damage_vehicle(
+        mut srv.battlefield,
+        mut srv.rules,
+        own,
+        int.truncate(FF_SHOOTER),
+        game_rules.WPN_RPG7,
+        rpg,
+    )
+    let _ = vehicles.damage_vehicle(
+        mut srv.battlefield,
+        mut srv.rules,
+        foe,
+        int.truncate(FF_SHOOTER),
+        game_rules.WPN_RPG7,
+        rpg,
+    )
+    require(
+        foe_hp - srv.battlefield.slots[foe].hp == 300i32,
+        "an RPG-7 must take 300 from an enemy tank",
+    )?
+    require(
+        own_hp - srv.battlefield.slots[own].hp == team_hull,
+        "an RPG-7 hurt its own team's tank other than the room's rule allows",
+    )
 }
 
 const FF_SHOOTER: u64 = 0u64
@@ -9126,6 +9246,233 @@ fn check_friendly_fire(
             && !friendly_flagged(srv, FF_ENEMY)
             && !friendly_flagged(srv, FF_SHOOTER),
         "a blast on a teammate must reach the shooter flagged friendly, and only that one",
+    )
+}
+
+// A hull strike grows with the hull's closing speed: nothing below 4 m/s (3.9 m/s), half of the
+// lethal 150 at 8 m/s (75 raw, credited to the driver as ROADKILL), and once per contact, so a
+// hull still touching its victim strikes no more. At 12 m/s it downs a soldier at full health
+// behind 50 armour (150 - 45 = 105). With no one at the wheel it credits nobody, not even the
+// soldier who wounded the victim before.
+@test
+fn law_roadkill_grows_with_closing_speed_and_credits_the_driver(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(14210301u64, 0x14210c03u64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = check_roadkill(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+fn check_roadkill(mut srv: MatchServer) -> Result[(), String] {
+    place_friendly_fire_trio(mut srv)
+    let jeep = first_vehicle(srv, Jeep)
+    require(jeep != vehicles.NO_SLOT, "the map needs a jeep")?
+    let shooter: u16 = int.truncate(FF_SHOOTER)
+    require(
+        vehicles.enter_seat(mut srv.battlefield, jeep, shooter, 0u64) == Seated,
+        "the shooter must take the jeep's wheel",
+    )?
+    game_rules.set_player_position(mut srv.rules, FF_ENEMY, 120.0f32, 10.0f32, 100.0f32)
+    srv.rules.combatants.armor[FF_ENEMY] = 50u16
+    drive_hull_into(mut srv, jeep, FF_ENEMY, 3.9f32)
+    require(
+        raw_wound(srv, FF_ENEMY, game_rules.MAX_HP, 50i32) == 0i32,
+        "a hull under 4 m/s must do no harm",
+    )?
+    drive_hull_into(mut srv, jeep, FF_ENEMY, 8.0f32)
+    require(
+        raw_wound(srv, FF_ENEMY, game_rules.MAX_HP, 50i32) == 75i32
+            && srv.rules.combatants.last_attacker[FF_ENEMY] == shooter
+            && srv.rules.combatants.last_hit_weapon[FF_ENEMY] == game_rules.DAMAGE_ROADKILL,
+        "a hull at 8 m/s must strike for 75, credited to its driver as a roadkill",
+    )?
+    // Still touching: the same contact strikes no more, however fast.
+    strike_soldiers_with_hulls(mut srv)
+    require(
+        raw_wound(srv, FF_ENEMY, game_rules.MAX_HP, 50i32) == 75i32,
+        "a hull must strike once per contact",
+    )?
+    srv.rules.combatants.hp[FF_ENEMY] = game_rules.MAX_HP
+    srv.rules.combatants.armor[FF_ENEMY] = 50u16
+    drive_hull_into(mut srv, jeep, FF_ENEMY, 12.0f32)
+    require(
+        srv.rules.combatants.life_state[FF_ENEMY] == game_rules.LIFE_DOWNED
+            && srv.rules.combatants.last_attacker[FF_ENEMY] == shooter,
+        "a hull at 12 m/s must down a soldier at full health and armour",
+    )?
+    // No one at the wheel: the enemy wounded by the shooter first is struck down by nobody.
+    let _ = vehicles.exit_seat(mut srv.battlefield, shooter)
+    place_admitted_player(mut srv, 3u64, game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, None)
+    srv.peers[3u64].active = true
+    srv.rules.combatants.spawn_protect_ticks[3u64] = 0u16
+    let round = smg_round_into(srv.server_tick, 3u64, HitLimb)
+    apply_bullet_step(mut srv, round)
+    require(
+        srv.rules.combatants.last_attacker[3u64] == shooter,
+        "the shooter's round must mark the second enemy",
+    )?
+    game_rules.set_player_position(mut srv.rules, 3u64, 160.0f32, 10.0f32, 100.0f32)
+    srv.rules.combatants.hp[3u64] = 10i32
+    drive_hull_into(mut srv, jeep, 3u64, 12.0f32)
+    require(
+        srv.rules.combatants.life_state[3u64] == game_rules.LIFE_DOWNED
+            && srv.rules.combatants.last_attacker[3u64] == game_rules.INVALID_PLAYER_ID
+            && srv.rules.combatants.assist_attacker[3u64] == game_rules.INVALID_PLAYER_ID,
+        "a driverless hull's strike must credit nobody",
+    )
+}
+
+// A wreck stays 20 s, then leaves the battlefield (its body out of the world, its slot dark on
+// the wire). Its pad builds a new hull of its kind at full health, one generation on, 30 s after a
+// jeep and 90 s after a tank was destroyed, not before; a soldier on the pad holds it up and the
+// pad tries again each second. Until then the hull's team, and only its team, sees the seconds
+// left (10 s for the jeep the moment its wreck goes), carried whole through the wire.
+@test
+fn law_wrecks_clear_after_twenty_seconds_and_pads_rebuild_when_clear(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(14210401u64, 0x14210c04u64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = check_vehicle_respawn(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+// Destroys `slot` outright with no one credited.
+fn wreck_outright(mut srv: MatchServer, slot: u32) {
+    let _ = vehicles.damage_vehicle(
+        mut srv.battlefield,
+        mut srv.rules,
+        slot,
+        game_rules.INVALID_PLAYER_ID,
+        game_rules.WPN_RPG7,
+        1000000i32,
+    )
+}
+
+// Sets the battlefield clock to `tick` and runs that tick's wreck removal and pad rebuilding.
+fn respawn_at(mut srv: MatchServer, tick: u32) {
+    srv.battlefield.tick = tick
+    step_vehicle_respawns(mut srv)
+}
+
+fn check_vehicle_respawn(mut srv: MatchServer) -> Result[(), String] {
+    let hz = srv.rules.tick_hz
+    let jeep = first_vehicle(srv, Jeep)
+    let tank = first_vehicle(srv, Tank)
+    require(
+        jeep != vehicles.NO_SLOT && tank != vehicles.NO_SLOT,
+        "the map needs a jeep and a tank",
+    )?
+    let team = srv.battlefield.slots[jeep].team
+    let other = if team == game_rules.TEAM_A_U8 {
+        game_rules.TEAM_B_U8
+    } else {
+        game_rules.TEAM_A_U8
+    }
+    let pad = srv.map.layout.vehicle_pads[int.widen(srv.vehicle_pad[jeep])]
+    let generation = srv.battlefield.slots[jeep].generation
+    let body = srv.battlefield.slots[jeep].body
+    let bit = 1u8 << int.truncate(jeep)
+    let d = srv.battlefield.tick
+    wreck_outright(mut srv, jeep)
+    require(srv.battlefield.slots[jeep].destroyed, "the jeep must be wrecked")?
+    respawn_at(mut srv, d + 20u32 * hz - 1u32)
+    require(
+        srv.battlefield.slots[jeep].active && snapshot_world_common(srv).vehicle_live & bit != 0u8,
+        "a wreck must stay on the battlefield for 20 s",
+    )?
+    respawn_at(mut srv, d + 20u32 * hz)
+    require(
+        !srv.battlefield.slots[jeep].active
+            && !physics.body.is_enabled(srv.battlefield.world.bodies, body.index)
+            && snapshot_world_common(srv).vehicle_live & bit == 0u8,
+        "a wreck must leave the battlefield at 20 s",
+    )?
+    let mine = team_vehicle_respawns(srv, team)
+    require(
+        mine[jeep] == 10u8 && team_vehicle_respawns(srv, other)[jeep] == 0u8,
+        "the jeep's team, and only its team, must see 10 s left as its wreck goes",
+    )?
+    let mut world = snapshot_world_common(srv)
+    world.vehicle_respawn_s = mine
+    world.support.box_count = 1u8
+    world.support.boxes[0] = math3d.vec3.new(12.5f32, 3.0f32, 40.0f32)
+    let mut wire: Bytes = list.with_capacity(256u64)
+    append_snapshot_world(mut wire, world)
+    let Some(back) = read_snapshot_world(wire) else {
+        return Error("the world section must read back")
+    }
+    require(
+        back.vehicle_respawn_s[jeep] == 10u8
+            && back.support.box_count == 1u8
+            && float.eq(back.support.boxes[0].x, 12.5f32),
+        "the countdown must cross the wire whole, with the marks after it intact",
+    )?
+    respawn_at(mut srv, d + 30u32 * hz - 1u32)
+    require(!srv.battlefield.slots[jeep].active, "a jeep's pad must not rebuild before 30 s")?
+    place_admitted_player(mut srv, 0u64, game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, None)
+    srv.rules.combatants.life_state[0u64] = game_rules.LIFE_ALIVE
+    // Beside the pad on the hull's own sideways axis: 0.8 m out from the footprint, then 1.8 m.
+    let side = physics.math.q_rotate(
+        vehicles.yaw_to_rotation(pad.yaw_rad),
+        math3d.vec3.new(1.0f32, 0.0f32, 0.0f32),
+    )
+    let near = vehicles.kind_half_extents_m(Jeep).x + 0.8f32
+    game_rules.set_player_position(
+        mut srv.rules,
+        0u64,
+        pad.pos.x + side.x * near,
+        pad.pos.y,
+        pad.pos.z + side.z * near,
+    )
+    respawn_at(mut srv, d + 30u32 * hz)
+    require(
+        !srv.battlefield.slots[jeep].active && team_vehicle_respawns(srv, team)[jeep] == 1u8,
+        "a soldier within 1 m of the pad's footprint must hold the rebuild up",
+    )?
+    game_rules.set_player_position(
+        mut srv.rules,
+        0u64,
+        pad.pos.x + side.x * (near + 1.0f32),
+        pad.pos.y,
+        pad.pos.z + side.z * (near + 1.0f32),
+    )
+    respawn_at(mut srv, d + 30u32 * hz + 1u32)
+    require(
+        !srv.battlefield.slots[jeep].active,
+        "a held-up pad must try again on the second, not every tick",
+    )?
+    respawn_at(mut srv, d + 31u32 * hz)
+    let rebuilt = vehicles.vehicle_position_m(srv.battlefield, jeep)
+    require(
+        srv.battlefield.slots[jeep].active
+            && !srv.battlefield.slots[jeep].destroyed
+            && srv.battlefield.slots[jeep].hp == srv.battlefield.slots[jeep].max_hp
+            && srv.battlefield.slots[jeep].generation == int.wrapping_add(generation, 1u8)
+            && srv.battlefield.slots[jeep].team == team
+            && physics.body.is_enabled(srv.battlefield.world.bodies, body.index)
+            && float.lt(float.abs(rebuilt.x - pad.pos.x) + float.abs(rebuilt.z - pad.pos.z), 0.1f32)
+            && team_vehicle_respawns(srv, team)[jeep] == 0u8,
+        "a clear pad must build a new jeep, whole and empty, on the next second",
+    )?
+    let t = srv.battlefield.tick
+    wreck_outright(mut srv, tank)
+    respawn_at(mut srv, t + 20u32 * hz)
+    respawn_at(mut srv, t + 90u32 * hz - 1u32)
+    require(!srv.battlefield.slots[tank].active, "a tank's pad must not rebuild before 90 s")?
+    respawn_at(mut srv, t + 90u32 * hz)
+    require(
+        srv.battlefield.slots[tank].active && !srv.battlefield.slots[tank].destroyed,
+        "a tank's pad must rebuild it at 90 s",
     )
 }
 
