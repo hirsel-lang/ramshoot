@@ -903,7 +903,17 @@ async function exhibit() {
     if (locked && walkMode) look(e.movementX, e.movementY);
   });
   canvas.oncontextmenu = (e) => e.preventDefault();
-  canvas.onpointerdown = (e) => {
+  // Pointer Events fire pointerdown/pointerup only for the first button pressed and the
+  // last released; a second button pressed or released while another is held (aim + fire)
+  // arrives as a pointermove whose `button` names the changed button.
+  const buttonBit = (b) => (b === 1 ? 4 : b === 2 ? 2 : 1 << b);
+  document.addEventListener('pointermove', (e) => {
+    if (e.button < 0) return;
+    if (e.buttons & buttonBit(e.button)) press(e);
+    else release(e);
+  });
+  canvas.onpointerdown = (e) => press(e);
+  function press(e) {
     if (busy || dead) return;
     audio.gesture();
     if (walkMode && e.button === 2) {
@@ -920,7 +930,7 @@ async function exhibit() {
       if (!touchAim) requestAim();
       syncSight();
     }
-  };
+  }
   canvas.onpointermove = (e) => {
     if (locked || !drag || drag.id !== e.pointerId) return;
     const dx = e.clientX - drag.x,
@@ -932,7 +942,8 @@ async function exhibit() {
     drag.x = e.clientX;
     drag.y = e.clientY;
   };
-  document.addEventListener('pointerup', (e) => {
+  document.addEventListener('pointerup', (e) => release(e));
+  function release(e) {
     if (e.button === 2) {
       ads = false;
       return;
@@ -940,7 +951,7 @@ async function exhibit() {
     if (!walkMode && drag?.id === e.pointerId && !drag.moved && cam) blast(e.clientX, e.clientY);
     firing = false;
     drag = null;
-  });
+  }
   canvas.onpointercancel = () => {
     drag = null;
     firing = tap = ads = false;
