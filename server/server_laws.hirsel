@@ -662,7 +662,7 @@ fn law_1_ticket_handshake_and_replay_security_udp(
 // Law 2: Authoritative Combat, Ch 0 Events & Ch 1 Reliable Destruction over live loopback UDP.
 // Proves:
 // - Connected clients send redundant InputCmd bundles over real UDP.
-// - Engineer fires RPG-7 (and Recon triggers C4) carving `SWISS WORKS` (`A3`) West Industrial Hall
+// - Engineer fires RPG-7 carving `SWISS WORKS` (`A3`) West Industrial Hall
 //   wall voxels via `conquest_map.apply_weapon_explosion` inside `bound bytes 0`.
 // - Client receives reliable 12-byte `VoxelCarveCmd` on Ch 1, Conquest flag capture + combat
 //   `ControlEvent` on Ch 0, and valid `<= 1,200 B` snapshot on Ch 2 with clock-sync feedback.
@@ -686,7 +686,7 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(
     }
     let mut srv = take srv_r
     let key = law_ticket_key()
-    // Admit Team A Engineer (client 0: RPG-7 in SLOT_GADGET) and Team B Recon (client 1: C4 in SLOT_GADGET).
+    // Admit Team A Engineer (client 0: RPG-7 in SLOT_GADGET) and Team B Recon (client 1: frag in SLOT_GADGET).
     let t0 = fleet_control.sign_join_ticket(
         key,
         match_id,
@@ -7947,6 +7947,22 @@ fn exercise_support_over_wire(
     ast.net_cli.client_tick = srv.server_tick
     ast.net_cli.input_ring.present = [false; 64]
     srv.rules.weapons.primary_reserve[aid] = 0u16
+    // The engineer's charge on the ground beside them shows in the teammate's snapshot, and the
+    // box gives back a charge the engineer has spent.
+    let Some(ground) = top_surface(srv, 26.75f32, 52.5f32) else {
+        return Error("no ground beside the box")
+    }
+    let Some(
+        _,
+    ) = throw_charge(
+        mut srv,
+        eid,
+        math3d.vec3.add(ground, math3d.vec3.new(0.0f32, 1.5f32, 0.0f32)),
+        math3d.vec3.new(0.0f32, -1.0f32, 0.0f32),
+    ) else {
+        return Error("the ground beside the box must take a charge")
+    }
+    srv.rules.weapons.charges_hand[eid] = 0u16
     let mut saw_fill = false
     let mut ast_world = w1
     for _ in 0u32 .. 120u32 {
@@ -7976,6 +7992,15 @@ fn exercise_support_over_wire(
             && saw_fill
             && srv.rules.weapons.primary_reserve[aid] == 30u16,
         "a teammate beside the box must see it, fill toward a pulse and get a magazine",
+    )?
+    require(
+        ast_world.support.charge_count == 1u8
+            && charge_near(ast_world.support.charges[0], ground, 0.1f32),
+        "a teammate's snapshot must carry the engineer's placed charge where it sits",
+    )?
+    require(
+        srv.rules.weapons.charges_hand[eid] == 1u16 && srv.rules.weapons.charges_out[eid] == 1u16,
+        "the box must give back the engineer's spent charge and no more",
     )?
     // 3. Downed, a Bandage press calls a medic: the own snapshot and the entity ring carry it.
     srv.rules.combatants.life_state[aid] = game_rules.LIFE_DOWNED
@@ -8989,5 +9014,503 @@ fn check_teamkill_score(mut srv: MatchServer) -> Result[(), String] {
             && srv.rules.combatants.score[FF_SHOOTER] == score + game_rules.SCORE_KILL
             && (last_kill_flags(srv) & KILL_FLAG_TEAMKILL) == 0u8,
         "an enemy kill must score one kill with no teamkill flag",
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Breaching charges
+// ---------------------------------------------------------------------------------------------
+const CH_ENGINEER: u64 = 0u64
+
+const CH_MATE: u64 = 1u64
+
+const CH_ENEMY: u64 = 2u64
+
+fn charge_test_server(clk: Clock, network: Net, tasks: Tasks, match_id: u64) -> MatchServer waits {
+    let mut cfg = default_test_server_cfg(match_id, match_id ^ 0x5eedu64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    place_admitted_player(
+        mut srv,
+        CH_ENGINEER,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ENGINEER,
+        None,
+    )
+    place_admitted_player(mut srv, CH_MATE, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    place_admitted_player(mut srv, CH_ENEMY, game_rules.TEAM_B_U8, game_rules.CLASS_ENGINEER, None)
+    for pid in [CH_ENGINEER, CH_MATE, CH_ENEMY] {
+        srv.peers[pid].active = true
+        srv.rules.combatants.spawn_protect_ticks[pid] = 0u16
+        // Out of every blast the laws set off unless a law brings them in.
+        game_rules.set_player_position(
+            mut srv.rules,
+            pid,
+            4.0f32 + float.from_int(pid),
+            60.0f32,
+            4.0f32,
+        )
+    }
+    srv
+}
+
+// The charge leaves the hand as the weapon step fires it, then the server sticks it to the surface
+// in reach or gives it back.
+fn throw_charge(
+    mut srv: MatchServer,
+    pid: u64,
+    eye: math3d.Vec3,
+    dir: math3d.Vec3,
+) -> Option[ShotImpact] {
+    srv.rules.weapons.charges_hand[pid] -= 1u16
+    srv.rules.weapons.charges_out[pid] += 1u16
+    srv.rules.weapons.detonator[pid] = true
+    place_charge(mut srv, pid, srv.server_tick, eye, dir)
+}
+
+fn rearm_charges(mut srv: MatchServer, pid: u64) {
+    clear_owner_charges(mut srv.charges, pid)
+    srv.rules.weapons.charges_hand[pid] = 2u16
+    srv.rules.weapons.charges_out[pid] = 0u16
+    srv.rules.weapons.detonator[pid] = false
+}
+
+// The first voxel surface straight below (x, 80, z): the map itself is the oracle.
+fn top_surface(srv: MatchServer, x: f32, z: f32) -> Option[math3d.Vec3] {
+    let ray = math3d.Ray(
+        origin: math3d.vec3.new(x, 80.0f32, z),
+        dir: math3d.vec3.new(0.0f32, -1.0f32, 0.0f32),
+    )
+    let hit = physics.voxel_collide.raycast_voxels(
+        srv.map.world,
+        conquest_map.VOXEL_SIZE_M,
+        ray,
+        120.0f32,
+    )
+    if hit.hit {
+        Some(hit.point)
+    } else {
+        None
+    }
+}
+
+fn clear_of_hulls(srv: MatchServer, p: math3d.Vec3, margin: f32) -> bool {
+    for vslot in 0u32 .. srv.battlefield.slot_count {
+        let v = srv.battlefield.slots[vslot]
+        if v.active
+            && float.lt(
+                vehicles.hull_surface_distance_m(
+                    v.kind,
+                    vehicles.vehicle_transform_phys(srv.battlefield, vslot),
+                    p,
+                ),
+                margin,
+            ) {
+            return false
+        }
+    }
+    true
+}
+
+// An open patch of top surface away from every hull, searched along a fixed row of the map.
+fn open_surface(srv: MatchServer, from_x: f32) -> Option[math3d.Vec3] {
+    for i in 0u64 .. 64u64 {
+        let x = from_x + (float.from_int(i) : f32) * 3.0f32
+        if let Some(p) = top_surface(srv, x, 60.0f32) {
+            if clear_of_hulls(srv, p, 6.0f32) {
+                return Some(p)
+            }
+        }
+    }
+    None
+}
+
+// A wall seen level from 1.2 m above an open surface: the first steep face along one of the four
+// axes within 30 m.
+fn wall_face(srv: MatchServer, from_x: f32) -> Option[(math3d.Vec3, math3d.Vec3)] {
+    let dirs = [
+        math3d.vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math3d.vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        math3d.vec3.new(0.0f32, 0.0f32, 1.0f32),
+        math3d.vec3.new(0.0f32, 0.0f32, -1.0f32),
+    ]
+    for i in 0u64 .. 64u64 {
+        let x = from_x + (float.from_int(i) : f32) * 3.0f32
+        let Some(ground) = top_surface(srv, x, 60.0f32) else {
+            continue
+        }
+        let origin = math3d.vec3.add(ground, math3d.vec3.new(0.0f32, 1.2f32, 0.0f32))
+        for d in dirs {
+            let hit = physics.voxel_collide.raycast_voxels(
+                srv.map.world,
+                conquest_map.VOXEL_SIZE_M,
+                math3d.Ray(origin: origin, dir: d),
+                30.0f32,
+            )
+            if hit.hit
+                && float.lt(physics.math.abs_f32(hit.normal.y), 0.5f32)
+                && float.gt(math3d.vec3.length(math3d.vec3.sub(hit.point, origin)), 3.0f32)
+                && clear_of_hulls(srv, hit.point, 6.0f32) {
+                return Some((hit.point, d))
+            }
+        }
+    }
+    None
+}
+
+fn first_vehicle(srv: MatchServer, kind: conquest_map.VehicleKind) -> u32 {
+    for slot in 0u32 .. srv.battlefield.slot_count {
+        if srv.battlefield.slots[slot].active && srv.battlefield.slots[slot].kind == kind {
+            return slot
+        }
+    }
+    vehicles.NO_SLOT
+}
+
+fn charge_near(a: math3d.Vec3, b: math3d.Vec3, tol: f32) -> bool {
+    float.le(math3d.vec3.length(math3d.vec3.sub(a, b)), tol)
+}
+
+// A charge sticks to the ground, a wall or a hull the engineer looks at within 2 m, at the point
+// looked at, and rides the hull it is on; 2.5 m off it sticks to nothing and goes back in hand.
+@test
+fn law_breaching_charge_sticks_within_two_metres_to_ground_wall_and_hull(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut srv = charge_test_server(clk, network, tasks, 14300101u64)
+    let checked = check_charge_placement(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+fn check_charge_placement(mut srv: MatchServer) -> Result[(), String] {
+    let down = math3d.vec3.new(0.0f32, -1.0f32, 0.0f32)
+    let Some(ground) = open_surface(srv, 20.0f32) else {
+        return Error("the map has no open surface on the law's row")
+    }
+    let Some((wall, toward)) = wall_face(srv, 20.0f32) else {
+        return Error("the map has no wall near the law's row")
+    }
+    rearm_charges(mut srv, CH_ENGINEER)
+    require(
+        option
+            .is_none(throw_charge(
+            mut srv,
+            CH_ENGINEER,
+            math3d.vec3.add(ground, math3d.vec3.new(0.0f32, 2.5f32, 0.0f32)),
+            down,
+        ))
+            && srv.rules.weapons.charges_hand[CH_ENGINEER] == 2u16
+            && srv.rules.weapons.charges_out[CH_ENGINEER] == 0u16
+            && !srv.rules.weapons.detonator[CH_ENGINEER],
+        "ground 2.5 m below the eye must give the charge back",
+    )?
+    require(
+        option
+            .is_none(throw_charge(
+            mut srv,
+            CH_ENGINEER,
+            math3d.vec3.sub(wall, math3d.vec3.scale(toward, 2.5f32)),
+            toward,
+        ))
+            && srv.rules.weapons.charges_hand[CH_ENGINEER] == 2u16,
+        "a wall 2.5 m ahead must give the charge back",
+    )?
+    let Some(
+        on_ground,
+    ) = throw_charge(
+        mut srv,
+        CH_ENGINEER,
+        math3d.vec3.add(ground, math3d.vec3.new(0.0f32, 1.5f32, 0.0f32)),
+        down,
+    ) else {
+        return Error("ground 1.5 m below the eye must take the charge")
+    }
+    let Some(
+        on_wall,
+    ) = throw_charge(
+        mut srv,
+        CH_ENGINEER,
+        math3d.vec3.sub(wall, math3d.vec3.scale(toward, 1.5f32)),
+        toward,
+    ) else {
+        return Error("a wall 1.5 m ahead must take the charge")
+    }
+    require(
+        on_ground.kind == SHOT_IMPACT_VOXEL
+            && on_wall.kind == SHOT_IMPACT_VOXEL
+            && charge_near(on_ground.point_m, ground, 0.05f32)
+            && charge_near(on_wall.point_m, wall, 0.05f32)
+            && owner_charges_live(srv.charges, CH_ENGINEER) == 2u64
+            && srv.rules.weapons.charges_hand[CH_ENGINEER] == 0u16
+            && srv.rules.weapons.charges_out[CH_ENGINEER] == 2u16,
+        "ground and wall charges must sit where the engineer looked",
+    )?
+    // A hull, from above: its surface is within 2 m of an eye 2 m over its centre and further than
+    // 2 m from one 4.5 m over it.
+    rearm_charges(mut srv, CH_ENGINEER)
+    let jeep = first_vehicle(srv, Jeep)
+    require(jeep != vehicles.NO_SLOT, "the map spawned no jeep")?
+    let xf = vehicles.vehicle_transform_phys(srv.battlefield, jeep)
+    require(
+        option
+            .is_none(throw_charge(
+            mut srv,
+            CH_ENGINEER,
+            math3d.vec3.add(xf.p, math3d.vec3.new(0.0f32, 4.5f32, 0.0f32)),
+            down,
+        )),
+        "a hull more than 2 m below the eye must give the charge back",
+    )?
+    let Some(
+        on_hull,
+    ) = throw_charge(
+        mut srv,
+        CH_ENGINEER,
+        math3d.vec3.add(xf.p, math3d.vec3.new(0.0f32, 2.0f32, 0.0f32)),
+        down,
+    ) else {
+        return Error("a hull within 2 m below the eye must take the charge")
+    }
+    let hull_d = vehicles.hull_surface_distance_m(
+        srv.battlefield.slots[jeep].kind,
+        xf,
+        on_hull.point_m,
+    )
+    require(
+        on_hull.kind == SHOT_IMPACT_VEHICLE
+            && on_hull.target == SERVER_VEHICLE_ENTITY_BASE + int.narrow(jeep)
+            && float.le(physics.math.abs_f32(hull_d), 0.06f32),
+        "the charge must stick to the jeep's hull surface",
+    )?
+    // The jeep drives 5 m east: the charge goes with it.
+    physics.body.set_transform(
+        mut srv.battlefield.world.bodies,
+        srv.battlefield.slots[jeep].body,
+        math3d.vec3.add(xf.p, math3d.vec3.new(5.0f32, 0.0f32, 0.0f32)),
+        xf.q,
+    )
+    let marks = live_charge_marks(srv.charges, srv.battlefield)
+    require(
+        marks.count == 1u64
+            && charge_near(
+                marks.at[0u64],
+                math3d.vec3.add(on_hull.point_m, math3d.vec3.new(5.0f32, 0.0f32, 0.0f32)),
+                0.01f32,
+            ),
+        "a charge on a hull must ride with the hull",
+    )
+}
+
+// One detonator click sets off every charge its owner placed, all at once after the 0.25 s radio
+// delay (15 ticks at 60 Hz), and none of anyone else's.
+@test
+fn law_detonator_sets_off_every_charge_placed_after_the_radio_delay(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut srv = charge_test_server(clk, network, tasks, 14300201u64)
+    let checked = check_detonator(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+fn check_detonator(mut srv: MatchServer) -> Result[(), String] {
+    require(srv.rules.tick_hz == 60u32, "the law's delay assumes 60 Hz")?
+    let down = math3d.vec3.new(0.0f32, -1.0f32, 0.0f32)
+    let lift = math3d.vec3.new(0.0f32, 1.5f32, 0.0f32)
+    let (
+        Some(a),
+        Some(b),
+        Some(c),
+    ) = (open_surface(srv, 20.0f32), open_surface(srv, 50.0f32), open_surface(srv, 110.0f32)) else {
+        return Error("the map has no open surfaces on the law's row")
+    }
+    rearm_charges(mut srv, CH_ENGINEER)
+    rearm_charges(mut srv, CH_ENEMY)
+    require(
+        option.is_some(throw_charge(mut srv, CH_ENGINEER, math3d.vec3.add(a, lift), down))
+            && option.is_some(throw_charge(mut srv, CH_ENGINEER, math3d.vec3.add(b, lift), down))
+            && option.is_some(throw_charge(mut srv, CH_ENEMY, math3d.vec3.add(c, lift), down)),
+        "three charges must stick to open ground",
+    )?
+    let pressed = srv.server_tick + 1u32
+    press_detonator(mut srv, CH_ENGINEER, pressed)
+    require(
+        step_charges(mut srv, pressed + 14u32) == 0u32
+            && owner_charges_live(srv.charges, CH_ENGINEER) == 2u64,
+        "no charge may go off before the radio delay",
+    )?
+    require(
+        step_charges(mut srv, pressed + 15u32) == 2u32
+            && owner_charges_live(srv.charges, CH_ENGINEER) == 0u64
+            && owner_charges_live(srv.charges, CH_ENEMY) == 1u64,
+        "the click must set off both of its owner's charges together and no one else's",
+    )?
+    require(step_charges(mut srv, pressed + 16u32) == 0u32, "a click sets its charges off once")
+}
+
+// One charge on its hull wrecks a jeep (400 HP, 10 % armour: 2340 through); a tank (1600 HP, 60 %
+// armour: 1040 through) survives one at 560 HP and is wrecked by the second.
+@test
+fn law_one_charge_wrecks_a_jeep_and_two_wreck_a_tank(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut srv = charge_test_server(clk, network, tasks, 14300301u64)
+    let checked = check_charge_vehicle_damage(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+// Places a charge 2 m above the hull's centre, presses the detonator and steps past the delay.
+fn charge_hull(mut srv: MatchServer, slot: u32) -> Result[(), String] {
+    rearm_charges(mut srv, CH_ENGINEER)
+    let xf = vehicles.vehicle_transform_phys(srv.battlefield, slot)
+    let eye = math3d.vec3.add(xf.p, math3d.vec3.new(0.0f32, 2.0f32, 0.0f32))
+    let Some(
+        _,
+    ) = throw_charge(mut srv, CH_ENGINEER, eye, math3d.vec3.new(0.0f32, -1.0f32, 0.0f32)) else {
+        return Error("a hull within 2 m below the eye must take the charge")
+    }
+    let pressed = srv.server_tick + 1u32
+    press_detonator(mut srv, CH_ENGINEER, pressed)
+    require(step_charges(mut srv, pressed + 15u32) == 1u32, "the hull charge must go off")
+}
+
+fn check_charge_vehicle_damage(mut srv: MatchServer) -> Result[(), String] {
+    let jeep = first_vehicle(srv, Jeep)
+    let tank = first_vehicle(srv, Tank)
+    require(
+        jeep != vehicles.NO_SLOT && tank != vehicles.NO_SLOT,
+        "the map spawned no jeep or tank",
+    )?
+    srv.battlefield.slots[jeep].team = game_rules.TEAM_B_U8
+    srv.battlefield.slots[tank].team = game_rules.TEAM_B_U8
+    require(
+        srv.battlefield.slots[jeep].hp == 400i32 && srv.battlefield.slots[tank].hp == 1600i32,
+        "the law's thresholds assume a 400 HP jeep and a 1600 HP tank",
+    )?
+    charge_hull(mut srv, jeep)?
+    require(srv.battlefield.slots[jeep].destroyed, "one charge must wreck a jeep")?
+    charge_hull(mut srv, tank)?
+    require(
+        !srv.battlefield.slots[tank].destroyed && srv.battlefield.slots[tank].hp == 560i32,
+        "one charge must leave a tank at 560 HP",
+    )?
+    charge_hull(mut srv, tank)?
+    require(srv.battlefield.slots[tank].destroyed, "a second charge must wreck the tank")
+}
+
+// Placed charges outlive their owner's death and go when the owner respawns, and every charge goes
+// when the round ends.
+@test
+fn law_charges_stay_through_death_and_go_on_respawn_and_round_end(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut srv = charge_test_server(clk, network, tasks, 14300401u64)
+    let checked = check_charge_lifetime(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+fn check_charge_lifetime(mut srv: MatchServer) -> Result[(), String] {
+    let down = math3d.vec3.new(0.0f32, -1.0f32, 0.0f32)
+    let lift = math3d.vec3.new(0.0f32, 1.5f32, 0.0f32)
+    let (Some(a), Some(b)) = (open_surface(srv, 20.0f32), open_surface(srv, 80.0f32)) else {
+        return Error("the map has no open surfaces on the law's row")
+    }
+    rearm_charges(mut srv, CH_ENGINEER)
+    rearm_charges(mut srv, CH_ENEMY)
+    let _ = throw_charge(mut srv, CH_ENGINEER, math3d.vec3.add(a, lift), down)
+    let _ = throw_charge(mut srv, CH_ENEMY, math3d.vec3.add(b, lift), down)
+    require(
+        owner_charges_live(srv.charges, CH_ENGINEER) == 1u64
+            && owner_charges_live(srv.charges, CH_ENEMY) == 1u64,
+        "both charges must stick",
+    )?
+    srv.rules.combatants.life_state[CH_ENGINEER] = game_rules.LIFE_DEAD
+    let _ = step_charges(mut srv, srv.server_tick + 1u32)
+    require(
+        owner_charges_live(srv.charges, CH_ENGINEER) == 1u64,
+        "a dead owner's charge must stay placed until the owner respawns",
+    )?
+    game_rules.begin_combatant_life(mut srv.rules, CH_ENGINEER)
+    srv.rules.combatants.life_state[CH_ENGINEER] = game_rules.LIFE_ALIVE
+    let _ = step_charges(mut srv, srv.server_tick + 2u32)
+    require(
+        owner_charges_live(srv.charges, CH_ENGINEER) == 0u64
+            && owner_charges_live(srv.charges, CH_ENEMY) == 1u64,
+        "a respawn must remove its owner's charges and no one else's",
+    )?
+    srv.rules.conquest.phase = Ended(TeamA)
+    let _ = step_charges(mut srv, srv.server_tick + 3u32)
+    require(
+        owner_charges_live(srv.charges, CH_ENEMY) == 0u64,
+        "the round's end must remove every charge",
+    )
+}
+
+// A charge wounds through the shared blast path, so the room's rule holds: with friendly fire off
+// its owner's teammate 5.75 m away takes nothing, while the enemy and the owner at the same
+// distance each take 180 x (8.5 - 5.75) / (8.5 - 3) = 90.
+@test
+fn law_breaching_charge_spares_teammates_with_friendly_fire_off(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut srv = charge_test_server(clk, network, tasks, 14300501u64)
+    let checked = check_charge_friendly_fire(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+fn check_charge_friendly_fire(mut srv: MatchServer) -> Result[(), String] {
+    let Some(g) = open_surface(srv, 20.0f32) else {
+        return Error("the map has no open surface on the law's row")
+    }
+    rearm_charges(mut srv, CH_ENGINEER)
+    let Some(
+        _,
+    ) = throw_charge(
+        mut srv,
+        CH_ENGINEER,
+        math3d.vec3.add(g, math3d.vec3.new(0.0f32, 1.5f32, 0.0f32)),
+        math3d.vec3.new(0.0f32, -1.0f32, 0.0f32),
+    ) else {
+        return Error("open ground 1.5 m below the eye must take the charge")
+    }
+    // Each body's centre (1 m above its feet) level with the charge, 5.75 m off.
+    let feet = g.y - 1.0f32
+    game_rules.set_player_position(mut srv.rules, CH_ENGINEER, g.x, feet, g.z + 5.75f32)
+    game_rules.set_player_position(mut srv.rules, CH_MATE, g.x - 5.75f32, feet, g.z)
+    game_rules.set_player_position(mut srv.rules, CH_ENEMY, g.x + 5.75f32, feet, g.z)
+    let mut hp = [0i32; 3]
+    let mut armor = [0i32; 3]
+    for pid in [CH_ENGINEER, CH_MATE, CH_ENEMY] {
+        hp[pid] = srv.rules.combatants.hp[pid]
+        armor[pid] = int.widen(srv.rules.combatants.armor[pid])
+    }
+    let pressed = srv.server_tick + 1u32
+    press_detonator(mut srv, CH_ENGINEER, pressed)
+    require(step_charges(mut srv, pressed + 15u32) == 1u32, "the charge must go off")?
+    require(
+        raw_wound(srv, CH_ENEMY, hp[CH_ENEMY], armor[CH_ENEMY]) == 90i32,
+        "a charge 5.75 m off must wound an enemy 90",
+    )?
+    require(
+        raw_wound(srv, CH_ENGINEER, hp[CH_ENGINEER], armor[CH_ENGINEER]) == 90i32,
+        "a charge 5.75 m off must wound its own owner 90",
+    )?
+    require(
+        raw_wound(srv, CH_MATE, hp[CH_MATE], armor[CH_MATE]) == 0i32,
+        "with friendly fire off a charge must spare its owner's teammate",
     )
 }

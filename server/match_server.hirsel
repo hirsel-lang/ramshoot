@@ -25,9 +25,6 @@ pub const PLAYER_EYE_HEIGHT_M: f32 = 1.55f32
 
 pub const TANK_HE_SPLASH_RADIUS_M: f32 = 7.0f32
 
-// How far a soldier reaches to set a C4 charge.
-pub const C4_PLACE_REACH_M: f32 = 12.0f32
-
 pub type MatchServerConfig: send {
     match_id: u64,
     seed: u64,
@@ -265,6 +262,8 @@ pub type MatchServer {
     fow_world_dirty: bool,
     carve_journal: List[voxel.VoxelCarveCmd],
     deferred_explosions: List[DeferredExplosion],
+    // Breaching charges placed and not yet set off.
+    charges: PlacedCharges,
     carve_cursors: Inline[CarveCursor, 254],
     conquest_sync_cursor: u8,
     score_sync_cursor: u64,
@@ -652,6 +651,7 @@ fn build_match(
         fow_world_dirty: false,
         carve_journal: list.with_capacity(carve_capacity),
         deferred_explosions: list.with_capacity(16u64 * SERVER_MAX_PLAYERS),
+        charges: new_placed_charges(),
         carve_cursors: [new_carve_cursor(); 254],
         conquest_sync_cursor: 0u8,
         score_sync_cursor: 0u64,
@@ -2296,6 +2296,7 @@ fn support_view(
     pid: u64,
     box_owners: Inline[u16, 254],
     box_total: u64,
+    charge_marks: ChargeMarks,
 ) -> SupportView {
     let mut v = empty_support_view()
     if srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
@@ -2349,6 +2350,36 @@ fn support_view(
         n = order.min(n + 1u64, SUPPORT_BOXES_CAP)
     }
     v.box_count = int.truncate(n)
+    // The placed charges nearest the viewer, any team's, so a charge can be spotted.
+    let mut cdist: Inline[f32, 8] = [0.0f32; 8]
+    let mut cn: u64 = 0u64
+    for k in 0u64 .. charge_marks.count {
+        let at = charge_marks.at[k]
+        let dx = at.x - srv.rules.combatants.px[pid]
+        let dy = at.y - srv.rules.combatants.py[pid]
+        let dz = at.z - srv.rules.combatants.pz[pid]
+        let d2 = dx * dx + dy * dy + dz * dz
+        if float.gt(d2, CHARGE_VIEW_RANGE_M * CHARGE_VIEW_RANGE_M) {
+            continue
+        }
+        let mut slot = cn
+        while slot > 0u64 && float.lt(d2, cdist[slot - 1u64]) {
+            slot -= 1u64
+        }
+        if slot >= SNAPSHOT_CHARGES_CAP {
+            continue
+        }
+        let mut j = order.min(cn, SNAPSHOT_CHARGES_CAP - 1u64)
+        while j > slot {
+            cdist[j] = cdist[j - 1u64]
+            v.charges[j] = v.charges[j - 1u64]
+            j -= 1u64
+        }
+        cdist[slot] = d2
+        v.charges[slot] = at
+        cn = order.min(cn + 1u64, SNAPSHOT_CHARGES_CAP)
+    }
+    v.charge_count = int.truncate(cn)
     v
 }
 
@@ -3233,6 +3264,139 @@ fn aim_tank_turret_from_cmd(
     let _ = vehicles.set_turret_aim(mut bf, slot, gunner, tyaw, tpitch)
 }
 
+// Sticks `pid`'s charge to the surface along its eye ray, or gives the charge back when there is
+// none in reach. The impact names where it stuck.
+fn place_charge(
+    mut srv: MatchServer,
+    pid: u64,
+    tick: u32,
+    eye: math3d.Vec3,
+    dir: math3d.Vec3,
+) -> Option[ShotImpact] {
+    let placement = charge_placement(srv.map.world, srv.battlefield, eye, dir)
+    if let Some(at) = placement {
+        let life = srv.rules.combatants.life_sequence[pid]
+        if add_charge(mut srv.charges, srv.battlefield, pid, life, at) {
+            let (point, vslot, _) = at
+            let on_hull = vslot != vehicles.NO_SLOT
+            return Some(ShotImpact(
+                tick: tick,
+                kind: if on_hull {
+                    SHOT_IMPACT_VEHICLE
+                } else {
+                    SHOT_IMPACT_VOXEL
+                },
+                target: if on_hull {
+                    SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot)
+                } else {
+                    0u16
+                },
+                point_m: point,
+                normal: wire_normal(math3d.vec3.scale(dir, -1.0f32)),
+            ))
+        }
+    }
+    srv.rules.weapons.charges_hand[pid] += 1u16
+    srv.rules.weapons.charges_out[pid] -= 1u16
+    srv.rules.weapons.detonator[pid] = false
+    None
+}
+
+// A detonator click at `tick`: every charge `pid` has placed goes off after the radio delay.
+fn press_detonator(mut srv: MatchServer, pid: u64, tick: u32) {
+    let delay: u32 = int
+        .widen(game_rules.seconds_to_ticks(game_rules.CHARGE_RADIO_DELAY_S, srv.rules.tick_hz))
+    srv.charges.detonate_tick[pid] = tick + delay
+}
+
+// Sets off the charges whose radio delay has run out and removes those whose owner has left or
+// respawned, and every charge once the round has ended. Returns the blasts.
+fn step_charges(mut srv: MatchServer, tick: u32) -> u32 {
+    if let Ended(_) = srv.rules.conquest.phase {
+        clear_all_charges(mut srv.charges)
+        return 0u32
+    }
+    let mut blasts = 0u32
+    for owner in 0u64 .. SERVER_MAX_PLAYERS {
+        let present = player_present(srv, owner)
+        for k in 0u64 .. CHARGES_PER_OWNER {
+            let i = owner * CHARGES_PER_OWNER + k
+            if srv.charges.live[i]
+                && (!present || srv.charges.life[i] != srv.rules.combatants.life_sequence[owner]) {
+                srv.charges.live[i] = false
+            }
+        }
+        if !present {
+            srv.charges.detonate_tick[owner] = 0u32
+            continue
+        }
+        let due = srv.charges.detonate_tick[owner]
+        if due == 0u32 || tick < due {
+            continue
+        }
+        srv.charges.detonate_tick[owner] = 0u32
+        for k in 0u64 .. CHARGES_PER_OWNER {
+            let i = owner * CHARGES_PER_OWNER + k
+            let at = charge_world_point(srv.charges, srv.battlefield, i)
+            srv.charges.live[i] = false
+            if let Some(p) = at {
+                detonate_charge(mut srv, owner, p)
+                blasts += 1u32
+            }
+        }
+    }
+    blasts
+}
+
+// One breaching charge goes off at `at`: it carves and shatters what is in range, wounds soldiers
+// through the shared blast path (the room's friendly-fire rule applies, and your own charge hurts
+// you) and wrecks hulls close to it.
+fn detonate_charge(mut srv: MatchServer, owner: u64, at: math3d.Vec3) {
+    let wpn_id = game_rules.WPN_C4_CHARGE
+    let outcome = conquest_map.apply_weapon_explosion(
+        mut srv.map.world,
+        mut srv.destruction,
+        srv.map.mats,
+        wpn_id,
+        at,
+    )
+    record_explosion(mut srv, outcome, NoImpactRubble)
+    let owner16: u16 = int.truncate(owner)
+    for vslot in 0u32 .. srv.battlefield.slot_count {
+        let v = srv.battlefield.slots[vslot]
+        if !v.active || v.destroyed {
+            continue
+        }
+        let xf = vehicles.vehicle_transform_phys(srv.battlefield, vslot)
+        if float.gt(vehicles.hull_surface_distance_m(v.kind, xf, at), CHARGE_VEHICLE_REACH_M) {
+            continue
+        }
+        let dmg = vehicles.damage_vehicle(
+            mut srv.battlefield,
+            mut srv.rules,
+            vslot,
+            owner16,
+            wpn_id,
+            CHARGE_VEHICLE_DAMAGE,
+        )
+        if dmg > 0i32 {
+            emit_hit_damage_event(
+                mut srv,
+                owner16,
+                int.truncate(vslot),
+                wpn_id,
+                dmg,
+                false,
+                true,
+                0.0f32,
+            )
+        }
+    }
+    let splash_r = game_rules.weapon_spec(wpn_id).carve.splash_radius_m
+    apply_explosion_splash(mut srv, owner, wpn_id, at, splash_r)
+    broadcast_explosion(mut srv, owner16, wpn_id, at)
+}
+
 fn broadcast_explosion(mut srv: MatchServer, actor: u16, weapon_id: u8, pos: math3d.Vec3) {
     let ev = explosion_event(next_aux_ch0_seq(mut srv), actor, weapon_id, pos)
     if queue_ch0_to_active_peers(mut srv, ev, 0u8) > 0u32 {
@@ -3714,7 +3878,7 @@ fn prepare_movement(mut srv: MatchServer) {
                 character: srv.peer_chars[pid],
                 input: character_input_from_cmd(cmd),
             ))
-            let sw_slot = if cmd.weapon_slot <= game_rules.SLOT_GADGET {
+            let sw_slot = if cmd.weapon_slot <= game_rules.SLOT_CHARGE {
                 cmd.weapon_slot
             } else {
                 game_rules.SWITCH_NONE
@@ -3728,6 +3892,8 @@ fn prepare_movement(mut srv: MatchServer) {
             // ammo.
             let flight_room = if game_rules.weapon_flies_as_round(weapon) {
                 vehicles.round_slot_free(srv.rounds, int.truncate(pid))
+            } else if game_rules.weapon_is_charge_slot(weapon) {
+                true
             } else {
                 game_rules.weapon_spec(weapon).carve.op != game_rules.CARVE_OP_NONE
                     || vehicles.bullet_slot_free(srv.bullets, int.truncate(pid))
@@ -4016,39 +4182,20 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         let wpn_id = launch.weapon_id
         let spec = game_rules.weapon_spec(wpn_id)
         if wpn_id == game_rules.WPN_C4_CHARGE {
-            // C4 is set on the first surface within reach of the hand and goes off there at once.
-            let mut impact: Option[ShotImpact] = None
-            let ray = math3d.Ray(origin: launch.origin_m, dir: launch.direction)
-            let hit = physics.voxel_collide.raycast_voxels(
-                srv.map.world,
-                conquest_map.VOXEL_SIZE_M,
-                ray,
-                C4_PLACE_REACH_M,
-            )
-            if hit.hit {
-                impact = Some(ShotImpact(
-                    tick: tick,
-                    kind: SHOT_IMPACT_VOXEL,
-                    target: int.widen(hit.material_id),
-                    point_m: hit.point,
-                    normal: wire_normal(hit.normal),
-                ))
-                let center = conquest_map.voxel_to_meters(hit.vx, hit.vy, hit.vz)
-                let hit_pos = math3d.vec3.add(center, math3d.vec3.splat(0.25f32))
-                let outcome = conquest_map.apply_weapon_explosion(
-                    mut srv.map.world,
-                    mut srv.destruction,
-                    srv.map.mats,
-                    wpn_id,
-                    hit_pos,
-                )
-                explosions_triggered += 1u32
-                record_explosion(mut srv, outcome, NoImpactRubble)
-                apply_explosion_splash(mut srv, pid, wpn_id, hit_pos, spec.carve.splash_radius_m)
-                broadcast_explosion(mut srv, pid16, wpn_id, hit_pos)
-            }
+            // A breaching charge sticks to the surface in reach of the hand; none in reach gives it
+            // back and returns the slot to the charge.
+            let impact = place_charge(mut srv, pid, tick, launch.origin_m, launch.direction)
             if srv.peers[pid].active {
                 queue_shot_receipt(mut srv.shot_receipts[pid], ShotReceipt(launch, impact), true)
+            }
+        } else if wpn_id == game_rules.WPN_DETONATOR {
+            press_detonator(mut srv, pid, tick)
+            if srv.peers[pid].active {
+                queue_shot_receipt(
+                    mut srv.shot_receipts[pid],
+                    ShotReceipt(launch, impact: None),
+                    true,
+                )
             }
         } else if game_rules.weapon_flies_as_round(wpn_id) {
             // The RPG round or frag flies from the instant the shooter saw, like a bullet, and is
@@ -4102,6 +4249,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             }
         }
     }
+    explosions_triggered += step_charges(mut srv, tick)
     step_bullets(mut srv)
     explosions_triggered += step_rounds(mut srv)
     // 5. Advance structural collapse, record voxel changes and spawn Box3D rubble.
@@ -4297,6 +4445,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             box_total += 1u64
         }
     }
+    let charge_marks = live_charge_marks(srv.charges, srv.battlefield)
     let mut has_bleeding_players = false
     for i in 0u64 .. SERVER_MAX_PLAYERS {
         if !player_present(srv, i) {
@@ -4646,7 +4795,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             bandages_left: srv.rules.combatants.bandages_left[pid],
             bandage_progress_q8: bandage_progress_to_q8(srv.rules.combatants.bandage_progress[pid]),
             bandage_ally_prompt: ally_bandage,
-            support: support_view(srv, pid, box_owners, box_total),
+            support: support_view(srv, pid, box_owners, box_total, charge_marks),
         ))
     }
     HotTickReport(
