@@ -10576,3 +10576,278 @@ fn passenger_bot_wounds(
     srv.bot_count = 0u16
     wounded
 }
+
+// ---------------------------------------------------------------------------------------------
+// Lane veh-b: the engineer's repair tool mends a friendly hull a tenth of its health a second
+// ---------------------------------------------------------------------------------------------
+fn law_repair_eye(srv: MatchServer, slot: u64) -> math3d.Vec3 noalloc {
+    math3d.vec3.new(
+        srv.rules.combatants.px[slot],
+        srv.rules.combatants.py[slot] + stance_eye_height_m(srv.rules.combatants.stance[slot]),
+        srv.rules.combatants.pz[slot],
+    )
+}
+
+// The command look (yaw, pitch) from `slot`'s eye toward `target`.
+fn law_repair_aim(srv: MatchServer, slot: u64, target: math3d.Vec3) -> Result[(u16, i16), String] {
+    let d = math3d.vec3.sub(target, law_repair_eye(srv, slot))
+    let yaw = physics.math.b3_atan2(d.z, d.x)
+    let pitch = physics.math.b3_atan2(d.y, float.sqrt(d.x * d.x + d.z * d.z))
+    let yr: Result[
+        i64,
+        FloatError,
+    ] = float.to_int(float.round(yaw / 6.283185307179586f32 * 65536.0f32))
+    let pr: Result[
+        i64,
+        FloatError,
+    ] = float.to_int(float.round(pitch / 1.5707963267948966f32 * 32768.0f32))
+    let (Ok(y), Ok(p)) = (yr, pr) else {
+        return Error("the aim does not quantise")
+    }
+    Ok((int.truncate((y + 65536i64) % 65536i64), int.narrow(order.clamp(p, -32767i64, 32767i64))))
+}
+
+fn law_repair_step(
+    mut srv: MatchServer,
+    slot: u64,
+    key: u8,
+    buttons: u16,
+    aim: (u16, i16),
+) -> Result[(), String] {
+    let mut cmd = netcode.types.empty_input_cmd(0u32)
+    cmd.buttons = buttons
+    cmd.weapon_slot = key
+    let (yaw, pitch) = aim
+    cmd.yaw_q16 = yaw
+    cmd.pitch_q16 = pitch
+    let (bundle, aim_samples) = bot_input_packet(srv, slot, cmd, 0u32)
+    require(deliver_input(mut srv, slot, bundle, aim_samples), "the repair command was refused")?
+    law_sim_tick(mut srv)
+    Ok(())
+}
+
+fn law_repair_hold(
+    mut srv: MatchServer,
+    slot: u64,
+    buttons: u16,
+    aim: (u16, i16),
+    ticks: u32,
+) -> Result[(), String] {
+    for _ in 0u32 .. ticks {
+        law_repair_step(mut srv, slot, game_rules.SLOT_REPAIR, buttons, aim)?
+    }
+    Ok(())
+}
+
+// An engineer beside a friendly jeep at half health (200 of 400) who holds fire with the repair
+// tool for 3 s mends exactly 3 tenths of 400 (120) and scores 3 x 10, at 60 and 120 Hz; held on,
+// the hull stops at 400. Nothing mends with fire released, from the jeep's own seat, on an enemy
+// jeep, from 2.5 m off the hull, for a soldier without the tool, or on a wreck. Stepped out, the
+// engineer mends the jeep it crewed like any other (200 to 240 crosses one tenth: 10 points).
+@test
+fn law_server_repair_tool_mends_friendly_hulls_a_tenth_a_second(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        let mut cfg = default_test_server_cfg(1406801u64, 0x14068c01u64, false)
+        cfg.tick_hz = hz
+        let mut srv = result.unwrap(new_match_server(network, clk, tasks, take cfg))
+        let slot: u64 = 0u64
+        place_admitted_player(mut srv, slot, game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER, None)
+        srv.peers[slot].active = true
+        let mut jeep = vehicles.NO_SLOT
+        for v in 0u32 .. srv.battlefield.slot_count {
+            if srv.battlefield.slots[v].kind == Jeep && jeep == vehicles.NO_SLOT {
+                jeep = v
+            }
+        }
+        require(jeep != vehicles.NO_SLOT, "the map has no jeep")?
+        srv.battlefield.slots[jeep].team = game_rules.TEAM_A_U8
+        let max_hp = srv.battlefield.slots[jeep].max_hp
+        require(max_hp == 400i32, "the jeep's full health is 400")?
+        law_stage_crew(mut srv, slot, jeep)
+        // Stand, settle and bring the tool up (the switch takes a quarter second).
+        let mut aim = (0u16, 0i16)
+        law_repair_hold(mut srv, slot, 0u16, aim, hz)?
+        let centre = vehicles.vehicle_transform_phys(srv.battlefield, jeep).p
+        aim = law_repair_aim(srv, slot, centre)?
+        law_repair_hold(mut srv, slot, 0u16, aim, hz / 2u32)?
+        require(
+            srv.rules.weapons.active_slot[slot] == game_rules.SLOT_REPAIR,
+            "the engineer must bring the repair tool up",
+        )?
+        let (dx, dy, dz) = yaw_pitch_to_look(aim.0, aim.1)
+        require(
+            option
+                .is_some(repair_target(
+                srv.map.world,
+                srv.battlefield,
+                game_rules.TEAM_A_U8,
+                law_repair_eye(srv, slot),
+                math3d.vec3.new(dx, dy, dz),
+            )),
+            "the staged engineer must aim at the jeep within reach",
+        )?
+        srv.battlefield.slots[jeep].hp = 200i32
+        let score0 = srv.rules.combatants.score[slot]
+        let fire = netcode.types.BTN_FIRE
+        law_repair_hold(mut srv, slot, fire, aim, 3u32 * hz)?
+        require(srv.battlefield.slots[jeep].hp == 320i32, "3 s of repair must mend 120 of 400")?
+        require(
+            srv.rules.combatants.score[slot] == score0 + 30u32,
+            "mending 3 tenths of a hull must score 30",
+        )?
+        law_repair_hold(mut srv, slot, fire, aim, 3u32 * hz)?
+        require(srv.battlefield.slots[jeep].hp == 400i32, "repair must stop at full health")?
+        srv.battlefield.slots[jeep].hp = 200i32
+        law_repair_hold(mut srv, slot, 0u16, aim, hz)?
+        require(srv.battlefield.slots[jeep].hp == 200i32, "released fire must mend nothing")?
+        srv.battlefield.slots[jeep].team = game_rules.TEAM_B_U8
+        law_repair_hold(mut srv, slot, fire, aim, hz)?
+        require(srv.battlefield.slots[jeep].hp == 200i32, "an enemy hull must not mend")?
+        srv.battlefield.slots[jeep].team = game_rules.TEAM_A_U8
+        srv.rules.combatants.class_id[slot] = game_rules.CLASS_ASSAULT
+        law_repair_hold(mut srv, slot, fire, aim, hz)?
+        require(
+            srv.battlefield.slots[jeep].hp == 200i32,
+            "a soldier without the tool mends nothing",
+        )?
+        srv.rules.combatants.class_id[slot] = game_rules.CLASS_ENGINEER
+        // Seated in the jeep, fire held mends nothing; out again, the jeep mends.
+        require(
+            vehicles.enter_seat(mut srv.battlefield, jeep, int.truncate(slot), 0u64) == Seated,
+            "the engineer could not take the jeep's seat",
+        )?
+        law_repair_hold(mut srv, slot, fire, aim, hz)?
+        require(srv.battlefield.slots[jeep].hp == 200i32, "a seated crew must not mend its hull")?
+        law_repair_step(mut srv, slot, game_rules.SLOT_REPAIR, netcode.types.BTN_USE_SEAT, aim)?
+        let (seated, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(slot))
+        require(seated == vehicles.NO_SLOT, "the engineer did not step out")?
+        law_stage_crew(mut srv, slot, jeep)
+        law_repair_hold(mut srv, slot, 0u16, aim, hz)?
+        aim = law_repair_aim(srv, slot, centre)?
+        let score1 = srv.rules.combatants.score[slot]
+        law_repair_hold(mut srv, slot, fire, aim, hz)?
+        require(srv.battlefield.slots[jeep].hp == 240i32, "1 s of repair must mend 40 of 400")?
+        require(
+            srv.rules.combatants.score[slot] == score1 + 10u32,
+            "stepped out, mending a tenth of the jeep must score 10",
+        )?
+        // From 2.5 m off the hull the tool does not reach.
+        let eye = law_repair_eye(srv, slot)
+        let out = math3d.vec3.sub(eye, centre)
+        let flat = float.sqrt(out.x * out.x + out.z * out.z)
+        let xf = vehicles.vehicle_transform_phys(srv.battlefield, jeep)
+        let mut step = 0.0f32
+        while float.lt(
+            vehicles.hull_surface_distance_m(
+                Jeep,
+                xf,
+                math3d.vec3.new(eye.x + out.x / flat * step, eye.y, eye.z + out.z / flat * step),
+            ),
+            2.5f32,
+        ) {
+            step += 0.05f32
+        }
+        let far = math3d.vec3.new(
+            srv.rules.combatants.px[slot] + out.x / flat * step,
+            srv.rules.combatants.py[slot],
+            srv.rules.combatants.pz[slot] + out.z / flat * step,
+        )
+        srv.peer_chars[slot] = default_player_capsule(far, srv.peer_chars[slot].yaw)
+        game_rules.set_player_position(mut srv.rules, slot, far.x, far.y, far.z)
+        law_repair_hold(mut srv, slot, 0u16, aim, hz)?
+        aim = law_repair_aim(srv, slot, centre)?
+        law_repair_hold(mut srv, slot, fire, aim, hz)?
+        require(srv.battlefield.slots[jeep].hp == 240i32, "the tool must not reach 2.5 m")?
+        // A wreck cannot be mended.
+        law_stage_crew(mut srv, slot, jeep)
+        law_repair_hold(mut srv, slot, 0u16, aim, hz)?
+        aim = law_repair_aim(srv, slot, centre)?
+        srv.battlefield.slots[jeep].hp = 0i32
+        srv.battlefield.slots[jeep].destroyed = true
+        law_repair_hold(mut srv, slot, fire, aim, hz)?
+        require(srv.battlefield.slots[jeep].hp == 0i32, "a wreck must not mend")?
+        close_match_server(take srv)
+    }
+    Ok(())
+}
+
+// An engineer bot on foot 6 m from a friendly jeep at half health, with no enemy about, walks to
+// it and mends it to full within 12 s (5 s of mending); a second later, at 70 %, it leaves the
+// jeep be.
+@test
+fn law_bot_engineer_mends_a_friendly_hull_under_60_percent(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(1406802u64, 0x14068c02u64, false)
+    cfg.tick_hz = 60u32
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, take cfg))
+    let hz = srv.tick_hz
+    let Ok(_) = fill_bots(mut srv, 1u16) else {
+        return Error("a bot must join")
+    }
+    let mut bot = SERVER_MAX_PLAYERS
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(srv.bots[pid]) {
+            bot = pid
+        }
+    }
+    require(bot < SERVER_MAX_PLAYERS, "a bot must exist")?
+    let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(bot))
+    srv.rules.combatants.class_id[bot] = game_rules.CLASS_ENGINEER
+    let team = srv.rules.combatants.team[bot]
+    let mut jeep = vehicles.NO_SLOT
+    for v in 0u32 .. srv.battlefield.slot_count {
+        if srv.battlefield.slots[v].kind == Jeep && jeep == vehicles.NO_SLOT {
+            jeep = v
+        }
+    }
+    require(jeep != vehicles.NO_SLOT, "the map has no jeep")?
+    srv.battlefield.slots[jeep].team = team
+    let centre = vehicles.vehicle_transform_phys(srv.battlefield, jeep).p
+    let exit = vehicles.exit_point_m(srv.battlefield, jeep)
+    let out = math3d.vec3.sub(exit, centre)
+    let flat = float.sqrt(out.x * out.x + out.z * out.z)
+    let at = math3d.vec3.new(exit.x + out.x / flat * 5.0f32, exit.y, exit.z + out.z / flat * 5.0f32)
+    srv.peer_chars[bot] = default_player_capsule(at, 0.0f32)
+    game_rules.set_player_position(mut srv.rules, bot, at.x, at.y, at.z)
+    srv.peer_last_px[bot] = at.x
+    srv.peer_last_py[bot] = at.y
+    srv.peer_last_pz[bot] = at.z
+    if let Some(state) = srv.bots[bot] {
+        let mut fresh = state
+        fresh.anchor = at
+        fresh.anchor_tick = srv.server_tick
+        fresh.has_goal = false
+        fresh.role = BOT_ROLE_INFANTRY
+        srv.bots[bot] = Some(fresh)
+    }
+    srv.battlefield.slots[jeep].hp = 200i32
+    let mut full = false
+    for _ in 0u32 .. 12u32 * hz {
+        law_sim_tick(mut srv)
+        if srv.battlefield.slots[jeep].hp == 400i32 {
+            full = true
+            break
+        }
+    }
+    require(full, "an engineer bot must mend a friendly jeep at half health to full")?
+    for _ in 0u32 .. hz {
+        law_sim_tick(mut srv)
+    }
+    srv.battlefield.slots[jeep].hp = 280i32
+    for _ in 0u32 .. 3u32 * hz {
+        law_sim_tick(mut srv)
+    }
+    require(
+        srv.battlefield.slots[jeep].hp == 280i32,
+        "an engineer bot must leave a hull at 70 % be",
+    )?
+    close_match_server(take srv)
+    Ok(())
+}

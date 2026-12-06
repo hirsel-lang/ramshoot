@@ -24,6 +24,23 @@ const BOT_REVIVE_STALL_S: f32 = 3.0f32
 
 const BOT_REVIVE_REST_S: f32 = 8.0f32
 
+// An engineer out of the fight mends a friendly hull under this share of its health within
+// BOT_REPAIR_RANGE_M, and once at it keeps on until the hull is full.
+const BOT_REPAIR_BELOW: f32 = 0.6f32
+
+const BOT_REPAIR_RANGE_M: f32 = 15.0f32
+
+// A mend not finished this long after reaching the hull is given up.
+const BOT_REPAIR_SPELL_S: f32 = 8.0f32
+
+// How long an engineer stays with the fight after a mend before it takes up another.
+const BOT_REPAIR_REST_S: f32 = 30.0f32
+
+const BOT_NO_HULL: u8 = 255u8
+
+// Mends from where its eye is this close to the hull, inside the tool's reach.
+const BOT_REPAIR_STAND_M: f32 = 1.3f32
+
 // Line-of-sight raycasts all bots may spend in one tick.
 pub const BOT_LOS_PER_TICK: u32 = 48u32
 
@@ -221,12 +238,14 @@ type MatchBot: cross {
     frag_yaw: f32,
     frag_pitch: f32,
     frag_plan_tick: u32,
-    // The downed teammate a medic is walking to (BOT_NO_TARGET: none), the closest it has come,
-    // and when it last came closer; no walking to a body before `revive_rest_until`.
+    // The downed teammate a medic is walking to (BOT_NO_TARGET: none), or the hull an engineer is
+    // walking to or mending (BOT_NO_HULL: none); the closest it has come to it and when it last
+    // came closer. No errand starts before `errand_rest_until`.
     revive_mate: u16,
-    revive_best_m: f32,
-    revive_gain_tick: u32,
-    revive_rest_until: u32,
+    repair_slot: u8,
+    errand_best_m: f32,
+    errand_gain_tick: u32,
+    errand_rest_until: u32,
 }
 
 fn bot_class(rank: u64) -> u8 noalloc {
@@ -330,9 +349,10 @@ fn new_match_bot(srv: MatchServer, slot: u64, rank: u64) -> MatchBot noalloc {
         frag_pitch: 0.0f32,
         frag_plan_tick: 0u32,
         revive_mate: BOT_NO_TARGET,
-        revive_best_m: 0.0f32,
-        revive_gain_tick: 0u32,
-        revive_rest_until: 0u32,
+        repair_slot: BOT_NO_HULL,
+        errand_best_m: 0.0f32,
+        errand_gain_tick: 0u32,
+        errand_rest_until: 0u32,
     )
     // One skill scalar per bot, spread across the roster.
     bot.skill = 0.35f32 + 0.6f32 * bot_rand(mut bot.rng)
@@ -1475,6 +1495,32 @@ fn bot_foot_tick(
     // A bot facing a climb on its way squares up to it unless an enemy is in sight: the vault goes
     // only the way the soldier faces.
     let climbing = bot.climb && !visible && !throwing && !breaching
+    // An engineer on its route and out of the fight mends a friendly hull close by.
+    let repair_hull = if !engaged
+        && !breaching
+        && !throwing
+        && bot.gadget == BOT_GADGET_NONE
+        && bot.role == BOT_ROLE_INFANTRY
+        && tick >= bot.errand_rest_until {
+        bot_repair_hull(srv, pid, bot, pos)
+    } else {
+        None
+    }
+    if let Some(v) = repair_hull {
+        bot.wanted_slot = game_rules.SLOT_REPAIR
+        if (int.widen(bot.repair_slot) : u32) != v {
+            bot.repair_slot = int.narrow(v)
+            bot.errand_best_m = BOT_REPAIR_RANGE_M * 4.0f32
+            bot.errand_gain_tick = tick
+        }
+    } else {
+        // A mend done at the hull sends the engineer back to the fight for BOT_REPAIR_REST_S
+        // before it takes up another.
+        if bot.repair_slot != BOT_NO_HULL && float.eq(bot.errand_best_m, 0.0f32) {
+            bot.errand_rest_until = tick + bot_ticks(hz, BOT_REPAIR_REST_S)
+        }
+        bot.repair_slot = BOT_NO_HULL
+    }
     // Where to look: the target with its aim error, a remembered threat, the climb, or the way
     // ahead.
     let mut want_yaw = bot.yaw
@@ -1496,6 +1542,10 @@ fn bot_foot_tick(
         if float.gt(d.x * d.x + d.z * d.z, 0.04f32) {
             want_yaw = bot_yaw_to(d)
         }
+    } else if let Some(v) = repair_hull {
+        let d = physics.math.v3_sub(vehicles.vehicle_transform_phys(srv.battlefield, v).p, eye)
+        want_yaw = bot_yaw_to(d)
+        want_pitch = bot_pitch_to(d)
     } else if engaged {
         let t: u64 = int.widen(bot.target)
         let point = if visible {
@@ -1563,7 +1613,7 @@ fn bot_foot_tick(
                 || option.is_some(nearest_bandage_ally(srv, pid, true))
         )
     let mut sprint = !engaged && !bot.alerted && !bot.hold && !want_bandage
-    let revive_mate = if !engaged && !throwing && tick >= bot.revive_rest_until {
+    let revive_mate = if !engaged && !throwing && tick >= bot.errand_rest_until {
         bot_revive_mate(srv, pid)
     } else {
         None
@@ -1631,7 +1681,7 @@ fn bot_foot_tick(
                 bot.revive_mate = BOT_NO_TARGET
             } else if bot_revive_stalled(mut bot, mate, float.sqrt(d2), tick, hz) {
                 bot.revive_mate = BOT_NO_TARGET
-                bot.revive_rest_until = tick + bot_ticks(hz, BOT_REVIVE_REST_S)
+                bot.errand_rest_until = tick + bot_ticks(hz, BOT_REVIVE_REST_S)
             } else {
                 let len = float.sqrt(d2)
                 wx = to.x / len
@@ -1657,6 +1707,42 @@ fn bot_foot_tick(
             let flat = float.sqrt(breach_to.x * breach_to.x + breach_to.z * breach_to.z)
             wx = out * breach_to.x / flat
             wz = out * breach_to.z / flat
+        }
+    }
+    // An engineer walks to the hull it mends and stands at it with fire held; one it cannot get
+    // closer to is walled off, and it leaves it to follow its route.
+    let mut repairing = false
+    if let Some(v) = repair_hull {
+        if tick >= bot.unstick_until && !reviving {
+            let xf = vehicles.vehicle_transform_phys(srv.battlefield, v)
+            let gap = vehicles.hull_surface_distance_m(srv.battlefield.slots[v].kind, xf, eye)
+            if float.le(gap, BOT_REPAIR_STAND_M) {
+                wx = 0.0f32
+                wz = 0.0f32
+                sprint = false
+                repairing = true
+                bot.anchor = pos
+                bot.anchor_tick = tick
+                // The mend's clock starts on arrival; a hull still short of full after
+                // BOT_REPAIR_SPELL_S (taking fire, or out of the tool's line) is left.
+                if float.gt(bot.errand_best_m, 0.0f32) {
+                    bot.errand_best_m = 0.0f32
+                    bot.errand_gain_tick = tick
+                } else if tick - bot.errand_gain_tick > bot_ticks(hz, BOT_REPAIR_SPELL_S) {
+                    bot.repair_slot = BOT_NO_HULL
+                    bot.errand_rest_until = tick + bot_ticks(hz, BOT_REPAIR_REST_S)
+                }
+            } else if bot_repair_stalled(mut bot, gap, tick, hz) {
+                bot.repair_slot = BOT_NO_HULL
+                bot.errand_rest_until = tick + bot_ticks(hz, BOT_REVIVE_REST_S)
+            } else {
+                let to = physics.math.v3_sub(xf.p, pos)
+                let len = float.sqrt(to.x * to.x + to.z * to.z)
+                if float.gt(len, 0.01f32) {
+                    wx = to.x / len
+                    wz = to.z / len
+                }
+            }
         }
     }
     // Never walk, strafe or back off over the edge of a canal, a crater or a carved hole. A drop
@@ -1724,6 +1810,9 @@ fn bot_foot_tick(
             && float.lt(float.abs(want_pitch - bot.pitch), 0.1f32)
         bot_breach_press(srv, pid, mut bot, row, plant && aimed, clear, mut cmd)
     }
+    if repairing {
+        cmd.buttons = (cmd.buttons & ~netcode.types.BTN_SPRINT) | netcode.types.BTN_FIRE
+    }
     if reviving {
         cmd
             .buttons = (
@@ -1746,16 +1835,68 @@ fn bot_foot_tick(
     cmd
 }
 
+// The friendly hull an engineer bot should mend: the one it is mending while short of full, else
+// the nearest under BOT_REPAIR_BELOW of its health within BOT_REPAIR_RANGE_M on its level.
+fn bot_repair_hull(
+    srv: MatchServer,
+    pid: u64,
+    bot: MatchBot,
+    pos: math3d.Vec3,
+) -> Option[u32] noalloc {
+    if !game_rules.class_spec(srv.rules.combatants.class_id[pid]).repair_tool {
+        return None
+    }
+    let team = srv.rules.combatants.team[pid]
+    let mut best: Option[u32] = None
+    let mut best_d2 = BOT_REPAIR_RANGE_M * BOT_REPAIR_RANGE_M
+    for v in 0u32 .. srv.battlefield.slot_count {
+        let s = srv.battlefield.slots[v]
+        if !s.active || s.destroyed || s.team != team || s.hp >= s.max_hp {
+            continue
+        }
+        let hp: f32 = float.from_int(s.hp)
+        let max_hp: f32 = float.from_int(s.max_hp)
+        let mending = (int.widen(bot.repair_slot) : u32) == v
+        if !mending && !float.lt(hp, max_hp * BOT_REPAIR_BELOW) {
+            continue
+        }
+        let c = vehicles.vehicle_transform_phys(srv.battlefield, v).p
+        if float.gt(float.abs(c.y - pos.y), 4.0f32) {
+            continue
+        }
+        let d2 = horizontal_distance_sq(c, pos)
+        if mending && float.le(d2, BOT_REPAIR_RANGE_M * BOT_REPAIR_RANGE_M) {
+            return Some(v)
+        }
+        if float.lt(d2, best_d2) {
+            best_d2 = d2
+            best = Some(v)
+        }
+    }
+    best
+}
+
+// Whether an engineer walking to a hull, now `gap` from it, has come no closer for
+// BOT_REVIVE_STALL_S.
+fn bot_repair_stalled(mut bot: MatchBot, gap: f32, tick: u32, hz: u32) -> bool noalloc {
+    if float.lt(gap, bot.errand_best_m - BOT_REVIVE_PROGRESS_M) {
+        bot.errand_best_m = gap
+        bot.errand_gain_tick = tick
+        return false
+    }
+    tick - bot.errand_gain_tick > bot_ticks(hz, BOT_REVIVE_STALL_S)
+}
+
 // Whether a medic walking to `mate`, now `dist` away, has come no closer for BOT_REVIVE_STALL_S.
 fn bot_revive_stalled(mut bot: MatchBot, mate: u64, dist: f32, tick: u32, hz: u32) -> bool noalloc {
     let id: u16 = int.truncate(mate)
-    if bot.revive_mate != id || float.lt(dist, bot.revive_best_m - BOT_REVIVE_PROGRESS_M) {
+    if bot.revive_mate != id || float.lt(dist, bot.errand_best_m - BOT_REVIVE_PROGRESS_M) {
         bot.revive_mate = id
-        bot.revive_best_m = dist
-        bot.revive_gain_tick = tick
+        bot.errand_best_m = dist
+        bot.errand_gain_tick = tick
         return false
     }
-    tick - bot.revive_gain_tick > bot_ticks(hz, BOT_REVIVE_STALL_S)
+    tick - bot.errand_gain_tick > bot_ticks(hz, BOT_REVIVE_STALL_S)
 }
 
 fn bot_feet_voxel(pos: math3d.Vec3) -> i32 noalloc {
