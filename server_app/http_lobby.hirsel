@@ -31,6 +31,9 @@ type LobbyOp: send =
     // member's ticket carries the name the squad holds).
     | Mint(u64, String, Bytes, u8, u8, String)
     | JoinRoom(RoomJoin)
+    | CreateRoom(fleet_control.RoomSettings)
+    // The listed rooms for the server list.
+    | ListRooms
 
 type LobbyTicket: send {
     ticket: fleet_control.JoinTicket,
@@ -57,6 +60,7 @@ type LobbyReply: send =
     | NoCapacity
     // The room's match could not open, for the reason given; ask again later.
     | RoomOpenFailed(String, String)
+    | Rooms(List[RoomRow])
 
 type LobbyCall: send {
     op: LobbyOp,
@@ -240,7 +244,9 @@ fn lobby_transaction(mut tx: store.Tx, input: LobbyTransaction) -> Result[LobbyR
                 rec.assigned_team, member.class_id, member.weapon_id, input.context)))
         },
         // Rooms are served by the room driver, outside any squad transaction.
-        JoinRoom(_) => Error(InvalidArg),
+            JoinRoom(_)
+            | CreateRoom(_)
+            | ListRooms => Error(InvalidArg),
     }
 }
 
@@ -383,6 +389,19 @@ fn serve_lobby(take job: LobbyJob) waits {
                 let answer = serve_room_join(mut driver, mut store_db, tables, take join, caller,
                     now, mut mint_sources, mut join_sources)
                 let _ = channel.try_send(reply, take answer)
+                continue
+            },
+            CreateRoom(take settings) => {
+                let caller = RoomCaller(source: source, instance: instance, carrier: carrier,
+                    wall_ms: host.wall_ms(clock))
+                let answer = create_room(mut driver, mut store_db, tables, take settings, caller,
+                    now)
+                let _ = channel.try_send(reply, take answer)
+                continue
+            },
+            ListRooms => {
+                sweep_rooms(mut driver, mut store_db, tables, now)
+                let _ = channel.try_send(reply, Ok(Rooms(room_rows(driver))))
                 continue
             },
             take other => take other,
@@ -702,6 +721,24 @@ fn room_op(fields: LobbyFields) -> Result[LobbyOp, fleet_control.SquadError] {
         name: name_field(fields)?, team: int.narrow(team), class_id: int.narrow(class))))
 }
 
+// A new room: its title, whether the server list shows it, its human seats and its bot fill.
+fn create_room_op(fields: LobbyFields) -> Result[LobbyOp, fleet_control.SquadError] {
+    let title = required_field(fields, "title", read_json_string)?
+    let listed = required_field(fields, "listed", std.json.read_bool)?
+    let max_players = required_field(fields, "max_players", std.json.read_u64)?
+    let bots = required_field(fields, "bots", std.json.read_u64)?
+    if max_players > int.widen(fleet_control.ROOM_MAX_PLAYERS) || bots > int.widen(
+        fleet_control.ROOM_MAX_BOTS) {
+        return Error(InvalidArg)
+    }
+    let settings = fleet_control.RoomSettings(title: take title, listed: listed,
+        max_players: int.narrow(max_players), bots: int.narrow(bots))
+    if !fleet_control.valid_room_settings(settings) {
+        return Error(InvalidArg)
+    }
+    Ok(CreateRoom(take settings))
+}
+
 fn edit_op(reference: String, verb: String, fields: LobbyFields) -> Result[LobbyOp,
     fleet_control.SquadError] {
     let player = player_field(fields, if verb == "deploy" || verb == "kick" {
@@ -947,6 +984,33 @@ fn append_room_seat(mut out: String, seat: RoomSeat, sealed: Bytes) {
     string.push(mut out, "}")
 }
 
+// The official match first, then each listed room with its code and creator's title.
+fn append_room_rows(mut out: String, state: StatusState, rows: List[RoomRow]) {
+    for row in rows {
+        string.push(mut out, ",{")
+        json_text(mut out, "room", row.code)
+        string.push(mut out, ",")
+        json_text(mut out, "name", row.title)
+        string.push(mut out, ",\"mode\":\"CONQUEST\",\"status\":\"online\",")
+        json_number(mut out, "match_id", row.match_id)
+        string.push(mut out, ",\"map\":\"SWISS WORKS\",")
+        json_text(mut out, "region", state.identity.site_region)
+        string.push(mut out, ",")
+        append_endpoint(mut out, row.place)
+        string.push(mut out, ",")
+        json_number(mut out, "humans", int.widen(row.humans))
+        string.push(mut out, ",")
+        json_number(mut out, "bots", int.widen(row.bots))
+        string.push(mut out, ",")
+        json_number(mut out, "players", int.widen(row.humans + row.bots))
+        string.push(mut out, ",")
+        json_number(mut out, "max_players", int.widen(row.max_players))
+        string.push(mut out, ",")
+        json_bool(mut out, "accepting", row.humans + row.held < row.max_players)
+        string.push(mut out, "}")
+    }
+}
+
 fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, take token: Option[
     Bytes], since: Option[u64], seed: Bytes, carrier: u8) -> Result[std.http.Outcome,
     std.http.HandlerError] waits {
@@ -985,6 +1049,11 @@ fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, ta
         Ok(Ticket(take ticket)) => append_ticket(mut json, ticket, identity_place(state.identity),
             sealed),
         Ok(Seat(take seat)) => append_room_seat(mut json, seat, sealed),
+        Ok(Rooms(take rows)) => {
+            append_official_server(mut json, state)
+            append_room_rows(mut json, state, rows)
+            string.push(mut json, "]}")
+        },
         Ok(Provisioning(take code, match_id)) => {
             string.push(mut json, "{")
             json_text(mut json, "room", code)
@@ -1048,7 +1117,7 @@ fn lobby_route(req: std.http.Request, _scratch: Region, mut body: std.http.Respo
     let now = host.wall_ms(state.clock)
     if method == b"GET" || method == b"HEAD" {
         if n == 3u64 && parts[2u64] == "servers" {
-            return servers_reply(state)
+            return send_lobby_op(req, state, ListRooms, None, None, [], 0u8)
         }
         if n != 4u64 || parts[2u64] != "squads" {
             return lobby_error(NotFound)
@@ -1070,12 +1139,18 @@ fn lobby_route(req: std.http.Request, _scratch: Region, mut body: std.http.Respo
     let Ok(take fields) = read_lobby_body(req, mut body) else {
         return lobby_error(InvalidArg)
     }
-    let grant_route = (n == 3u64 && (parts[2u64] == "tickets" || parts[2u64] == "rooms")) || (n ==
-        5u64 && parts[2u64] == "squads" && parts[4u64] == "deploy")
+    let room_create = n == 4u64 && parts[2u64] == "rooms" && parts[3u64] == "create"
+    let grant_route = (n == 3u64 && (parts[2u64] == "tickets" || parts[2u64] == "rooms")) ||
+        room_create || (n == 5u64 && parts[2u64] == "squads" && parts[4u64] == "deploy")
     if grant_route && !speaks_grant_revision(fields) {
         return client_outdated()
     }
-    let parsed = if n == 3u64 && parts[2u64] == "rooms" {
+    let parsed = if room_create {
+        match create_room_op(fields) {
+            Ok(take op) => Ok((take op, None)),
+            Error(error) => Error(error),
+        }
+    } else if n == 3u64 && parts[2u64] == "rooms" {
         match room_op(fields) {
             Ok(take op) => Ok((take op, None)),
             Error(error) => Error(error),

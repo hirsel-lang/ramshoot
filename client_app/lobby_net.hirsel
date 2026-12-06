@@ -33,6 +33,8 @@ pub type LobbyNetCmd: send =
     | LaunchSquad(String, LobbyCredentials, u64, u64)
     | LeaveSquad(String, LobbyCredentials)
     | MintTicket(LobbyPlayer, u64, u64, Option[LobbyCredentials])
+    // Join the room with this code, or with `Some` settings open a new room first and join it.
+    | JoinRoom(LobbyPlayer, String, Option[fleet_control.RoomSettings])
 
 pub type LobbyNetEvent: send =
     ServersListed(List[client_hud.LobbyServer])
@@ -43,6 +45,9 @@ pub type LobbyNetEvent: send =
     | SquadLaunched(client_hud.LobbySquad, LobbyTicket)
     | SquadLeft
     | TicketMinted(LobbyTicket)
+    // The room being joined has this code and is starting.
+    | RoomStarting(String)
+    | RoomJoined(String, LobbyTicket)
     | LobbyNetFailed(LobbyFault)
 
 /// A failed lobby request: what the panel names and the specific line under it.
@@ -265,6 +270,13 @@ fn lobby_decode_squad(fields: LobbyJson) -> Result[client_hud.LobbySquad, String
         leader_id: lobby_text(fields, "leader_id")?, members: take members, order: order))
 }
 
+fn lobby_code_text(row: LobbyJson) -> Result[String, String] {
+    match fleet_control.normalize_room_code(lobby_text(row, "room")?) {
+        Some(take code) => Ok(take code),
+        None => Error("Invalid room code"),
+    }
+}
+
 fn lobby_optional_count(row: LobbyJson, name: String) -> Result[Option[u64], String] {
     if option.is_none(map.get(row, name)) {
         Ok(None)
@@ -288,7 +300,12 @@ fn lobby_decode_servers(source: String) -> Result[List[client_hud.LobbyServer], 
             bots: lobby_optional_count(row, "bots")?, max_players: lobby_number(row,
             "max_players")?, tick_hz: lobby_number(row, "tick_hz")?,
             sleeping: lobby_text(row, "status")? == "sleeping",
-            accepting: lobby_bool(row, "accepting")?, rtt_ms: None))
+            accepting: lobby_bool(row, "accepting")?, rtt_ms: None, room: if option.is_none(
+            map.get(row, "room")) {
+            ""
+        } else {
+            lobby_code_text(row)?
+        }))
     }
     Ok(take servers)
 }
@@ -410,9 +427,12 @@ fn lobby_refusal(status: u16, body: String) -> LobbyFault {
             ServerOutdated
         }, detail: take detail)
     }
-    let (cause, line): (client_hud.JoinFailure, String) = if name == "MatchFull" || name ==
-        "RoomFull" {
+    let (cause, line): (client_hud.JoinFailure, String) = if name == "MatchFull" {
         (MatchFull, "The lobby has no free seat in this match.")
+    } else if name == "RoomFull" {
+        (MatchFull, "This room is full.")
+    } else if name == "RoomOpenFailed" {
+        (MatchUnavailable, "The room's match could not start.")
     } else if name == "NoCapacity" {
         (MatchFull, "Every match server is busy.")
     } else if name == "RateLimited" {
@@ -607,6 +627,8 @@ fn lobby_execute(client: std.http_client.Client, worker: LobbyNetWorker,
             let _ = lobby_request(client, worker, path, take body)?
             Ok(SquadLeft)
         },
+        JoinRoom(player, code, create) => lobby_room_join(client, worker, request.id, player, code,
+            create),
         MintTicket(player, match_id, squad_id, creds) => {
             let (take owner, take seed) = fleet_control.new_grant_recipient(worker.random,
                 fleet_control.GRANT_NATIVE, match_id, squad_id, player.player_id) ?=> lobby_fault
@@ -626,6 +648,129 @@ fn lobby_execute(client: std.http_client.Client, worker: LobbyNetWorker,
             Ok(TicketMinted(take entry))
         },
     }
+}
+
+fn lobby_create_body(settings: fleet_control.RoomSettings) -> Bytes {
+    let mut body: Bytes = list.with_capacity(128u64)
+    list.push(mut body, b'{')
+    lobby_json_pair(mut body, "title", settings.title)
+    list.push(mut body, b',')
+    std.json.append_quoted(mut body, "listed")
+    list.push(mut body, b':')
+    list.append(mut body, string.as_bytes(if settings.listed {
+        "true"
+    } else {
+        "false"
+    }))
+    list.push(mut body, b',')
+    lobby_json_number(mut body, "max_players", int.widen(settings.max_players))
+    list.push(mut body, b',')
+    lobby_json_number(mut body, "bots", int.widen(settings.bots))
+    list.push(mut body, b',')
+    lobby_json_number(mut body, "revision", int.widen(fleet_control.GRANT_REVISION))
+    list.push(mut body, b'}')
+    take body
+}
+
+// A room join names its match once the room has one; only that bound join carries a recipient.
+fn lobby_room_body(player: LobbyPlayer, code: String, match_id: u64, seed: Bytes) -> Bytes {
+    let mut body: Bytes = list.with_capacity(256u64)
+    list.push(mut body, b'{')
+    lobby_json_pair(mut body, "room", code)
+    list.push(mut body, b',')
+    lobby_json_pair(mut body, "player_id", player.player_id)
+    list.push(mut body, b',')
+    lobby_json_pair(mut body, "name", player.name)
+    list.push(mut body, b',')
+    lobby_json_number(mut body, "class_id", int.widen(player.class_id))
+    list.push(mut body, b',')
+    lobby_json_number(mut body, "revision", int.widen(fleet_control.GRANT_REVISION))
+    if match_id != 0u64 {
+        let mut hex = string.new()
+        std.hex.encode(mut hex, seed)
+        list.push(mut body, b',')
+        lobby_json_number(mut body, "match_id", match_id)
+        list.push(mut body, b',')
+        lobby_json_pair(mut body, "recipient_hex", hex)
+        list.push(mut body, b',')
+        lobby_json_number(mut body, "carrier", int.widen(fleet_control.GRANT_NATIVE))
+    }
+    list.push(mut body, b'}')
+    take body
+}
+
+/// Opens a room first when `create` is set, then joins by code until the room has started and
+/// seats the player: a starting room answers 202 with how long to wait, a started one names its
+/// match, and the join bound to that match returns the ticket.
+fn lobby_room_join(client: std.http_client.Client, worker: LobbyNetWorker, id: u64,
+    player: LobbyPlayer, code: String, create: Option[fleet_control.RoomSettings]) -> Result[
+    LobbyNetEvent, LobbyFault] waits {
+    let _ = lobby_wake(client, worker, id)?
+    let mut room = clone(code)
+    if let Some(settings) = create {
+        let (status, take reply) = lobby_http(client, worker.origin, "/api/v1/rooms/create",
+            lobby_create_body(settings), host.mono_ns(worker.clock) +
+            5000000000u64) ?=> lobby_unreachable
+        if status != 202u16 {
+            return Error(lobby_refusal(status, reply))
+        }
+        let fields = lobby_object(reply) ?=> lobby_fault
+        room = lobby_code_text(fields) ?=> lobby_fault
+    }
+    let _ = lobby_emit(worker, id, RoomStarting(clone(room)))
+    let deadline = host.mono_ns(worker.clock) + 30000000000u64
+    let mut bound = 0u64
+    while host.mono_ns(worker.clock) < deadline {
+        while let Ok(cancelled) = channel.try_receive(worker.cancel) {
+            if cancelled == id {
+                return Error(lobby_fault("Room join cancelled"))
+            }
+        }
+        let mut owner: Option[fleet_control.GrantRecipient] = None
+        let mut seed: Bytes = []
+        if bound != 0u64 {
+            let (take recipient, take raw) = fleet_control.new_grant_recipient(worker.random,
+                fleet_control.GRANT_NATIVE, bound, 0u64, player.player_id) ?=> lobby_fault
+            owner = Some(take recipient)
+            seed = take raw
+        }
+        let now = host.mono_ns(worker.clock)
+        let (status, take reply) = lobby_http(client, worker.origin, "/api/v1/rooms",
+            lobby_room_body(player, room, bound, seed), now + 5000000000u64) ?=> lobby_unreachable
+        if status == 404u16 {
+            return Error(LobbyFault(cause: RoomNotFound, detail: "No room has this code."))
+        }
+        if status != 200u16 && status != 202u16 {
+            return Error(lobby_refusal(status, reply))
+        }
+        let fields = lobby_object(reply) ?=> lobby_fault
+        if status == 200u16 {
+            let Some(take recipient) = take owner else {
+                return Error(lobby_fault("The lobby seated a room join that named no match."))
+            }
+            let Some(ticket) = map.get(fields, "ticket") else {
+                return Error(lobby_fault("The room seat has no ticket."))
+            }
+            let entry = lobby_decode_minted(ticket, take recipient, host.wall_ms(
+                worker.clock)) ?=> lobby_refused_grant
+            if entry.ticket.match_id != bound || entry.ticket.player_id != player.player_id {
+                return Error(lobby_refused_grant(
+                    "The room returned a ticket for a different player or match."))
+            }
+            return Ok(RoomJoined(take room, take entry))
+        }
+        let state = lobby_text(fields, "state") ?=> lobby_fault
+        if state == "bind" {
+            bound = lobby_number(fields, "match_id") ?=> lobby_fault
+            continue
+        }
+        let wait = match lobby_number(fields, "retry_ms") {
+            Ok(ms) => order.min(order.max(ms, 100u64), 1000u64),
+            Error(_) => 500u64,
+        }
+        host.sleep_until(worker.clock, order.min(deadline, now + wait * 1000000u64))
+    }
+    Error(lobby_unreachable("The room did not start within 30 seconds."))
 }
 
 fn lobby_refused_grant(take message: String) -> LobbyFault {
@@ -926,8 +1071,34 @@ fn flow_live_join(mut flow: LobbyFlow, worker: LobbyNetwork, action: client_hud.
     if flow_submit(mut flow, worker, Requested(action), WakeServer) {
         flow.connection_started_ns = now
         flow.target_match = target
+        flow.model.room_code = ""
         flow.screen = Waking(0u64, StartingServer)
     }
+}
+
+/// Joins the room with `code`, or opens one with `create` and joins it.
+fn flow_room_join(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.DeployChoice,
+    action: client_hud.LobbyAction, take code: String, take create: Option[
+    fleet_control.RoomSettings], now: u64) {
+    let player = flow_player(flow, choice)
+    let shown = clone(code)
+    if flow_submit(mut flow, worker, Requested(action),
+        JoinRoom(take player, take code, take create)) {
+        flow.connection_started_ns = now
+        flow.target_match = 0u64
+        flow.model.room_code = take shown
+        flow.screen = Waking(0u64, StartingServer)
+    }
+}
+
+/// The room code of the listed match `target`; empty for the official match.
+fn flow_listed_room(flow: LobbyFlow, target: u64) -> String {
+    for row in flow.model.servers {
+        if row.match_id == target {
+            return clone(row.room)
+        }
+    }
+    ""
 }
 
 fn flow_progress(flow: LobbyFlow, now: u64) -> u64 noalloc {
@@ -986,7 +1157,22 @@ fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.Dep
             let target = flow_primary_match(flow)
             flow_live_join(mut flow, worker, action, target, now)
         },
-        JoinListedMatch(target) => flow_live_join(mut flow, worker, action, target, now),
+        JoinListedMatch(target) => {
+            let room = flow_listed_room(flow, target)
+            if room == "" {
+                flow_live_join(mut flow, worker, action, target, now)
+            } else {
+                flow_room_join(mut flow, worker, choice, action, take room, None, now)
+            }
+        },
+        CreateRoom(form) => {
+            let settings = fleet_control.RoomSettings(
+                title: client_core.player_name_text(form.title), listed: form.listed,
+                max_players: int.widen(form.max_players), bots: int.widen(form.bots))
+            flow_room_join(mut flow, worker, choice, action, "", Some(take settings), now)
+        },
+        JoinRoomByCode(code) => flow_room_join(mut flow, worker, choice, action,
+            client_hud.invite_input_text(code), None, now),
         CancelWake => {
             if let Some(id) = flow.pending {
                 let _ = lobby_net_cancel_wake(worker, id)
@@ -1066,6 +1252,7 @@ fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.Dep
         },
         DisconnectMatch => {
             flow.screen = Lobby(flow.return_tab)
+            flow.model.room_code = ""
             return CloseLobbyMatch
         },
         EditDesktopSettings(edit) => return EditDesktopSettings(edit),
@@ -1086,6 +1273,7 @@ fn flow_back(mut flow: LobbyFlow) {
     }
     flow.screen = Lobby(flow.return_tab)
     flow.target_match = 0u64
+    flow.model.room_code = ""
 }
 
 fn flow_connect(mut flow: LobbyFlow, take ticket: LobbyTicket, now: u64) -> LobbyHostAction {
@@ -1141,6 +1329,11 @@ fn flow_reply(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.Depl
             flow.observed_epoch = 0u64
         },
         TicketMinted(take ticket) => return flow_connect(mut flow, take ticket, now),
+        RoomStarting(_) => {},
+        RoomJoined(take code, take ticket) => {
+            flow.model.room_code = take code
+            return flow_connect(mut flow, take ticket, now)
+        },
         LobbyNetFailed(take fault) => {
             let LobbyFault(cause, detail: take detail) = take fault
             flow_fail(mut flow, cause, take detail)
@@ -1204,6 +1397,13 @@ pub fn tick_lobby_flow(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client
             flow.directory_id = id
         }
         if let WakeProgress(_) = event {
+            continue
+        }
+        if let RoomStarting(code) = event {
+            flow.model.room_code = clone(code)
+            if let Waking(..) = flow.screen {
+                flow.screen = Waking(flow_progress(flow, now), StartingRoom)
+            }
             continue
         }
         flow.pending = None

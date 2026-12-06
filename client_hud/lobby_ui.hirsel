@@ -16,6 +16,8 @@ pub type LobbyServer: send {
     sleeping: bool,
     accepting: bool,
     rtt_ms: Option[u64],
+    /// The room code players join with; empty for the official match.
+    room: String,
 }
 
 pub type LobbyMember: send {
@@ -44,7 +46,7 @@ pub type LobbySquad: send {
 
 pub type LobbyTab: key + cross = QuickPlay | Servers | Squad
 
-pub type WakeStatus: cross = StartingServer | MintingJoinTicket | ConnectingUdp
+pub type WakeStatus: cross = StartingServer | StartingRoom | MintingJoinTicket | ConnectingUdp
 
 pub type LobbyScreen: cross =
     Lobby(LobbyTab)
@@ -66,6 +68,7 @@ pub type JoinFailure: cross =
     | SquadRefused
     | ConnectionLost
     | RequestFailed
+    | RoomNotFound
 
 pub type DeployChoice: cross {
     spawn_kind: u8,
@@ -124,6 +127,21 @@ pub type LobbyAction: cross =
     | SuggestPlayerName
     | RetryFailed
     | DismissFailed
+    // Open a room with these settings and join it.
+    | CreateRoom(RoomForm)
+    | JoinRoomByCode(InviteInput)
+
+/// A new room as the Create room sheet sets it up: its name, whether the server list shows it,
+/// the players it seats, and the player count its bots fill up to (0 for none).
+pub type RoomForm: cross {
+    title: client_core.PlayerName,
+    listed: bool,
+    max_players: u8,
+    bots: u8,
+}
+
+/// The room sheet open over the lobby, if any.
+pub type RoomSheet: key = NoRoomSheet | CreatingRoom | EnteringRoomCode
 
 pub type InviteInput: cross {
     letters: Inline[u8, 6],
@@ -151,6 +169,8 @@ pub type LobbyOverlayModel {
     /// trial.
     display_trial: Option[u64],
     squad_spawns: Inline[Option[SpawnMarker], 7],
+    /// The code of the room being joined or played, for the player to pass on; empty otherwise.
+    room_code: String,
 }
 
 type ServerSort: key = SortPlayers | SortTickRate | SortPing
@@ -196,6 +216,8 @@ pub type LobbyOverlay {
     /// The last rebind took this code from `bind_moved_from`'s action; 0 for none.
     bind_moved: u16,
     bind_moved_from: u64,
+    room_sheet: RoomSheet,
+    room_form: RoomForm,
 }
 
 pub fn empty_lobby_model() -> LobbyOverlayModel {
@@ -204,7 +226,7 @@ pub fn empty_lobby_model() -> LobbyOverlayModel {
         deploying: false, team: game_rules.TEAM_NONE_U8, flag_owners: [0u8; 5],
         flags_contested: [false; 5], flag_points: lobby_layout_flag_points(),
         desktop_settings: client_core.default_settings(), desktop_settings_notice: "",
-        display_trial: None, squad_spawns: [None; 7])
+        display_trial: None, squad_spawns: [None; 7], room_code: "")
 }
 
 pub fn initial_deploy_choice() -> DeployChoice noalloc {
@@ -225,7 +247,9 @@ pub fn new_lobby_overlay() -> LobbyOverlay {
         keyboard: false, armed: 0u64, list_first: 0u64, list_last: 0u64, list_more_above: false,
         list_more_below: false, confirm_leave: false, clipped: 0u64, probe: "", probe_hit: None,
         face: new_typeface(), ui_scale: 1.0f32, u: 1.0f32, settings_tab: ControlsTab,
-        palette: StandardTeams, bind_slot: None, bind_moved: 0u16, bind_moved_from: 0u64)
+        palette: StandardTeams, bind_slot: None, bind_moved: 0u16, bind_moved_from: 0u64,
+        room_sheet: NoRoomSheet, room_form: RoomForm(title: client_core.no_player_name(),
+        listed: true, max_players: 16u8, bots: 16u8))
 }
 
 pub fn empty_lobby_keys() -> LobbyTabKeys noalloc {
@@ -1390,13 +1414,17 @@ fn menu_display_trial(mut ui: LobbyOverlay, seconds: u64, vw: f32, vh: f32) -> L
     LobbyIdle
 }
 
-// The name field: typing edits `ui.name_draft` while it has focus, which `autofocus` gives it
-// when nothing else has it. Returns whether it is being edited.
-fn menu_name_field(mut ui: LobbyOverlay, r: ui_im.Rect, autofocus: bool) -> bool {
+// A name field: typing edits `ui.name_draft`, or the room name for `room`, while it has focus,
+// which `autofocus` gives it when nothing else has it. Returns whether it is being edited.
+fn menu_name_field(mut ui: LobbyOverlay, r: ui_im.Rect, autofocus: bool, room: bool) -> bool {
     let u = ui.u
     let field_id = menu_next_control(mut ui)
     let box = snap_rect(r)
-    menu_probe(mut ui, "NAME FIELD", box)
+    menu_probe(mut ui, if room {
+        "ROOM NAME FIELD"
+    } else {
+        "NAME FIELD"
+    }, box)
     let _ = menu_activate(mut ui, field_id, box, true)
     if autofocus && ui.focus == 0u64 && !ui.keyboard {
         ui.focus = field_id
@@ -1407,7 +1435,10 @@ fn menu_name_field(mut ui: LobbyOverlay, r: ui_im.Rect, autofocus: bool) -> bool
         ui.ctx.input.key_escape = false
     }
     let editing = ui.focus == field_id
-    if editing {
+    if editing && room {
+        client_core.type_player_name(mut ui.room_form.title, ui.ctx.input.text_input,
+            ui.ctx.input.key_backspace)
+    } else if editing {
         client_core.type_player_name(mut ui.name_draft, ui.ctx.input.text_input,
             ui.ctx.input.key_backspace)
     }
@@ -1417,10 +1448,15 @@ fn menu_name_field(mut ui: LobbyOverlay, r: ui_im.Rect, autofocus: bool) -> bool
     } else {
         draw_frame(mut ui.ctx, box, t, col_ink())
     }
+    let draft = if room {
+        ui.room_form.title
+    } else {
+        ui.name_draft
+    }
     list.clear(mut ui.text)
-    let n: u64 = int.widen(ui.name_draft.len)
+    let n: u64 = int.widen(draft.len)
     for i in 0u64 .. n {
-        let _ = list.push_within(mut ui.text, ui.name_draft.chars[i])
+        let _ = list.push_within(mut ui.text, draft.chars[i])
     }
     let inner = menu_inset_x(box, us(u, 12.0f32))
     let st = ts_body(u)
@@ -1448,7 +1484,7 @@ fn menu_choose_name(mut ui: LobbyOverlay, vw: f32, vh: f32) -> LobbyAction {
     menu_modal_head(mut ui, mut f, "WELCOME", "Choose your name",
         "Other players see it in matches.")
     flow_gap(mut f, us(u, 16.0f32))
-    let editing = menu_name_field(mut ui, flow_row(mut f, us(u, 48.0f32)), true)
+    let editing = menu_name_field(mut ui, flow_row(mut f, us(u, 48.0f32)), true, false)
     flow_gap(mut f, us(u, 4.0f32))
     let valid = client_core.player_name_valid(ui.name_draft)
     let rule_col = if valid {
@@ -1493,8 +1529,12 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     menu_scrim(mut ui, vw, vh)
     let has_notice = model.notice != ""
     let has_audio = model.audio_notice != "" || model.audio_underruns > 0u64
+    let has_room = model.room_code != ""
     let mut content = MODAL_HEAD_H + 24.0f32 + 3.0f32 * BUTTON_H + 2.0f32 * 8.0f32 + 33.0f32 +
         BUTTON_H
+    if has_room {
+        content = content + LINE_SMALL
+    }
     if has_notice {
         content = content + 8.0f32 + LINE_SMALL
     }
@@ -1505,6 +1545,9 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     let mut f = f0
     let u = ui.u
     menu_modal_head(mut ui, mut f, "LIVE MATCH", "Paused", "The match keeps running.")
+    if has_room {
+        menu_room_line(mut ui, flow_row(mut f, us(u, LINE_SMALL)), model)
+    }
     if has_notice {
         flow_gap(mut f, us(u, 8.0f32))
         menu_name(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), model.notice, ALIGN_LEFT,
@@ -1545,6 +1588,15 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     LobbyIdle
 }
 
+/// "Room code ABC-DEF", for the player to pass on to friends.
+fn menu_room_line(mut ui: LobbyOverlay, r: ui_im.Rect, model: LobbyOverlayModel) {
+    list.clear(mut ui.text)
+    menu_append(mut ui.text, "Room code ")
+    menu_append(mut ui.text, model.room_code)
+    let st = ts_small(ui.u)
+    menu_text(mut ui, st, r, ALIGN_LEFT, col_ink(), true)
+}
+
 fn menu_audio_line(mut ui: LobbyOverlay, r: ui_im.Rect, model: LobbyOverlayModel) {
     let st = ts_small(ui.u)
     if model.audio_notice != "" {
@@ -1557,20 +1609,28 @@ fn menu_audio_line(mut ui: LobbyOverlay, r: ui_im.Rect, model: LobbyOverlayModel
     }
 }
 
-fn menu_waking(mut ui: LobbyOverlay, elapsed_ms: u64, status: WakeStatus, vw: f32, vh: f32) ->
-    LobbyAction {
+fn menu_waking(mut ui: LobbyOverlay, elapsed_ms: u64, status: WakeStatus, model: LobbyOverlayModel,
+    vw: f32, vh: f32) -> LobbyAction {
     menu_scrim(mut ui, vw, vh)
-    let content = MODAL_HEAD_H - LINE_SMALL + 16.0f32 + 4.0f32 + 8.0f32 + LINE_SMALL + 24.0f32 +
+    let has_room = model.room_code != ""
+    let mut content = MODAL_HEAD_H - LINE_SMALL + 16.0f32 + 4.0f32 + 8.0f32 + LINE_SMALL + 24.0f32 +
         BUTTON_H
+    if has_room {
+        content = content + LINE_SMALL
+    }
     let (f0, fill) = menu_modal(mut ui, vw, vh, content)
     let mut f = f0
     let u = ui.u
     let title = match status {
         StartingServer => "Waking server",
+        StartingRoom => "Starting room",
         MintingJoinTicket => "Getting join ticket",
         ConnectingUdp => "Connecting",
     }
     menu_modal_head(mut ui, mut f, "JOINING", title, "")
+    if has_room {
+        menu_room_line(mut ui, flow_row(mut f, us(u, LINE_SMALL)), model)
+    }
     flow_gap(mut f, us(u, 16.0f32))
     let progress = ui_im.f32_of(order.min(elapsed_ms, 15000u64)) / 15000.0f32
     ui_im.draw.progress_bar(mut ui.ctx, snap_rect(flow_row(mut f, us(u, 4.0f32))), progress,
@@ -1597,6 +1657,7 @@ fn join_failure_caption(cause: JoinFailure) -> String noalloc {
         LobbyBusy => "LOBBY",
         RequestFailed => "LOBBY",
         SquadRefused => "SQUAD",
+        RoomNotFound => "ROOM",
         ConnectionLost => "DISCONNECTED",
         _ => "CANNOT JOIN",
     }
@@ -1614,6 +1675,7 @@ pub fn join_failure_heading(cause: JoinFailure) -> String noalloc {
         SquadRefused => "Squad request refused",
         ConnectionLost => "Connection lost",
         RequestFailed => "Request failed",
+        RoomNotFound => "Room not found",
     }
 }
 
@@ -1633,6 +1695,8 @@ pub fn join_failure_text(cause: JoinFailure) -> String noalloc {
         ConnectionLost => "The connection to the match dropped. Retry to rejoin.",
         RequestFailed =>
             "The lobby could not complete this request. Retry, or go back and try again later.",
+        RoomNotFound =>
+            "No open room has this code. A room closes when its last player leaves. Check the code, then retry.",
     }
 }
 
@@ -2032,7 +2096,7 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
             if menu_row_shown(mut ui, mut rows) {
                 let cells = menu_setting_row(mut ui, mut f, "Name")
                 let _ = menu_name_field(mut ui, menu_band(cells.control, us(u, CONTROL_H + 8.0f32)),
-                    false)
+                    false, false)
                 if client_core.player_name_valid(ui.name_draft) && !client_core.player_name_same(
                     ui.name_draft, current.name) {
                     edit = Some(SetName(ui.name_draft))
@@ -2179,14 +2243,22 @@ fn menu_server_order(rows: List[LobbyServer], by: ServerSort, descending: bool) 
     indices
 }
 
-/// "0 H / 64 B · FRA · 7 ms" into `ui.text`.
+/// "2 humans · 14 bots · fra · ABC-DEF · 7 ms" into `ui.text`.
 fn menu_server_info(mut ui: LobbyOverlay, row: LobbyServer) {
     list.clear(mut ui.text)
     if let (Some(humans), Some(bots)) = (row.humans, row.bots) {
         menu_number(mut ui.text, humans)
-        menu_append(mut ui.text, " H / ")
+        menu_append(mut ui.text, if humans == 1u64 {
+            " human · "
+        } else {
+            " humans · "
+        })
         menu_number(mut ui.text, bots)
-        menu_append(mut ui.text, " B")
+        menu_append(mut ui.text, if bots == 1u64 {
+            " bot"
+        } else {
+            " bots"
+        })
     } else {
         menu_number(mut ui.text, row.players)
         menu_append(mut ui.text, " players")
@@ -2194,6 +2266,10 @@ fn menu_server_info(mut ui: LobbyOverlay, row: LobbyServer) {
     if row.zone != "" {
         menu_append(mut ui.text, " · ")
         menu_append(mut ui.text, row.zone)
+    }
+    if row.room != "" {
+        menu_append(mut ui.text, " · ")
+        menu_append(mut ui.text, row.room)
     }
     if let Some(rtt) = row.rtt_ms {
         menu_append(mut ui.text, " · ")
@@ -2329,9 +2405,22 @@ fn menu_servers(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, flo
         return RefreshServerList
     }
     flow_gap(mut f, us(u, 8.0f32))
-    menu_label(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
-        "H human · B bot · round trip in ms", ALIGN_LEFT, col_ink_muted())
-    flow_gap(mut f, us(u, 4.0f32))
+    let actions = flow_row(mut f, us(u, 36.0f32))
+    let gap = us(u, 8.0f32)
+    if menu_button(mut ui, menu_column(actions, 0u64, 2u64, gap), "Create room", Secondary, true) {
+        ui.room_form.title = model.desktop_settings.name
+        ui.room_sheet = CreatingRoom
+        ui.focus = 0u64
+        return LobbyIdle
+    }
+    if menu_button(mut ui, menu_column(actions, 1u64, 2u64, gap), "Join with code", Secondary,
+        true) {
+        ui.code = InviteInput(letters: [0u8; 6], count: 0u64)
+        ui.room_sheet = EnteringRoomCode
+        ui.focus = 0u64
+        return LobbyIdle
+    }
+    flow_gap(mut f, us(u, 8.0f32))
     menu_hline(mut ui, f.x, f.y, f.w)
     let n = order.min(list.len(model.servers), 64u64)
     if n == 0u64 {
@@ -2391,6 +2480,182 @@ fn menu_update_invite(mut code: InviteInput, input: ui_im.InputState) {
                 break
             }
         }
+    }
+}
+
+/// The six-letter code field: typing edits `ui.code` while it has focus, which `autofocus` gives it
+/// when nothing else has it. Returns whether it is being edited.
+fn menu_code_field(mut ui: LobbyOverlay, field: ui_im.Rect, autofocus: bool) -> bool {
+    let u = ui.u
+    let field_id = menu_next_control(mut ui)
+    let box = snap_rect(field)
+    menu_probe(mut ui, "CODE FIELD", box)
+    let _ = menu_activate(mut ui, field_id, box, true)
+    if autofocus && ui.focus == 0u64 && !ui.keyboard {
+        ui.focus = field_id
+    }
+    if ui.ctx.input.key_escape && ui.focus == field_id {
+        ui.focus = 0u64
+    }
+    ui.editing_code = ui.focus == field_id
+    if ui.editing_code {
+        menu_update_invite(mut ui.code, ui.ctx.input)
+    }
+    let t = rule_px(u)
+    if ui.editing_code {
+        draw_frame(mut ui.ctx, box, 2.0f32 * t, col_swiss_blue())
+    } else {
+        draw_frame(mut ui.ctx, box, t, col_ink())
+    }
+    list.clear(mut ui.text)
+    for i in 0u64 .. 6u64 {
+        if i == 3u64 {
+            let _ = list.push_within(mut ui.text, b'-')
+        }
+        let ch = if i < ui.code.count {
+            ui.code.letters[i]
+        } else {
+            b'_'
+        }
+        let _ = list.push_within(mut ui.text, ch)
+    }
+    let code_color = if ui.code.count == 0u64 {
+        col_ink_muted()
+    } else {
+        col_ink()
+    }
+    menu_text(mut ui, ts_title(u), menu_inset_x(box, us(u, 16.0f32)), ALIGN_LEFT, code_color, false)
+    menu_focus_ring(mut ui, field_id, box)
+    ui.editing_code
+}
+
+fn menu_room_counts(bots: bool) -> Inline[u8, 5] noalloc {
+    if bots {
+        [0u8, 8u8, 16u8, 24u8, 30u8]
+    } else {
+        [4u8, 8u8, 16u8, 24u8, 30u8]
+    }
+}
+
+fn menu_room_count_labels(bots: bool) -> Inline[String, 5] noalloc {
+    if bots {
+        ["0", "8", "16", "24", "30"]
+    } else {
+        ["4", "8", "16", "24", "30"]
+    }
+}
+
+/// A row of the counts a room offers; returns the count chosen, or `value` when none was.
+fn menu_room_count_row(mut ui: LobbyOverlay, mut f: Flow, label: String, bots: bool, value: u8) ->
+    u8 {
+    let counts = menu_room_counts(bots)
+    let mut at = 5u64
+    for i in 0u64 .. 5u64 {
+        if counts[i] == value {
+            at = i
+        }
+    }
+    match menu_segment_row(mut ui, mut f, label, menu_room_count_labels(bots), 5u64, at, 40.0f32) {
+        Some(i) => counts[i],
+        None => value,
+    }
+}
+
+// The room code sheet and the Squad tab share `ui.code`; a closed sheet leaves it empty.
+fn menu_close_room_sheet(mut ui: LobbyOverlay) {
+    if ui.room_sheet == EnteringRoomCode {
+        ui.code = InviteInput(letters: [0u8; 6], count: 0u64)
+    }
+    ui.room_sheet = NoRoomSheet
+    ui.editing_code = false
+    ui.focus = 0u64
+}
+
+/// Create room: its name, Public (listed in Servers) or Private (code only), the players it
+/// seats and the count its bots fill up to.
+fn menu_create_room(mut ui: LobbyOverlay, vw: f32, vh: f32) -> LobbyAction {
+    menu_scrim(mut ui, vw, vh)
+    let content = MODAL_HEAD_H + 16.0f32 + 48.0f32 + 4.0f32 + LINE_SMALL + 8.0f32 + 3.0f32 *
+        SETTING_ROW_H + 8.0f32 + LINE_SMALL + 24.0f32 + BUTTON_H
+    let (f0, fill) = menu_modal(mut ui, vw, vh, content)
+    let mut f = f0
+    let u = ui.u
+    menu_modal_head(mut ui, mut f, "NEW ROOM", "Create a room", "Friends join with its code.")
+    flow_gap(mut f, us(u, 16.0f32))
+    let editing = menu_name_field(mut ui, flow_row(mut f, us(u, 48.0f32)), false, true)
+    flow_gap(mut f, us(u, 4.0f32))
+    let valid = client_core.player_name_valid(ui.room_form.title)
+    let rule_col = if valid {
+        col_ink_muted()
+    } else {
+        col_red_deep()
+    }
+    menu_label(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), NAME_RULE, ALIGN_LEFT,
+        rule_col)
+    flow_gap(mut f, us(u, 8.0f32))
+    let listing: Inline[String, 5] = ["Public", "Private", "", "", ""]
+    let private = menu_bool_index(!ui.room_form.listed)
+    if let Some(i) = menu_segment_row(mut ui, mut f, "Listing", listing, 2u64, private, 80.0f32) {
+        ui.room_form.listed = i == 0u64
+    }
+    let players = menu_room_count_row(mut ui, mut f, "Players", false, ui.room_form.max_players)
+    ui.room_form.max_players = players
+    let bots = menu_room_count_row(mut ui, mut f, "Bots", true, ui.room_form.bots)
+    ui.room_form.bots = bots
+    flow_gap(mut f, us(u, 8.0f32))
+    menu_label(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
+        "Bots leave as players join.", ALIGN_LEFT, col_ink_muted())
+    flow_gap(mut f, us(u, 24.0f32))
+    let row = flow_row(mut f, us(u, BUTTON_H))
+    let gap = us(u, 8.0f32)
+    let cancel = menu_button(mut ui, menu_column(row, 0u64, 2u64, gap), "Cancel", Secondary, true)
+    let create = menu_button(mut ui, menu_column(row, 1u64, 2u64, gap), "Create", Primary, valid)
+    menu_close_sheet(mut ui, f, fill, vh)
+    if (create || (editing && ui.ctx.input.key_enter)) && valid {
+        menu_close_room_sheet(mut ui)
+        return CreateRoom(ui.room_form)
+    }
+    if cancel || ui.ctx.input.key_escape {
+        menu_close_room_sheet(mut ui)
+    }
+    LobbyIdle
+}
+
+/// Join with code: the six letters a room's creator passes on.
+fn menu_room_code(mut ui: LobbyOverlay, vw: f32, vh: f32) -> LobbyAction {
+    menu_scrim(mut ui, vw, vh)
+    let (f0, fill) = menu_modal(mut ui, vw, vh, MODAL_HEAD_H + 16.0f32 + 48.0f32 + 24.0f32 +
+        BUTTON_H)
+    let mut f = f0
+    let u = ui.u
+    menu_modal_head(mut ui, mut f, "JOIN ROOM", "Enter a room code",
+        "The room's creator can tell you it.")
+    flow_gap(mut f, us(u, 16.0f32))
+    let editing = menu_code_field(mut ui, flow_row(mut f, us(u, 48.0f32)), true)
+    flow_gap(mut f, us(u, 24.0f32))
+    let row = flow_row(mut f, us(u, BUTTON_H))
+    let gap = us(u, 8.0f32)
+    let complete = ui.code.count == 6u64
+    let cancel = menu_button(mut ui, menu_column(row, 0u64, 2u64, gap), "Cancel", Secondary, true)
+    let join = menu_button(mut ui, menu_column(row, 1u64, 2u64, gap), "Join room", Primary,
+        complete)
+    menu_close_sheet(mut ui, f, fill, vh)
+    if (join || (editing && ui.ctx.input.key_enter)) && complete {
+        let code = ui.code
+        menu_close_room_sheet(mut ui)
+        return JoinRoomByCode(code)
+    }
+    if cancel || ui.ctx.input.key_escape {
+        menu_close_room_sheet(mut ui)
+    }
+    LobbyIdle
+}
+
+fn menu_room_sheet(mut ui: LobbyOverlay, vw: f32, vh: f32) -> LobbyAction {
+    match ui.room_sheet {
+        CreatingRoom => menu_create_room(mut ui, vw, vh),
+        EnteringRoomCode => menu_room_code(mut ui, vw, vh),
+        NoRoomSheet => LobbyIdle,
     }
 }
 
@@ -2466,42 +2731,7 @@ fn menu_squad(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor
     menu_caption(mut ui, mut f, "JOIN BY CODE")
     flow_gap(mut f, us(u, 4.0f32))
     let (field, join_box) = menu_split_right(flow_row(mut f, us(u, 48.0f32)), us(u, 104.0f32), gap)
-    let field_id = menu_next_control(mut ui)
-    let box = snap_rect(field)
-    menu_probe(mut ui, "CODE FIELD", box)
-    let _ = menu_activate(mut ui, field_id, box, true)
-    if ui.ctx.input.key_escape && ui.focus == field_id {
-        ui.focus = 0u64
-    }
-    ui.editing_code = ui.focus == field_id
-    if ui.editing_code {
-        menu_update_invite(mut ui.code, ui.ctx.input)
-    }
-    let t = rule_px(u)
-    if ui.editing_code {
-        draw_frame(mut ui.ctx, box, 2.0f32 * t, col_swiss_blue())
-    } else {
-        draw_frame(mut ui.ctx, box, t, col_ink())
-    }
-    list.clear(mut ui.text)
-    for i in 0u64 .. 6u64 {
-        if i == 3u64 {
-            let _ = list.push_within(mut ui.text, b'-')
-        }
-        let ch = if i < ui.code.count {
-            ui.code.letters[i]
-        } else {
-            b'_'
-        }
-        let _ = list.push_within(mut ui.text, ch)
-    }
-    let code_color = if ui.code.count == 0u64 {
-        col_ink_muted()
-    } else {
-        col_ink()
-    }
-    menu_text(mut ui, ts_title(u), menu_inset_x(box, us(u, 16.0f32)), ALIGN_LEFT, code_color, false)
-    menu_focus_ring(mut ui, field_id, box)
+    let _ = menu_code_field(mut ui, field, false)
     let complete = ui.code.count == 6u64
     if menu_button(mut ui, join_box, "Join", Primary, complete) || (ui.editing_code &&
         ui.ctx.input.key_enter && complete) {
@@ -2913,6 +3143,7 @@ fn menu_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
         ui.armed = 0u64
         ui.confirm_leave = false
         ui.editing_code = false
+        ui.room_sheet = NoRoomSheet
         ui.dragging_volume = None
         ui.settings_open = false
         ui.dragging_setting = None
@@ -2975,6 +3206,10 @@ pub fn menu_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOve
         Pause => true,
         _ => false,
     }
+    let in_lobby = match screen {
+        Lobby(_) => true,
+        _ => false,
+    }
     let trial = if settings_host {
         model.display_trial
     } else {
@@ -2984,12 +3219,14 @@ pub fn menu_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOve
         menu_display_trial(mut ui, seconds, width, height)
     } else if ui.settings_open && settings_host {
         menu_settings(mut ui, model, width, height)
+    } else if ui.room_sheet != NoRoomSheet && in_lobby {
+        menu_room_sheet(mut ui, width, height)
     } else {
         match screen {
             Lobby(_) if client_core.player_name_unset(model.desktop_settings.name) =>
                 menu_choose_name(mut ui, width, height),
             Lobby(tab) => menu_lobby(mut ui, tab, model, keys, width, height),
-            Waking(elapsed, status) => menu_waking(mut ui, elapsed, status, width, height),
+            Waking(elapsed, status) => menu_waking(mut ui, elapsed, status, model, width, height),
             Failed(cause) => menu_failure(mut ui, cause, model, width, height),
             DeploySelect(mut choice) => menu_deploy(mut ui, mut choice, model, keys, width, height),
             Playing => if ui.ctx.input.key_escape {

@@ -13,5 +13,5 @@ fi
 
 exec /usr/local/bin/ramshoot-server \
     --bind "$udp_bind:27015" --udp-buffer-bytes 212992 --http-bind 0.0.0.0:8080 \
-    --tick-hz 120 --bots 64 --shards 8 --idle-shutdown-secs 600 \
+    --tick-hz 120 --bots 64 --shards 8 --idle-shutdown-secs 600 --room-ports 27016-27023 \
     --region "${FLY_REGION:-fra}" --public-endpoint ramshoot.hirsel.ai:27015
