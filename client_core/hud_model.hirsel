@@ -6,7 +6,18 @@
 //   `client_render`.
 pub const HIP_FOV_DEG: f32 = 90.0f32
 
-pub const KILLFEED_ROWS: u64 = 6u64
+pub const KILLFEED_ROWS: u64 = 5u64
+
+// A feed row shows for `KILLFEED_SHOW_S`, fading out over its last `KILLFEED_FADE_S`.
+pub const KILLFEED_SHOW_S: f32 = 6.0f32
+
+pub const KILLFEED_FADE_S: f32 = 1.0f32
+
+// The death camera holds on the killer for `DEATH_FOCUS_S`, easing back over its last
+// `DEATH_FOCUS_EASE_S`.
+pub const DEATH_FOCUS_S: f32 = 2.0f32
+
+pub const DEATH_FOCUS_EASE_S: f32 = 0.5f32
 
 pub const VOIP_TALKER_SLOTS: u64 = 6u64
 
@@ -503,7 +514,23 @@ pub type KillfeedRow {
     weapon_id: u8,
     team: u8,
     headshot: bool,
+    // Sim ticks since the row arrived, and its opacity (1 until the fade, then down to 0).
+    age_ticks: u32,
+    alpha: f32,
+}
+
+// Who downed or killed the local soldier. Seeded from the broadcast down or kill event, then
+// completed by the victim-only `server.CH0_EV_DEATH_REPORT` (distance, the killer's health, the
+// hits taken and the direction to the killer). It lasts until the soldier is alive again.
+pub type DeathCard {
+    active: bool,
+    reported: bool,
+    report: server.DeathReport,
+    // Server tick of the down or kill; an own state from a later tick that is alive clears it.
     server_tick: u32,
+    // Sim ticks left on the death camera's hold on the killer, out of `focus_total`.
+    focus_ticks: u32,
+    focus_total: u32,
 }
 
 pub type FlagHud {
@@ -607,8 +634,9 @@ pub type HudViewModel {
     hit_marker: HitMarker,
     damage: Inline[DamageTick, 8],
     squad: Inline[SquadSlot, 7],
-    killfeed: Inline[KillfeedRow, 6],
+    killfeed: Inline[KillfeedRow, 5],
     killfeed_count: u8,
+    death: DeathCard,
     scoreboard_open: bool,
     roster: Inline[RosterRow, 254],
     roster_count: u16,
@@ -631,6 +659,8 @@ pub type HudModel {
     own_vehicle_id: u16,
     own_seat_idx: u8,
     reload_total_ticks: u16,
+    // Server tick of the newest own state applied.
+    server_tick: u32,
     kills: Inline[u32, 254],
     deaths: Inline[u32, 254],
     revives: Inline[u32, 254],
@@ -686,7 +716,15 @@ pub fn empty_roster_row() -> RosterRow noalloc {
 pub fn empty_killfeed_row() -> KillfeedRow noalloc {
     KillfeedRow(valid: false, kind: 0u8, actor_id: game_rules.INVALID_PLAYER_ID,
         target_id: game_rules.INVALID_PLAYER_ID, weapon_id: 0u8, team: 0u8, headshot: false,
-        server_tick: 0u32)
+        age_ticks: 0u32, alpha: 0.0f32)
+}
+
+pub fn empty_death_card() -> DeathCard noalloc {
+    DeathCard(active: false, reported: false, report: server.DeathReport(
+        killer_id: game_rules.INVALID_PLAYER_ID, killer_team: game_rules.TEAM_NONE_U8,
+        weapon_id: 0u8, headshot: false, distance_m: 0.0f32, killer_hp: server.DEATH_REPORT_NO_HP,
+        hits_head: 0u8, hits_body: 0u8, hits_limb: 0u8, hits_blast: 0u8, yaw_q16: 0u16,
+        pitch_q16: 0i16), server_tick: 0u32, focus_ticks: 0u32, focus_total: 0u32)
 }
 
 fn empty_minimap_marker() -> MinimapMarker noalloc {
@@ -769,8 +807,9 @@ pub fn new_hud_model(local_id: u16, local_team: u8, class_id: u8, tick_hz: u32,
         hit_marker: empty_hit_marker(),
         damage: [empty_damage_tick(); 8],
         squad: [empty_squad_slot(); 7],
-        killfeed: [empty_killfeed_row(); 6],
+        killfeed: [empty_killfeed_row(); 5],
         killfeed_count: 0u8,
+        death: empty_death_card(),
         scoreboard_open: false,
         roster: [empty_roster_row(); 254],
         roster_count: 0u16,
@@ -792,6 +831,7 @@ pub fn new_hud_model(local_id: u16, local_team: u8, class_id: u8, tick_hz: u32,
         own_vehicle_id: 0u16,
         own_seat_idx: 0u8,
         reload_total_ticks: 0u16,
+        server_tick: 0u32,
         kills: [0u32; 254],
         deaths: [0u32; 254],
         revives: [0u32; 254],
@@ -850,6 +890,7 @@ pub fn hud_apply_own_state(mut h: HudModel, own: netcode.types.OwnPlayerState,
     server_tick: u32) noalloc {
     let (stance, life_state, bleeding, revive_prompt, team, class_id, revive_progress, _) =
         server.unpack_own_stance_flags(own.stance_flags)
+    h.server_tick = server_tick
     h.vm.health = own.health
     h.vm.stance = stance
     // A downed event that has not arrived yet still starts the bleed-out clock.
@@ -857,6 +898,9 @@ pub fn hud_apply_own_state(mut h: HudModel, own: netcode.types.OwnPlayerState,
         h.vm.downed_server_tick = server_tick
     }
     h.vm.life_state = life_state
+    if life_state == game_rules.LIFE_ALIVE && server_tick > h.vm.death.server_tick {
+        h.vm.death = empty_death_card()
+    }
     h.vm.bleeding = bleeding
     h.vm.revive_prompt = revive_prompt
     h.vm.revive_progress = revive_progress
@@ -926,8 +970,61 @@ fn push_killfeed(mut h: HudModel, row: KillfeedRow) noalloc {
         i -= 1u64
     }
     h.vm.killfeed[0] = row
-    if h.vm.killfeed_count < 6u8 {
+    if (int.widen(h.vm.killfeed_count) : u64) < KILLFEED_ROWS {
         h.vm.killfeed_count += 1u8
+    }
+}
+
+fn seconds_to_ticks(s: f32, tick_hz: u32) -> u32 noalloc {
+    let hz: f32 = float.from_int(tick_hz)
+    let r: Result[u32, FloatError] = float.to_int(float.round(s * hz))
+    match r {
+        Ok(n) => order.max(1u32, n),
+        Error(_) => 1u32,
+    }
+}
+
+// Opens the death card at the local soldier's down or kill. A kill after a down keeps the card the
+// down opened, and its camera hold, so a bleed-out does not swing the view again.
+fn open_death_card(mut h: HudModel, killer_id: u16, team: u8, weapon_id: u8, headshot: bool,
+    server_tick: u32) noalloc {
+    if h.vm.death.active {
+        return
+    }
+    let mut card = empty_death_card()
+    card.active = true
+    card.report.killer_id = killer_id
+    card.report.killer_team = team
+    card.report.weapon_id = weapon_id
+    card.report.headshot = headshot
+    card.server_tick = server_tick
+    if killer_id != game_rules.INVALID_PLAYER_ID && killer_id != h.local_id {
+        card.focus_total = seconds_to_ticks(DEATH_FOCUS_S, h.tick_hz)
+        card.focus_ticks = card.focus_total
+    }
+    h.vm.death = card
+}
+
+/// The death camera's hold on the killer: the yaw and pitch from the local soldier's eye to the
+/// killer's at the down, and the weight to give them (1 through the hold, easing to 0 at its end).
+/// None when there is no report to look along or the hold is over.
+pub fn death_focus(vm: HudViewModel) -> Option[(u16, i16, f32)] noalloc {
+    let d = vm.death
+    if !d.active || !d.reported || d.focus_ticks == 0u32 || d.focus_total == 0u32 {
+        return None
+    }
+    let left: f32 = float.from_int(d.focus_ticks)
+    let total: f32 = float.from_int(d.focus_total)
+    let ease = total * (DEATH_FOCUS_EASE_S / DEATH_FOCUS_S)
+    let w = std.float.min_f32(1.0f32, left / std.float.max_f32(1.0f32, ease))
+    Some((d.report.yaw_q16, d.report.pitch_q16, w * w * (3.0f32 - 2.0f32 * w)))
+}
+
+/// True while the death camera holds on the killer, which keeps a dead soldier on the match view.
+pub fn death_camera_holds(vm: HudViewModel) -> bool noalloc {
+    match death_focus(vm) {
+        Some(_) => true,
+        None => false,
     }
 }
 
@@ -995,7 +1092,7 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
         let weapon_id: u8 = int.truncate(ev.param_a & 255u32)
         push_killfeed(mut h, KillfeedRow(valid: true, kind: ev.kind, actor_id: ev.actor_id,
             target_id: ev.target_id, weapon_id: weapon_id, team: team, headshot: headshot,
-            server_tick: ev.param_b))
+            age_ticks: 0u32, alpha: 1.0f32))
         if is_kill && team != game_rules.TEAM_NONE_U8 {
             let victim_team = other_team(team)
             if victim_team == game_rules.TEAM_A_U8 && h.vm.tickets_a > 0i32 {
@@ -1022,8 +1119,26 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
                 h.vm.health = 0u8
             } else {
                 h.vm.life_state = game_rules.LIFE_ALIVE
+                h.vm.death = empty_death_card()
+            }
+            if is_kill || is_down {
+                open_death_card(mut h, ev.actor_id, team, weapon_id, headshot, ev.param_b)
             }
             h.vm.bleed_out_s = bleed_out_left_s(h.vm, ev.param_b, h.tick_hz)
+        }
+        return
+    }
+    if ev.kind == server.CH0_EV_DEATH_REPORT {
+        // The server sends this only to its victim. The first report of a life is the one taken
+        // at the down; a later kill's report would measure a bleed-out, not the shot.
+        let r = server.decode_death_report(ev)
+        if !h.vm.death.active {
+            open_death_card(mut h, r.killer_id, r.killer_team, r.weapon_id, r.headshot,
+                h.server_tick)
+        }
+        if !h.vm.death.reported {
+            h.vm.death.report = r
+            h.vm.death.reported = true
         }
         return
     }
@@ -1113,8 +1228,29 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
     }
 }
 
-// Per-frame decay of transient HUD state (hit marker & directional damage ticks).
+// Per-tick decay of transient HUD state (hit marker, directional damage ticks, feed rows and the
+// death camera's hold).
 pub fn hud_tick(mut h: HudModel) noalloc {
+    let hz: f32 = float.from_int(h.tick_hz)
+    let mut shown: u8 = 0u8
+    for i in 0u64 .. KILLFEED_ROWS {
+        if !h.vm.killfeed[i].valid {
+            continue
+        }
+        let age = h.vm.killfeed[i].age_ticks + 1u32
+        let left_s = KILLFEED_SHOW_S - float.from_int(age) / hz
+        if float.le(left_s, 0.0f32) {
+            h.vm.killfeed[i] = empty_killfeed_row()
+        } else {
+            h.vm.killfeed[i].age_ticks = age
+            h.vm.killfeed[i].alpha = std.float.min_f32(1.0f32, left_s / KILLFEED_FADE_S)
+            shown += 1u8
+        }
+    }
+    h.vm.killfeed_count = shown
+    if h.vm.death.focus_ticks > 0u32 {
+        h.vm.death.focus_ticks -= 1u32
+    }
     if h.vm.hit_marker.ttl_ticks > 0u16 {
         h.vm.hit_marker.ttl_ticks -= 1u16
         if h.vm.hit_marker.ttl_ticks == 0u16 {

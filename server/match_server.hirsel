@@ -2182,10 +2182,10 @@ fn step_rounds(mut srv: MatchServer) -> u32 {
 }
 
 // A burst round's rubble, hit event, splash and explosion event, and its shooter's receipt. A
-// tank shell's splash takes the RPG-7 explosive profile (no tank weapon row in `game_rules`).
+// tank shell's splash wounds on the RPG-7 blast profile and is credited to the tank shell.
 fn land_round_burst(mut srv: MatchServer, step: vehicles.RoundStep, burst: vehicles.RoundBurst) {
     let owner = step.owner
-    let tank = step.weapon_id == vehicles.WPN_TANK_HE
+    let tank = step.weapon_id == game_rules.WPN_TANK_HE
     let on_body = burst.hit_entity != vehicles.NO_ENTITY
     record_explosion(mut srv, burst.explosion, if tank {
         TankImpact(burst.impact_m)
@@ -2210,19 +2210,19 @@ fn land_round_burst(mut srv: MatchServer, step: vehicles.RoundStep, burst: vehic
         let bearing = physics.math.b3_atan2(step.origin_m.z - srv.rules.combatants.pz[vid],
             step.origin_m.x - srv.rules.combatants.px[vid])
         emit_hit_damage_event(mut srv, owner, victim, if tank {
-            vehicles.WPN_TANK_HE
+            game_rules.WPN_TANK_HE
         } else {
             step.weapon_id
         }, burst.direct_damage, false, false, bearing)
         impact.kind = SHOT_IMPACT_PLAYER
         impact.target = victim
     }
-    let (splash_weapon, splash_r) = if tank {
-        (game_rules.WPN_RPG7, TANK_HE_SPLASH_RADIUS_M)
+    let splash_r = if tank {
+        TANK_HE_SPLASH_RADIUS_M
     } else {
-        (step.weapon_id, game_rules.weapon_spec(step.weapon_id).carve.splash_radius_m)
+        game_rules.weapon_spec(step.weapon_id).carve.splash_radius_m
     }
-    apply_explosion_splash(mut srv, int.widen(owner), splash_weapon, burst.blast_m, splash_r)
+    apply_explosion_splash(mut srv, int.widen(owner), step.weapon_id, burst.blast_m, splash_r)
     broadcast_explosion(mut srv, owner, step.weapon_id, burst.blast_m)
     if !tank {
         resolve_round_receipt(mut srv, step, Some(impact))
@@ -2233,7 +2233,7 @@ fn land_round_burst(mut srv: MatchServer, step: vehicles.RoundStep, burst: vehic
 fn resolve_round_receipt(mut srv: MatchServer, step: vehicles.RoundStep, impact: Option[
     ShotImpact]) {
     let pid: u64 = int.widen(step.owner)
-    if step.weapon_id != vehicles.WPN_TANK_HE && pid < SERVER_MAX_PLAYERS {
+    if step.weapon_id != game_rules.WPN_TANK_HE && pid < SERVER_MAX_PLAYERS {
         resolve_shot_receipt(mut srv.shot_receipts[pid], int.truncate(step.tag >> 32u64),
             int.truncate(step.tag), impact)
     }
@@ -2289,6 +2289,50 @@ fn apply_bullet_step(mut srv: MatchServer, step: vehicles.BulletStep) {
         resolve_shot_receipt(mut srv.shot_receipts[pid], int.truncate(step.tag >> 32u64),
             int.truncate(step.tag), impact)
     }
+}
+
+// The victim's own account of a down or a death, from this tick's state: the killer, their
+// weapon, the eye-to-eye distance, the killer's health, the wounds taken and the direction to look.
+// The broadcast event already named the killer; this adds what only the victim may see.
+fn send_death_report(mut srv: MatchServer, ev: netcode.types.ControlEvent) noalloc {
+    let vid: u64 = int.widen(ev.target_id)
+    if vid >= SERVER_MAX_PLAYERS {
+        return
+    }
+    let report = death_report_event(next_aux_ch0_seq(mut srv), death_report(srv.rules, ev, vid))
+    if queue_ch0_to_peer(mut srv, vid, report, 0u8) {
+        srv.stats.ch0_events_broadcast += 1u64
+    }
+}
+
+fn death_report(m: game_rules.ConquestMatch, ev: netcode.types.ControlEvent, vid: u64) ->
+    DeathReport noalloc {
+    let c = view m.combatants
+    let victim_eye = c.py[vid] + if c.life_state[vid] == game_rules.LIFE_DOWNED {
+        DOWNED_EYE_HEIGHT_M
+    } else {
+        stance_eye_height_m(c.stance[vid])
+    }
+    let kid: u64 = int.widen(ev.actor_id)
+    let mut distance_m = 0.0f32
+    let mut killer_hp = DEATH_REPORT_NO_HP
+    let mut yaw_q16: u16 = 0u16
+    let mut pitch_q16: i16 = 0i16
+    if kid < SERVER_MAX_PLAYERS && kid != vid {
+        let dx = c.px[kid] - c.px[vid]
+        let dy = c.py[kid] + stance_eye_height_m(c.stance[kid]) - victim_eye
+        let dz = c.pz[kid] - c.pz[vid]
+        let flat = float.sqrt(dx * dx + dz * dz)
+        distance_m = float.sqrt(flat * flat + dy * dy)
+        killer_hp = int.narrow(order.max(0i32, order.min(100i32, c.hp[kid])))
+        yaw_q16 = rad_to_u16_angle(physics.math.b3_atan2(dz, dx))
+        pitch_q16 = pitch_rad_to_q16(physics.math.b3_atan2(dy, flat))
+    }
+    DeathReport(killer_id: ev.actor_id, killer_team: ev.flags & 15u8,
+        weapon_id: int.truncate(ev.param_a & 255u32), headshot: (ev.flags & 16u8) != 0u8,
+        distance_m: distance_m, killer_hp: killer_hp, hits_head: c.hits_head[vid],
+        hits_body: c.hits_body[vid], hits_limb: c.hits_limb[vid], hits_blast: c.hits_blast[vid],
+        yaw_q16: yaw_q16, pitch_q16: pitch_q16)
 }
 
 fn emit_hit_damage_event(
@@ -3147,6 +3191,9 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 let _ = queue_ch0_to_active_peers(mut srv, ctrl_ev, 0u8)
                 ch0_emitted += 1u32
                 srv.stats.ch0_events_broadcast += 1u64
+                if ctrl_ev.kind == CH0_EV_DOWNED || ctrl_ev.kind == CH0_EV_KILL {
+                    send_death_report(mut srv, ctrl_ev)
+                }
             }
         }
         srv.last_event_total_pushed = srv.rules.events.total_pushed

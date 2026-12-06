@@ -2979,7 +2979,7 @@ fn bot_lead_volleys(mut srv: MatchServer, range_m: f32, lead: bool) -> (u64, u64
             shots += 1u64
             let aim = game_rules.aim_sample(game_rules.AimInput(tick: srv.server_tick + k,
                 tick_fraction: 0u8, tick_hz: hz, raw_yaw_q16: rad_to_u16_angle(bot.yaw),
-                raw_pitch_q16: bot_pitch_q16(bot.pitch), weapon_id: weapon,
+                raw_pitch_q16: pitch_rad_to_q16(bot.pitch), weapon_id: weapon,
                 stance: game_rules.STANCE_STAND, move_speed_mps: 0.0f32, ads_phase: 1.0f32,
                 life_seed: aim_life_seed(srv.match_epoch, 0u16, int.truncate(trial)),
                 burst_index: 0u32, recoil_pitch_deg: 0.0f32, recoil_yaw_deg: 0.0f32))
@@ -3299,7 +3299,7 @@ fn observe_rpg_direct_hit(mut srv: MatchServer, on_tank: bool) -> Result[(), Str
         let to = math3d.vec3.sub(target, eye)
         let mut cmd = netcode.types.empty_input_cmd(next)
         cmd.yaw_q16 = rad_to_u16_angle(physics.math.b3_atan2(to.z, to.x))
-        cmd.pitch_q16 = bot_pitch_q16(physics.math.b3_atan2(to.y, float.sqrt(to.x * to.x + to.z *
+        cmd.pitch_q16 = pitch_rad_to_q16(physics.math.b3_atan2(to.y, float.sqrt(to.x * to.x + to.z *
             to.z)))
         cmd.weapon_slot = game_rules.SLOT_GADGET
         cmd.buttons = netcode.types.BTN_ADS
@@ -4248,6 +4248,104 @@ fn law_downed_soldier_can_only_give_up(clk: Clock, network: Net, tasks: Tasks) -
     Ok(())
 }
 
+/// bug: a down reaching a client with the wrong killer, weapon or headshot bit; the victim's death
+///      report going to anyone but the victim (it gives away the killer's position and health), or
+///      going missing; or its distance, the killer's health, the hits by part or the direction to
+///      the killer not matching the server at the down.
+/// oracle: the hits this law deals (DMR from slot 0 at slot 1: one to the body, then to the head
+///      until down), the server's own positions, stances and health after the downing tick, and the
+///      look convention that yaw 0 faces +X and a quarter turn faces +Z.
+@test
+fn law_down_names_its_killer_to_all_and_reports_only_to_its_victim(clk: Clock, network: Net,
+    tasks: Tasks) -> Result[(), String] waits {
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks,
+        default_test_server_cfg(1406900u64, 0x14069001u64, false)))
+    let checked = exercise_down_report(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+fn exercise_down_report(mut srv: MatchServer) -> Result[(), String] {
+    let (killer, victim, bystander) = (0u64, 1u64, 2u64)
+    let spots: Inline[(u64, u8, f32, f32), 3] = [(killer, game_rules.TEAM_A_U8, 26.0f32, 51.0f32), (
+        victim, game_rules.TEAM_B_U8, 33.0f32, 55.0f32), (bystander, game_rules.TEAM_B_U8, 24.0f32,
+        47.0f32)]
+    for (slot, team, x, z) in spots {
+        place_admitted_player(mut srv, slot, team, game_rules.CLASS_ASSAULT, None)
+        srv.peers[slot].active = true
+        let at = math3d.vec3.new(x, 6.0f32, z)
+        srv.peer_chars[slot] = default_player_capsule(at, 0.0f32)
+        game_rules.set_player_position(mut srv.rules, slot, at.x, at.y, at.z)
+        srv.peer_last_px[slot] = at.x
+        srv.peer_last_py[slot] = at.y
+        srv.peer_last_pz[slot] = at.z
+    }
+    for _ in 0u32 .. srv.tick_hz {
+        law_sim_tick(mut srv)
+    }
+    for slot in [killer, victim, bystander] {
+        srv.peers[slot].ch0_count = 0u8
+    }
+    let span_x = srv.rules.combatants.px[victim] - srv.rules.combatants.px[killer]
+    let span_z = srv.rules.combatants.pz[victim] - srv.rules.combatants.pz[killer]
+    let range = float.sqrt(span_x * span_x + span_z * span_z)
+    let _ = game_rules.apply_damage(mut srv.rules, int.truncate(killer), int.truncate(victim),
+        game_rules.WPN_DMR, range, HitTorso)
+    let mut head_hits = 0u8
+    while srv.rules.combatants.life_state[victim] == game_rules.LIFE_ALIVE && head_hits < 10u8 {
+        let _ = game_rules.apply_damage(mut srv.rules, int.truncate(killer), int.truncate(victim),
+            game_rules.WPN_DMR, range, HitHead)
+        head_hits += 1u8
+    }
+    require(srv.rules.combatants.life_state[victim] == game_rules.LIFE_DOWNED && head_hits > 0u8,
+        "a body hit and then head hits from the DMR must down the victim")?
+    law_sim_tick(mut srv)
+    let mut report: Option[netcode.types.ControlEvent] = None
+    for slot in [killer, victim, bystander] {
+        let mut downs = 0u64
+        for i in 0u64 .. int.widen(srv.peers[slot].ch0_count) {
+            let ev = srv.peers[slot].ch0_queue[i]
+            if ev.kind == CH0_EV_DOWNED {
+                require(ev.target_id == int.truncate(victim) && ev.actor_id == int.truncate(
+                    killer) && ev.param_a & 255u32 == int.widen(game_rules.WPN_DMR) && ev.flags &
+                    15u8 == game_rules.TEAM_A_U8 && ev.flags & 16u8 != 0u8,
+                    "every client must see the down credited to the DMR headshot of its killer")?
+                downs += 1u64
+            }
+            if ev.kind == CH0_EV_DEATH_REPORT {
+                require(slot == victim, "the death report must go to its victim alone")?
+                report = Some(ev)
+            }
+        }
+        require(downs == 1u64, "every client must get the down exactly once")?
+    }
+    let Some(ev) = report else {
+        return Error("the victim got no death report")
+    }
+    let r = decode_death_report(ev)
+    let c = view srv.rules.combatants
+    let dx = c.px[killer] - c.px[victim]
+    let dz = c.pz[killer] - c.pz[victim]
+    let dy = c.py[killer] + stance_eye_height_m(c.stance[killer]) - (c.py[victim] + 0.32f32)
+    let eye_to_eye = float.sqrt(dx * dx + dy * dy + dz * dz)
+    require(r.killer_id == int.truncate(killer) && r.weapon_id == game_rules.WPN_DMR &&
+        r.headshot && r.killer_team == game_rules.TEAM_A_U8,
+        "the report must name the killer, weapon and headshot")?
+    require(float.lt(float.abs(r.distance_m - eye_to_eye), 0.06f32),
+        "the report's distance must be the eye-to-eye distance to the killer at the down")?
+    require((int.widen(r.killer_hp) : i32) == c.hp[killer],
+        "the report must carry the killer's health")?
+    require(r.hits_body == 1u8 && r.hits_head == head_hits && r.hits_limb == 0u8 && r.hits_blast ==
+        0u8, "the report must count the hits taken by part")?
+    let yaw = (float.from_int(r.yaw_q16) : f32) * (6.2831855f32 / 65536.0f32)
+    let flat = float.sqrt(dx * dx + dz * dz)
+    let facing = (std.float.cos_f32(yaw) * dx + std.float.sin_f32(yaw) * dz) / flat
+    let pitch = (float.from_int(r.pitch_q16) : f32) * (1.5707964f32 / 32768.0f32)
+    let rise: f32 = float.narrow(float.atan2(float.widen(dy), float.widen(flat)))
+    require(float.gt(facing, 0.999f32) && float.lt(float.abs(pitch - rise), 0.01f32),
+        "the report's look must face the killer from the victim's eye")
+}
+
 fn law_downed_step(mut srv: MatchServer, slot: u64, buttons: u16) -> Result[(), String] {
     law_downed_look_step(mut srv, slot, buttons, 0u16)
 }
@@ -4579,7 +4677,7 @@ fn rpg_at_crossing_jeep(mut srv: MatchServer, jeep: u32, range_m: f32, led: bool
         let next = srv.server_tick + 1u32
         let mut cmd = netcode.types.empty_input_cmd(next)
         cmd.yaw_q16 = 0u16
-        cmd.pitch_q16 = bot_pitch_q16(physics.math.b3_atan2(hold, range_m))
+        cmd.pitch_q16 = pitch_rad_to_q16(physics.math.b3_atan2(hold, range_m))
         cmd.weapon_slot = game_rules.SLOT_GADGET
         cmd.buttons = netcode.types.BTN_ADS
         if k == fire_k {
