@@ -1320,10 +1320,11 @@ type DesktopLobby {
     display_trial: Option[DisplayTrial],
 }
 
-/// A window-mode change the player has not kept yet: at `deadline_ns` the window goes back to
-/// `previous`.
+/// A display change the player has not kept yet: at `deadline_ns` the window goes back to the
+/// window mode, display and exclusive mode of `previous` and the windowed size `window`.
 type DisplayTrial: cross {
-    previous: client_core.WindowMode,
+    previous: client_core.PlayerSettings,
+    window: WindowSize,
     deadline_ns: u64,
 }
 
@@ -1340,14 +1341,16 @@ fn new_desktop_lobby(take flow: LobbyFlow, take game: Option[LiveMatch]) -> Desk
     )
 }
 
-/// Applies `input.settings`, which an edit changed from `before`. Video passes the GPU cannot hold
-/// fall back to the ones it has, a window mode the window system refuses stays as it was, and a
-/// window-mode change that took starts the 15 s trial.
+/// Applies `input.settings` and the windowed size, which an edit changed from `before` and
+/// `before_window`. Video passes the GPU cannot hold fall back to the ones it has, a placement the
+/// window system refuses leaves the window, the settings and the size as they were, and a change
+/// that moved the window starts the 15 s trial.
 fn apply_lobby_settings(
     mut lobby: DesktopLobby,
     mut gpu: Gpu,
     mut input: client_core.ControlState,
     before: client_core.PlayerSettings,
+    before_window: WindowSize,
     now: u64,
 ) -> Result[(), String] waits {
     if let Some(
@@ -1356,13 +1359,14 @@ fn apply_lobby_settings(
         input.settings = settings_with_video(input.settings, gpu.video)
         lobby.flow.model.desktop_settings_notice = take notice
     }
+    let placed = gpu.display.placed
     match apply_display_settings(mut gpu, input.settings) {
         Ok(()) => {
-            if input.settings.window_mode != before.window_mode
-                && option.is_none(lobby.display_trial) {
+            if gpu.display.placed != placed && option.is_none(lobby.display_trial) {
                 lobby
                     .display_trial = Some(DisplayTrial(
-                    previous: before.window_mode,
+                    previous: before,
+                    window: before_window,
                     deadline_ns: now + DISPLAY_TRIAL_NS,
                 ))
                 lobby.flow.model.display_trial = Some(DISPLAY_TRIAL_NS / 1000000000u64)
@@ -1370,15 +1374,27 @@ fn apply_lobby_settings(
         },
         Error(take notice) => {
             input.settings.vsync = gpu.display.vsync
-            input.settings.window_mode = gpu.display.window_mode
+            take_placement_settings(mut input.settings, before)
+            gpu.display.window = before_window
             lobby.flow.model.desktop_settings_notice = take notice
         },
     }
     lobby.flow.model.desktop_settings = input.settings
+    lobby.flow.model.display_menu = display_menu(mut gpu, input.settings)
     Ok(())
 }
 
-/// Ends the trial; unless kept, the window goes back to the mode it had before.
+/// Copies the settings that place the window: window mode, display and exclusive mode.
+fn take_placement_settings(
+    mut s: client_core.PlayerSettings,
+    from: client_core.PlayerSettings,
+) noalloc {
+    s.window_mode = from.window_mode
+    s.display_id = from.display_id
+    s.exclusive_mode = from.exclusive_mode
+}
+
+/// Ends the trial; unless kept, the window goes back to where it was before, in one placement.
 fn end_display_trial(
     mut lobby: DesktopLobby,
     mut gpu: Gpu,
@@ -1393,18 +1409,31 @@ fn end_display_trial(
     if keep {
         return
     }
-    input.settings.window_mode = trial.previous
+    let tried = input.settings
+    let tried_window = gpu.display.window
+    take_placement_settings(mut input.settings, trial.previous)
+    gpu.display.window = trial.window
     lobby
         .flow
         .model
         .desktop_settings_notice = match apply_display_settings(mut gpu, input.settings) {
         Ok(()) => "Display settings reverted.",
         Error(take notice) => {
-            input.settings.window_mode = gpu.display.window_mode
+            take_placement_settings(mut input.settings, tried)
+            gpu.display.window = tried_window
             take notice
         },
     }
     lobby.flow.model.desktop_settings = input.settings
+    lobby.flow.model.display_menu = display_menu(mut gpu, input.settings)
+}
+
+/// Rebuilds the Video tab's window sizes when a resize changed the remembered size.
+fn sync_display_menu(mut lobby: DesktopLobby, mut gpu: Gpu, s: client_core.PlayerSettings) waits {
+    let window = lobby.flow.model.display_menu.window
+    if window.width != gpu.display.window.width || window.height != gpu.display.window.height {
+        lobby.flow.model.display_menu = display_menu(mut gpu, s)
+    }
 }
 
 /// Counts the trial down in whole seconds and reverts it at its deadline.
@@ -1541,8 +1570,9 @@ fn lobby_host_action(
         EditDesktopSettings(edit) => {
             // Overlay actions arrive after the current input drain. The next drain uses these values.
             let before = input.settings
+            let before_window = gpu.display.window
             if client_core.edit_settings(mut input.settings, edit) {
-                apply_lobby_settings(mut lobby, mut gpu, mut input, before, now)?
+                apply_lobby_settings(mut lobby, mut gpu, mut input, before, before_window, now)?
             } else {
                 lobby.flow.model.desktop_settings_notice = "Desktop settings are out of range."
             }
@@ -1554,6 +1584,15 @@ fn lobby_host_action(
                 .desktop_settings_notice = request_desktop_settings_save(mut saver, input.settings)
         },
         ResolveDisplayTrial(keep) => end_display_trial(mut lobby, mut gpu, mut input, keep),
+        SizeWindow(w, h) => {
+            let size = WindowSize(width: w, height: h)
+            if valid_window_size(size) {
+                let before_window = gpu.display.window
+                gpu.display.window = size
+                let current = input.settings
+                apply_lobby_settings(mut lobby, mut gpu, mut input, current, before_window, now)?
+            }
+        },
         ChooseName(name) => {
             if client_core.edit_settings(mut input.settings, SetName(name)) {
                 lobby.flow.model.desktop_settings = input.settings
@@ -1748,12 +1787,20 @@ fn run_desktop_lobby(
         input.game.settings = settings_with_video(input.game.settings, gpu.video)
         lobby.flow.model.desktop_settings_notice = take notice
     }
-    if let Error(take notice) = apply_display_settings(mut gpu, input.game.settings) {
+    if let Error(take notice) = apply_present_settings(mut gpu, input.game.settings) {
         input.game.settings.vsync = gpu.display.vsync
-        input.game.settings.window_mode = gpu.display.window_mode
+        lobby.flow.model.desktop_settings_notice = take notice
+    }
+    // Headless runs keep the window they opened with; a placement the window system refuses
+    // leaves the window as it opened.
+    if gpu.headless {
+        take_placement_settings(mut input.game.settings, client_core.default_settings())
+    } else if let Error(take notice) = apply_placement(mut gpu, input.game.settings) {
+        take_placement_settings(mut input.game.settings, client_core.default_settings())
         lobby.flow.model.desktop_settings_notice = take notice
     }
     lobby.flow.model.desktop_settings = input.game.settings
+    lobby.flow.model.display_menu = display_menu(mut gpu, input.game.settings)
     let mut hud = client_hud.new_hud_renderer()
     let mut locked = false
     let mut submitted = 0u64
@@ -1947,6 +1994,7 @@ fn run_desktop_lobby(
             std.clock.sleep_ns(clk, 2000000u64)
         }
         tick_display_trial(mut lobby, mut gpu, mut input.game, now)
+        sync_display_menu(mut lobby, mut gpu, input.game.settings)
         let host_action = tick_lobby_flow(
             mut lobby.flow,
             worker,

@@ -107,10 +107,14 @@ type Gpu {
 /// measured interval between frame ends.
 type GpuDisplay: cross {
     vsync: bool,
-    window_mode: client_core.WindowMode,
+    /// Where the window is.
+    placed: Placement,
+    /// Whether the window system can switch a display's mode (Metal and headless; Wayland
+    /// refuses exclusive fullscreen).
+    exclusive: bool,
     /// The windowed size to reopen at, in logical units.
     window: WindowSize,
-    /// The surface size last seen while borderless, in pixels.
+    /// The surface size last seen while borderless or exclusive, in pixels.
     fullscreen_w: u32,
     fullscreen_h: u32,
     frame_cap_hz: u16,
@@ -559,6 +563,21 @@ fn new_gpu_with_validation(
     gfx.set_present_mode(mut ctx, gfx.PRESENT_LOW_LATENCY_PACED)?
     let surface = gfx.get_surface_info(mut ctx)?
     let metal = surface.backend_id == gfx.BACKEND_METAL
+    // A window opens windowed, on the display the window system chose.
+    let opened_on = match gfx.displays(mut ctx) {
+        Ok(screens) => match pick_display(screens, 0u32, 0u32) {
+            Some(screen) => screen.id,
+            None => 0u32,
+        },
+        Error(_) => 0u32,
+    }
+    let opened = Placement(
+        mode: Windowed,
+        display_id: opened_on,
+        width: width,
+        height: height,
+        refresh_mhz: 0u32,
+    )
     if metal {
         let Some(library) = metal_library() else {
             return Error(gfx.GfxError(
@@ -789,7 +808,8 @@ fn new_gpu_with_validation(
         uploaded_pages: 0u64,
         display: GpuDisplay(
             vsync: false,
-            window_mode: Windowed,
+            placed: opened,
+            exclusive: metal || headless,
             window: WindowSize(width: width, height: height),
             fullscreen_w: 0u32,
             fullscreen_h: 0u32,
@@ -911,11 +931,12 @@ fn gpu_resize(mut gpu: Gpu) -> Result[(), gfx.GfxError] waits {
     rebuild_targets(mut gpu)
 }
 
-/// Remembers a resize: while borderless, the fullscreen surface size; while windowed, the new size
-/// in logical units, unless it is that fullscreen size (a compositor that restores no size when the
-/// window leaves fullscreen keeps the fullscreen one, which the player did not choose).
+/// Remembers a resize: while borderless or exclusive, the fullscreen surface size; while windowed,
+/// the new size in logical units, unless it is that fullscreen size (a compositor that restores no
+/// size when the window leaves fullscreen keeps the fullscreen one, which the player did not
+/// choose).
 fn note_window_resize(mut d: GpuDisplay, surface: gfx.SurfaceInfo) noalloc {
-    if d.window_mode == Borderless {
+    if d.placed.mode != Windowed {
         d.fullscreen_w = surface.pixel_w
         d.fullscreen_h = surface.pixel_h
         return
@@ -934,6 +955,8 @@ fn note_window_resize(mut d: GpuDisplay, surface: gfx.SurfaceInfo) noalloc {
     )
     if valid_window_size(size) {
         d.window = size
+        d.placed.width = size.width
+        d.placed.height = size.height
     }
 }
 
@@ -1200,10 +1223,232 @@ fn pace_frame_cap(mut d: GpuDisplay, clk: Clock) waits {
     d.last_frame_ns = t
 }
 
+/// Where the window goes: the kind, the display, and the logical size for Windowed or the mode's
+/// pixel size and refresh rate for Exclusive (zero for Borderless).
+type Placement: key + cross {
+    mode: client_core.WindowMode,
+    display_id: u32,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+}
+
+/// The display to place the window on: the one the player chose, else the one it is placed on,
+/// else the one it is on, else the primary, else the first. None when no display is listed.
+fn pick_display(
+    screens: List[gfx.DisplayInfo],
+    chosen: u32,
+    placed: u32,
+) -> Option[gfx.DisplayInfo] noalloc {
+    for wanted in [chosen, placed] {
+        if wanted != 0u32 {
+            for screen in screens {
+                if screen.id == wanted {
+                    return Some(screen)
+                }
+            }
+        }
+    }
+    for screen in screens {
+        if screen.current {
+            return Some(screen)
+        }
+    }
+    for screen in screens {
+        if screen.primary {
+            return Some(screen)
+        }
+    }
+    if list.len(screens) > 0u64 {
+        return Some(screens[0u64])
+    }
+    None
+}
+
+/// The placement the settings ask for on `screen`, whose modes are `modes` (as gfx lists them,
+/// native first). Exclusive needs a window system that switches modes and a mode the display
+/// lists; all-zero `exclusive_mode` is its native mode.
+fn settings_placement(
+    s: client_core.PlayerSettings,
+    screen: gfx.DisplayInfo,
+    modes: List[gfx.DisplayMode],
+    window: WindowSize,
+    exclusive: bool,
+) -> Result[Placement, String] noalloc {
+    match s.window_mode {
+        Windowed => Ok(Placement(
+            mode: Windowed,
+            display_id: screen.id,
+            width: window.width,
+            height: window.height,
+            refresh_mhz: 0u32,
+        )),
+        Borderless => Ok(Placement(
+            mode: Borderless,
+            display_id: screen.id,
+            width: 0u32,
+            height: 0u32,
+            refresh_mhz: 0u32,
+        )),
+        Exclusive => {
+            if !exclusive {
+                return Error("This window system has no exclusive fullscreen.")
+            }
+            let want = s.exclusive_mode
+            for mode in modes {
+                if want == client_core.native_screen_mode()
+                    || (
+                        mode.pixel_w == want.pixel_w
+                            && mode.pixel_h == want.pixel_h
+                            && mode.refresh_mhz == want.refresh_mhz
+                    ) {
+                    return Ok(Placement(
+                        mode: Exclusive,
+                        display_id: screen.id,
+                        width: mode.pixel_w,
+                        height: mode.pixel_h,
+                        refresh_mhz: mode.refresh_mhz,
+                    ))
+                }
+            }
+            Error("This display does not offer that mode.")
+        },
+    }
+}
+
+fn placement_display(
+    mut gpu: Gpu,
+    s: client_core.PlayerSettings,
+) -> Result[gfx.DisplayInfo, String] waits {
+    let Ok(screens) = gfx.displays(mut gpu.ctx) else {
+        return Error("The window system did not list its displays.")
+    }
+    let Some(screen) = pick_display(screens, s.display_id, gpu.display.placed.display_id) else {
+        return Error("The window system did not list its displays.")
+    }
+    Ok(screen)
+}
+
+/// Places the window where the settings ask, with one window-system request when that differs
+/// from where it is. On a refusal the window stays where it was.
+fn apply_placement(mut gpu: Gpu, s: client_core.PlayerSettings) -> Result[(), String] waits {
+    let screen = placement_display(mut gpu, s)?
+    let modes: List[gfx.DisplayMode] = if s.window_mode == Exclusive {
+        match gfx.display_modes(mut gpu.ctx, screen.id) {
+            Ok(listed) => listed,
+            Error(_) => return Error("The window system did not list the display's modes."),
+        }
+    } else {
+        list.new()
+    }
+    let target = settings_placement(s, screen, modes, gpu.display.window, gpu.display.exclusive)?
+    if target == gpu.display.placed {
+        return Ok(())
+    }
+    let placement: gfx.WindowPlacement = match target.mode {
+        Windowed => Windowed(target.width, target.height),
+        Borderless => Borderless,
+        Exclusive => Exclusive(gfx.DisplayMode(
+            pixel_w: target.width,
+            pixel_h: target.height,
+            refresh_mhz: target.refresh_mhz,
+        )),
+    }
+    if let Error(_) = gfx.place_window(mut gpu.ctx, target.display_id, placement) {
+        return Error("The window system refused the window mode.")
+    }
+    gpu.display.placed = target
+    Ok(())
+}
+
+/// What the Video tab offers for the display the settings place the window on: every display,
+/// its modes smallest first (rates slowest first within a size), and the window sizes that fit
+/// it with the remembered one among them. Empty where the window system lists no displays.
+fn display_menu(mut gpu: Gpu, s: client_core.PlayerSettings) -> client_core.DisplayMenu waits {
+    let window = client_core.ScreenSize(
+        width: gpu.display.window.width,
+        height: gpu.display.window.height,
+    )
+    let mut menu = client_core.empty_display_menu()
+    menu.window = window
+    menu.exclusive = gpu.display.exclusive
+    let Ok(screens) = gfx.displays(mut gpu.ctx) else {
+        return menu
+    }
+    let Some(screen) = pick_display(screens, s.display_id, gpu.display.placed.display_id) else {
+        return menu
+    }
+    for d in screens {
+        list.push(
+            mut menu.screens,
+            client_core.ScreenInfo(
+                id: d.id,
+                logical_w: d.logical_w,
+                logical_h: d.logical_h,
+                pixel_w: d.pixel_w,
+                pixel_h: d.pixel_h,
+                primary: d.primary,
+            ),
+        )
+    }
+    menu.display_id = screen.id
+    if let Ok(modes) = gfx.display_modes(mut gpu.ctx, screen.id) {
+        for mode in modes {
+            let m = client_core.ScreenMode(
+                pixel_w: mode.pixel_w,
+                pixel_h: mode.pixel_h,
+                refresh_mhz: mode.refresh_mhz,
+            )
+            if list.len(menu.modes) == 0u64 {
+                menu.native = m
+            }
+            list.push(mut menu.modes, m)
+            let mut at = list.len(menu.modes) - 1u64
+            while at > 0u64 && screen_mode_after(menu.modes[at - 1u64], m) {
+                menu.modes[at] = menu.modes[at - 1u64]
+                menu.modes[at - 1u64] = m
+                at -= 1u64
+            }
+        }
+    }
+    let mut remembered = false
+    for size in client_core.window_size_offers() {
+        if !remembered
+            && (window.width * 10000u32 + window.height <= size.width * 10000u32 + size.height) {
+            list.push(mut menu.window_sizes, window)
+            remembered = true
+        }
+        if size != window && size.width <= screen.logical_w && size.height <= screen.logical_h {
+            list.push(mut menu.window_sizes, size)
+        }
+    }
+    if !remembered {
+        list.push(mut menu.window_sizes, window)
+    }
+    menu
+}
+
+/// Smallest first by pixel count, then by width, then slowest refresh first.
+fn screen_mode_after(a: client_core.ScreenMode, b: client_core.ScreenMode) -> bool noalloc {
+    let pa: u64 = int.widen(a.pixel_w) * int.widen(a.pixel_h)
+    let pb: u64 = int.widen(b.pixel_w) * int.widen(b.pixel_h)
+    if pa != pb {
+        return pa > pb
+    }
+    if a.pixel_w != b.pixel_w {
+        return a.pixel_w > b.pixel_w
+    }
+    a.refresh_mhz > b.refresh_mhz
+}
+
 /// Applies the Video tab: VSync picks FIFO presentation over the default paced low-latency mode,
-/// Borderless fills the display the window is on and Windowed returns to the remembered size, and
-/// the cap feeds `pace_frame_cap`.
+/// the cap feeds `pace_frame_cap`, and the window goes where the settings place it.
 fn apply_display_settings(mut gpu: Gpu, s: client_core.PlayerSettings) -> Result[(), String] waits {
+    apply_present_settings(mut gpu, s)?
+    apply_placement(mut gpu, s)
+}
+
+fn apply_present_settings(mut gpu: Gpu, s: client_core.PlayerSettings) -> Result[(), String] waits {
     gpu.display.frame_cap_hz = s.frame_cap_hz
     if s.vsync != gpu.display.vsync {
         let mode = if s.vsync {
@@ -1216,41 +1461,7 @@ fn apply_display_settings(mut gpu: Gpu, s: client_core.PlayerSettings) -> Result
         }
         gpu.display.vsync = s.vsync
     }
-    if s.window_mode != gpu.display.window_mode {
-        let Some(display_id) = window_display(mut gpu) else {
-            return Error("The window system did not list its displays.")
-        }
-        let placement: gfx.WindowPlacement = match s.window_mode {
-            Windowed => Windowed(gpu.display.window.width, gpu.display.window.height),
-            Borderless => Borderless,
-        }
-        if let Error(_) = gfx.place_window(mut gpu.ctx, display_id, placement) {
-            return Error("The window system refused the window mode.")
-        }
-        gpu.display.window_mode = s.window_mode
-    }
     Ok(())
-}
-
-/// The display the window is on, else the primary one, else the first listed.
-fn window_display(mut gpu: Gpu) -> Option[u32] waits {
-    let Ok(screens) = gfx.displays(mut gpu.ctx) else {
-        return None
-    }
-    for screen in screens {
-        if screen.current {
-            return Some(screen.id)
-        }
-    }
-    for screen in screens {
-        if screen.primary {
-            return Some(screen.id)
-        }
-    }
-    if list.len(screens) > 0u64 {
-        return Some(screens[0u64].id)
-    }
-    None
 }
 
 fn cloud_random(mut state: u32) -> u32 noalloc {
