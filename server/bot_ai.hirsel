@@ -53,6 +53,49 @@ const BOT_HELI_CRUISE_Y_M: f32 = 26.0f32
 
 const BOT_GRAVITY: f32 = 9.81f32
 
+// A soldier's gadget a bot has decided to use: none, the RPG at a vehicle or a tight group, or a
+// frag over cover or onto a flag.
+const BOT_GADGET_NONE: u8 = 0u8
+
+const BOT_GADGET_RPG: u8 = 1u8
+
+const BOT_GADGET_FRAG: u8 = 2u8
+
+// An RPG round (140 m/s, 0.35 g) drops 1.3 m over 120 m; inside 12 m its 4.5 m blast is too near.
+const BOT_RPG_RANGE_M: f32 = 120.0f32
+
+const BOT_RPG_MIN_M: f32 = 12.0f32
+
+// Enemies, the target included, within this of the target make a group worth an RPG round.
+const BOT_RPG_GROUP_M: f32 = 4.5f32
+
+const BOT_RPG_GROUP_COUNT: u32 = 3u32
+
+// A frag (22 m/s, 1.2 g) reaches 41 m at 45 degrees; bots throw from outside its 7 m blast to
+// a little short of that, where a high arc still clears a wall.
+const BOT_FRAG_MIN_M: f32 = 9.0f32
+
+const BOT_FRAG_MAX_M: f32 = 34.0f32
+
+// A planned arc counts when it bursts this near the spot it was thrown at.
+const BOT_FRAG_ACCEPT_M: f32 = 3.0f32
+
+// One arc solve flies a few hundred short segments against the voxels: charge it as this many
+// line-of-sight rays from the shared per-tick budget.
+const BOT_FRAG_SOLVE_LOS: u32 = 16u32
+
+// A gadget the bot cannot bring to bear within this long is put away for BOT_GADGET_REST_S.
+const BOT_GADGET_GIVE_UP_S: f32 = 10.0f32
+
+const BOT_GADGET_REST_S: f32 = 8.0f32
+
+// After a throw the bot goes back to its gun for a while before it considers another frag.
+const BOT_FRAG_REST_S: f32 = 3.0f32
+
+// The RPG fires once the sight has settled this far into ADS (0.5 degree spread against 3 at the
+// hip).
+const BOT_RPG_ADS_BLEND: f32 = 0.9f32
+
 // The heli's cyclic reaches 55 degrees at full deflection.
 const BOT_HELI_MAX_TILT_RAD: f32 = 0.9599311f32
 
@@ -113,6 +156,15 @@ type MatchBot: cross {
     last_cmd: netcode.types.InputCmd,
     last_deploy: Option[LoadoutRequest],
     stuck_events: u32,
+    // The gadget the bot means to use (BOT_GADGET_*), since `gadget_tick`; none before
+    // `gadget_rest_until`.
+    gadget: u8,
+    gadget_tick: u32,
+    gadget_rest_until: u32,
+    // A frag arc solved at `frag_plan_tick` (0: none): the view that throws it.
+    frag_yaw: f32,
+    frag_pitch: f32,
+    frag_plan_tick: u32,
 }
 
 fn bot_class(rank: u64) -> u8 noalloc {
@@ -162,7 +214,9 @@ fn new_match_bot(srv: MatchServer, slot: u64, rank: u64) -> MatchBot noalloc {
         hold_point: math3d.vec3.zero(), hold_tick: 0u32, wanted_slot: game_rules.SLOT_PRIMARY,
         seat_slot: game_rules.SLOT_PRIMARY, deploy_failures: 0u8, board_tick: 0u32,
         reverse_until: 0u32, lift_sd: 0.0f32, yaw_sd: 0.0f32, orbit: 0.0f32,
-        last_cmd: netcode.types.empty_input_cmd(0u32), last_deploy: None, stuck_events: 0u32)
+        last_cmd: netcode.types.empty_input_cmd(0u32), last_deploy: None, stuck_events: 0u32,
+        gadget: BOT_GADGET_NONE, gadget_tick: 0u32, gadget_rest_until: 0u32, frag_yaw: 0.0f32,
+        frag_pitch: 0.0f32, frag_plan_tick: 0u32)
     // One skill scalar per bot, spread across the roster.
     bot.skill = 0.35f32 + 0.6f32 * bot_rand(mut bot.rng)
     bot.lateral = bot_rand(mut bot.rng) - 0.5f32
@@ -345,6 +399,16 @@ fn bot_seated(srv: MatchServer, pid: u64) -> bool noalloc {
     slot != vehicles.NO_SLOT
 }
 
+// Whether `pid` sits in a helicopter. A soldier on foot leaves those alone: an unguided rocket
+// is no anti-air weapon, and it would only knock helis down as they lift off their pads.
+fn bot_in_heli(srv: MatchServer, pid: u64) -> bool noalloc {
+    let (slot, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(pid))
+    slot != vehicles.NO_SLOT && match srv.battlefield.slots[slot].kind {
+        Heli => true,
+        _ => false,
+    }
+}
+
 fn bot_view_dir(yaw: f32, pitch: f32) -> math3d.Vec3 noalloc {
     let cp = physics.math.b3_cos(pitch)
     math3d.vec3.new(physics.math.b3_cos(yaw) * cp, physics.math.b3_sin(pitch),
@@ -466,6 +530,8 @@ fn bot_think(srv: MatchServer, pid: u64, mut bot: MatchBot, mut los: u32) {
         bot.burst_end_tick = 0u32
         bot.yaw_rate = 0.0f32
         bot.pitch_rate = 0.0f32
+        bot.gadget = BOT_GADGET_NONE
+        bot.frag_plan_tick = 0u32
         if life == game_rules.LIFE_DEAD && think &&
             srv.rules.combatants.respawn_cooldown_ticks[pid] == 0u16 {
             let req = bot_deploy_request(srv, pid, mut bot)
@@ -487,6 +553,9 @@ fn bot_think(srv: MatchServer, pid: u64, mut bot: MatchBot, mut los: u32) {
     }
     let (vslot, vseat) = vehicles.find_player_seat(srv.battlefield, int.truncate(pid))
     let mut cmd = if vslot != vehicles.NO_SLOT {
+        // A seat puts the gadget away; the bot plans afresh once back on foot.
+        bot.gadget = BOT_GADGET_NONE
+        bot.frag_plan_tick = 0u32
         bot_crew_tick(srv, pid, mut bot, vslot, vseat, think, mut los)
     } else {
         bot_foot_tick(srv, pid, mut bot, think, mut los)
@@ -666,12 +735,33 @@ fn bot_note_alert(mut bot: MatchBot, at: math3d.Vec3, tick: u32) noalloc {
     bot.alerted = true
 }
 
+// How far a soldier on foot engages crewed vehicles: out to RPG range while he carries an RPG
+// with rounds left and could bring it up now, otherwise not at all.
+fn bot_armor_reach(srv: MatchServer, pid: u64, bot: MatchBot) -> f32 noalloc {
+    let Some(row) = columns.get(srv.rules.weapons, pid) else {
+        return 0.0f32
+    }
+    if row.gadget_id == game_rules.WPN_RPG7 && row.gadget_mag + row.gadget_reserve > 0u16 &&
+        bot_gadget_free(srv, pid, bot) {
+        BOT_RPG_RANGE_M
+    } else {
+        0.0f32
+    }
+}
+
 // Choose and confirm a target: view cone and range, line of sight against the carved world
-// (bounded per tick), last-known position memory, and reactions to hits and nearby gunfire.
+// (bounded per tick), last-known position memory, and reactions to hits and nearby gunfire. A
+// soldier on foot takes on crewed ground vehicles only with an RPG in hand (`bot_armor_reach`),
+// and never a heli.
 fn bot_perceive(srv: MatchServer, pid: u64, mut bot: MatchBot, eye: math3d.Vec3, range: f32,
     crew: bool, mut los: u32) {
     let tick = srv.server_tick
     let hz = srv.tick_hz
+    let armor_reach = if crew {
+        range
+    } else {
+        bot_armor_reach(srv, pid, bot)
+    }
     let hp = srv.rules.combatants.hp[pid]
     if hp < bot.last_hp {
         let attacker: u64 = int.widen(srv.rules.combatants.last_attacker[pid])
@@ -686,12 +776,20 @@ fn bot_perceive(srv: MatchServer, pid: u64, mut bot: MatchBot, eye: math3d.Vec3,
     // Keep the current target while it stays visible or remembered.
     if bot.target != BOT_NO_TARGET {
         let t: u64 = int.widen(bot.target)
-        if !bot_enemy(srv, pid, t) || (!crew && bot_seated(srv, t)) {
+        let seated = bot_seated(srv, t)
+        let reach = if !crew && bot_in_heli(srv, t) {
+            0.0f32
+        } else if seated {
+            armor_reach
+        } else {
+            range
+        }
+        if !bot_enemy(srv, pid, t) || float.le(reach, 0.0f32) {
             bot.target = BOT_NO_TARGET
         } else if los > 0u32 {
             los -= 1u32
             let point = bot_target_point(srv, t)
-            if float.lt(physics.math.v3_len_sq(physics.math.v3_sub(point, eye)), range * range) &&
+            if float.lt(physics.math.v3_len_sq(physics.math.v3_sub(point, eye)), reach * reach) &&
                 bot_clear_line(srv.map.world, eye, point) {
                 bot.target_seen_tick = tick
                 bot.last_known = bot_position(srv, t)
@@ -707,6 +805,7 @@ fn bot_perceive(srv: MatchServer, pid: u64, mut bot: MatchBot, eye: math3d.Vec3,
     let look = bot_view_dir(bot.yaw, 0.0f32)
     let mut best: Inline[u64, 3] = [SERVER_MAX_PLAYERS; 3]
     let mut best_s: Inline[f32, 3] = [1000000000.0f32; 3]
+    let far = physics.math.max_f32(range, armor_reach)
     for other in 0u64 .. SERVER_MAX_PLAYERS {
         if !bot_enemy(srv, pid, other) {
             continue
@@ -715,7 +814,7 @@ fn bot_perceive(srv: MatchServer, pid: u64, mut bot: MatchBot, eye: math3d.Vec3,
         let dx = at.x - eye.x
         let dz = at.z - eye.z
         let d2 = dx * dx + dz * dz
-        if float.ge(d2, range * range) {
+        if float.ge(d2, far * far) {
             continue
         }
         // Gunfire within earshot draws attention even from behind.
@@ -734,7 +833,15 @@ fn bot_perceive(srv: MatchServer, pid: u64, mut bot: MatchBot, eye: math3d.Vec3,
         if float.lt(facing, BOT_VIEW_COS) && float.ge(d, BOT_PERIPHERAL_M) && !toward_alert {
             continue
         }
-        if !crew && bot_seated(srv, other) {
+        let seated = bot_seated(srv, other)
+        if !crew && bot_in_heli(srv, other) {
+            continue
+        }
+        if float.ge(d2, if seated {
+            armor_reach * armor_reach
+        } else {
+            range * range
+        }) {
             continue
         }
         let score = d - (if toward_alert {
@@ -823,10 +930,9 @@ fn bot_foot_tick(srv: MatchServer, pid: u64, mut bot: MatchBot, think: bool, mut
     let pos = bot_position(srv, pid)
     let eye = bot_eye(srv, pid)
     let row = option.unwrap(columns.get(srv.rules.weapons, pid))
-    let weapon = weapon_for_command(row, row.active_slot)
-    let spec = game_rules.weapon_spec(weapon)
+    let held_spec = game_rules.weapon_spec(weapon_for_command(row, row.active_slot))
     let range = physics.math.min_f32(BOT_VIEW_RANGE_M,
-        physics.math.max_f32(40.0f32, spec.falloff_end_m))
+        physics.math.max_f32(40.0f32, held_spec.falloff_end_m))
     if think {
         bot_perceive(srv, pid, mut bot, eye, range, false, mut los)
         bot_refresh_objective(srv, pid, mut bot)
@@ -834,12 +940,28 @@ fn bot_foot_tick(srv: MatchServer, pid: u64, mut bot: MatchBot, think: bool, mut
     }
     let engaged = bot.target != BOT_NO_TARGET
     let visible = engaged && tick - bot.target_seen_tick <= bot_ticks(hz, 0.3f32)
+    if think {
+        bot_plan_gadget(srv, pid, mut bot, row, eye, visible, mut los)
+    }
+    bot_choose_slot(srv, mut bot, row, eye, visible)
+    // The weapon the bot sights for is the one it is bringing up.
+    let weapon = weapon_for_command(row, bot.wanted_slot)
+    let spec = game_rules.weapon_spec(weapon)
+    let throwing = bot.gadget == BOT_GADGET_FRAG && bot.frag_plan_tick != 0u32
     // Where to look: the target with its aim error, a remembered threat, or the way ahead.
     let mut want_yaw = bot.yaw
     let mut want_pitch = 0.0f32
     let mut target_dist = 0.0f32
     let mut sight = eye
-    if engaged {
+    if throwing {
+        // A planned frag arc: the view that throws it, with the bot's aim error.
+        bot_track_error(srv, pid, mut bot, think)
+        want_yaw = bot.frag_yaw + bot.err_yaw
+        want_pitch = bot.frag_pitch + bot.err_pitch
+        sight = physics.math.v3_add(eye,
+            physics.math.v3_scale(10.0f32, bot_view_dir(bot.frag_yaw, bot.frag_pitch)))
+        target_dist = 10.0f32
+    } else if engaged {
         let t: u64 = int.widen(bot.target)
         let point = if visible {
             bot_shot_point(srv, eye, t, weapon)
@@ -873,7 +995,15 @@ fn bot_foot_tick(srv: MatchServer, pid: u64, mut bot: MatchBot, think: bool, mut
     let mut wz = wz0
     let mut scale = 1.0f32
     let mut sprint = !engaged && !bot.alerted && !bot.hold
-    if tick < bot.unstick_until {
+    // A thrower or an RPG gunner with a round up stands to aim: moving widens the RPG's spread and
+    // carries the thrower off the arc it solved. Both are time-boxed by the gadget give-up.
+    let rpg_up = bot.gadget == BOT_GADGET_RPG && row.active_slot == game_rules.SLOT_GADGET &&
+        row.gadget_mag > 0u16 && row.reload_ticks_remaining == 0u16 && visible
+    if (throwing || rpg_up) && tick >= bot.unstick_until {
+        wx = 0.0f32
+        wz = 0.0f32
+        sprint = false
+    } else if tick < bot.unstick_until {
         wx = bot.unstick_x
         wz = bot.unstick_z
         sprint = false
@@ -1244,29 +1374,19 @@ fn bot_weapon(srv: MatchServer, pid: u64, mut bot: MatchBot, row: game_rules.Wea
     mut cmd: netcode.types.InputCmd) noalloc {
     let tick = srv.server_tick
     let hz = srv.tick_hz
-    let primary_left = row.primary_mag + row.primary_reserve
-    let secondary_left = row.secondary_mag + row.secondary_reserve
     let mag = if row.active_slot == game_rules.SLOT_SECONDARY {
         row.secondary_mag
+    } else if row.active_slot == game_rules.SLOT_GADGET {
+        row.gadget_mag
     } else {
         row.primary_mag
     }
     let reserve = if row.active_slot == game_rules.SLOT_SECONDARY {
         row.secondary_reserve
+    } else if row.active_slot == game_rules.SLOT_GADGET {
+        row.gadget_reserve
     } else {
         row.primary_reserve
-    }
-    // Weapon choice: the primary, or the sidearm when the primary is dry close in.
-    if row.active_slot == game_rules.SLOT_PRIMARY && row.primary_mag == 0u16 && visible && float.lt(
-        dist, 15.0f32) && row.secondary_mag > 0u16 {
-        bot.wanted_slot = game_rules.SLOT_SECONDARY
-    } else if row.active_slot == game_rules.SLOT_PRIMARY && primary_left == 0u16 && secondary_left >
-        0u16 {
-        bot.wanted_slot = game_rules.SLOT_SECONDARY
-    } else if row.active_slot == game_rules.SLOT_SECONDARY && !visible && primary_left > 0u16 {
-        bot.wanted_slot = game_rules.SLOT_PRIMARY
-    } else if row.active_slot != game_rules.SLOT_SECONDARY {
-        bot.wanted_slot = game_rules.SLOT_PRIMARY
     }
     cmd.weapon_slot = bot.wanted_slot
     let busy = row.reload_ticks_remaining > 0u16 || row.switch_cooldown_ticks > 0u16 ||
@@ -1277,26 +1397,56 @@ fn bot_weapon(srv: MatchServer, pid: u64, mut bot: MatchBot, row: game_rules.Wea
         spec.mag_size / 2u16 {
         cmd.buttons = cmd.buttons | netcode.types.BTN_RELOAD
     }
+    let held = bot.last_cmd.buttons & netcode.types.BTN_FIRE != 0u16
+    let slack = (0.5f32 + 1.5f32 * (1.0f32 - bot.skill)) * physics.math.DEG_TO_RAD
+    if bot.gadget == BOT_GADGET_FRAG && bot.frag_plan_tick != 0u32 {
+        // Throw once the view sits on the solved arc, within the bot's tolerance.
+        if tick < bot.react_tick || busy || mag == 0u16 || held || row.fire_cooldown_ticks != 0u16 {
+            return
+        }
+        let off_yaw = float.abs(bot_wrap_pi(bot.frag_yaw - bot.yaw))
+        let off_pitch = float.abs(bot.frag_pitch - bot.pitch)
+        if float.lt(off_yaw, slack) && float.lt(off_pitch, slack) {
+            cmd.buttons = cmd.buttons | netcode.types.BTN_FIRE | BTN_FIRE_PRESS
+            bot.gadget = BOT_GADGET_NONE
+            bot.frag_plan_tick = 0u32
+            bot.gadget_rest_until = tick + bot_ticks(hz, BOT_FRAG_REST_S)
+        }
+        return
+    }
     if !visible {
         bot.burst_end_tick = 0u32
         return
     }
-    if float.gt(dist, BOT_ADS_RANGE_M) {
+    if float.gt(dist, BOT_ADS_RANGE_M) || spec.id == game_rules.WPN_RPG7 {
         cmd.buttons = (cmd.buttons & ~netcode.types.BTN_SPRINT) | netcode.types.BTN_ADS
     }
     if tick < bot.react_tick || busy || mag == 0u16 {
         bot.burst_end_tick = 0u32
         return
     }
-    // On target: the view sits within the target's chest width plus the bot's tolerance of the
-    // point that meets the target.
+    // On target: the view sits within the target's chest width (a hull's half-height for an RPG
+    // round at a vehicle) plus the bot's tolerance of the point that meets the target.
     let d = physics.math.v3_sub(sight, bot_eye(srv, pid))
     let off_yaw = float.abs(bot_wrap_pi(bot_yaw_to(d) - bot.yaw))
     let off_pitch = float.abs(bot_pitch_to(d) - bot.pitch)
-    let tolerance = physics.math.b3_atan2(0.45f32, physics.math.max_f32(1.0f32, dist)) + (0.5f32 +
-        1.5f32 * (1.0f32 - bot.skill)) * physics.math.DEG_TO_RAD
+    let half = if spec.id == game_rules.WPN_RPG7 && bot_seated(srv, int.widen(bot.target)) {
+        0.9f32
+    } else {
+        0.45f32
+    }
+    let tolerance = physics.math.b3_atan2(half, physics.math.max_f32(1.0f32, dist)) + slack
     let on_target = float.lt(off_yaw, tolerance) && float.lt(off_pitch, tolerance)
-    let held = bot.last_cmd.buttons & netcode.types.BTN_FIRE != 0u16
+    if spec.id == game_rules.WPN_RPG7 {
+        // One round in the tube: fire it from a settled sight, then reload in the hand (the
+        // gadget give-up restarts with each round).
+        if on_target && !held && row.fire_cooldown_ticks == 0u16 && float.ge(row.ads_blend,
+            BOT_RPG_ADS_BLEND) {
+            cmd.buttons = cmd.buttons | netcode.types.BTN_FIRE | BTN_FIRE_PRESS
+            bot.gadget_tick = tick
+        }
+        return
+    }
     if automatic_weapon(spec.id) {
         if tick < bot.burst_end_tick {
             cmd.buttons = cmd.buttons | netcode.types.BTN_FIRE
@@ -1337,6 +1487,239 @@ fn bot_weapon(srv: MatchServer, pid: u64, mut bot: MatchBot, row: game_rules.Wea
             bot_rand(mut bot.rng)
         bot.next_press_tick = tick + bot_ticks(hz, cadence)
     }
+}
+
+// The slot to hold this tick: the gadget the bot has decided on, else the primary, or the sidearm
+// when the primary is dry close in.
+fn bot_choose_slot(srv: MatchServer, mut bot: MatchBot, row: game_rules.WeaponStateRow,
+    eye: math3d.Vec3, visible: bool) noalloc {
+    if bot.gadget != BOT_GADGET_NONE {
+        bot.wanted_slot = game_rules.SLOT_GADGET
+        return
+    }
+    let primary_left = row.primary_mag + row.primary_reserve
+    let secondary_left = row.secondary_mag + row.secondary_reserve
+    let close = visible && float.lt(physics.math.v3_len_sq(
+        physics.math.v3_sub(bot_target_point(srv, int.widen(bot.target)), eye)), 225.0f32)
+    if row.active_slot == game_rules.SLOT_PRIMARY && row.primary_mag == 0u16 && close &&
+        row.secondary_mag > 0u16 {
+        bot.wanted_slot = game_rules.SLOT_SECONDARY
+    } else if row.active_slot == game_rules.SLOT_PRIMARY && primary_left == 0u16 && secondary_left >
+        0u16 {
+        bot.wanted_slot = game_rules.SLOT_SECONDARY
+    } else if row.active_slot == game_rules.SLOT_SECONDARY && !visible && primary_left > 0u16 {
+        bot.wanted_slot = game_rules.SLOT_PRIMARY
+    } else if row.active_slot != game_rules.SLOT_SECONDARY {
+        bot.wanted_slot = game_rules.SLOT_PRIMARY
+    }
+}
+
+// Decide, at think rate, whether to bring up the gadget: an RPG at a crewed vehicle or a tight
+// group in its range, seen along a clear line; a frag at an enemy last seen behind cover, or one
+// standing on a flag, within throw range and on an arc that bursts beside him. A gadget the bot
+// has not brought to bear within BOT_GADGET_GIVE_UP_S is put away for a while.
+fn bot_plan_gadget(srv: MatchServer, pid: u64, mut bot: MatchBot, row: game_rules.WeaponStateRow,
+    eye: math3d.Vec3, visible: bool, mut los: u32) noalloc {
+    let tick = srv.server_tick
+    let hz = srv.tick_hz
+    if bot.gadget != BOT_GADGET_NONE && tick - bot.gadget_tick > bot_ticks(hz,
+        BOT_GADGET_GIVE_UP_S) {
+        bot.gadget = BOT_GADGET_NONE
+        bot.frag_plan_tick = 0u32
+        bot.gadget_rest_until = tick + bot_ticks(hz, BOT_GADGET_REST_S)
+    }
+    let want = bot_gadget_wanted(srv, pid, bot, row, eye, visible)
+    if want == BOT_GADGET_FRAG {
+        // Re-solve the arc from where the bot now stands, as the budget allows.
+        if los >= BOT_FRAG_SOLVE_LOS {
+            los -= BOT_FRAG_SOLVE_LOS
+            let t: u64 = int.widen(bot.target)
+            let goal = if visible {
+                bot_position(srv, t)
+            } else {
+                bot.last_known
+            }
+            match bot_frag_plan(srv, eye, goal) {
+                Some((yaw, pitch)) => {
+                    bot.frag_yaw = yaw
+                    bot.frag_pitch = pitch
+                    bot.frag_plan_tick = order.max(1u32, tick)
+                },
+                None => {
+                    bot.frag_plan_tick = 0u32
+                    bot.gadget = BOT_GADGET_NONE
+                    bot.gadget_rest_until = tick + bot_ticks(hz, BOT_FRAG_REST_S)
+                    return
+                },
+            }
+        } else if bot.gadget != BOT_GADGET_FRAG {
+            return
+        }
+    } else {
+        bot.frag_plan_tick = 0u32
+    }
+    if want != bot.gadget {
+        bot.gadget = want
+        bot.gadget_tick = tick
+    }
+}
+
+fn bot_gadget_wanted(srv: MatchServer, pid: u64, bot: MatchBot, row: game_rules.WeaponStateRow,
+    eye: math3d.Vec3, visible: bool) -> u8 noalloc {
+    if !bot_gadget_free(srv, pid, bot) || bot.target == BOT_NO_TARGET || row.gadget_mag +
+        row.gadget_reserve == 0u16 {
+        return BOT_GADGET_NONE
+    }
+    let t: u64 = int.widen(bot.target)
+    if row.gadget_id == game_rules.WPN_RPG7 {
+        if !visible {
+            return BOT_GADGET_NONE
+        }
+        let point = bot_target_point(srv, t)
+        let d2 = physics.math.v3_len_sq(physics.math.v3_sub(point, eye))
+        if float.lt(d2, BOT_RPG_MIN_M * BOT_RPG_MIN_M) || float.gt(d2, BOT_RPG_RANGE_M *
+            BOT_RPG_RANGE_M) {
+            return BOT_GADGET_NONE
+        }
+        if (bot_seated(srv, t) && !bot_in_heli(srv, t)) || bot_group_size(srv, pid, t) >=
+            BOT_RPG_GROUP_COUNT {
+            return BOT_GADGET_RPG
+        }
+        return BOT_GADGET_NONE
+    }
+    if row.gadget_id == game_rules.WPN_FRAG_GRENADE {
+        if bot_seated(srv, t) {
+            return BOT_GADGET_NONE
+        }
+        let goal = if visible {
+            bot_position(srv, t)
+        } else {
+            bot.last_known
+        }
+        let d2 = horizontal_distance_sq(goal, eye)
+        if float.lt(d2, BOT_FRAG_MIN_M * BOT_FRAG_MIN_M) || float.gt(d2, BOT_FRAG_MAX_M *
+            BOT_FRAG_MAX_M) {
+            return BOT_GADGET_NONE
+        }
+        // Behind cover: lost from sight, still remembered. Or out in the open on a flag.
+        if !visible || bot_on_flag(srv, goal) {
+            return BOT_GADGET_FRAG
+        }
+    }
+    BOT_GADGET_NONE
+}
+
+// Whether the bot may bring up its gadget at all: not resting after one, and not on its way to
+// the vehicle it crews (a pilot or driver walks to the seat rather than stopping to fight hulls).
+fn bot_gadget_free(srv: MatchServer, pid: u64, bot: MatchBot) -> bool noalloc {
+    srv.server_tick >= bot.gadget_rest_until && (bot.role == BOT_ROLE_INFANTRY || !bot_crew_wanted(
+        srv, pid, bot))
+}
+
+// Enemies of `pid` within BOT_RPG_GROUP_M of soldier `t`, `t` included.
+fn bot_group_size(srv: MatchServer, pid: u64, t: u64) -> u32 noalloc {
+    let at = bot_position(srv, t)
+    let mut n = 0u32
+    for other in 0u64 .. SERVER_MAX_PLAYERS {
+        if bot_enemy(srv, pid, other) && float.lt(
+            physics.math.v3_len_sq(physics.math.v3_sub(bot_position(srv, other), at)),
+            BOT_RPG_GROUP_M * BOT_RPG_GROUP_M) {
+            n += 1u32
+        }
+    }
+    n
+}
+
+// Whether `at` stands inside an active flag's capture ring.
+fn bot_on_flag(srv: MatchServer, at: math3d.Vec3) -> bool noalloc {
+    let n: u64 = int.widen(srv.rules.conquest.point_count)
+    for i in 0u64 .. n {
+        let point = srv.rules.conquest.points[i]
+        if point.active != 0u8 && float.lt(
+            horizontal_distance_sq(at, math3d.vec3.new(point.px, 0.0f32, point.pz)), point.radius *
+            point.radius) && float.lt(float.abs(at.y - point.py), 2.0f32) {
+            return true
+        }
+    }
+    false
+}
+
+// The view (yaw, pitch) that throws a frag from `eye` to burst nearest `goal`, a soldier's feet:
+// each of the high and the low ballistic arcs at the frag's throw speed and gravity, corrected
+// over three passes by where `bot_frag_burst` says the server's round pool bursts it. None when
+// no arc bursts within BOT_FRAG_ACCEPT_M of `goal`.
+fn bot_frag_plan(srv: MatchServer, eye: math3d.Vec3, goal: math3d.Vec3) -> Option[(f32,
+    f32)] noalloc {
+    let spec = game_rules.weapon_spec(game_rules.WPN_FRAG_GRENADE)
+    let v = spec.muzzle_velocity_mps
+    let g = -vehicles.bullet_gravity(game_rules.WPN_FRAG_GRENADE,
+        srv.battlefield.world.config.solver.gravity).y
+    let dx = goal.x - eye.x
+    let dz = goal.z - eye.z
+    let range = float.sqrt(dx * dx + dz * dz)
+    if float.lt(range, 1.0f32) || float.le(g, 0.0f32) {
+        return None
+    }
+    let yaw = physics.math.b3_atan2(dz, dx)
+    let dy = goal.y - eye.y
+    let v2 = v * v
+    let mut best: Option[(f32, f32)] = None
+    let mut best_err = BOT_FRAG_ACCEPT_M
+    for high in [true, false] {
+        let mut aim_r = range
+        for _pass in 0u32 .. 3u32 {
+            let disc = v2 * v2 - g * (g * aim_r * aim_r + 2.0f32 * dy * v2)
+            if float.lt(disc, 0.0f32) {
+                break
+            }
+            let root = float.sqrt(disc)
+            let pitch = physics.math.b3_atan2(if high {
+                v2 + root
+            } else {
+                v2 - root
+            }, g * aim_r)
+            let Some(burst) = bot_frag_burst(srv, eye, yaw, pitch, goal) else {
+                break
+            }
+            let miss = float.sqrt(physics.math.v3_len_sq(physics.math.v3_sub(burst, goal)))
+            if float.lt(miss, best_err) {
+                best_err = miss
+                best = Some((yaw, pitch))
+            }
+            let flown = float.sqrt(horizontal_distance_sq(burst, eye))
+            aim_r = physics.math.max_f32(1.0f32, aim_r + range - flown)
+        }
+    }
+    best
+}
+
+// Where a frag thrown from `eye` at (yaw, pitch) bursts: flown tick by tick on the round pool's
+// step and gravity against the voxels, or on the soldier standing at `goal`, within the round's
+// ROUND_MAX_FLIGHT_S life. None when it flies out its life.
+fn bot_frag_burst(srv: MatchServer, eye: math3d.Vec3, yaw: f32, pitch: f32, goal: math3d.Vec3) ->
+    Option[math3d.Vec3] noalloc {
+    let spec = game_rules.weapon_spec(game_rules.WPN_FRAG_GRENADE)
+    let hz = srv.tick_hz
+    let gravity = vehicles.bullet_gravity(game_rules.WPN_FRAG_GRENADE,
+        srv.battlefield.world.config.solver.gravity)
+    let mut pos = eye
+    let mut vel = physics.math.v3_scale(spec.muzzle_velocity_mps, bot_view_dir(yaw, pitch))
+    for _step in 0u32 .. vehicles.ROUND_MAX_FLIGHT_S * hz {
+        let (np, nv) = vehicles.round_flight_step(pos, vel, gravity, spec.drag_k, hz)
+        let seg = physics.math.v3_sub(np, pos)
+        let hit = physics.voxel_collide.raycast_voxels(srv.map.world, conquest_map.VOXEL_SIZE_M,
+            math3d.Ray(origin: pos, dir: seg), physics.math.v3_len(seg))
+        if hit.hit {
+            return Some(hit.point)
+        }
+        if float.lt(horizontal_distance_sq(np, goal), 0.16f32) && float.ge(np.y, goal.y) &&
+            float.le(np.y, goal.y + 1.8f32) {
+            return Some(np)
+        }
+        pos = np
+        vel = nv
+    }
+    None
 }
 
 // --- Vehicles ------------------------------------------------------------------------------------

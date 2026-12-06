@@ -2048,6 +2048,8 @@ fn exercise_bot_match(mut srv: MatchServer) -> Result[BotMatchTally, String] wai
     let mut hits = 0u64
     let mut stuck = 0u64
     let mut fallen = 0u64
+    let mut rpg_rounds = 0u64
+    let mut frags = 0u64
     let mut heli_up: Inline[bool, 2] = [false; 2]
     let mut heli_far: Inline[bool, 2] = [false; 2]
     let heli_start: Inline[math3d.Vec3, 2] = [vehicles.vehicle_position_m(srv.battlefield, 2u32),
@@ -2081,6 +2083,13 @@ fn exercise_bot_match(mut srv: MatchServer) -> Result[BotMatchTally, String] wai
         for pid in 0u64 .. SERVER_MAX_PLAYERS {
             let Some(bot) = srv.bots[pid] else {
                 continue
+            }
+            if let Some(fire) = srv.rules.accepted_fire[pid] {
+                if fire.weapon_id == game_rules.WPN_RPG7 {
+                    rpg_rounds += 1u64
+                } else if fire.weapon_id == game_rules.WPN_FRAG_GRENADE {
+                    frags += 1u64
+                }
             }
             let hp = srv.rules.combatants.hp[pid]
             let life = srv.rules.combatants.life_sequence[pid]
@@ -2226,6 +2235,10 @@ fn exercise_bot_match(mut srv: MatchServer) -> Result[BotMatchTally, String] wai
     string.push_u64(mut line, kills)
     string.push(mut line, " deaths=")
     string.push_u64(mut line, srv.rules.total_deaths)
+    string.push(mut line, " rpg_rounds=")
+    string.push_u64(mut line, rpg_rounds)
+    string.push(mut line, " frags=")
+    string.push_u64(mut line, frags)
     string.push(mut line, " stuck=")
     string.push_u64(mut line, stuck)
     string.push(mut line, " fallen=")
@@ -4557,4 +4570,292 @@ fn rpg_at_crossing_jeep(mut srv: MatchServer, jeep: u32, range_m: f32, led: bool
         return Ok(None)
     }
     Ok(Some(hit_k - fire_k))
+}
+
+// A bot engineer facing a crewed jeep 60, 80 and 100 m out, with no other target, brings up its
+// RPG and fires it: ADS settled, led on the hull's velocity and held over for the round's drop
+// (`bot_lead_sight`), through its own reaction, aim error and turn rate. Each trial is one bot
+// with a full RPG load (1 + 4 rounds) for 25 s against a jeep weaving 12 sin(0.5 t) m across the
+// line (up to 6 m/s). Every bot must fire, and the rounds must strike the hull at least
+// BOT_RPG_LAW_FLOOR times. Measured at its landing: every bot fired all 5 rounds (60), and 45
+// struck (15, 16 and 14 of 20 at 60, 80 and 100 m), a 0.75 rate. The floor of 30 is half the
+// rounds, 4.5 binomial deviations (3.4) under the 45 expected. The same bots sighting where the
+// jeep stands rather than where it will be strike 16. A bot that never picks its gadget slot, or
+// drops crewed targets on foot, fires 0 rounds.
+const BOT_RPG_LAW_FLOOR: u64 = 30u64
+
+@test
+fn law_bot_fires_its_rpg_at_a_jeep(clk: Clock, network: Net, tasks: Tasks, out: Stdout) -> Result[
+    (), String] waits {
+    let mut cfg = default_test_server_cfg(14066501u64, 0x14066c06u64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = observe_bot_rpg(mut srv, out)
+    close_match_server(take srv)
+    checked
+}
+
+fn observe_bot_rpg(mut srv: MatchServer, out: Stdout) -> Result[(), String] waits {
+    let gunman: u64 = 0u64
+    let driver: u64 = 1u64
+    let mut jeep = vehicles.NO_SLOT
+    for slot in 0u32 .. srv.battlefield.slot_count {
+        if srv.battlefield.slots[slot].kind == Jeep && jeep == vehicles.NO_SLOT {
+            jeep = slot
+        }
+    }
+    require(jeep != vehicles.NO_SLOT, "the map spawned no jeep")?
+    let jeep_team = srv.battlefield.slots[jeep].team
+    let gun_team = if jeep_team == game_rules.TEAM_A_U8 {
+        game_rules.TEAM_B_U8
+    } else {
+        game_rules.TEAM_A_U8
+    }
+    place_admitted_player(mut srv, driver, jeep_team, game_rules.CLASS_ASSAULT, None)
+    srv.peers[driver].active = true
+    require(vehicles.enter_seat(mut srv.battlefield, jeep, int.truncate(driver), 0u64) == Seated,
+        "the driver could not take the jeep")?
+    build_bot_nav(mut srv.bot_nav, srv.map.world, srv.map.layout.flags, list.len(srv.carve_journal))
+    let mut line = "bot rpg at a weaving jeep, hull hits/rounds fired:"
+    let mut hits_sum = 0u64
+    let mut fired_sum = 0u64
+    let mut silent = 0u64
+    let mut trial = 0u64
+    for range_m in [60.0f32, 80.0f32, 100.0f32] {
+        let mut hits = 0u64
+        let mut fired = 0u64
+        for _k in 0u32 .. 4u32 {
+            let (h, f) = bot_rpg_trial(mut srv, jeep, gun_team, range_m, trial)?
+            if f == 0u64 {
+                silent += 1u64
+            }
+            hits += h
+            fired += f
+            trial += 1u64
+        }
+        string.push(mut line, " ")
+        string.push_u64(mut line, hits)
+        string.push(mut line, "/")
+        string.push_u64(mut line, fired)
+        hits_sum += hits
+        fired_sum += fired
+    }
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(fired_sum > 0u64 && silent == 0u64, "a bot facing a crewed jeep never fired its RPG")?
+    require(hits_sum >= BOT_RPG_LAW_FLOOR, "a bot's RPG struck a jeep too rarely")
+}
+
+// One engineer bot pinned at (0, 40, 0) facing +x for 25 s at the jeep `range_m` out: (hull
+// strikes, RPG rounds fired).
+fn bot_rpg_trial(mut srv: MatchServer, jeep: u32, gun_team: u8, range_m: f32, trial: u64) -> Result[
+    (u64, u64), String] {
+    let gunman: u64 = 0u64
+    let driver: u64 = 1u64
+    let hz = srv.tick_hz
+    let dt = 1.0f32 / float.from_int(hz)
+    let ground = 40.0f32
+    let body = srv.battlefield.slots[jeep].body
+    place_admitted_player(mut srv, gunman, gun_team, game_rules.CLASS_ENGINEER, None)
+    let stand = math3d.vec3.new(0.0f32, ground, 0.0f32)
+    game_rules.set_player_position(mut srv.rules, gunman, stand.x, stand.y, stand.z)
+    let mut bot = new_match_bot(srv, gunman, 8u64)
+    bot.rng = int.wrapping_mul(trial + 1u64, 0x9e3779b97f4a7c15u64) | 1u64
+    bot.skill = 0.35f32 + 0.6f32 * bot_rand(mut bot.rng)
+    bot.yaw = 0.0f32
+    srv.bots[gunman] = Some(bot)
+    srv.bot_count = 1u16
+    let mut hits = 0u64
+    let mut fired = 0u64
+    for k in 0u32 .. 25u32 * hz {
+        let t: f32 = float.from_int(k)
+        let s = t * dt
+        let at = math3d.vec3.new(range_m, ground + 0.5f32, 12.0f32 * physics.math.b3_sin(0.5f32 *
+            s))
+        physics.body.set_transform(mut srv.battlefield.world.bodies, body, at,
+            math3d.quat.identity())
+        physics.body.set_velocity(mut srv.battlefield.world.bodies, body,
+            math3d.vec3.new(0.0f32, 0.0f32, 6.0f32 * physics.math.b3_cos(0.5f32 * s)),
+            physics.math.VEC3_ZERO)
+        srv.battlefield.slots[jeep].hp = 60000i32
+        game_rules.set_player_position(mut srv.rules, driver, at.x, at.y, at.z)
+        srv.rules.combatants.hp[driver] = 1000000i32
+        srv.peer_chars[gunman] = default_player_capsule(stand, srv.peer_chars[gunman].yaw)
+        game_rules.set_player_position(mut srv.rules, gunman, stand.x, stand.y, stand.z)
+        srv.peer_last_px[gunman] = stand.x
+        srv.peer_last_py[gunman] = stand.y
+        srv.peer_last_pz[gunman] = stand.z
+        // Pinned in the air: no stuck hop and no redeploy from ground the routes do not know.
+        if let Some(b) = srv.bots[gunman] {
+            let mut pinned = b
+            pinned.anchor = stand
+            pinned.anchor_tick = srv.server_tick
+            pinned.trapped_tick = srv.server_tick
+            srv.bots[gunman] = Some(pinned)
+        }
+        law_sim_tick(mut srv)
+        require(srv.rules.combatants.life_state[gunman] == game_rules.LIFE_ALIVE,
+            "the RPG gunman died")?
+        if let Some(fire) = srv.rules.accepted_fire[gunman] {
+            if fire.weapon_id == game_rules.WPN_RPG7 {
+                fired += 1u64
+            }
+        }
+        if srv.battlefield.slots[jeep].hp < 60000i32 {
+            hits += 1u64
+        }
+    }
+    srv.bots[gunman] = None
+    srv.bot_count = 0u16
+    vehicles.clear_owner_rounds(mut srv.rounds, int.truncate(gunman))
+    Ok((hits, fired))
+}
+
+// A bot assault soldier that has just lost sight of an enemy behind a 3 m concrete wall throws
+// a frag over it: the arc solved on the round pool's frag step and gravity, thrown through its
+// own reaction, aim error and turn rate. The wall stands 6 m in front of the bot; the enemy
+// stands 15, 20 or 25 m out, 9 to 19 m behind the wall, so a frag that bursts on the wall's near
+// face (7 m blast) cannot reach him. Each of the twelve trials (four per range) must throw, and
+// at least BOT_FRAG_LAW_FLOOR of the frags must burst within the blast radius of the enemy (he
+// takes splash). A bot that never brings up its gadget throws none.
+const BOT_FRAG_LAW_FLOOR: u64 = 10u64
+
+@test
+fn law_bot_throws_a_frag_over_a_wall(clk: Clock, network: Net, tasks: Tasks, out: Stdout) -> Result[
+    (), String] waits {
+    let mut cfg = default_test_server_cfg(14066502u64, 0x14066c07u64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = observe_bot_frag(mut srv, out)
+    close_match_server(take srv)
+    checked
+}
+
+fn observe_bot_frag(mut srv: MatchServer, out: Stdout) -> Result[(), String] waits {
+    // A strip of open ground 28 m long and 3.5 m wide.
+    let mut found: Option[(i32, i32)] = None
+    for z in 8i32 .. conquest_map.MAP_SIZE_Z - 8i32 {
+        for x in 4i32 .. conquest_map.MAP_SIZE_X - 60i32 {
+            let mut open = true
+            for dx in 0i32 .. 56i32 {
+                for dz in -3i32 ..= 3i32 {
+                    open = open && law_open_column(srv.map.world, x + dx, z + dz)
+                }
+                if !open {
+                    break
+                }
+            }
+            if open {
+                found = Some((x, z))
+                break
+            }
+        }
+        if option.is_some(found) {
+            break
+        }
+    }
+    let Some((x0, z0)) = found else {
+        return Error("the map has no open strip for the frag law")
+    }
+    build_bot_nav(mut srv.bot_nav, srv.map.world, srv.map.layout.flags, list.len(srv.carve_journal))
+    let mut line = "bot frags over a wall, bursts within blast/thrown:"
+    let mut thrown_sum = 0u64
+    let mut landed_sum = 0u64
+    let mut trial = 0u64
+    for range_m in [15.0f32, 20.0f32, 25.0f32] {
+        let mut thrown = 0u64
+        let mut landed = 0u64
+        for _k in 0u32 .. 4u32 {
+            let (t, l) = bot_frag_trial(mut srv, x0, z0, range_m, trial)?
+            thrown += t
+            landed += l
+            trial += 1u64
+        }
+        string.push(mut line, " ")
+        string.push_u64(mut line, landed)
+        string.push(mut line, "/")
+        string.push_u64(mut line, thrown)
+        thrown_sum += thrown
+        landed_sum += landed
+    }
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(thrown_sum == 12u64, "a bot that lost an enemy behind a wall did not throw a frag")?
+    require(landed_sum >= BOT_FRAG_LAW_FLOOR,
+        "a bot's frag thrown over a wall burst outside the blast radius of the enemy behind it")
+}
+
+// One assault bot at the strip's near end, the enemy `range_m` down +x behind the wall: (frags
+// thrown, frags whose blast reached the enemy).
+fn bot_frag_trial(mut srv: MatchServer, x0: i32, z0: i32, range_m: f32, trial: u64) -> Result[(u64,
+    u64), String] {
+    let thrower: u64 = 0u64
+    let enemy: u64 = 1u64
+    let half: f32 = conquest_map.VOXEL_SIZE_M
+    let g = conquest_map.GROUND_TOP_Y
+    let wall_x = x0 + 16i32
+    for dx in 0i32 .. 2i32 {
+        for dz in -5i32 ..= 5i32 {
+            for y in g .. g + 6i32 {
+                let _ = voxel.world_set_voxel(mut srv.map.world, wall_x + dx, y, z0 + dz,
+                    conquest_map.MAT_CONCRETE)
+            }
+        }
+    }
+    let feet = float.from_int(g) * half
+    let z_m = (float.from_int(z0) + 0.5f32) * half
+    let stand = math3d.vec3.new((float.from_int(x0 + 4i32) + 0.5f32) * half, feet, z_m)
+    let foe = math3d.vec3.new(stand.x + range_m, feet, z_m)
+    place_admitted_player(mut srv, thrower, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    place_admitted_player(mut srv, enemy, game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, None)
+    srv.peers[enemy].active = true
+    srv.peer_chars[enemy] = default_player_capsule(foe, 0.0f32)
+    game_rules.set_player_position(mut srv.rules, thrower, stand.x, stand.y, stand.z)
+    game_rules.set_player_position(mut srv.rules, enemy, foe.x, foe.y, foe.z)
+    let mut bot = new_match_bot(srv, thrower, 8u64)
+    bot.rng = int.wrapping_mul(trial + 7u64, 0x9e3779b97f4a7c15u64) | 1u64
+    bot.skill = 0.35f32 + 0.6f32 * bot_rand(mut bot.rng)
+    bot.yaw = 0.0f32
+    // It saw the enemy a moment ago; he is behind the wall now.
+    bot_acquire(srv, mut bot, enemy)
+    srv.bots[thrower] = Some(bot)
+    srv.bot_count = 1u16
+    let hp0 = srv.rules.combatants.hp[enemy]
+    let mut thrown = 0u64
+    let mut landed = 0u64
+    let hz = srv.tick_hz
+    for _k in 0u32 .. 8u32 * hz {
+        srv.peer_chars[thrower] = default_player_capsule(stand, srv.peer_chars[thrower].yaw)
+        game_rules.set_player_position(mut srv.rules, thrower, stand.x, stand.y, stand.z)
+        srv.peer_last_px[thrower] = stand.x
+        srv.peer_last_py[thrower] = stand.y
+        srv.peer_last_pz[thrower] = stand.z
+        srv.peer_chars[enemy] = default_player_capsule(foe, 0.0f32)
+        game_rules.set_player_position(mut srv.rules, enemy, foe.x, foe.y, foe.z)
+        if let Some(b) = srv.bots[thrower] {
+            let mut pinned = b
+            pinned.anchor = stand
+            pinned.anchor_tick = srv.server_tick
+            pinned.trapped_tick = srv.server_tick
+            srv.bots[thrower] = Some(pinned)
+        }
+        law_sim_tick(mut srv)
+        if let Some(fire) = srv.rules.accepted_fire[thrower] {
+            if fire.weapon_id == game_rules.WPN_FRAG_GRENADE {
+                thrown += 1u64
+            }
+        }
+        if srv.rules.combatants.hp[enemy] < hp0 || srv.rules.combatants.life_state[enemy] !=
+            game_rules.LIFE_ALIVE {
+            landed = 1u64
+        }
+        if thrown > 0u64 && srv.rounds.live_count == 0u32 {
+            break
+        }
+    }
+    srv.bots[thrower] = None
+    srv.bot_count = 0u16
+    srv.peers[enemy].active = false
+    vehicles.clear_owner_rounds(mut srv.rounds, int.truncate(thrower))
+    Ok((order.min(thrown, 1u64), landed))
 }
