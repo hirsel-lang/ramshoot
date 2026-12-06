@@ -1,0 +1,972 @@
+// Ramshoot infantry movement: one swept-capsule step shared bit for bit by the authoritative
+// MatchServer, its MatchShard workers, client_core's MovementPredictor (prediction and
+// reconciliation replay) and the web demo.
+//
+// `hirsel.ai/physics@1.9`'s `step_character` hard-codes its jump speed, ground acceleration,
+// friction, air control and speeds, and reads only the coyote and jump-buffer fields of
+// `CharacterConfig`. This module runs the same step over the physics collision primitives and
+// reads every tunable from `player_character_config()`. Ground movement, the vault and the
+// integration (no gravity on the take-off tick, then explicit Euler at the tick's dt) are the
+// physics step's, except that a steep contact the slide cannot move the capsule along at all holds
+// it like ground. The air phase differs too: heavier gravity, a faster take-off, slightly less air
+// control and a landing slowdown.
+pub const PLAYER_RADIUS_M: f32 = physics.character.CHAR_RADIUS
+
+pub const PLAYER_STAND_HEIGHT_M: f32 = physics.character.CHAR_STAND_HEIGHT
+
+pub const PLAYER_CROUCH_HEIGHT_M: f32 = physics.character.CHAR_CROUCH_HEIGHT
+
+pub const PLAYER_PRONE_HEIGHT_M: f32 = physics.character.CHAR_PRONE_HEIGHT
+
+pub const PLAYER_PADDING_M: f32 = physics.character.CHAR_PADDING
+
+pub const PLAYER_STEP_UP_M: f32 = 0.50f32
+
+pub const PLAYER_MIN_STEP_FORWARD_M: f32 = 0.02f32
+
+pub const PLAYER_STEP_FORWARD_TEST_M: f32 = 0.15f32
+
+pub const PLAYER_STICK_TO_FLOOR_M: f32 = 0.50f32
+
+pub const PLAYER_MAX_SLOPE_COS: f32 = 0.70710677f32
+
+pub const PLAYER_MAX_STANCE_PEN_M: f32 = 0.01f32
+
+pub const PLAYER_WALK_SPEED_MPS: f32 = 4.5f32
+
+pub const PLAYER_SPRINT_SPEED_MPS: f32 = 6.8f32
+
+pub const PLAYER_CROUCH_SPEED_MPS: f32 = 2.4f32
+
+pub const PLAYER_PRONE_SPEED_MPS: f32 = 1.1f32
+
+// Ground acceleration adds up to `rate * dt * wish_speed` a tick; friction takes
+// `rate * dt * max(speed, stop_speed)`.
+pub const PLAYER_GROUND_ACCEL_PER_S: f32 = 10.0f32
+
+pub const PLAYER_GROUND_FRICTION_PER_S: f32 = 6.0f32
+
+pub const PLAYER_STOP_SPEED_MPS: f32 = 2.0f32
+
+pub const PLAYER_AIR_ACCEL_PER_S: f32 = 1.5f32
+
+pub const PLAYER_AIR_MAX_WISH_MPS: f32 = 1.0f32
+
+// A soldier falls under 21 m/s^2, heavier than the world's 9.81 m/s^2 (`vehicles.GRAVITY_MPS2`,
+// which shells, grenades and hulls keep), so a jump is a short hop rather than a float.
+pub const PLAYER_GRAVITY_MPS2: f32 = 21.0f32
+
+// Take-off speed. Stepped at 60 Hz the jump tops out 1.439 m above the floor and lands after
+// 0.750 s; the old 5.2 m/s jump under 9.81 m/s^2 topped 1.422 m and hung 1.083 s. At 120 Hz:
+// 1.407 m against the old 1.400 m. Every ledge the old jump topped is still topped.
+pub const PLAYER_JUMP_SPEED_MPS: f32 = 7.6f32
+
+// Touching down faster than 1.5 m/s keeps 70% of horizontal speed, so chained jumps lose ground.
+pub const PLAYER_LANDING_MIN_VY_MPS: f32 = 1.5f32
+
+pub const PLAYER_LANDING_SPEED_SCALE: f32 = 0.70f32
+
+// The vault mantles onto a 0.50..1.25 m obstacle.
+pub const PLAYER_VAULT_MIN_HEIGHT_M: f32 = 0.50f32
+
+pub const PLAYER_VAULT_MAX_HEIGHT_M: f32 = 1.25f32
+
+pub const PLAYER_VAULT_DURATION_S: f32 = 0.35f32
+
+// Jump buffer and coyote grace, 100 ms each, kept in the replayable `Character` state.
+pub const PLAYER_COYOTE_TIME_S: f32 = 0.1f32
+
+pub const PLAYER_JUMP_BUFFER_TIME_S: f32 = 0.1f32
+
+const PLAYER_SWEPT_BOX_MARGIN: f32 = 0.005f32
+
+const PLAYER_VALLEY_SAME_COS: f32 = 0.999f32
+
+const PLAYER_VALLEY_EPS: f32 = 1.0e-4f32
+
+// A steep contact holds the capsule like ground when the slide moved it less than this and left it
+// slower than `PLAYER_PINNED_SPEED_MPS`. A free slide from rest on the steepest slope still moves
+// about 4 mm in its first 60 Hz tick under gravity 21, so a real slide never reads as pinned.
+const PLAYER_PINNED_MOVE_M: f32 = 1.0e-3f32
+
+const PLAYER_PINNED_SPEED_MPS: f32 = 1.0e-2f32
+
+/// Gravity on a soldier's capsule, for the server, its shards, client prediction and the demo.
+pub fn player_gravity() -> physics.math.Vec3 noalloc {
+    physics.math.v3(0.0f32, -PLAYER_GRAVITY_MPS2, 0.0f32)
+}
+
+/// Every infantry tunable the step reads.
+pub fn player_character_config() -> physics.character.CharacterConfig noalloc {
+    physics.character.CharacterConfig(
+        radius: PLAYER_RADIUS_M,
+        stand_height: PLAYER_STAND_HEIGHT_M,
+        crouch_height: PLAYER_CROUCH_HEIGHT_M,
+        prone_height: PLAYER_PRONE_HEIGHT_M,
+        padding: PLAYER_PADDING_M,
+        step_up: PLAYER_STEP_UP_M,
+        min_step_forward: PLAYER_MIN_STEP_FORWARD_M,
+        step_forward_test: PLAYER_STEP_FORWARD_TEST_M,
+        stick_to_floor: PLAYER_STICK_TO_FLOOR_M,
+        max_slope_cos: PLAYER_MAX_SLOPE_COS,
+        max_stance_pen: PLAYER_MAX_STANCE_PEN_M,
+        walk_speed: PLAYER_WALK_SPEED_MPS,
+        sprint_speed: PLAYER_SPRINT_SPEED_MPS,
+        crouch_speed: PLAYER_CROUCH_SPEED_MPS,
+        prone_speed: PLAYER_PRONE_SPEED_MPS,
+        ground_accel: PLAYER_GROUND_ACCEL_PER_S,
+        ground_friction: PLAYER_GROUND_FRICTION_PER_S,
+        stop_speed: PLAYER_STOP_SPEED_MPS,
+        air_accel: PLAYER_AIR_ACCEL_PER_S,
+        air_max_wish: PLAYER_AIR_MAX_WISH_MPS,
+        jump_speed: PLAYER_JUMP_SPEED_MPS,
+        vault_duration: PLAYER_VAULT_DURATION_S,
+        coyote_time: PLAYER_COYOTE_TIME_S,
+        jump_buffer_time: PLAYER_JUMP_BUFFER_TIME_S,
+    )
+}
+
+fn player_stance_speed(cfg: physics.character.CharacterConfig, st: physics.character.Stance,
+    sprint: bool) -> f32 noalloc {
+    match st {
+        Stand => if sprint {
+            cfg.sprint_speed
+        } else {
+            cfg.walk_speed
+        },
+        Crouch => cfg.crouch_speed,
+        Prone => cfg.prone_speed,
+    }
+}
+
+fn player_local_capsule(radius: f32, st: physics.character.Stance) ->
+    physics.shape.ShapeKind noalloc {
+    Capsule(physics.character.character_capsule(physics.math.VEC3_ZERO, radius, st))
+}
+
+fn player_gather_contacts(
+    pos: physics.math.Vec3,
+    radius: f32,
+    st: physics.character.Stance,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+    ignore_body: u32,
+) -> (Inline[physics.character.CollisionPlane, 16], Inline[u32, 16], u32, f32) noalloc {
+    let mut planes: Inline[physics.character.CollisionPlane, 16] =
+        [physics.character.COLLISION_PLANE_ZERO; 16]
+    let mut hit_bodies: Inline[u32, 16] = [physics.contact.BODY_INDEX_STATIC; 16]
+    let mut count: u32 = 0u32
+    let mut min_sep: f32 = 1.0f32
+    let kind = player_local_capsule(radius, st)
+    let xf = physics.math.Transform(p: pos, q: physics.math.QUAT_IDENTITY)
+    let mut batch = physics.shape.STATIC_CONTACT_BATCH_EMPTY
+    static_world.collide_shape(kind, xf, pos, mut batch)
+    let mut i: u32 = 0u32
+    while i < batch.count {
+        let sc = batch.contacts[i]
+        if float.lt(sc.separation, min_sep) {
+            min_sep = sc.separation
+        }
+        if float.le(sc.separation, PLAYER_PADDING_M) && count < 16u32 {
+            planes[count] = physics.character.CollisionPlane(
+                plane: physics.math.Plane(normal: sc.normal, offset: -sc.separation),
+                push_limit: physics.math.FLT_MAX,
+                push: 0.0f32,
+                clip_velocity: true,
+            )
+            hit_bodies[count] = physics.contact.BODY_INDEX_STATIC
+            count += 1u32
+        }
+        i += 1u32
+    }
+    let cap_aabb = physics.math.aabb_inflate(physics.shape.shape_aabb(kind, xf), PLAYER_PADDING_M +
+        physics.math.SPECULATIVE_DISTANCE)
+    let nb = bodies.count
+    let mut bi: u32 = 0u32
+    while bi < nb {
+        if bi != ignore_body && physics.body.is_enabled(bodies, bi) && physics.math.aabb_overlaps(
+            cap_aabb, bodies.metas.aabb[bi]) {
+            let wm = physics.narrowphase.collide_shapes(
+                bodies.metas.shape[bi].kind,
+                bodies.sims.transform[bi],
+                bodies.sims.center[bi],
+                kind,
+                xf,
+                pos,
+            )
+            let mut k: u32 = 0u32
+            while k < wm.point_count {
+                let pt = wm.points[k]
+                if float.lt(pt.separation, min_sep) {
+                    min_sep = pt.separation
+                }
+                if float.le(pt.separation, PLAYER_PADDING_M) && count < 16u32 {
+                    planes[count] = physics.character.CollisionPlane(
+                        plane: physics.math.Plane(normal: wm.normal, offset: -pt.separation),
+                        push_limit: physics.math.FLT_MAX,
+                        push: 0.0f32,
+                        clip_velocity: true,
+                    )
+                    hit_bodies[count] = bi
+                    count += 1u32
+                }
+                k += 1u32
+            }
+        }
+        bi += 1u32
+    }
+    (planes, hit_bodies, count, min_sep)
+}
+
+type PlayerSweepHit {
+    hit: bool,
+    fraction: f32,
+    normal: physics.math.Vec3,
+    body_id: u32,
+}
+
+fn player_sweep_capsule(
+    pos: physics.math.Vec3,
+    disp: physics.math.Vec3,
+    radius: f32,
+    st: physics.character.Stance,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+) -> PlayerSweepHit noalloc {
+    let dist = physics.math.v3_len(disp)
+    if float.le(dist, 1.0e-6f32) {
+        return PlayerSweepHit(hit: false, fraction: 1.0f32, normal: physics.math.VEC3_AXIS_Y,
+            body_id: physics.contact.BODY_INDEX_STATIC)
+    }
+    let cap = physics.character.character_capsule(physics.math.VEC3_ZERO, radius, st)
+    let kind: physics.shape.ShapeKind = Capsule(cap)
+    let swept = physics.math.aabb_inflate(
+        physics.math.aabb_union(
+            physics.shape.shape_aabb(kind,
+                physics.math.Transform(p: pos, q: physics.math.QUAT_IDENTITY)),
+            physics.shape.shape_aabb(kind, physics.math.Transform(p: physics.math.v3_add(pos, disp),
+                q: physics.math.QUAT_IDENTITY)),
+        ),
+        PLAYER_PADDING_M + physics.math.SPECULATIVE_DISTANCE + physics.math.VOXEL_REST_OFFSET +
+            PLAYER_SWEPT_BOX_MARGIN,
+    )
+    if !static_world.box_has_solid(swept) {
+        let mut body_near = false
+        let mut sbi: u32 = 0u32
+        while sbi < bodies.count {
+            if physics.body.is_enabled(bodies, sbi) && physics.math.aabb_overlaps(swept,
+                bodies.metas.aabb[sbi]) {
+                body_near = true
+                break
+            }
+            sbi += 1u32
+        }
+        if !body_near {
+            return PlayerSweepHit(hit: false, fraction: 1.0f32, normal: physics.math.VEC3_AXIS_Y,
+                body_id: physics.contact.BODY_INDEX_STATIC)
+        }
+    }
+    let step_len = physics.math.max_f32(0.05f32, 0.45f32 * cap.radius)
+    let raw_steps = physics.math.floor_to_i32(dist / step_len) + 1i32
+    let steps: u32 = if raw_steps > 32i32 {
+        32u32
+    } else if raw_steps < 1i32 {
+        1u32
+    } else {
+        int.truncate(raw_steps)
+    }
+    let steps_f: f32 = float.from_int(steps)
+    let inv_steps: f32 = 1.0f32 / steps_f
+    let mut prev_t: f32 = 0.0f32
+    let mut si: u32 = 1u32
+    while si <= steps {
+        let si_f: f32 = float.from_int(si)
+        let cur_t: f32 = si_f * inv_steps
+        let test_pos = physics.math.v3_mul_add(pos, cur_t, disp)
+        let (planes, hit_bodies, cnt, min_sep) = player_gather_contacts(
+            test_pos,
+            radius,
+            st,
+            static_world,
+            bodies,
+            physics.contact.BODY_INDEX_STATIC,
+        )
+        if cnt > 0u32 && float.lt(min_sep, 0.0f32) {
+            let mut lo = prev_t
+            let mut hi = cur_t
+            let mut best_n = planes[0].plane.normal
+            let mut best_body = hit_bodies[0]
+            let mut best_sep: f32 = 1.0f32
+            let mut pi: u32 = 0u32
+            while pi < cnt {
+                let s = -planes[pi].plane.offset
+                if float.lt(physics.math.v3_dot(planes[pi].plane.normal, disp), 0.0f32) && float.lt(
+                    s, best_sep) {
+                    best_sep = s
+                    best_n = planes[pi].plane.normal
+                    best_body = hit_bodies[pi]
+                }
+                pi += 1u32
+            }
+            if float.ge(best_sep, 0.0f32) {
+                prev_t = cur_t
+                si += 1u32
+                continue
+            }
+            let mut bi: u32 = 0u32
+            while bi < 6u32 {
+                let mid = 0.5f32 * (lo + hi)
+                let mid_pos = physics.math.v3_mul_add(pos, mid, disp)
+                let (mp, mb, mcnt, msep) = player_gather_contacts(
+                    mid_pos,
+                    radius,
+                    st,
+                    static_world,
+                    bodies,
+                    physics.contact.BODY_INDEX_STATIC,
+                )
+                let mut blocking = false
+                let mut k: u32 = 0u32
+                while k < mcnt {
+                    if float.lt(-mp[k].plane.offset, -0.0005f32) && float.lt(
+                        physics.math.v3_dot(mp[k].plane.normal, disp), 0.0f32) {
+                        blocking = true
+                        best_n = mp[k].plane.normal
+                        best_body = mb[k]
+                    }
+                    k += 1u32
+                }
+                if blocking && float.lt(msep, -0.0005f32) {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+                bi += 1u32
+            }
+            return PlayerSweepHit(hit: true, fraction: lo, normal: best_n, body_id: best_body)
+        }
+        prev_t = cur_t
+        si += 1u32
+    }
+    PlayerSweepHit(hit: false, fraction: 1.0f32, normal: physics.math.VEC3_AXIS_Y,
+        body_id: physics.contact.BODY_INDEX_STATIC)
+}
+
+fn player_slide_move(
+    start_pos: physics.math.Vec3,
+    start_vel: physics.math.Vec3,
+    dt: f32,
+    radius: f32,
+    st: physics.character.Stance,
+    max_slope_cos: f32,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+) -> (physics.math.Vec3, physics.math.Vec3, bool, physics.math.Vec3) noalloc {
+    let mut pos = start_pos
+    let mut vel = start_vel
+    let mut time_left = dt
+    let mut clip_planes: Inline[physics.math.Vec3, 5] = [physics.math.VEC3_AXIS_Y; 5]
+    let mut num_planes: u32 = 0u32
+    let mut blocked_wall = false
+    let mut wall_normal = physics.math.VEC3_AXIS_Y
+    let mut bump: u32 = 0u32
+    while bump < 4u32 {
+        if float.le(time_left, 1.0e-6f32) || float.le(physics.math.v3_len_sq(vel), 1.0e-10f32) {
+            break
+        }
+        let disp = physics.math.v3_scale(time_left, vel)
+        let hit = player_sweep_capsule(pos, disp, radius, st, static_world, bodies)
+        if !hit.hit {
+            pos = physics.math.v3_add(pos, disp)
+            break
+        }
+        pos = physics.math.v3_mul_add(pos, hit.fraction, disp)
+        time_left = time_left * (1.0f32 - hit.fraction)
+        if float.lt(hit.normal.y, max_slope_cos) {
+            blocked_wall = true
+            wall_normal = hit.normal
+        }
+        let mut dup = false
+        let mut pi: u32 = 0u32
+        while pi < num_planes {
+            if float.gt(physics.math.v3_dot(hit.normal, clip_planes[pi]), 0.99f32) {
+                vel = physics.math.v3_add(vel, physics.math.v3_scale(0.01f32, hit.normal))
+                dup = true
+                break
+            }
+            pi += 1u32
+        }
+        if dup {
+            bump += 1u32
+            continue
+        }
+        if num_planes >= 5u32 {
+            vel = physics.math.VEC3_ZERO
+            break
+        }
+        clip_planes[num_planes] = hit.normal
+        num_planes += 1u32
+        let mut i: u32 = 0u32
+        while i < num_planes {
+            let into = physics.math.v3_dot(vel, clip_planes[i])
+            if float.lt(into, 0.0f32) {
+                let mut clipped = physics.math.v3_mul_sub(vel, into, clip_planes[i])
+                let mut j: u32 = 0u32
+                while j < num_planes {
+                    if j != i && float.lt(physics.math.v3_dot(clipped, clip_planes[j]), 0.0f32) {
+                        let crease = physics.math.v3_normalize(
+                            physics.math.v3_cross(clip_planes[i], clip_planes[j]))
+                        let d = physics.math.v3_dot(crease, vel)
+                        clipped = physics.math.v3_scale(d, crease)
+                        let mut k: u32 = 0u32
+                        while k < num_planes {
+                            if k != i && k != j && float.lt(
+                                physics.math.v3_dot(clipped, clip_planes[k]), 0.0f32) {
+                                clipped = physics.math.VEC3_ZERO
+                                break
+                            }
+                            k += 1u32
+                        }
+                    }
+                    j += 1u32
+                }
+                vel = clipped
+            }
+            i += 1u32
+        }
+        bump += 1u32
+    }
+    (pos, vel, blocked_wall, wall_normal)
+}
+
+fn player_steep_valley_support(
+    pos: physics.math.Vec3,
+    radius: f32,
+    st: physics.character.Stance,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+    dt: f32,
+) -> (bool, physics.math.Vec3) noalloc {
+    let (planes, _, cnt, _) = player_gather_contacts(pos, radius, st, static_world, bodies,
+        physics.contact.BODY_INDEX_STATIC)
+    let mut normals: Inline[physics.math.Vec3, 16] = [physics.math.VEC3_ZERO; 16]
+    let mut n: u32 = 0u32
+    let mut i: u32 = 0u32
+    while i < cnt {
+        let nn = planes[i].plane.normal
+        if float.gt(nn.y, PLAYER_VALLEY_EPS) {
+            let mut dup = false
+            let mut j: u32 = 0u32
+            while j < n {
+                if float.gt(physics.math.v3_dot(normals[j], nn), PLAYER_VALLEY_SAME_COS) {
+                    dup = true
+                }
+                j += 1u32
+            }
+            if !dup {
+                normals[n] = nn
+                n += 1u32
+            }
+        }
+        i += 1u32
+    }
+    if n < 2u32 {
+        return (false, physics.math.VEC3_AXIS_Y)
+    }
+    let mut sum = physics.math.VEC3_ZERO
+    i = 0u32
+    while i < n {
+        sum = physics.math.v3_add(sum, normals[i])
+        i += 1u32
+    }
+    let support_normal = physics.math.v3_normalize(sum)
+    let down = math3d.Vec3(x: 0.0f32, y: -1.0f32, z: 0.0f32)
+    let mut a: u32 = 0u32
+    i = 1u32
+    while i < n {
+        if float.gt(normals[i].y, normals[a].y) {
+            a = i
+        }
+        i += 1u32
+    }
+    let na = normals[a]
+    let v1 = physics.math.v3_mul_sub(down, physics.math.v3_dot(down, na), na)
+    let mut b: u32 = n
+    let mut worst: f32 = -PLAYER_VALLEY_EPS
+    i = 0u32
+    while i < n {
+        let d = physics.math.v3_dot(v1, normals[i])
+        if i != a && float.lt(d, worst) {
+            worst = d
+            b = i
+        }
+        i += 1u32
+    }
+    let min_disp = 0.6f32 * dt
+    if b == n {
+        return (float.lt(physics.math.v3_len(v1), min_disp), support_normal)
+    }
+    let crease = physics.math.v3_cross(na, normals[b])
+    let crease_len = physics.math.v3_len(crease)
+    if float.lt(crease_len, PLAYER_VALLEY_EPS) {
+        return (true, support_normal)
+    }
+    let dir = physics.math.v3_scale(1.0f32 / crease_len, crease)
+    let v2 = physics.math.v3_scale(physics.math.v3_dot(down, dir), dir)
+    i = 0u32
+    while i < n {
+        if i != a && i != b && float.lt(physics.math.v3_dot(v2, normals[i]), -PLAYER_VALLEY_EPS) {
+            return (true, support_normal)
+        }
+        i += 1u32
+    }
+    (float.lt(physics.math.v3_len(v2), min_disp), support_normal)
+}
+
+// Single authoritative & predicted infantry step against a bound `StaticWorld`.
+pub fn step_player_capsule_static(
+    ch_in: physics.character.Character,
+    input: physics.character.CharacterInput,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+    gravity: physics.math.Vec3,
+    dt: f32,
+) -> physics.character.Character noalloc {
+    step_capsule_with(ch_in, input, static_world, bodies, gravity, player_character_config(), dt)
+}
+
+fn step_capsule_with(
+    ch_in: physics.character.Character,
+    input: physics.character.CharacterInput,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+    gravity: physics.math.Vec3,
+    cfg: physics.character.CharacterConfig,
+    dt: f32,
+) -> physics.character.Character noalloc {
+    let mut ch = ch_in
+    if !ch.active {
+        return ch
+    }
+    ch.yaw = input.yaw
+    ch.step_height_offset = 0.0f32
+    // 1a. Seated occupant lock
+    if ch.seated_body_id != physics.contact.BODY_INDEX_STATIC {
+        let veh_xf = bodies.sims.transform[ch.seated_body_id]
+        let world_seat = physics.math.tf_mul(veh_xf, ch.seat_local_pose)
+        ch.position = world_seat.p
+        ch.velocity = bodies.states.linear_velocity[ch.seated_body_id]
+        ch.ground_state = Seated
+        return keep_inside_map(mut ch)
+    }
+    // 1b. Active vault: a smoothstep from start to end with a 0.25 m hop at the midpoint.
+    match ch.ground_state {
+        Vaulting => {
+            ch.vault_t = ch.vault_t + dt / cfg.vault_duration
+            if float.ge(ch.vault_t, 1.0f32) {
+                ch.position = ch.vault_end
+                ch.velocity = physics.math.VEC3_ZERO
+                ch.ground_state = OnGround
+                ch.vault_t = 0.0f32
+                ch.time_since_grounded = 0.0f32
+                ch.jumped_since_grounded = false
+                return keep_inside_map(mut ch)
+            }
+            let t = ch.vault_t
+            let s = t * t * (3.0f32 - 2.0f32 * t)
+            let mut next_p = physics.math.v3_lerp(ch.vault_start, ch.vault_end, s)
+            next_p.y = next_p.y + 0.25f32 * (4.0f32 * t * (1.0f32 - t))
+            let (_, _, cnt, min_sep) = player_gather_contacts(
+                next_p,
+                ch.radius,
+                ch.stance,
+                static_world,
+                bodies,
+                physics.contact.BODY_INDEX_STATIC,
+            )
+            if cnt > 0u32 && float.lt(min_sep, -cfg.max_stance_pen) {
+                ch.ground_state = InAir
+                ch.vault_t = 0.0f32
+            } else {
+                ch.position = next_p
+                return keep_inside_map(mut ch)
+            }
+        },
+        _ => {},
+    }
+    // 1c. Moving platform / vehicle deck velocity inheritance
+    let was_on_ground = match ch.ground_state {
+        OnGround => true,
+        _ => false,
+    }
+    if was_on_ground && ch.ground_body_id != physics.contact.BODY_INDEX_STATIC {
+        let bid = ch.ground_body_id
+        if physics.body.is_enabled(bodies, bid) {
+            let v_body = bodies.states.linear_velocity[bid]
+            let w_body = bodies.states.angular_velocity[bid]
+            let c_body = bodies.sims.center[bid]
+            let r_feet = physics.math.v3_sub(ch.position, c_body)
+            let v_ground = physics.math.v3_add(v_body, physics.math.v3_cross(w_body, r_feet))
+            ch.position = physics.math.v3_add(ch.position, physics.math.v3_scale(dt, v_ground))
+            ch.yaw = ch.yaw + w_body.y * dt
+        }
+    }
+    // 2. Stance transition clearance check
+    let cur_h = physics.character.stance_height(ch.stance)
+    let want_h = physics.character.stance_height(input.desired_stance)
+    if float.gt(want_h, cur_h) {
+        let (_, _, cnt, min_sep) = player_gather_contacts(
+            ch.position,
+            ch.radius,
+            input.desired_stance,
+            static_world,
+            bodies,
+            physics.contact.BODY_INDEX_STATIC,
+        )
+        if cnt == 0u32 || float.ge(min_sep, -cfg.max_stance_pen) {
+            ch.stance = input.desired_stance
+        }
+    } else {
+        ch.stance = input.desired_stance
+    }
+    // 3. Input normalization (eliminate sqrt(2) diagonal boost)
+    let mx_raw: f32 = float.from_int(input.move_x)
+    let my_raw: f32 = float.from_int(input.move_y)
+    let mx_f: f32 = mx_raw / 127.0f32
+    let my_f: f32 = my_raw / 127.0f32
+    let mag_sq = mx_f * mx_f + my_f * my_f
+    let scale: f32 = if float.gt(mag_sq, 1.0f32) {
+        1.0f32 / float.sqrt(mag_sq)
+    } else {
+        1.0f32
+    }
+    let nx_in = mx_f * scale
+    let ny_in = my_f * scale
+    let cs = physics.math.b3_compute_cos_sin(ch.yaw)
+    let forward = math3d.Vec3(x: cs.sine, y: 0.0f32, z: cs.cosine)
+    let right = math3d.Vec3(x: cs.cosine, y: 0.0f32, z: -cs.sine)
+    let wish_vec = physics.math.v3_add(physics.math.v3_scale(nx_in, right),
+        physics.math.v3_scale(ny_in, forward))
+    let (wish_mag, wish_dir) = physics.math.v3_get_length_and_normalize(wish_vec)
+    let max_speed = player_stance_speed(cfg, ch.stance, input.sprint)
+    let wish_speed = physics.math.min_f32(wish_mag, 1.0f32) * max_speed
+    // Latch jump buffer on press; vault and jump both read `wants_jump`.
+    if input.jump {
+        ch.buffered_jump_time = cfg.jump_buffer_time
+    }
+    let wants_jump = input.jump || float.gt(ch.buffered_jump_time, 0.0f32)
+    // Vault / mantle probe when a jump is requested toward a 0.50..1.25 m obstacle.
+    if wants_jump && was_on_ground && float.gt(wish_mag, 0.25f32) {
+        let chest_ray = math3d.Ray(
+            origin: math3d.Vec3(x: ch.position.x, y: ch.position.y + 0.65f32, z: ch.position.z),
+            dir: wish_dir,
+        )
+        let obs_hit = static_world.raycast(chest_ray, 0.65f32 + ch.radius)
+        if obs_hit.hit && float.lt(obs_hit.normal.y, cfg.max_slope_cos) {
+            let probe_origin = math3d.Vec3(
+                x: ch.position.x + 0.70f32 * wish_dir.x,
+                y: ch.position.y + 1.30f32,
+                z: ch.position.z + 0.70f32 * wish_dir.z,
+            )
+            let top_hit = static_world.raycast(
+                math3d.Ray(origin: probe_origin, dir: math3d.Vec3(x: 0.0f32, y: -1.0f32,
+                    z: 0.0f32)),
+                0.80f32,
+            )
+            if top_hit.hit && float.ge(top_hit.normal.y, 0.819152f32) {
+                let obs_h = top_hit.point.y - ch.position.y
+                if float.gt(obs_h, PLAYER_VAULT_MIN_HEIGHT_M) && float.le(obs_h,
+                    PLAYER_VAULT_MAX_HEIGHT_M) {
+                    let land_pos = math3d.Vec3(x: top_hit.point.x, y: top_hit.point.y + 0.01f32,
+                        z: top_hit.point.z)
+                    let (_, _, cnt, min_sep) = player_gather_contacts(
+                        land_pos,
+                        ch.radius,
+                        Crouch,
+                        static_world,
+                        bodies,
+                        physics.contact.BODY_INDEX_STATIC,
+                    )
+                    if cnt == 0u32 || float.ge(min_sep, -cfg.max_stance_pen) {
+                        ch.vault_start = ch.position
+                        ch.vault_end = land_pos
+                        ch.vault_t = 0.0f32
+                        ch.ground_state = Vaulting
+                        ch.buffered_jump_time = 0.0f32
+                        return keep_inside_map(mut ch)
+                    }
+                }
+            }
+        }
+    }
+    let mut vel = ch.velocity
+    let mut jumped = false
+    let within_coyote = float.lt(ch.time_since_grounded, cfg.coyote_time)
+    let jumpable = was_on_ground || (within_coyote && !ch.jumped_since_grounded)
+    if jumpable && wants_jump {
+        vel.y = cfg.jump_speed
+        ch.ground_state = InAir
+        ch.ground_body_id = physics.contact.BODY_INDEX_STATIC
+        jumped = true
+        ch.jumped_since_grounded = true
+        ch.buffered_jump_time = 0.0f32
+    } else if was_on_ground {
+        let hs = float.sqrt(vel.x * vel.x + vel.z * vel.z)
+        if float.gt(hs, 1.0e-5f32) {
+            let control = physics.math.max_f32(hs, cfg.stop_speed)
+            let ns = physics.math.max_f32(0.0f32, hs - control * cfg.ground_friction * dt)
+            vel.x = vel.x * (ns / hs)
+            vel.z = vel.z * (ns / hs)
+        } else {
+            vel.x = 0.0f32
+            vel.z = 0.0f32
+        }
+        let cur_speed = vel.x * wish_dir.x + vel.z * wish_dir.z
+        let add_speed = wish_speed - cur_speed
+        if float.gt(add_speed, 0.0f32) {
+            let accel_speed = physics.math.min_f32(cfg.ground_accel * dt * wish_speed, add_speed)
+            vel.x = vel.x + accel_speed * wish_dir.x
+            vel.z = vel.z + accel_speed * wish_dir.z
+        }
+        vel.y = 0.0f32
+    } else {
+        // Air control: at most `air_max_wish` along the wish direction.
+        let wish_air = physics.math.min_f32(wish_speed, cfg.air_max_wish)
+        let cur_speed = vel.x * wish_dir.x + vel.z * wish_dir.z
+        let add_speed = wish_air - cur_speed
+        if float.gt(add_speed, 0.0f32) {
+            let accel_speed = physics.math.min_f32(cfg.air_accel * dt * wish_air, add_speed)
+            vel.x = vel.x + accel_speed * wish_dir.x
+            vel.z = vel.z + accel_speed * wish_dir.z
+        }
+        // Steep-slope velocity cancellation
+        match ch.ground_state {
+            OnSteepGround => {
+                let steep_horiz = physics.math.v3_normalize(
+                    math3d.Vec3(x: ch.ground_normal.x, y: 0.0f32, z: ch.ground_normal.z))
+                let into = vel.x * steep_horiz.x + vel.z * steep_horiz.z
+                if float.lt(into, 0.0f32) {
+                    vel.x = vel.x - into * steep_horiz.x
+                    vel.z = vel.z - into * steep_horiz.z
+                }
+            },
+            _ => {},
+        }
+        // Gravity, explicit Euler. The take-off tick and grounded ticks get none.
+        vel = physics.math.v3_mul_add(vel, dt, gravity)
+    }
+    let pre_slide_vy = vel.y
+    if !jumped && float.gt(ch.buffered_jump_time, 0.0f32) {
+        ch.buffered_jump_time = physics.math.max_f32(0.0f32, ch.buffered_jump_time - dt)
+    }
+    let old_pos = ch.position
+    let desired_horiz_disp = math3d.Vec3(x: vel.x * dt, y: 0.0f32, z: vel.z * dt)
+    let desired_horiz_len = physics.math.v3_len(desired_horiz_disp)
+    // 4. Swept-capsule collide-and-slide
+    let (pos0, next_vel0, blocked_wall, wall_normal) = player_slide_move(
+        old_pos,
+        vel,
+        dt,
+        ch.radius,
+        ch.stance,
+        cfg.max_slope_cos,
+        static_world,
+        bodies,
+    )
+    let mut pos = pos0
+    let mut next_vel = next_vel0
+    // 5. Stair & rubble step-up (0.50 m = 1 voxel)
+    let mut stepped_up = false
+    if was_on_ground && !jumped && blocked_wall && float.gt(desired_horiz_len, 1.0e-5f32) {
+        let achieved_horiz = physics.math.v3_len(
+            math3d.Vec3(x: pos.x - old_pos.x, y: 0.0f32, z: pos.z - old_pos.z))
+        if float.lt(achieved_horiz + 1.0e-4f32, desired_horiz_len) {
+            let walk_dir = physics.math.v3_scale(1.0f32 / desired_horiz_len, desired_horiz_disp)
+            let up_disp = math3d.Vec3(x: 0.0f32, y: cfg.step_up, z: 0.0f32)
+            let up_hit = player_sweep_capsule(pos, up_disp, ch.radius, ch.stance, static_world,
+                bodies)
+            let up_traveled = if up_hit.hit {
+                cfg.step_up * up_hit.fraction
+            } else {
+                cfg.step_up
+            }
+            if float.gt(up_traveled, 0.02f32) {
+                let elev_pos = math3d.Vec3(x: pos.x, y: pos.y + up_traveled, z: pos.z)
+                let rem_fwd = physics.math.max_f32(cfg.min_step_forward, desired_horiz_len -
+                    achieved_horiz)
+                let fwd_vel = physics.math.v3_scale(rem_fwd / dt, walk_dir)
+                let (fwd_pos, _, _, _) = player_slide_move(
+                    elev_pos,
+                    fwd_vel,
+                    dt,
+                    ch.radius,
+                    ch.stance,
+                    cfg.max_slope_cos,
+                    static_world,
+                    bodies,
+                )
+                let fwd_delta = math3d.Vec3(x: fwd_pos.x - elev_pos.x, y: 0.0f32, z: fwd_pos.z -
+                    elev_pos.z)
+                let progress = physics.math.v3_dot(fwd_delta, walk_dir)
+                let anti_dot = physics.math.v3_dot(physics.math.v3_neg(wall_normal), walk_dir)
+                if float.gt(anti_dot, 0.5f32) && float.ge(progress, 0.05f32 * rem_fwd) {
+                    let down_disp = math3d.Vec3(x: 0.0f32, y: -up_traveled, z: 0.0f32)
+                    let down_hit = player_sweep_capsule(fwd_pos, down_disp, ch.radius, ch.stance,
+                        static_world, bodies)
+                    if down_hit.hit {
+                        let mut walkable = float.ge(down_hit.normal.y, cfg.max_slope_cos)
+                        if !walkable {
+                            let probe_pos = physics.math.v3_mul_add(fwd_pos, cfg.step_forward_test,
+                                walk_dir)
+                            let probe_hit = player_sweep_capsule(
+                                probe_pos,
+                                math3d.Vec3(x: 0.0f32, y: -(up_traveled + 0.05f32), z: 0.0f32),
+                                ch.radius,
+                                ch.stance,
+                                static_world,
+                                bodies,
+                            )
+                            if probe_hit.hit && float.ge(probe_hit.normal.y, cfg.max_slope_cos) {
+                                walkable = true
+                            }
+                        }
+                        if walkable {
+                            let land_pos = physics.math.v3_mul_add(fwd_pos, down_hit.fraction,
+                                down_disp)
+                            let gained_y = land_pos.y - pos.y
+                            if float.ge(gained_y, 1.0e-4f32) {
+                                ch.step_height_offset = gained_y
+                                pos = land_pos
+                                next_vel = math3d.Vec3(x: vel.x, y: 0.0f32, z: vel.z)
+                                stepped_up = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 6. Depenetration polish via exact Box3D b3SolvePlanes + b3ClipVector
+    let (ov_planes, _, ov_cnt, _) = player_gather_contacts(
+        pos,
+        ch.radius,
+        ch.stance,
+        static_world,
+        bodies,
+        physics.contact.BODY_INDEX_STATIC,
+    )
+    if ov_cnt > 0u32 {
+        let mut ov_planes_mut = ov_planes
+        let (sol, solved_planes) = physics.character.b3_solve_planes(physics.math.VEC3_ZERO,
+            mut ov_planes_mut, ov_cnt)
+        pos = physics.math.v3_add(pos, sol.delta)
+        next_vel = physics.character.b3_clip_vector(next_vel, solved_planes, ov_cnt)
+    }
+    // 7. Ground probe & Stick-To-Floor (0.50 m down-stairs snap)
+    if stepped_up {
+        ch.ground_state = OnGround
+        ch.ground_normal = physics.math.VEC3_AXIS_Y
+        ch.ground_body_id = physics.contact.BODY_INDEX_STATIC
+        ch.time_since_grounded = 0.0f32
+        ch.jumped_since_grounded = false
+        ch.position = pos
+        ch.velocity = next_vel
+        return keep_inside_map(mut ch)
+    }
+    let vy_step: f32 = (pos.y - old_pos.y) / dt
+    let probe_dist: f32 = if was_on_ground && !jumped && float.le(vy_step, 1.0e-6f32) {
+        cfg.stick_to_floor
+    } else {
+        0.05f32
+    }
+    let ground_hit = player_sweep_capsule(
+        pos,
+        math3d.Vec3(x: 0.0f32, y: -probe_dist, z: 0.0f32),
+        ch.radius,
+        ch.stance,
+        static_world,
+        bodies,
+    )
+    if ground_hit.hit && !jumped && float.le(next_vel.y, 0.1f32) {
+        let drop_dist: f32 = ground_hit.fraction * probe_dist
+        let walkable = float.ge(ground_hit.normal.y, cfg.max_slope_cos)
+        let (valley, valley_normal) = if walkable {
+            (false, ground_hit.normal)
+        } else {
+            player_steep_valley_support(
+                math3d.Vec3(x: pos.x, y: pos.y - drop_dist, z: pos.z),
+                ch.radius,
+                ch.stance,
+                static_world,
+                bodies,
+                dt,
+            )
+        }
+        if walkable || valley {
+            if was_on_ground || float.le(drop_dist, 0.05f32) {
+                pos.y = pos.y - drop_dist
+                next_vel.y = 0.0f32
+                // Landing slowdown when touching down from a jump or a drop.
+                if !was_on_ground && float.lt(pre_slide_vy, -PLAYER_LANDING_MIN_VY_MPS) {
+                    next_vel.x = next_vel.x * PLAYER_LANDING_SPEED_SCALE
+                    next_vel.z = next_vel.z * PLAYER_LANDING_SPEED_SCALE
+                }
+                ch.ground_state = OnGround
+                ch.ground_normal = valley_normal
+                ch.ground_body_id = ground_hit.body_id
+            } else {
+                ch.ground_state = InAir
+                ch.ground_body_id = physics.contact.BODY_INDEX_STATIC
+            }
+        } else {
+            // A steep contact the slide could not move the capsule along at all holds it like
+            // ground, as Jolt treats a slope it cannot slide down. The valley test above sees only
+            // upward-facing contacts, so a wall or overhang that pins the capsule in a steep crease
+            // otherwise leaves it in OnSteepGround with zero velocity: it cannot walk or jump out
+            // and stands frozen for good.
+            let moved = physics.math.v3_len(physics.math.v3_sub(pos, old_pos))
+            if float.lt(moved, PLAYER_PINNED_MOVE_M) && float.lt(physics.math.v3_len(next_vel),
+                PLAYER_PINNED_SPEED_MPS) {
+                next_vel = physics.math.VEC3_ZERO
+                ch.ground_state = OnGround
+                ch.ground_normal = ground_hit.normal
+                ch.ground_body_id = ground_hit.body_id
+            } else {
+                ch.ground_state = OnSteepGround
+                ch.ground_normal = ground_hit.normal
+                ch.ground_body_id = physics.contact.BODY_INDEX_STATIC
+            }
+        }
+    } else {
+        ch.ground_state = InAir
+        ch.ground_body_id = physics.contact.BODY_INDEX_STATIC
+    }
+    // Coyote bookkeeping.
+    if (match ch.ground_state {
+        OnGround => true,
+        _ => false,
+    }) {
+        ch.time_since_grounded = 0.0f32
+        ch.jumped_since_grounded = false
+    } else if !was_on_ground {
+        ch.time_since_grounded = ch.time_since_grounded + dt
+    }
+    ch.position = pos
+    ch.velocity = next_vel
+    keep_inside_map(mut ch)
+}
+
+// Bit-identical kinematic swept-capsule step against `SWISS WORKS` (`voxel_size_m = 0.5`).
+pub fn step_player_capsule(
+    ch: physics.character.Character,
+    input: physics.character.CharacterInput,
+    world: voxel.World,
+    bodies: physics.body.BodyStore,
+    gravity: physics.math.Vec3,
+    dt: f32,
+) -> physics.character.Character noalloc {
+    physics.voxel_collide.with_static_world(world, conquest_map.VOXEL_SIZE_M, fn(
+        static_world: physics.shape.StaticWorld) -> physics.character.Character noalloc {
+        step_player_capsule_static(ch, input, static_world, bodies, gravity, dt)
+    })
+}
