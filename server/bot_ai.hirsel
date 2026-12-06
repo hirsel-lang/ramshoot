@@ -90,6 +90,23 @@ const BOT_RPG_AIR_MISS_M: f32 = 2.0f32
 // The step at which that flight is searched for its closest pass.
 const BOT_RPG_AIR_SAMPLE_M: f32 = 0.25f32
 
+// An engineer sets a breaching charge on an empty enemy hull standing within BOT_BREACH_M, inside
+// its RPG's minimum range. It walks up until its eye is within BOT_BREACH_PLANT_M of the hull's
+// surface (the charge sticks within game_rules.CHARGE_PLACE_REACH_M along the view), then backs
+// off until it stands BOT_BREACH_CLEAR_M from the hull's centre before it clicks the detonator:
+// the charge wounds out to 8.5 m from where it sits on the skin, and a heli's skin reaches 3.5 m
+// from its centre. A breach not done in BOT_BREACH_GIVE_UP_S is given up, and the bot takes on no
+// other for BOT_BREACH_REST_S.
+const BOT_BREACH_M: f32 = 12.0f32
+
+const BOT_BREACH_PLANT_M: f32 = 1.2f32
+
+const BOT_BREACH_CLEAR_M: f32 = 13.0f32
+
+const BOT_BREACH_GIVE_UP_S: f32 = 20.0f32
+
+const BOT_BREACH_REST_S: f32 = 10.0f32
+
 // A frag (22 m/s, 1.2 g) reaches 41 m at 45 degrees; bots throw from outside its 7 m blast to
 // a little short of that, where a high arc still clears a wall.
 const BOT_FRAG_MIN_M: f32 = 9.0f32
@@ -195,6 +212,11 @@ type MatchBot: cross {
     // marks one.
     hull: u32,
     hull_seen_tick: u32,
+    // An empty enemy hull the bot means to wreck with a breaching charge (vehicles.NO_SLOT:
+    // none), taken on at `breach_tick`. It takes on none before `breach_rest_until`.
+    breach: u32,
+    breach_tick: u32,
+    breach_rest_until: u32,
     // A frag arc solved at `frag_plan_tick` (0: none): the view that throws it.
     frag_yaw: f32,
     frag_pitch: f32,
@@ -301,6 +323,9 @@ fn new_match_bot(srv: MatchServer, slot: u64, rank: u64) -> MatchBot noalloc {
         gadget_rest_until: 0u32,
         hull: vehicles.NO_SLOT,
         hull_seen_tick: 0u32,
+        breach: vehicles.NO_SLOT,
+        breach_tick: 0u32,
+        breach_rest_until: 0u32,
         frag_yaw: 0.0f32,
         frag_pitch: 0.0f32,
         frag_plan_tick: 0u32,
@@ -678,6 +703,7 @@ fn bot_think(srv: MatchServer, pid: u64, mut bot: MatchBot, mut los: u32) {
         bot.gadget = BOT_GADGET_NONE
         bot.frag_plan_tick = 0u32
         bot.hull = vehicles.NO_SLOT
+        bot.breach = vehicles.NO_SLOT
         bot.revive_mate = BOT_NO_TARGET
         if life == game_rules.LIFE_DEAD
             && think
@@ -712,6 +738,7 @@ fn bot_think(srv: MatchServer, pid: u64, mut bot: MatchBot, mut los: u32) {
         bot.gadget = BOT_GADGET_NONE
         bot.frag_plan_tick = 0u32
         bot.hull = vehicles.NO_SLOT
+        bot.breach = vehicles.NO_SLOT
         bot_crew_tick(srv, pid, mut bot, vslot, vseat, think, mut los)
     } else {
         bot_foot_tick(srv, pid, mut bot, think, mut los)
@@ -1269,6 +1296,93 @@ fn bot_plan_hull(
     }
 }
 
+// Take on, at think rate, an empty enemy hull for a breaching charge: an engineer with a charge
+// in hand and no enemy soldier as its target picks the nearest standing within BOT_BREACH_M, too
+// close for its RPG, along a clear line. A breach is dropped once it has run BOT_BREACH_GIVE_UP_S
+// (walled off, or kept busy fighting), or when the hull, not yet charged, is no longer an empty
+// enemy one. One sight ray a think.
+fn bot_plan_breach(
+    srv: MatchServer,
+    pid: u64,
+    mut bot: MatchBot,
+    row: game_rules.WeaponStateRow,
+    pos: math3d.Vec3,
+    eye: math3d.Vec3,
+    mut los: u32,
+) noalloc {
+    let tick = srv.server_tick
+    let hz = srv.tick_hz
+    let team = srv.rules.combatants.team[pid]
+    if bot.breach != vehicles.NO_SLOT {
+        let lapsed = tick - bot.breach_tick > bot_ticks(hz, BOT_BREACH_GIVE_UP_S)
+        let gone = row.charges_out == 0u16 && !bot_empty_enemy_hull(srv, team, bot.breach)
+        if lapsed || gone {
+            bot.breach = vehicles.NO_SLOT
+            bot.breach_rest_until = tick + bot_ticks(hz, BOT_BREACH_REST_S)
+        }
+        return
+    }
+    if bot.target != BOT_NO_TARGET
+        || tick < bot.breach_rest_until
+        || row.charges_hand == 0u16
+        || !bot_gadget_free(srv, pid, bot)
+        || los == 0u32 {
+        return
+    }
+    let mut best = BOT_BREACH_M * BOT_BREACH_M
+    let mut pick = vehicles.NO_SLOT
+    for slot in 0u32 .. srv.battlefield.slot_count {
+        if !bot_empty_enemy_hull(srv, team, slot) {
+            continue
+        }
+        let d2 = horizontal_distance_sq(vehicles.vehicle_position_m(srv.battlefield, slot), pos)
+        if float.lt(d2, best) {
+            best = d2
+            pick = slot
+        }
+    }
+    if pick == vehicles.NO_SLOT {
+        return
+    }
+    los -= 1u32
+    if bot_clear_line(srv.map.world, eye, vehicles.vehicle_position_m(srv.battlefield, pick)) {
+        bot.breach = pick
+        bot.breach_tick = tick
+    }
+}
+
+// Click the charge slot for a breach once it is up and ready: the charge when the bot stands at
+// the hull with its view on it, the detonator once it stands clear of the blast and no teammate
+// stands in it where friendly hits hurt. A click on the detonator ends the breach.
+fn bot_breach_press(
+    srv: MatchServer,
+    pid: u64,
+    mut bot: MatchBot,
+    row: game_rules.WeaponStateRow,
+    plant: bool,
+    clear: bool,
+    mut cmd: netcode.types.InputCmd,
+) noalloc {
+    if row.active_slot != game_rules.SLOT_CHARGE
+        || row.switch_cooldown_ticks != 0u16
+        || row.fire_cooldown_ticks != 0u16
+        || row.reload_ticks_remaining != 0u16
+        || bot.last_cmd.buttons & netcode.types.BTN_FIRE != 0u16 {
+        return
+    }
+    let held = weapon_for_command(row, game_rules.SLOT_CHARGE)
+    if plant && held == game_rules.WPN_C4_CHARGE {
+        cmd.buttons = cmd.buttons | netcode.types.BTN_FIRE | BTN_FIRE_PRESS
+    } else if clear && held == game_rules.WPN_DETONATOR {
+        let point = vehicles.vehicle_position_m(srv.battlefield, bot.breach)
+        if !(bot_minds_teammates(srv) && bot_teammate_near(srv, pid, point, BOT_BREACH_CLEAR_M)) {
+            cmd.buttons = cmd.buttons | netcode.types.BTN_FIRE | BTN_FIRE_PRESS
+            bot.breach = vehicles.NO_SLOT
+            bot.breach_rest_until = srv.server_tick + bot_ticks(srv.tick_hz, BOT_BREACH_REST_S)
+        }
+    }
+}
+
 // Aim error shrinks while tracking and is held open by the bot's own motion and the target's.
 fn bot_track_error(srv: MatchServer, pid: u64, mut bot: MatchBot, think: bool) noalloc {
     let hzf: f32 = float.from_int(srv.tick_hz)
@@ -1310,6 +1424,7 @@ fn bot_foot_tick(
     if think {
         bot_perceive(srv, pid, mut bot, eye, range, false, mut los)
         bot_plan_hull(srv, pid, mut bot, eye, mut los)
+        bot_plan_breach(srv, pid, mut bot, row, pos, eye, mut los)
         bot_refresh_objective(srv, pid, mut bot)
         bot_plan_foot(srv, pid, mut bot, pos)
     }
@@ -1317,6 +1432,7 @@ fn bot_foot_tick(
     let visible = engaged && tick - bot.target_seen_tick <= bot_ticks(hz, 0.3f32)
     // An empty enemy hull in sight, with no soldier to fight.
     let hull_up = !engaged
+        && bot.breach == vehicles.NO_SLOT
         && bot.hull != vehicles.NO_SLOT
         && !srv.battlefield.slots[bot.hull].destroyed
         && tick - bot.hull_seen_tick <= bot_ticks(hz, 0.3f32)
@@ -1324,13 +1440,41 @@ fn bot_foot_tick(
         bot_plan_gadget(srv, pid, mut bot, row, eye, visible, hull_up, mut los)
     }
     bot_choose_slot(srv, mut bot, row, eye, visible)
+    // A breach with no soldier to fight: walk up to the hull and stick a charge on it (`plant`),
+    // then, the slot turned to the detonator (`armed`), back off clear of the blast (`clear`) and
+    // set it off. A bot that put the slot away in a fight brings it back up holding its next
+    // charge, and walks in again to stick that one on too.
+    let breaching = !engaged && bot.breach != vehicles.NO_SLOT
+    let armed = row.charges_out > 0u16 && row.active_slot == game_rules.SLOT_CHARGE && row.detonator
+    let mut breach_to = physics.math.VEC3_ZERO
+    let mut breach_d = 0.0f32
+    let mut plant = false
+    let mut clear = false
+    if breaching {
+        let hull = vehicles.vehicle_position_m(srv.battlefield, bot.breach)
+        breach_to = physics.math.v3_sub(hull, eye)
+        breach_d = float.sqrt(horizontal_distance_sq(hull, pos))
+        if !armed {
+            let skin = vehicles.hull_surface_distance_m(
+                srv.battlefield.slots[bot.breach].kind,
+                vehicles.vehicle_transform_phys(srv.battlefield, bot.breach),
+                eye,
+            )
+            plant = float.le(skin, BOT_BREACH_PLANT_M)
+        } else {
+            clear = float.ge(breach_d, BOT_BREACH_CLEAR_M)
+        }
+        if plant || armed {
+            bot.wanted_slot = game_rules.SLOT_CHARGE
+        }
+    }
     // The weapon the bot sights for is the one it is bringing up.
     let weapon = weapon_for_command(row, bot.wanted_slot)
     let spec = game_rules.weapon_spec(weapon)
     let throwing = bot.gadget == BOT_GADGET_FRAG && bot.frag_plan_tick != 0u32
     // A bot facing a climb on its way squares up to it unless an enemy is in sight: the vault goes
     // only the way the soldier faces.
-    let climbing = bot.climb && !visible && !throwing
+    let climbing = bot.climb && !visible && !throwing && !breaching
     // Where to look: the target with its aim error, a remembered threat, the climb, or the way
     // ahead.
     let mut want_yaw = bot.yaw
@@ -1367,6 +1511,14 @@ fn bot_foot_tick(
         let comp = 0.75f32 * bot.skill * physics.math.DEG_TO_RAD
         want_yaw = bot_yaw_to(d) + bot.err_yaw - comp * row.recoil_yaw
         want_pitch = bot_pitch_to(d) + bot.err_pitch - comp * row.recoil_pitch
+    } else if breaching {
+        // On the way in, the view on the hull's centre; on the way out, the way out.
+        if !armed {
+            want_yaw = bot_yaw_to(breach_to)
+            want_pitch = bot_pitch_to(breach_to)
+        } else if float.gt(breach_d, 0.1f32) {
+            want_yaw = bot_yaw_to(physics.math.v3_scale(-1.0f32, breach_to))
+        }
     } else if hull_up {
         // An empty hull: sighted as a crewed one is, led on its velocity.
         let point = bot_lead_sight(
@@ -1487,6 +1639,26 @@ fn bot_foot_tick(
             }
         }
     }
+    // A breach walks straight at the hull, or straight away from it once the charge is on, and
+    // stands still at the hull and once clear; standing there is not being stuck.
+    if breaching && !reviving && tick >= bot.unstick_until {
+        if plant || clear {
+            wx = 0.0f32
+            wz = 0.0f32
+            sprint = false
+            bot.anchor = pos
+            bot.anchor_tick = tick
+        } else if float.gt(breach_d, 0.1f32) {
+            let out = if !armed {
+                1.0f32
+            } else {
+                -1.0f32
+            }
+            let flat = float.sqrt(breach_to.x * breach_to.x + breach_to.z * breach_to.z)
+            wx = out * breach_to.x / flat
+            wz = out * breach_to.z / flat
+        }
+    }
     // Never walk, strafe or back off over the edge of a canal, a crater or a carved hole. A drop
     // onto routed ground (off a truss or a roof) is fine, and is how a perched bot gets down. So
     // is the way out the escape search found: the guard measures every drop from the feet, so a
@@ -1546,6 +1718,12 @@ fn bot_foot_tick(
     // Only the RPG fires at an empty hull.
     let marked = visible || (hull_up && spec.id == game_rules.WPN_RPG7)
     bot_weapon(srv, pid, mut bot, row, spec, marked, target_dist, sight, mut cmd)
+    if breaching && !reviving {
+        cmd.buttons = cmd.buttons & ~netcode.types.BTN_RELOAD
+        let aimed = float.lt(float.abs(bot_wrap_pi(want_yaw - bot.yaw)), 0.1f32)
+            && float.lt(float.abs(want_pitch - bot.pitch), 0.1f32)
+        bot_breach_press(srv, pid, mut bot, row, plant && aimed, clear, mut cmd)
+    }
     if reviving {
         cmd
             .buttons = (
