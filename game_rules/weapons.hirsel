@@ -185,8 +185,6 @@ pub type FireOutcome: cross {
     muzzle_velocity_mps: f32,
     gravity_scale: f32,
     spread_deg: f32,
-    kick_pitch_deg: f32,
-    kick_yaw_deg: f32,
     aim_before_kick: Option[AimWeaponState],
 }
 
@@ -285,7 +283,7 @@ pub fn weapon_spec(weapon_id: u8) -> WeaponSpec noalloc {
             ads_spread_deg: 0.35f32,
             move_spread_deg: 1.2f32,
             recoil_pitch_deg: 0.55f32,
-            recoil_yaw_deg: 0.45f32,
+            recoil_yaw_deg: 0.30f32,
             recoil_recovery_dps: 14.0f32,
             bleed_on_hit: false,
             carve: no_carve(),
@@ -313,7 +311,7 @@ pub fn weapon_spec(weapon_id: u8) -> WeaponSpec noalloc {
             ads_spread_deg: 0.30f32,
             move_spread_deg: 2.2f32,
             recoil_pitch_deg: 0.85f32,
-            recoil_yaw_deg: 0.60f32,
+            recoil_yaw_deg: 0.40f32,
             recoil_recovery_dps: 10.0f32,
             bleed_on_hit: true,
             carve: no_carve(),
@@ -654,30 +652,67 @@ pub fn weapon_effective_spread_deg(
     (base_spread + spec.move_spread_deg * speed_factor) * stance_mult
 }
 
-// Deterministic per-shot recoil pattern: pure integer mix of (weapon_id, shot_index).
-pub fn weapon_shot_recoil(weapon_id: u8, shot_index: u32) -> RecoilKick noalloc {
-    let spec = weapon_spec(weapon_id)
+fn recoil_mix(weapon_id: u8, shot_index: u32) -> u64 noalloc {
     let seed: u64 = int.wrapping_add(
         int.wrapping_mul(int.widen(shot_index) + 1u64, 0x9e3779b97f4a7c15u64),
         int.wrapping_mul(int.widen(weapon_id) + 17u64, 0xbf58476d1ce4e5b9u64),
     )
     let mixed = int.wrapping_mul(seed ^ (seed >> 30u64), 0x94d049bb133111ebu64)
-    let h = mixed ^ (mixed >> 31u64)
-    // Map low 16 bits to [-1.0, +1.0] for deterministic horizontal sway.
-    let yaw_u: u32 = int.truncate(h & 0xffffu64)
-    let yaw_signed = (float.from_int(yaw_u) * (2.0f32 / 65535.0f32)) - 1.0f32
-    // Sustained burst ramps gently up to 1.35x.
-    let burst_clamped: u32 = if shot_index > 10u32 {
-        10u32
+    mixed ^ (mixed >> 31u64)
+}
+
+// The shot a weapon's horizontal drift starts on, and how many shots it takes to reach full lean.
+const RECOIL_STRAIGHT_SHOTS: u32 = 3u32
+
+const RECOIL_LEAN_RAMP_SHOTS: u32 = 6u32
+
+// Shots per swing: after this many the lean turns back the other way, and so on.
+const RECOIL_SWING_SHOTS: u32 = 12u32
+
+// A weapon's recoil pattern: the same for every magazine, so it can be learned. Every shot climbs,
+// a little more as the burst runs on; the first three climb straight up; later shots lean to the
+// side this weapon always leans, swing back after twelve, and carry a small seeded jitter on top.
+pub fn weapon_shot_recoil(weapon_id: u8, shot_index: u32) -> RecoilKick noalloc {
+    let spec = weapon_spec(weapon_id)
+    let jitter_u: u32 = int.truncate(recoil_mix(weapon_id, shot_index) & 0xffffu64)
+    let jitter = (float.from_int(jitter_u) * (2.0f32 / 65535.0f32)) - 1.0f32
+    let mut side = if (recoil_mix(weapon_id, 0xffffffffu32) & 1u64) == 0u64 {
+        1.0f32
     } else {
-        shot_index
+        -1.0f32
     }
-    let pitch_scale = 1.0f32 + float.from_int(burst_clamped) * 0.035f32
+    if ((shot_index / RECOIL_SWING_SHOTS) & 1u32) == 1u32 {
+        side = -side
+    }
+    let lean = if shot_index < RECOIL_STRAIGHT_SHOTS {
+        0.0f32
+    } else {
+        let into: u32 = order.min(shot_index - RECOIL_STRAIGHT_SHOTS + 1u32, RECOIL_LEAN_RAMP_SHOTS)
+        (float.from_int(into) : f32) / (float.from_int(RECOIL_LEAN_RAMP_SHOTS) : f32)
+    }
+    let pitch_scale = 1.0f32 + (float.from_int(order.min(shot_index, 10u32)) : f32) * 0.035f32
     RecoilKick(
         pitch_deg: spec.recoil_pitch_deg * pitch_scale,
-        yaw_deg: spec.recoil_yaw_deg * yaw_signed,
+        yaw_deg: spec.recoil_yaw_deg * (0.6f32 * side * lean + 0.2f32 * jitter),
     )
 }
+
+// How much of the pattern's kick reaches the aim: aiming down sights steadies the weapon by up to
+// 35 %, a crouch by a further 15 % and lying prone by 30 %.
+pub fn recoil_kick_scale(ads_phase: f32, stance: u8) -> f32 noalloc {
+    let posture = if stance == STANCE_PRONE {
+        0.70f32
+    } else if stance == STANCE_CROUCH {
+        0.85f32
+    } else {
+        1.0f32
+    }
+    (1.0f32 - 0.35f32 * aim_phase_blend(ads_phase)) * posture
+}
+
+// While the trigger is held the weapon recovers at this fraction of its rate, so a long burst
+// climbs and has to be pulled down; released, it settles at the full rate.
+const RECOIL_HELD_RECOVERY: f32 = 0.35f32
 
 pub fn seconds_to_ticks(secs: f32, tick_hz: u32) -> u16 {
     let raw = secs * float.from_int(tick_hz)
@@ -903,7 +938,12 @@ pub fn step_player_weapon(
     }
     ws.ads_blend[pid] = ads
     // 5. Recoil recovery toward 0.
-    let rec_step = spec.recoil_recovery_dps * dt
+    let held: f32 = if cmd.fire {
+        RECOIL_HELD_RECOVERY
+    } else {
+        1.0f32
+    }
+    let rec_step = spec.recoil_recovery_dps * dt * held
     let mut rp = ws.recoil_pitch[pid]
     if float.gt(rp, rec_step) {
         rp -= rec_step
@@ -935,8 +975,9 @@ pub fn step_player_weapon(
         let shot_idx = ws.burst_shot_index[pid]
         ws.burst_shot_index[pid] = shot_idx + 1u32
         let kick = weapon_shot_recoil(wpn_id, shot_idx)
-        ws.recoil_pitch[pid] += kick.pitch_deg
-        ws.recoil_yaw[pid] += kick.yaw_deg
+        let scale = recoil_kick_scale(ads, stance)
+        ws.recoil_pitch[pid] += kick.pitch_deg * scale
+        ws.recoil_yaw[pid] += kick.yaw_deg * scale
         let spread = weapon_effective_spread_deg(wpn_id, ads, move_speed_mps, stance)
         return FireOutcome(
             fired: true,
@@ -944,8 +985,6 @@ pub fn step_player_weapon(
             muzzle_velocity_mps: spec.muzzle_velocity_mps,
             gravity_scale: spec.gravity_scale,
             spread_deg: spread,
-            kick_pitch_deg: kick.pitch_deg,
-            kick_yaw_deg: kick.yaw_deg,
             aim_before_kick: Some(AimWeaponState(
                 ads_phase: ads,
                 burst_index: shot_idx,
@@ -963,8 +1002,6 @@ pub fn step_player_weapon(
         muzzle_velocity_mps: spec.muzzle_velocity_mps,
         gravity_scale: spec.gravity_scale,
         spread_deg: weapon_effective_spread_deg(wpn_id, ads, move_speed_mps, stance),
-        kick_pitch_deg: 0.0f32,
-        kick_yaw_deg: 0.0f32,
         aim_before_kick: None,
     )
 }
@@ -1109,10 +1146,4 @@ pub fn aim_view(raw_yaw_q16: u16, raw_pitch_q16: i16, state: AimWeaponState) -> 
         state.recoil_yaw_deg,
         state.recoil_pitch_deg,
     )
-}
-
-pub fn aim_shot_kick(input: AimInput) -> RecoilKick noalloc {
-    let kick = weapon_shot_recoil(input.weapon_id, input.burst_index)
-    let scale = 1.0f32 - 0.30f32 * aim_phase_blend(input.ads_phase)
-    RecoilKick(pitch_deg: kick.pitch_deg * scale, yaw_deg: kick.yaw_deg * scale)
 }
