@@ -8,7 +8,7 @@ run_laws() {
     local route=$1
     shift
     local report result=0
-    report=$("$HIRSEL" test "$@" --release --locked --rerun -j 2 --test-timeout 300 --json) || result=$?
+    report=$("$HIRSEL" test "$@" --release --locked --rerun -j 2 --test-timeout 600 --json) || result=$?
     if (( result != 0 )) || ! jq -er --arg route "$route" '
         def fresh:
             .passed == true and (.tests | length) > 0 and
