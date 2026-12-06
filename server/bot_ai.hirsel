@@ -128,6 +128,8 @@ type MatchBot: cross {
     next_press_tick: u32,
     goal: math3d.Vec3,
     has_goal: bool,
+    // The goal is a ledge to vault or mantle onto: the bot squares up to it, since a soldier
+    // vaults only the way they face and push.
     climb: bool,
     // Standing off the route (in a crater, a ditch, beside a ramp): getting out comes first.
     off_route: bool,
@@ -1104,7 +1106,11 @@ fn bot_foot_tick(
     let weapon = weapon_for_command(row, bot.wanted_slot)
     let spec = game_rules.weapon_spec(weapon)
     let throwing = bot.gadget == BOT_GADGET_FRAG && bot.frag_plan_tick != 0u32
-    // Where to look: the target with its aim error, a remembered threat, or the way ahead.
+    // A bot facing a climb on its way squares up to it unless an enemy is in sight: the vault goes
+    // only the way the soldier faces.
+    let climbing = bot.climb && !visible && !throwing
+    // Where to look: the target with its aim error, a remembered threat, the climb, or the way
+    // ahead.
     let mut want_yaw = bot.yaw
     let mut want_pitch = 0.0f32
     let mut target_dist = 0.0f32
@@ -1119,6 +1125,11 @@ fn bot_foot_tick(
             physics.math.v3_scale(10.0f32, bot_view_dir(bot.frag_yaw, bot.frag_pitch)),
         )
         target_dist = 10.0f32
+    } else if climbing {
+        let d = physics.math.v3_sub(bot.goal, pos)
+        if float.gt(d.x * d.x + d.z * d.z, 0.04f32) {
+            want_yaw = bot_yaw_to(d)
+        }
     } else if engaged {
         let t: u64 = int.widen(bot.target)
         let point = if visible {
@@ -1274,11 +1285,16 @@ fn bot_foot_tick(
     if sprint && float.gt(wx * ax + wz * az, 0.85f32) {
         cmd.buttons = cmd.buttons | netcode.types.BTN_SPRINT
     }
-    // Hop up ledges on the route, and out of whatever is holding the bot in place.
+    // Vault or mantle up a climb on the route once the movement would take it, and hop out of
+    // whatever is holding the bot in place. A crew walking straight at its vehicle and a bot
+    // breaking loose have no route to read climbs from, so they take any vault the way they push.
+    // Off the routes it takes only what the routes climb: a blind 2 m mantle can leave it on a
+    // perch with a drop on every side, which it never walks off.
     let prev_jump = bot.last_cmd.buttons & netcode.types.BTN_JUMP != 0u16
-    if !prev_jump
-        && !ledge_near
-        && (bot.climb || (tick < bot.unstick_until && (bot.unstick_until - tick) % 24u32 == 0u32)) {
+    let off_nav = bot.role != BOT_ROLE_INFANTRY || tick < bot.unstick_until
+    let vault = (bot.climb || off_nav) && !throwing && bot_vault_ready(srv, pid, cmd, !bot.climb)
+    let hop = !ledge_near && tick < bot.unstick_until && (bot.unstick_until - tick) % 24u32 == 0u32
+    if !prev_jump && (vault || hop) {
         cmd.buttons = cmd.buttons | netcode.types.BTN_JUMP
     }
     bot_weapon(srv, pid, mut bot, row, spec, visible, target_dist, sight, mut cmd)
@@ -1430,6 +1446,47 @@ fn bot_goal_dir(bot: MatchBot, pos: math3d.Vec3) -> (f32, f32) noalloc {
     (dx / d, dz / d)
 }
 
+// The highest rise a bot vaults or mantles with no route to read it from: the routes' own climb,
+// two voxels, with the vault's 5 cm clearance and 5 cm for feet off the floor.
+const BOT_BLIND_VAULT_MAX_RISE_M: f32 = 1.1f32
+
+// Whether the jump in `cmd` would start a vault or mantle on the server this tick: the bot stands
+// on the ground, and `step_soldier`'s own planner finds the ledge the stick and facing push at. A
+// `blind` vault, off the routes, also ends at most `BOT_BLIND_VAULT_MAX_RISE_M` above the feet.
+fn bot_vault_ready(
+    srv: MatchServer,
+    pid: u64,
+    cmd: netcode.types.InputCmd,
+    blind: bool,
+) -> bool noalloc {
+    let ch = srv.peer_chars[pid]
+    let grounded = match ch.ground_state {
+        OnGround => true,
+        _ => false,
+    }
+    if !grounded {
+        return false
+    }
+    let Some(dir) = vault_push_dir(character_input_from_cmd(cmd)) else {
+        return false
+    }
+    let position = ch.position
+    let radius = ch.radius
+    let bodies = view srv.char_bodies
+    physics.voxel_collide.with_static_world(
+        srv.map.world,
+        conquest_map.VOXEL_SIZE_M,
+        fn(static_world: physics.shape.StaticWorld) -> bool noalloc {
+            match plan_vault(position, radius, dir, static_world, bodies) {
+                Some(
+                    (end, _),
+                ) => !blind || float.le(end.y - position.y, BOT_BLIND_VAULT_MAX_RISE_M),
+                None => false,
+            }
+        },
+    )
+}
+
 // Decide where to walk: to an assigned vehicle, a spot inside the objective, or down the flag's
 // route field. Notice when the bot has stopped making progress and break it loose.
 fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3) noalloc {
@@ -1527,20 +1584,25 @@ fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3
     if routed_here {
         let cell = option.unwrap(here)
         let next = nav_follow(nav, field, cell, 1u64)
-        let ahead = nav_follow(nav, field, cell, 3u64)
-        let mut goal = nav_cell_center(nav, ahead)
-        // Spread a squad across the lane instead of a single file.
-        let dx = goal.x - pos.x
-        let dz = goal.z - pos.z
-        let d = float.sqrt(dx * dx + dz * dz)
-        if float.gt(d, 0.5f32) {
-            goal.x = goal.x - dz / d * bot.lateral * 0.6f32
-            goal.z = goal.z + dx / d * bot.lateral * 0.6f32
-        }
-        bot.goal = goal
         let h_here: i32 = int.widen(nav.height[cell])
         let h_next: i32 = int.widen(nav.height[next])
         bot.climb = next != cell && h_next != int.widen(NAV_BLOCKED) && h_next - h_here >= 2i32
+        if bot.climb {
+            // Straight at the ledge's own cell, square to its face.
+            bot.goal = nav_cell_center(nav, next)
+        } else {
+            let ahead = nav_follow(nav, field, cell, 3u64)
+            let mut goal = nav_cell_center(nav, ahead)
+            // Spread a squad across the lane instead of a single file.
+            let dx = goal.x - pos.x
+            let dz = goal.z - pos.z
+            let d = float.sqrt(dx * dx + dz * dz)
+            if float.gt(d, 0.5f32) {
+                goal.x = goal.x - dz / d * bot.lateral * 0.6f32
+                goal.z = goal.z + dx / d * bot.lateral * 0.6f32
+            }
+            bot.goal = goal
+        }
     } else {
         // Off the route: climb out the way the ground allows, not straight at the rim. Only a hole
         // the search finds sealed, with no way out a player climbs, counts toward a redeploy.

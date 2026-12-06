@@ -1,9 +1,11 @@
-// Ramshoot infantry movement: `hirsel.ai/physics`'s `step_character` with the soldier's tuning,
-// shared bit for bit by the authoritative MatchServer, its MatchShard workers, client_core's
-// MovementPredictor (prediction and reconciliation replay) and the web demo.
-// A soldier falls under 21 m/s^2, heavier than the world's 9.81 m/s^2 (`vehicles.GRAVITY_MPS2`,
-// which shells, grenades and hulls keep), so a jump is a short hop rather than a float.
-pub const SOLDIER_GRAVITY_MPS2: f32 = 21.0f32
+// Ramshoot infantry movement: `hirsel.ai/physics`'s `step_character` with the soldier's tuning plus
+// Ramshoot's own vault and mantle, shared bit for bit by the authoritative MatchServer, its
+// MatchShard workers, client_core's MovementPredictor (prediction and reconciliation replay) and
+// the web demo.
+// A soldier falls under 12 m/s^2, a little heavier than the world's 9.81 m/s^2
+// (`vehicles.GRAVITY_MPS2`, which shells, grenades and hulls keep): a loaded soldier's hop comes
+// down planted instead of floating, and ledges are climbed with a vault or a mantle, not a jump.
+pub const SOLDIER_GRAVITY_MPS2: f32 = 12.0f32
 
 // Touching down faster than 1.5 m/s keeps 70% of horizontal speed, so chained jumps lose ground.
 const SOLDIER_LANDING_MIN_VY_MPS: f32 = 1.5f32
@@ -11,9 +13,10 @@ const SOLDIER_LANDING_MIN_VY_MPS: f32 = 1.5f32
 const SOLDIER_LANDING_SPEED_SCALE: f32 = 0.70f32
 
 /// The soldier's movement tuning: physics' defaults (walk 4.5 m/s, sprint 6.8 m/s, half-metre
-/// step-up) with a 7.6 m/s take-off, at most 1 m/s of air control, and 100 ms of coyote grace and
-/// jump buffer. Stepped at 60 Hz under `soldier_gravity()` the jump tops out 1.439 m above the
-/// floor and lands after 0.750 s (1.407 m and 0.733 s at 120 Hz).
+/// step-up) with a 3.4 m/s take-off, at most 1 m/s of air control, and 100 ms of coyote grace and
+/// jump buffer. Stepped at 60 Hz under `soldier_gravity()` the jump tops out 0.510 m above the
+/// floor and lands after 0.583 s (0.496 m and 0.567 s at 120 Hz). Physics' own vault is switched
+/// off (an empty height window); `step_soldier_static` runs Ramshoot's vault and mantle instead.
 pub const SOLDIER_CONFIG: physics.character.CharacterConfig = physics.character.CharacterConfig(
     step_up: physics.character.CHARACTER_CONFIG_DEFAULT.step_up,
     min_step_forward: physics.character.CHARACTER_CONFIG_DEFAULT.min_step_forward,
@@ -30,21 +33,382 @@ pub const SOLDIER_CONFIG: physics.character.CharacterConfig = physics.character.
     stop_speed: physics.character.CHARACTER_CONFIG_DEFAULT.stop_speed,
     air_accel: physics.character.CHARACTER_CONFIG_DEFAULT.air_accel,
     air_max_wish: 1.0f32,
-    jump_speed: 7.6f32,
-    vault_min_height: physics.character.CHARACTER_CONFIG_DEFAULT.vault_min_height,
-    vault_max_height: physics.character.CHARACTER_CONFIG_DEFAULT.vault_max_height,
+    jump_speed: 3.4f32,
+    vault_min_height: 0.0f32,
+    vault_max_height: 0.0f32,
     vault_duration: physics.character.CHARACTER_CONFIG_DEFAULT.vault_duration,
     coyote_time: 0.1f32,
     jump_buffer_time: 0.1f32,
 )
+
+/// A jump pressed at a ledge whose walkable top stands more than this above the feet vaults or
+/// mantles it. Anything lower is a step-up (`step_up`, 0.5 m) or a hop.
+pub const VAULT_MIN_HEIGHT_M: f32 = 0.55f32
+
+/// A top at most this high, on an obstacle at most `VAULT_OVER_MAX_DEPTH_M` deep, is vaulted over.
+pub const VAULT_OVER_MAX_HEIGHT_M: f32 = 1.05f32
+
+pub const VAULT_OVER_MAX_DEPTH_M: f32 = 1.0f32
+
+/// The highest top a soldier mantles onto: a 2.0 m ledge with 5 cm of slack for a soldier whose
+/// feet sit a hair off the floor.
+pub const MANTLE_MAX_HEIGHT_M: f32 = 2.05f32
+
+// The ledge face must be within this of the capsule's skin, along the probe at knee height.
+const VAULT_REACH_M: f32 = 0.5f32
+
+const VAULT_FACE_PROBE_Y_M: f32 = 0.55f32
+
+// The face must meet the probe within 60 degrees of square.
+const VAULT_FACE_MIN_COS: f32 = 0.5f32
+
+const VAULT_TOP_INSET_M: f32 = 0.10f32
+
+// Feet clear a vaulted top by this much; a mantle settles its feet 1 cm over the top.
+const VAULT_CLEAR_M: f32 = 0.05f32
+
+const MANTLE_SETTLE_M: f32 = 0.01f32
+
+// A mantle ends with the capsule this far past its skin touching the face.
+const MANTLE_INSET_M: f32 = 0.10f32
+
+const MANTLE_MIN_INSET_M: f32 = 0.15f32
+
+const VAULT_EXIT_SPEED_MPS: f32 = 3.0f32
+
+// The whole path is checked with the crouched capsule at most this far apart.
+const VAULT_PATH_STEP_M: f32 = 0.10f32
 
 /// Gravity on a soldier's capsule.
 pub fn soldier_gravity() -> physics.math.Vec3 noalloc {
     physics.math.v3(0.0f32, -SOLDIER_GRAVITY_MPS2, 0.0f32)
 }
 
-/// One soldier step against a bound `StaticWorld`: the physics step, the landing slowdown, and the
-/// map edge.
+/// Whether a soldier is mid vault or mantle: committed, weapon lowered, no firing.
+pub fn soldier_vaulting(ch: physics.character.Character) -> bool noalloc {
+    match ch.ground_state {
+        Vaulting => true,
+        _ => false,
+    }
+}
+
+/// Whether a vault in progress goes over its obstacle (true) or ends standing on top (false). A
+/// vault over spends the jump like a jump does, so it keeps `jumped_since_grounded` set.
+pub fn vault_goes_over(ch: physics.character.Character) -> bool noalloc {
+    ch.jumped_since_grounded
+}
+
+/// Seconds a vault or mantle from `start` to `end` takes: longer the higher it climbs, 0.33 s for
+/// the lowest vault, 0.40 s over a 1 m wall, 0.57 s onto a 1 m ledge and 0.89 s onto a 2 m one.
+pub fn vault_duration_s(
+    start: physics.math.Vec3,
+    end: physics.math.Vec3,
+    over: bool,
+) -> f32 noalloc {
+    if over {
+        0.25f32 + 0.15f32 * (end.y - VAULT_CLEAR_M - start.y)
+    } else {
+        0.25f32 + 0.32f32 * (end.y - MANTLE_SETTLE_M - start.y)
+    }
+}
+
+// The feet's path: straight up beside the face to the end height, then across. `s` runs 0..1 along
+// the path's length.
+fn vault_point(
+    start: physics.math.Vec3,
+    end: physics.math.Vec3,
+    s: f32,
+) -> physics.math.Vec3 noalloc {
+    let corner = physics.math.v3(start.x, end.y, start.z)
+    let rise = physics.math.max_f32(end.y - start.y, 0.0f32)
+    let across = physics.math.v3_len(physics.math.v3_sub(end, corner))
+    let along = s * (rise + across)
+    if float.le(along, rise) && float.gt(rise, 0.0f32) {
+        physics.math.v3_lerp(start, corner, along / rise)
+    } else if float.gt(across, 0.0f32) {
+        physics.math.v3_lerp(corner, end, physics.math.min_f32((along - rise) / across, 1.0f32))
+    } else {
+        end
+    }
+}
+
+// Whether the crouched capsule fits at `pos`, by physics' own stance-change rule: nothing in the
+// static world or the body store pushes into it deeper than `max_stance_pen`.
+fn crouch_fits(
+    pos: physics.math.Vec3,
+    radius: f32,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+) -> bool noalloc {
+    let floor = -SOLDIER_CONFIG.max_stance_pen
+    let kind: physics.shape.ShapeKind = Capsule(physics.character.character_capsule(
+        physics.math.v3(0.0f32, 0.0f32, 0.0f32),
+        radius,
+        Crouch,
+    ))
+    let xf = physics.math.Transform(p: pos, q: physics.math.QUAT_IDENTITY)
+    let mut batch = physics.shape.STATIC_CONTACT_BATCH_EMPTY
+    static_world.collide_shape(kind, xf, pos, mut batch)
+    let mut i: u32 = 0u32
+    while i < batch.count {
+        if float.lt(batch.contacts[i].separation, floor) {
+            return false
+        }
+        i += 1u32
+    }
+    let box = physics.math.aabb_inflate(
+        physics.shape.shape_aabb(kind, xf),
+        physics.character.CHAR_PADDING + physics.math.SPECULATIVE_DISTANCE,
+    )
+    let mut bi: u32 = 0u32
+    while bi < bodies.count {
+        if physics.body.is_enabled(bodies, bi)
+            && physics.math.aabb_overlaps(box, bodies.metas.aabb[bi]) {
+            let wm = physics.narrowphase.collide_shapes(
+                bodies.metas.shape[bi].kind,
+                bodies.sims.transform[bi],
+                bodies.sims.center[bi],
+                kind,
+                xf,
+                pos,
+            )
+            let mut k: u32 = 0u32
+            while k < wm.point_count {
+                if float.lt(wm.points[k].separation, floor) {
+                    return false
+                }
+                k += 1u32
+            }
+        }
+        bi += 1u32
+    }
+    true
+}
+
+// Whether the whole path from `start` to `end` is clear for the crouched capsule, sampled no more
+// than `VAULT_PATH_STEP_M` apart and at its corner, and whether `end` is inside the map.
+fn vault_path_clear(
+    start: physics.math.Vec3,
+    end: physics.math.Vec3,
+    radius: f32,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+) -> bool noalloc {
+    let mut edge = physics.character.CHARACTER_DEFAULT
+    edge.position = end
+    edge.radius = radius
+    let kept = protocol_keep_inside(edge)
+    if !float.eq(kept.x, end.x) || !float.eq(kept.z, end.z) {
+        return false
+    }
+    let corner = physics.math.v3(start.x, end.y, start.z)
+    if !crouch_fits(corner, radius, static_world, bodies) {
+        return false
+    }
+    let length = physics.math.max_f32(end.y - start.y, 0.0f32)
+        + physics.math.v3_len(physics.math.v3_sub(end, corner))
+    let mut along = VAULT_PATH_STEP_M
+    while float.lt(along, length) {
+        if !crouch_fits(vault_point(start, end, along / length), radius, static_world, bodies) {
+            return false
+        }
+        along += VAULT_PATH_STEP_M
+    }
+    crouch_fits(end, radius, static_world, bodies)
+}
+
+fn protocol_keep_inside(ch: physics.character.Character) -> physics.math.Vec3 noalloc {
+    let mut kept = ch
+    keep_inside_map(mut kept).position
+}
+
+// A walkable top found by a downward probe, or None.
+fn probe_top(
+    static_world: physics.shape.StaticWorld,
+    at: physics.math.Vec3,
+    from_y: f32,
+    down_m: f32,
+) -> Option[physics.math.Vec3] noalloc {
+    let hit = static_world.raycast(
+        math3d.Ray(
+            origin: physics.math.v3(at.x, from_y, at.z),
+            dir: physics.math.v3(0.0f32, -1.0f32, 0.0f32),
+        ),
+        down_m,
+    )
+    if hit.hit
+        && float.gt(hit.fraction, 0.0f32)
+        && float.ge(hit.normal.y, SOLDIER_CONFIG.max_slope_cos) {
+        Some(hit.point)
+    } else {
+        None
+    }
+}
+
+/// Where a vault or mantle pressed now would take the soldier: (end, over), or None when there is
+/// no ledge in reach, it is out of height range, or the crouched capsule has no clear path or
+/// landing. `dir` is the horizontal direction the soldier pushes toward.
+pub fn plan_vault(
+    position: physics.math.Vec3,
+    radius: f32,
+    dir: physics.math.Vec3,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+) -> Option[(physics.math.Vec3, bool)] noalloc {
+    let face_ray = math3d.Ray(
+        origin: physics.math.v3(position.x, position.y + VAULT_FACE_PROBE_Y_M, position.z),
+        dir: dir,
+    )
+    let face = static_world.raycast(face_ray, radius + VAULT_REACH_M)
+    if !face.hit || !float.gt(face.fraction, 0.0f32) || float.gt(float.abs(face.normal.y), 0.3f32) {
+        return None
+    }
+    let into = physics.math.v3_normalize(physics.math.v3(-face.normal.x, 0.0f32, -face.normal.z))
+    if float.lt(physics.math.v3_dot(into, dir), VAULT_FACE_MIN_COS) {
+        return None
+    }
+    let wall = physics.math.v3(face.point.x, position.y, face.point.z)
+    let probe_from = position.y + MANTLE_MAX_HEIGHT_M + VAULT_CLEAR_M
+    let top = probe_top(
+        static_world,
+        physics.math.v3_add(wall, physics.math.v3_scale(VAULT_TOP_INSET_M, into)),
+        probe_from,
+        MANTLE_MAX_HEIGHT_M + VAULT_CLEAR_M - VAULT_MIN_HEIGHT_M,
+    )?
+    let height = top.y - position.y
+    if !float.gt(height, VAULT_MIN_HEIGHT_M) || float.gt(height, MANTLE_MAX_HEIGHT_M) {
+        return None
+    }
+    if float.le(height, VAULT_OVER_MAX_HEIGHT_M) {
+        // Find the far edge: the first probe along the top that finds no top within 20 cm.
+        let mut depth = 0.30f32
+        let mut far: Option[physics.math.Vec3] = None
+        let mut found = false
+        while float.le(depth, VAULT_OVER_MAX_DEPTH_M + 0.05f32) && !found {
+            let at = physics.math.v3_add(wall, physics.math.v3_scale(depth, into))
+            let level = match probe_top(static_world, at, top.y + 0.30f32, 0.50f32) {
+                Some(p) => float.gt(p.y, top.y - 0.20f32),
+                None => false,
+            }
+            if !level {
+                found = true
+                let back = static_world.raycast(
+                    math3d.Ray(
+                        origin: physics.math.v3(at.x, top.y - 0.10f32, at.z),
+                        dir: physics.math.v3_scale(-1.0f32, into),
+                    ),
+                    0.30f32,
+                )
+                far = Some(
+                    if back.hit {
+                        physics.math.v3(back.point.x, top.y, back.point.z)
+                    } else {
+                        physics.math.v3(at.x, top.y, at.z)
+                    },
+                )
+            }
+            depth += 0.25f32
+        }
+        if let Some(edge) = far {
+            let end = physics.math.v3_add(
+                physics.math.v3(edge.x, top.y + VAULT_CLEAR_M, edge.z),
+                physics.math.v3_scale(radius + VAULT_CLEAR_M, into),
+            )
+            if vault_path_clear(position, end, radius, static_world, bodies) {
+                return Some((end, true))
+            }
+        }
+    }
+    // Settle as far onto the top as fits: a full step in, or a shallow tread with the capsule's
+    // back hanging over the lip (its lowest point still over the top).
+    for inset in [radius + MANTLE_INSET_M, radius - 0.05f32, MANTLE_MIN_INSET_M] {
+        let end = physics.math.v3_add(
+            physics.math.v3(wall.x, top.y + MANTLE_SETTLE_M, wall.z),
+            physics.math.v3_scale(inset, into),
+        )
+        if vault_path_clear(position, end, radius, static_world, bodies) {
+            return Some((end, false))
+        }
+    }
+    None
+}
+
+// The horizontal direction a jump press pushes toward: the stick if it is pushed forward of square,
+// else the facing. None when the stick pulls back or sideways past square.
+fn vault_push_dir(input: physics.character.CharacterInput) -> Option[physics.math.Vec3] noalloc {
+    let cs = physics.math.b3_compute_cos_sin(input.yaw)
+    let forward = physics.math.v3(cs.sine, 0.0f32, cs.cosine)
+    let right = physics.math.v3(cs.cosine, 0.0f32, -cs.sine)
+    let mx: f32 = float.from_int(input.move_x)
+    let my: f32 = float.from_int(input.move_y)
+    let wish = physics.math.v3_add(
+        physics.math.v3_scale(mx / 127.0f32, right),
+        physics.math.v3_scale(my / 127.0f32, forward),
+    )
+    let (mag, dir) = physics.math.v3_get_length_and_normalize(wish)
+    if !float.gt(mag, 0.25f32) {
+        return Some(forward)
+    }
+    if float.lt(physics.math.v3_dot(dir, forward), 0.3f32) {
+        None
+    } else {
+        Some(dir)
+    }
+}
+
+// One tick along a vault in progress. Ends on the ledge (mantle) or airborne past the far face
+// (vault over); a path that has become blocked drops the soldier into the air where they are.
+fn advance_vault(
+    prev: physics.character.Character,
+    input: physics.character.CharacterInput,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+    dt: f32,
+) -> physics.character.Character noalloc {
+    let mut ch = prev
+    ch.yaw = input.yaw
+    ch.step_height_offset = 0.0f32
+    let over = vault_goes_over(prev)
+    let t = prev.vault_t + dt / vault_duration_s(prev.vault_start, prev.vault_end, over)
+    if float.ge(t, 1.0f32) {
+        ch.position = prev.vault_end
+        ch.vault_t = 0.0f32
+        if over {
+            let across = physics.math.v3_sub(prev.vault_end, prev.vault_start)
+            let heading = physics.math.v3_normalize(physics.math.v3(across.x, 0.0f32, across.z))
+            ch.velocity = physics.math.v3_scale(VAULT_EXIT_SPEED_MPS, heading)
+            ch.ground_state = InAir
+            ch.time_since_grounded = SOLDIER_CONFIG.coyote_time
+        } else {
+            ch.velocity = physics.math.v3(0.0f32, 0.0f32, 0.0f32)
+            ch.ground_state = OnGround
+            ch.ground_normal = physics.math.v3(0.0f32, 1.0f32, 0.0f32)
+            ch.time_since_grounded = 0.0f32
+            ch.jumped_since_grounded = false
+        }
+        return ch
+    }
+    let s = if over {
+        t
+    } else {
+        t * t * (3.0f32 - 2.0f32 * t)
+    }
+    let next = vault_point(prev.vault_start, prev.vault_end, s)
+    if !crouch_fits(next, prev.radius, static_world, bodies) {
+        ch.ground_state = InAir
+        ch.vault_t = 0.0f32
+        ch.velocity = physics.math.v3(0.0f32, 0.0f32, 0.0f32)
+        ch.jumped_since_grounded = true
+        return ch
+    }
+    ch.velocity = physics.math.v3_scale(1.0f32 / dt, physics.math.v3_sub(next, prev.position))
+    ch.position = next
+    ch.vault_t = t
+    ch
+}
+
+/// One soldier step against a bound `StaticWorld`: a vault or mantle in progress or pressed now,
+/// else the physics step and the landing slowdown; then the map edge.
 pub fn step_soldier_static(
     prev: physics.character.Character,
     input: physics.character.CharacterInput,
@@ -53,6 +417,40 @@ pub fn step_soldier_static(
     gravity: physics.math.Vec3,
     dt: f32,
 ) -> physics.character.Character noalloc {
+    let free = prev.active && prev.seated_body_id == physics.contact.BODY_INDEX_STATIC
+    if free && soldier_vaulting(prev) {
+        let mut moved = advance_vault(prev, input, static_world, bodies, dt)
+        return keep_inside_map(mut moved)
+    }
+    let was_on_ground = match prev.ground_state {
+        OnGround => true,
+        _ => false,
+    }
+    let wants_jump = input.jump || float.gt(prev.buffered_jump_time, 0.0f32)
+    let standing = match prev.stance {
+        Prone => false,
+        _ => true,
+    }
+    if free && was_on_ground && wants_jump && standing {
+        if let Some(dir) = vault_push_dir(input) {
+            if let Some(
+                (end, over),
+            ) = plan_vault(prev.position, prev.radius, dir, static_world, bodies) {
+                let mut start = prev
+                start.vault_start = prev.position
+                start.vault_end = end
+                start.vault_t = 0.0f32
+                start.ground_state = Vaulting
+                start.ground_body_id = physics.contact.BODY_INDEX_STATIC
+                start.stance = Crouch
+                start.jumped_since_grounded = over
+                // The vault spends the press, like a jump does.
+                start.buffered_jump_time = 0.0f32
+                let mut moved = advance_vault(start, input, static_world, bodies, dt)
+                return keep_inside_map(mut moved)
+            }
+        }
+    }
     let mut next = prev
     physics.character.step_character(
         mut next,
@@ -65,10 +463,6 @@ pub fn step_soldier_static(
     )
     // Landing slowdown: a step that began off walkable ground and ends on it, falling faster than
     // `SOLDIER_LANDING_MIN_VY_MPS` after this tick's gravity, keeps 70% of its horizontal speed.
-    let was_on_ground = match prev.ground_state {
-        OnGround => true,
-        _ => false,
-    }
     let landed = match next.ground_state {
         OnGround => !was_on_ground,
         _ => false,

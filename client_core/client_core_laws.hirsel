@@ -3078,7 +3078,12 @@ fn law_jump_fired(
     before: physics.character.Character,
     after: physics.character.Character,
 ) -> bool noalloc {
-    float.gt(after.velocity.y, 4.0f32) && float.gt(after.velocity.y, before.velocity.y)
+    law_jump_takeoff_speed(after) && float.gt(after.velocity.y, before.velocity.y)
+}
+
+// The takeoff tick leaves the capsule rising at the full jump speed, before any gravity.
+fn law_jump_takeoff_speed(ch: physics.character.Character) -> bool noalloc {
+    float.ge(ch.velocity.y, server.SOLDIER_CONFIG.jump_speed - 0.01f32)
 }
 
 // The authoritative server tick for one on-foot frame.
@@ -3376,7 +3381,7 @@ fn law_jump_replay_reproduces_the_takeoff_tick() -> Result[(), String] {
     let mut predicted_takeoff = 0u32
     for t in 1u32 ..= local {
         let f = predictor_step(mut client, replica.map.world, law_jump_cmd(t, t == press))
-        if predicted_takeoff == 0u32 && float.gt(f.capsule.velocity.y, 4.0f32) {
+        if predicted_takeoff == 0u32 && law_jump_takeoff_speed(f.capsule) {
             predicted_takeoff = t
         }
     }
@@ -3425,10 +3430,177 @@ fn law_jump_replay_reproduces_the_takeoff_tick() -> Result[(), String] {
     require(
         predicted_takeoff == land
             && takeoff_frame.tick == land
-            && float.gt(takeoff_frame.capsule.velocity.y, 4.0f32),
+            && law_jump_takeoff_speed(takeoff_frame.capsule),
         "rewind and replay across the buffered press must reproduce the takeoff tick",
     )?
     Ok(())
+}
+
+fn law_vault_world() -> voxel.World {
+    let mut w = voxel.world_new()
+    for y in 0i32 .. 11i32 {
+        for z in 64i32 .. 96i32 {
+            for x in 64i32 .. 96i32 {
+                if y < 8i32 || z >= 80i32 {
+                    let _ = voxel.world_set_voxel(mut w, x, y, z, conquest_map.MAT_CONCRETE)
+                }
+            }
+        }
+    }
+    w
+}
+
+// Facing +z: `server.capsule_yaw` turns a quarter-turn wire yaw into the capsule's yaw 0.
+fn law_vault_cmd(tick: u32) -> netcode.types.InputCmd {
+    netcode.types.InputCmd(
+        tick: tick,
+        yaw_q16: 16384u16,
+        pitch_q16: 0i16,
+        move_x: 0i8,
+        move_y: if tick == 1u32 {
+            127i8
+        } else {
+            0i8
+        },
+        buttons: if tick == 1u32 {
+            netcode.types.BTN_JUMP
+        } else {
+            0u16
+        },
+        weapon_slot: game_rules.SLOT_PRIMARY,
+        subtick_fire: 0u8,
+    )
+}
+
+fn law_vault_predictor(world: voxel.World) -> MovementPredictor {
+    let mut p = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
+    let mut cur = p.current
+    cur.capsule = server.default_player_capsule(math3d.vec3.new(40.0f32, 4.0f32, 39.55f32), 0.0f32)
+    p.current = cur
+    p.seeded = true
+    for _ in 0u32 .. 10u32 {
+        let settle = netcode.types.InputCmd(
+            tick: 0u32,
+            yaw_q16: 0u16,
+            pitch_q16: 0i16,
+            move_x: 0i8,
+            move_y: 0i8,
+            buttons: 0u16,
+            weapon_slot: game_rules.SLOT_PRIMARY,
+            subtick_fire: 0u8,
+        )
+        let mut f = p.current
+        f
+            .capsule = server.step_soldier(
+            f.capsule,
+            server.character_input_from_cmd(settle),
+            world,
+            p.bodies,
+            p.gravity,
+            p.dt_s,
+        )
+        p.current = f
+    }
+    p
+}
+
+fn same_capsule_position(a: PredictedFrame, b: PredictedFrame) -> bool {
+    float.to_bits32(a.capsule.position.x) == float.to_bits32(b.capsule.position.x)
+        && float.to_bits32(a.capsule.position.y) == float.to_bits32(b.capsule.position.y)
+        && float.to_bits32(a.capsule.position.z) == float.to_bits32(b.capsule.position.z)
+}
+
+// A mantle predicted on the client is the server's mantle, and a correction that lands mid climb
+// keeps it. A floor at 4.0 m carries a 1.5 m ledge whose face stands at z = 40 m; a soldier 10 cm
+// short of it walks in and presses jump once. The "server" here is a second predictor stepping
+// the same commands through `server.step_soldier`, the function the MatchServer runs.
+// - Reconciled every tick against the server's state 6 ticks back, quantized to the wire (the
+//   wire says only "not grounded" mid climb), the client never snaps and ends on the 5.5 m top.
+// - A server state that differs mid climb only in the magazine (an unrelated correction) snaps
+//   the ack frame and replays; the replayed climb must land on the very positions the client
+//   predicted, not drop the soldier out of the climb.
+@test
+fn law_vault_prediction_matches_the_server_without_correction() -> Result[(), String] {
+    let world = law_vault_world()
+    let lag = 6u32
+    let end = 80u32
+    let mut client = law_vault_predictor(world)
+    let mut server_side = law_vault_predictor(world)
+    for t in 1u32 ..= end {
+        let _ = predictor_step(mut client, world, law_vault_cmd(t))
+        let _ = predictor_step(mut server_side, world, law_vault_cmd(t))
+        if t > lag {
+            let Some(auth) = history_get(server_side.history, t - lag) else {
+                return Error("the server replica lost a frame")
+            }
+            let Ok(
+                outcome,
+            ) = reconcile_bounded(
+                mut client,
+                world,
+                own_from_frame(auth, t - lag),
+                aim_from_frame(auth),
+                t,
+            ) else {
+                return Error("vault reconcile refused under bound bytes 0")
+            }
+            let in_sync = match outcome {
+                InSync => true,
+                _ => false,
+            }
+            require(in_sync, "a predicted mantle must agree with the server's on every tick")?
+        }
+    }
+    require(
+        client.stats.snaps == 0u64 && client.stats.replayed_ticks == 0u64,
+        "a predicted mantle must never snap or replay",
+    )?
+    let top = client.current.capsule
+    let grounded = match top.ground_state {
+        OnGround => true,
+        _ => false,
+    }
+    require(
+        grounded && float.gt(top.position.y, 5.45f32) && float.gt(top.position.z, 40.0f32),
+        "the soldier must end standing on the 5.5 m top",
+    )?
+    let local = 30u32
+    let ack = 24u32
+    let Some(mid) = history_get(server_side.history, ack) else {
+        return Error("the server replica lost the mid-climb frame")
+    }
+    require(server.soldier_vaulting(mid.capsule), "tick 24 must be mid climb")?
+    let mut corrected = law_vault_predictor(world)
+    for t in 1u32 ..= local {
+        let _ = predictor_step(mut corrected, world, law_vault_cmd(t))
+    }
+    let mut own = own_from_frame(mid, ack)
+    own.ammo = own.ammo - 1u16
+    let Ok(
+        outcome,
+    ) = reconcile_bounded(mut corrected, world, own, aim_from_frame(mid), local) else {
+        return Error("mid-climb reconcile refused under bound bytes 0")
+    }
+    let replayed = match outcome {
+        Corrected(n) => n,
+        _ => 0u32,
+    }
+    require(replayed == local - ack, "a magazine mismatch mid climb must snap and replay")?
+    let Some(predicted) = history_get(client.history, local) else {
+        return Error("the client lost its predicted frame")
+    }
+    require(
+        server.soldier_vaulting(corrected.current.capsule)
+            && same_capsule_position(corrected.current, predicted),
+        "a correction mid climb must replay the same climb",
+    )?
+    for t in (local + 1u32) ..= end {
+        let _ = predictor_step(mut corrected, world, law_vault_cmd(t))
+    }
+    require(
+        same_capsule_position(corrected.current, client.current),
+        "a corrected climb must end where the predicted one did",
+    )
 }
 
 // A downed view turns inside its cone: 60 degrees either side of the fall (across the yaw wrap)
