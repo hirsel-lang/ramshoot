@@ -57,6 +57,8 @@ pub type SessionStats {
     max_wire_bytes: u64,
     bound_refusals: u64,
     clock_hard_snaps: u64,
+    /// Hitches the session resumed from (`session_resume_after_stall`).
+    stall_resumes: u64,
     last_snap_hdr: netcode.types.SnapshotHeader,
 }
 
@@ -369,7 +371,7 @@ pub fn finish_connection(take pc: PendingConnection) -> Result[ClientSession, St
             voip_received: 0u64, non_snapshot_packets: 0u64, open_failures: 0u64,
             decode_failures: 0u64, ch0_events: 0u64, carves_applied: 0u64, carved_voxels: 0u64,
             highest_pkt_seq: 0u32, lost_pkts: 0u64, max_wire_bytes: 0u64, bound_refusals: 0u64,
-            clock_hard_snaps: 0u64, last_snap_hdr: empty_snapshot_header()),
+            clock_hard_snaps: 0u64, stall_resumes: 0u64, last_snap_hdr: empty_snapshot_header()),
         tx_meta: take tx_meta,
         voip_tx_plain: list.with_capacity(256u64),
         voip_tx_sealed: list.with_capacity(256u64),
@@ -849,6 +851,45 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
     Ok(())
 }
 
+/// A session that misses its own deadline by this much was not running: the process stalled
+/// (a window drag, a suspended or loaded host, a long pause) and resumes rather than ending.
+pub const SESSION_STALL_NS: u64 = 500000000u64
+
+/// Resumes a session whose process stopped running: what the socket queued meanwhile is stale and
+/// is dropped as lost, the clock controller starts over from the fresh round trips of the next
+/// inputs as at admission, and the snapshot age and a pending loadout request count from now.
+/// Only the snapshot and acknowledgement timeouts then end the session.
+pub fn session_resume_after_stall(mut s: ClientSession, clk: Clock) waits {
+    for _ in 0u64 .. 4096u64 {
+        let Ok(got) = receive_datagrams(mut s.sock, mut s.rx_buf, mut s.rx_pkts, clk, 0u64) else {
+            break
+        }
+        if got == 0u64 {
+            break
+        }
+    }
+    list.clear(mut s.rx_buf)
+    list.clear(mut s.rx_pkts)
+    let now = host.mono_ns(clk)
+    let snaps = s.net.clock_ctrl.hard_snap_count
+    s.net.clock_ctrl = netcode.clock.new_clock_controller(s.tick_hz)
+    s.net.clock_ctrl.hard_snap_count = snaps
+    // Acknowledgements of inputs sent before the stall would date round trips by the stall.
+    s.net.sent_seqs = [0u64; 64]
+    s.stats.highest_pkt_seq = 0u32
+    if s.clock_est.valid {
+        s.clock_est.newest_recv_ns = now
+    } else {
+        s.connected_ns = now
+    }
+    if let Some(pending) = s.pending_loadout {
+        s.pending_loadout = Some(PendingLoadout(request: pending.request,
+            request_id: pending.request_id, started_ns: None, retry_ns: now))
+    }
+    s.last_snapshot_age_ms = 0u64
+    s.stats.stall_resumes += 1u64
+}
+
 // Drains inbound UDP datagrams (Ch 2 snapshots + relayed encrypted `PKT_VOIP` payloads).
 pub fn session_poll(mut s: ClientSession, clk: Clock, timeout_ns: u64) -> Result[u64,
     String] waits {
@@ -857,6 +898,11 @@ pub fn session_poll(mut s: ClientSession, clk: Clock, timeout_ns: u64) -> Result
     let wait = poll_loadout_retry(mut s, now, timeout_ns)?
     let Ok(got) = receive_datagrams(mut s.sock, mut s.rx_buf, mut s.rx_pkts, clk, wait) else {
         s.last_snapshot_age_ms = session_snapshot_age_ms(s, host.mono_ns(clk))
+        return Ok(0u64)
+    }
+    if host.mono_ns(clk) > now + wait + SESSION_STALL_NS {
+        // The wait returned long after its deadline, so its datagrams are a stall's backlog.
+        session_resume_after_stall(mut s, clk)
         return Ok(0u64)
     }
     let mut handled: u64 = 0u64

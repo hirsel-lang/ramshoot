@@ -2595,6 +2595,398 @@ fn law_desktop_session_pacing_tracks_clock_skew(network: Net, clk: Clock, rnd: R
     desktop_pacing_case(network, clk, rnd, tasks, out, 120u32, true, 20833i64, false)
 }
 
+// The law drives two virtual clocks, one for the match server and one for the desktop client,
+// toward the real clock plus a lead. A hitch freezes the client's clock and moves the lead on, so
+// the server plays on through the hitch while the client's worker wakes that much late.
+type PumpOrder: send = PumpFreeze | PumpLead(u64) | PumpThaw
+
+type ClockPumpJob: send {
+    real: Clock,
+    server_hand: ClockHand,
+    client_hand: ClockHand,
+    start_mono_ns: u64,
+    start_wall_ms: u64,
+    orders: Receiver[PumpOrder],
+    acks: Sender[u64],
+}
+
+fn advance_law_hand(mut hand: ClockHand, mono_ns: u64, start_mono_ns: u64, start_wall_ms: u64) {
+    clock.advance_to(mut hand, mono_ns)
+    clock.set_wall(mut hand, start_wall_ms + (mono_ns - start_mono_ns) / 1000000u64)
+}
+
+fn pump_law_clocks(take job: ClockPumpJob) -> Result[(), String] waits {
+    let ClockPumpJob(real, server_hand: take server_hand, client_hand: take client_hand,
+        start_mono_ns, start_wall_ms, orders: take orders, acks: take acks) = take job
+    let mut serving = take server_hand
+    let mut playing = take client_hand
+    let mut lead = 0u64
+    let mut frozen = false
+    loop {
+        let at = host.mono_ns(real) + lead
+        advance_law_hand(mut serving, at, start_mono_ns, start_wall_ms)
+        if !frozen {
+            advance_law_hand(mut playing, at, start_mono_ns, start_wall_ms)
+        }
+        match channel.receive_until(orders, At(real, host.mono_ns(real) + 1000000u64)) {
+            Ok(PumpFreeze) => {
+                frozen = true
+            },
+            Ok(PumpLead(ns)) => {
+                lead += ns
+            },
+            Ok(PumpThaw) => {
+                frozen = false
+            },
+            Error(Empty) => continue,
+            Error(Closed) => return Ok(()),
+        }
+        let moved = host.mono_ns(real) + lead
+        advance_law_hand(mut serving, moved, start_mono_ns, start_wall_ms)
+        if !frozen {
+            advance_law_hand(mut playing, moved, start_mono_ns, start_wall_ms)
+        }
+        let _ = channel.try_send(acks, moved)
+    }
+}
+
+const HITCH_RELAY_HELD: u64 = 64u64
+
+// A loopback relay that, while held, keeps the first datagrams the server sends the client (as a
+// full socket buffer does for a frozen process) and delivers them when released.
+type HitchRelayJob: send {
+    socket: UdpSocket,
+    clock: Clock,
+    server_addr: Addr,
+    hold: Receiver[bool],
+    acks: Sender[u64],
+}
+
+fn relay_hitch_packets(take job: HitchRelayJob) -> Result[(), String] waits {
+    let HitchRelayJob(socket: take socket, clock, server_addr, hold: take hold, acks: take acks) =
+        take job
+    let mut sock = take socket
+    let mut client: Option[Addr] = None
+    let mut rx: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut packets: List[UdpPacket] = list.with_capacity(16u64)
+    let mut held: Bytes = list.with_capacity(HITCH_RELAY_HELD * 1536u64)
+    let mut held_tx: List[UdpTx] = list.with_capacity(HITCH_RELAY_HELD)
+    let mut tx: List[UdpTx] = list.with_capacity(1u64)
+    let mut holding = false
+    loop {
+        match channel.try_receive(hold) {
+            Ok(true) => {
+                holding = true
+                let _ = channel.try_send(acks, 0u64)
+            },
+            Ok(false) => {
+                holding = false
+                let send_by = At(clock, host.mono_ns(clock) + 20000000u64)
+                for i in 0u64 .. list.len(held_tx) {
+                    list.clear(mut tx)
+                    assert(list.push_within(mut tx, held_tx[i]))
+                    if let Error(_) = host.udp_send(mut sock, held, tx, send_by) {
+                        return Error("hitch relay failed to deliver a held datagram")
+                    }
+                }
+                let _ = channel.try_send(acks, list.len(held_tx))
+                list.clear(mut held)
+                list.clear(mut held_tx)
+            },
+            Error(Empty) => {},
+            Error(Closed) => return Ok(()),
+        }
+        list.clear(mut rx)
+        list.clear(mut packets)
+        let until = At(clock, host.mono_ns(clock) + 2000000u64)
+        let Ok(_) = host.udp_recv(mut sock, mut rx, mut packets, until) else {
+            continue
+        }
+        for UdpPacket(peer, at, len, truncated, ..) in packets {
+            if truncated || len == 0u64 {
+                continue
+            }
+            let upstream = peer != server_addr
+            let destination = if upstream {
+                client = Some(peer)
+                server_addr
+            } else if let Some(addr) = client {
+                addr
+            } else {
+                continue
+            }
+            if !upstream && holding {
+                if list.len(held_tx) < HITCH_RELAY_HELD {
+                    let start = list.len(held)
+                    for i in at .. at + len {
+                        assert(list.push_within(mut held, rx[i]))
+                    }
+                    assert(list.push_within(mut held_tx,
+                        UdpTx(to: destination, at: start, len: len, ecn: 0u8, dscp: 0u8)))
+                }
+                continue
+            }
+            list.clear(mut tx)
+            assert(list.push_within(mut tx,
+                UdpTx(to: destination, at: at, len: len, ecn: 0u8, dscp: 0u8)))
+            let send_by = At(clock, host.mono_ns(clock) + 20000000u64)
+            if let Error(_) = host.udp_send(mut sock, rx, tx, send_by) {
+                return Error("hitch relay failed to forward a datagram")
+            }
+        }
+    }
+}
+
+fn pump_order(orders: Sender[PumpOrder], acks: Receiver[u64], clk: Clock, order: PumpOrder) ->
+    Result[u64, String] waits {
+    if let Error(_) = channel.send(orders, order) {
+        return Error("law clock pump stopped")
+    }
+    match channel.receive_until(acks, At(clk, host.mono_ns(clk) + NS_PER_SECOND)) {
+        Ok(at) => Ok(at),
+        Error(_) => Error("law clock pump did not answer"),
+    }
+}
+
+fn relay_order(hold: Sender[bool], acks: Receiver[u64], clk: Clock, holding: bool) -> Result[u64,
+    String] waits {
+    if let Error(_) = channel.send(hold, holding) {
+        return Error("hitch relay stopped")
+    }
+    match channel.receive_until(acks, At(clk, host.mono_ns(clk) + NS_PER_SECOND)) {
+        Ok(count) => Ok(count),
+        Error(_) => Error("hitch relay did not answer"),
+    }
+}
+
+// The player strafes, turning about every 250 ms, so a command the server takes late or not at
+// all puts the server's soldier somewhere the client did not predict.
+type HitchWalk {
+    right: bool,
+    turn_ns: u64,
+}
+
+fn walk_step(session: DesktopSession, clk: Clock, mut walk: HitchWalk) -> Result[(), String] {
+    let now = host.mono_ns(clk)
+    if now < walk.turn_ns {
+        return Ok(())
+    }
+    walk.right = !walk.right
+    walk.turn_ns = now + 250000000u64
+    let mut levels = netcode.types.empty_input_cmd(0u32)
+    levels.move_x = if walk.right {
+        127i8
+    } else {
+        -127i8
+    }
+    let command = client_core.ControlCommand(levels: levels, taps: 0u16,
+        fires: client_core.empty_fire_queue(), capture: 1u64, active: true, jump_held: false,
+        semi_auto: false, seat_request: None)
+    if let Error(_) = channel.try_send(session.requests, Controls(command)) {
+        return Error("desktop worker refused a walking input")
+    }
+    Ok(())
+}
+
+fn drain_audits(ticks: Receiver[PracticeTickAudit], mut latest: PracticeTickAudit) {
+    while let Ok(audit) = channel.try_receive(ticks) {
+        latest = audit
+    }
+}
+
+type HitchWindow {
+    pictures: u64,
+    first_corrections: u64,
+    last_corrections: u64,
+    max_error_m: f32,
+    first: PracticeTickAudit,
+    last: PracticeTickAudit,
+}
+
+// Walks and draws for `span_ns` of real time, keeping the predictor's corrections and the server's
+// acknowledged and starved ticks over the span.
+fn hitch_window(session: DesktopSession, ticks: Receiver[PracticeTickAudit], clk: Clock,
+    span_ns: u64, mut walk: HitchWalk, mut latest: PracticeTickAudit) -> Result[HitchWindow,
+    String] waits {
+    drain_audits(ticks, mut latest)
+    let mut window = HitchWindow(pictures: 0u64, first_corrections: 0u64, last_corrections: 0u64,
+        max_error_m: 0.0f32, first: latest, last: latest)
+    let end = host.mono_ns(clk) + span_ns
+    while host.mono_ns(clk) < end {
+        walk_step(session, clk, mut walk)?
+        let picture = next_pacing_picture(session, clk, host.mono_ns(clk) + NS_PER_SECOND)?
+        if window.pictures == 0u64 {
+            window.first_corrections = picture.vm.net.reconcile_snaps
+        }
+        window.last_corrections = picture.vm.net.reconcile_snaps
+        if float.gt(picture.vm.net.last_reconcile_error_m, window.max_error_m) {
+            window.max_error_m = picture.vm.net.last_reconcile_error_m
+        }
+        window.pictures += 1u64
+        drain_audits(ticks, mut latest)
+    }
+    window.last = latest
+    Ok(window)
+}
+
+fn write_hitch_window(mut line: String, label: String, w: HitchWindow) {
+    string.push(mut line, label)
+    string.push(mut line, " pictures=")
+    string.push_u64(mut line, w.pictures)
+    string.push(mut line, " corrections=")
+    string.push_u64(mut line, w.last_corrections - w.first_corrections)
+    string.push(mut line, " max_error_m=")
+    float.push_fixed64(mut line, float.widen(w.max_error_m), 3u64)
+    string.push(mut line, " acks=")
+    string.push_u64(mut line, int.widen(w.last.ack - w.first.ack))
+    string.push(mut line, " starved=")
+    string.push_u64(mut line, w.last.starved - w.first.starved)
+}
+
+fn hitch_run(session: DesktopSession, ticks: Receiver[PracticeTickAudit], clk: Clock, out: Stdout,
+    hz: u32, stall_ns: u64, orders: Sender[PumpOrder], pumped: Receiver[u64], hold: Sender[bool],
+    held: Receiver[u64]) -> Result[(), String] waits {
+    let settle = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
+    let Ok(_) = channel.receive_until(session.pictures, At(clk, settle)) else {
+        return Error("desktop session did not finish signed UDP admission")
+    }
+    let mut latest = next_audit(ticks, clk, settle)?
+    while latest.ack == 0u32 {
+        latest = next_audit(ticks, clk, settle)?
+    }
+    let mut walk = HitchWalk(right: false, turn_ns: 0u64)
+    let _ = hitch_window(session, ticks, clk, NS_PER_SECOND, mut walk, mut latest)?
+    let before = hitch_window(session, ticks, clk, NS_PER_SECOND, mut walk, mut latest)?
+    relay_order(hold, held, clk, true)?
+    pump_order(orders, pumped, clk, PumpFreeze)?
+    drain_audits(ticks, mut latest)
+    let frozen = latest
+    pump_order(orders, pumped, clk, PumpLead(stall_ns))?
+    let stall_ticks: u32 = int.narrow(stall_ns * int.widen(hz) / NS_PER_SECOND)
+    let caught_up_by = host.mono_ns(clk) + 30u64 * NS_PER_SECOND
+    while latest.tick < frozen.tick + stall_ticks {
+        // The player keeps pressing keys while the session worker is frozen.
+        let _ = walk_step(session, clk, mut walk)
+        latest = next_audit(ticks, clk, caught_up_by)?
+    }
+    pump_order(orders, pumped, clk, PumpThaw)?
+    host.sleep_until(clk, host.mono_ns(clk) + 20000000u64)
+    let backlog = relay_order(hold, held, clk, false)?
+    let resumed = hitch_window(session, ticks, clk, NS_PER_SECOND, mut walk, mut latest)?
+    let after = hitch_window(session, ticks, clk, NS_PER_SECOND, mut walk, mut latest)?
+    let mut line = string.with_capacity(256u64)
+    string.push_u64(mut line, stall_ns / NS_PER_SECOND)
+    string.push(mut line, " s hitch, ")
+    string.push_u64(mut line, backlog)
+    string.push(mut line, " held datagrams;")
+    write_hitch_window(mut line, " before", before)
+    string.push(mut line, ";")
+    write_hitch_window(mut line, " resuming", resumed)
+    string.push(mut line, ";")
+    write_hitch_window(mut line, " after", after)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(resumed.pictures > 0u64 && after.pictures >= 20u64,
+        "the session must keep drawing the match after the hitch")?
+    require(after.first.ack > frozen.tick + stall_ticks && after.last.ack - after.first.ack +
+        6u32 >= hz,
+        "the server must keep the player and take a command every tick after the hitch")?
+    require(after.last.starved - after.first.starved <= before.last.starved - before.first.starved +
+        6u64, "the client's commands must reach the server in time again after the hitch")?
+    require(after.last_corrections - after.first_corrections <= before.last_corrections -
+        before.first_corrections + 2u64 && (float.le(after.max_error_m, before.max_error_m *
+        2.0f32) || float.le(after.max_error_m, 0.25f32)),
+        "prediction must agree with the server after the hitch as it did before it")
+}
+
+// Lane hitch: the session worker wakes 2 s or 8 s late, as on a loaded host, and the client
+// must take the match up again rather than quit it.
+fn desktop_hitch_case(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out: Stdout,
+    stall_ns: u64) -> Result[(), String] waits {
+    let hz = SOLO_HZ
+    let start_mono = host.mono_ns(clk)
+    let start_wall = host.wall_ms(clk)
+    let (server_clk, take server_hand): (Clock, ClockHand) = provide.clock(start_mono, start_wall)
+    let (client_clk, take client_hand): (Clock, ClockHand) = provide.clock(start_mono, start_wall)
+    let (take orders, take order_inbox): (Sender[PumpOrder], Receiver[PumpOrder]) = channel.new(
+        1u64)
+    let (take pump_acks, take pumped): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let pump = task.spawn(tasks, bytes 1048576u64, ClockPumpJob(real: clk,
+        server_hand: take server_hand, client_hand: take client_hand, start_mono_ns: start_mono,
+        start_wall_ms: start_wall, orders: take order_inbox, acks: take pump_acks), pump_law_clocks)
+    let (take announced, take endpoint): (Sender[Addr], Receiver[Addr]) = channel.new(1u64)
+    let (take telemetry, take ticks): (Sender[PracticeTickAudit], Receiver[PracticeTickAudit]) =
+        channel.new(256u64)
+    let key = b"ramshoot-client-app-law-ticket-key"
+    let config = server.MatchServerConfig(match_id: MATCH_ID, seed: MAP_SEED, zone: "solo",
+        tick_hz: hz, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, cookie_k0: 123u64,
+        cookie_k1: 456u64, ticket_key: clone(key), enable_fow: true, max_slots_per_source: 254u16)
+    let epoch = server.configured_match_epoch(config)
+    let worker = task.spawn(tasks, bytes 268435456u64, AuditedPracticeJob(network: network,
+        clock: server_clk, tasks: tasks, config: take config, skew_ns: 0i64, ready: take announced,
+        ticks: take telemetry), audited_practice)
+    let Ok(addr) = channel.receive(endpoint) else {
+        return Error("audited practice did not publish a listening address")
+    }
+    let options = UdpOptions(slots: 16u32, slot_bytes: 1536u32, recv_bytes: 262144u32,
+        send_bytes: 262144u32)
+    let Ok((take socket, relay_addr)) = host.udp_bind(network,
+        Addr(ip: net.LOCALHOST_V4, port: 0u16), options) else {
+        return Error("could not bind the hitch UDP relay")
+    }
+    let (take hold, take holds): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let (take relay_acks, take held): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let relay = task.spawn(tasks, bytes 4194304u64, HitchRelayJob(socket: take socket, clock: clk,
+        server_addr: addr, hold: take holds, acks: take relay_acks), relay_hitch_packets)
+    let mut entropy: Bytes = list.with_capacity(8u64)
+    host.random(rnd, mut entropy)
+    let nonce: u64 = list.word_be(entropy, 0u64)
+    let grant = fleet_control.grant_join_ticket(take key, MATCH_ID, nonce, "hitch law", "Tester",
+        host.wall_ms(server_clk), fleet_control.DIRECTORY_TICKET_TTL_MS, fleet_control.GrantContext(
+        epoch: epoch, reservation: 1u64, instance: std.sha256.hash(entropy),
+        carrier: fleet_control.GRANT_NATIVE))
+    let session = start_desktop_session(network, client_clk, tasks, SessionConnect(
+        endpoint: relay_addr, grant: fleet_control.practice_grant(take grant)?, nonce: nonce,
+        team: game_rules.TEAM_A_U8, class_id: game_rules.CLASS_ENGINEER, choose_deploy: false))
+    let outcome = hitch_run(session, ticks, clk, out, hz, stall_ns, orders, pumped, hold, held)
+    // Closing the request queue ends a running worker; one that already quit names why.
+    let DesktopSession(requests: take requests, demand: take demand, worker: take running, ..) =
+        take session
+    drop(take requests)
+    drop(take demand)
+    let ended: Option[String] = match take running {
+        Some(take handle) => match task.join(take handle) {
+            Ok(Ok(())) => None,
+            Ok(Error(take end)) => Some(session_end_text(take end)),
+            Error(_) => Some("the session worker trapped"),
+        },
+        None => None,
+    }
+    let _ = std.task.cancel_join(take relay)
+    let _ = std.task.cancel_join(take worker)
+    drop(take orders)
+    let _ = task.join(take pump)
+    match (take outcome, take ended) {
+        (Ok(()), None) => Ok(()),
+        (Ok(()), Some(take reason)) => Error(take reason),
+        (Error(take message), None) => Error(take message),
+        (Error(take message), Some(take reason)) => {
+            let mut text = take message
+            string.push(mut text, ": ")
+            string.push(mut text, reason)
+            Error(take text)
+        },
+    }
+}
+
+@test
+fn law_desktop_session_resumes_the_match_after_a_hitch(network: Net, clk: Clock, rnd: Random,
+    tasks: Tasks, out: Stdout) -> Result[(), String] waits {
+    desktop_hitch_case(network, clk, rnd, tasks, out, 2u64 * NS_PER_SECOND)?
+    desktop_hitch_case(network, clk, rnd, tasks, out, 8u64 * NS_PER_SECOND)
+}
+
 // Shards are drawn only in the alpha pass, so a burst with no solid particle alive must still
 // reach the frame: the contact buffer that holds each shard's ground plane is uploaded whenever
 // any particle is live. With a stale (zeroed) contact buffer every shard snaps to y = 0, under

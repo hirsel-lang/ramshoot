@@ -179,6 +179,29 @@ fn connect_desktop_session(network: Net, clock: Clock, take connect: SessionConn
     Error(Unanswered)
 }
 
+/// Takes the hand-offs a stalled worker missed: the newest levels and loadout requests stand,
+/// while presses, taps and voice from before the resume are stale and dropped.
+fn drop_stale_requests(mut session: client_core.ClientSession, inbox: Receiver[SessionRequest],
+    mut command: client_core.ControlCommand) -> Result[bool, String] waits {
+    loop {
+        match channel.try_receive(inbox) {
+            Ok(Controls(input)) => {
+                let mut levels = input
+                levels.taps = 0u16
+                levels.fires = client_core.empty_fire_queue()
+                client_core.merge_control_command(mut command, levels)?
+            },
+            Ok(Loadout(request)) => client_core.session_send_loadout(mut session, request)?,
+            Ok(Voice(_)) => {},
+            Error(Empty) => break,
+            Error(Closed) => return Ok(false),
+        }
+    }
+    command.taps = 0u16
+    command.fires = client_core.empty_fire_queue()
+    Ok(true)
+}
+
 fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inbox: Receiver[
     SessionRequest], demand: Receiver[bool], pictures: Sender[client_core.ClientView]) -> Result[(),
     String] waits {
@@ -186,12 +209,38 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
     let mut command = client_core.neutral_control_command()
     let mut tick = tick_deadline(host.mono_ns(clock), session.tick_hz)
     // Snapshots acknowledge input 0 until the server consumes this session's first command, so
-    // measure acknowledgement lag from the join tick at the earliest.
-    let joined_tick = session.net.client_tick
+    // measure acknowledgement lag from the join tick at the earliest, and from the tick a resumed
+    // session resynchronised to.
+    let mut ack_floor = session.net.client_tick
     let mut previous_tick_ns = tick.next_ns
     advance_deadline(mut tick)
     let mut revisions = client_core.published_revisions(session)
+    let mut resumes = session.stats.stall_resumes
+    let mut resyncing = false
     loop {
+        let stalled_at = host.mono_ns(clock)
+        if stalled_at > tick.next_ns + client_core.SESSION_STALL_NS && resumes ==
+            session.stats.stall_resumes {
+            client_core.session_resume_after_stall(mut session, clock)
+        }
+        if resumes != session.stats.stall_resumes {
+            // The ticks the stall skipped are gone: tick on from now and send the inputs that
+            // time the session's lead afresh, as after admission, without its stale presses.
+            resumes = session.stats.stall_resumes
+            if !drop_stale_requests(mut session, inbox, mut command)? {
+                return Ok(())
+            }
+            let now = host.mono_ns(clock)
+            tick = tick_deadline(now, session.tick_hz)
+            previous_tick_ns = now
+            advance_deadline(mut tick)
+            ack_floor = session.net.client_tick
+            resyncing = true
+        }
+        if resyncing && session.net.clock_ctrl.synced {
+            ack_floor = session.net.client_tick
+            resyncing = false
+        }
         for _ in 0u64 .. 64u64 {
             match channel.try_receive(inbox) {
                 Ok(Controls(input)) => client_core.merge_control_command(mut command, input)?,
@@ -206,18 +255,25 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
             }
         }
         let now = host.mono_ns(clock)
-        if now > tick.next_ns + 500000000u64 {
-            return Error("Desktop session clock lost its baseline. Join again.")
-        }
         if let Some(take notice) = client_core.session_timeout_notice(
             client_core.session_snapshot_age_ms(session, now),
-            client_core.session_unacked_input_ms(session, joined_tick)) {
+            client_core.session_unacked_input_ms(session, ack_floor)) {
             return Error(take notice)
         }
         if now >= tick.next_ns {
             client_core.session_render(mut session, clock)
-            let (cmd, press) = client_core.tick_command(mut command, session.hud.vm,
-                previous_tick_ns, tick.next_ns, now)
+            let (cmd, press) = if resyncing {
+                // Until the session times its lead again, its ticks are behind the server's,
+                // which drops their commands: keep presses and taps for the ticks it accepts.
+                let mut levels = command
+                levels.taps = 0u16
+                levels.fires = client_core.empty_fire_queue()
+                client_core.tick_command(mut levels, session.hud.vm, previous_tick_ns, tick.next_ns,
+                    now)
+            } else {
+                client_core.tick_command(mut command, session.hud.vm, previous_tick_ns,
+                    tick.next_ns, now)
+            }
             let _ = client_core.session_send_ordered_input(mut session, clock, cmd, press)?
             previous_tick_ns = tick.next_ns
             let interval_ns = client_core.session_next_tick_dt_ns(session)
