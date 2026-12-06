@@ -87,11 +87,27 @@ pub type MapPoint: cross {
     z_fraction: f32,
 }
 
-pub type SpawnMarker: cross {
-    entity_id: u16,
+/// A squad spawn on the Deploy map: the squad leader, the squad beacon or a squad vehicle with a
+/// free seat, and why it cannot be chosen right now (`SQUAD_SPAWN_READY` when it can).
+pub type SquadSpawnChoice: cross {
+    kind: u8,
+    target: u16,
     x_fraction: f32,
     z_fraction: f32,
+    refusal: u8,
+    cooldown_s: u8,
 }
+
+pub const SQUAD_SPAWN_READY: u8 = 0u8
+
+pub const SQUAD_SPAWN_IN_COMBAT: u8 = 1u8
+
+pub const SQUAD_SPAWN_DOWN: u8 = 2u8
+
+pub const SQUAD_SPAWN_COOLDOWN: u8 = 3u8
+
+/// Leader, beacon and up to four squad vehicles.
+pub const SQUAD_SPAWN_CHOICES: u64 = 6u64
 
 pub type LobbyTabKeys: cross {
     tab_quick: bool,
@@ -184,7 +200,7 @@ pub type LobbyOverlayModel {
     display_trial: Option[u64],
     /// The displays, modes and window sizes the Video tab offers.
     display_menu: client_core.DisplayMenu,
-    squad_spawns: Inline[Option[SpawnMarker], 7],
+    squad_spawns: Inline[Option[SquadSpawnChoice], 6],
     /// The code of the room being joined or played, for the player to pass on; empty otherwise.
     room_code: String,
     clipboard: ClipboardNote,
@@ -259,7 +275,7 @@ pub fn empty_lobby_model() -> LobbyOverlayModel {
         desktop_settings_notice: "",
         display_trial: None,
         display_menu: client_core.empty_display_menu(),
-        squad_spawns: [None; 7],
+        squad_spawns: [None; 6],
         room_code: "",
         clipboard: NoClipboardNote,
     )
@@ -391,31 +407,112 @@ pub fn lobby_deploy_targets(
         model.flags_contested[i] = vm.flags[i].contested
         model.flag_points[i] = lobby_map_point(vm.flags[i].pos_x, vm.flags[i].pos_z)
     }
-    model.squad_spawns = [None; 7]
-    if vm.local_squad == game_rules.UNASSIGNED_SQUAD {
+    model.squad_spawns = [None; 6]
+    let sq = vm.squad_spawn
+    if vm.local_squad == game_rules.UNASSIGNED_SQUAD || !sq.valid {
         return
     }
     let mut slot = 0u64
-    for i in 0u64 .. int.widen(interp.count) {
-        let entity = interp.entities[i]
-        if entity.team != vm.local_team
-            || entity.squad_id != vm.local_squad
-            || entity.life_state != game_rules.LIFE_ALIVE {
-            continue
-        }
-        let at = lobby_map_point(entity.x, entity.z)
-        model.squad_spawns[
-            slot
-        ] = Some(SpawnMarker(
-            entity_id: entity.entity_id,
-            x_fraction: at.x_fraction,
-            z_fraction: at.z_fraction,
-        ))
-        slot += 1u64
-        if slot == 7u64 {
+    if sq.leader_id != vm.local_id {
+        for i in 0u64 .. int.widen(interp.count) {
+            let e = interp.entities[i]
+            if e.entity_id != sq.leader_id || e.life_state == game_rules.LIFE_DEAD {
+                continue
+            }
+            let at = lobby_map_point(e.x, e.z)
+            let refusal = if !sq.leader_alive || e.life_state != game_rules.LIFE_ALIVE {
+                SQUAD_SPAWN_DOWN
+            } else if sq.leader_in_combat {
+                SQUAD_SPAWN_IN_COMBAT
+            } else {
+                SQUAD_SPAWN_READY
+            }
+            model.squad_spawns[
+                slot
+            ] = Some(SquadSpawnChoice(
+                kind: server.SPAWN_SQUAD_LEADER,
+                target: 0u16,
+                x_fraction: at.x_fraction,
+                z_fraction: at.z_fraction,
+                refusal: refusal,
+                cooldown_s: 0u8,
+            ))
+            slot += 1u64
             break
         }
     }
+    if sq.beacon {
+        let at = lobby_map_point(sq.beacon_x, sq.beacon_z)
+        let cooling = float.gt(sq.cooldown_s, 0.0f32)
+        let whole: Result[
+            u8,
+            FloatError,
+        ] = float.to_int(std.float.clamp_f32(float.ceil(sq.cooldown_s), 0.0f32, 255.0f32))
+        let secs: u8 = match whole {
+            Ok(v) => v,
+            Error(_) => 0u8,
+        }
+        model.squad_spawns[
+            slot
+        ] = Some(SquadSpawnChoice(
+            kind: server.SPAWN_SQUAD_BEACON,
+            target: 0u16,
+            x_fraction: at.x_fraction,
+            z_fraction: at.z_fraction,
+            refusal: if cooling {
+                SQUAD_SPAWN_COOLDOWN
+            } else {
+                SQUAD_SPAWN_READY
+            },
+            cooldown_s: secs,
+        ))
+        slot += 1u64
+    }
+    for vi in 0u64 .. client_core.MAX_REPLICATED_VEHICLES {
+        if slot == SQUAD_SPAWN_CHOICES {
+            break
+        }
+        let v = interp.vehicles[vi]
+        if !v.active || v.destroyed || !vehicle_has_free_seat(v.seats, v.occupied_mask) {
+            continue
+        }
+        let vid: u16 = server.SERVER_VEHICLE_ENTITY_BASE + int.truncate(vi)
+        let mut crewed = false
+        for i in 0u64 .. int.widen(interp.count) {
+            let e = interp.entities[i]
+            if e.entity_id != vm.local_id
+                && e.team == vm.local_team
+                && e.squad_id == vm.local_squad
+                && e.life_state == game_rules.LIFE_ALIVE
+                && e.vehicle_id == vid {
+                crewed = true
+                break
+            }
+        }
+        if crewed {
+            let at = lobby_map_point(v.x, v.z)
+            model.squad_spawns[
+                slot
+            ] = Some(SquadSpawnChoice(
+                kind: server.SPAWN_SQUAD_VEHICLE,
+                target: int.truncate(vi),
+                x_fraction: at.x_fraction,
+                z_fraction: at.z_fraction,
+                refusal: SQUAD_SPAWN_READY,
+                cooldown_s: 0u8,
+            ))
+            slot += 1u64
+        }
+    }
+}
+
+fn vehicle_has_free_seat(seats: u8, occupied_mask: u8) -> bool noalloc {
+    for k in 0u8 .. seats {
+        if k < 8u8 && (occupied_mask >> k) & 1u8 == 0u8 {
+            return true
+        }
+    }
+    false
 }
 
 pub fn lobby_quick_loadout(overlay: LobbyOverlay) -> DeployChoice noalloc {
@@ -1829,7 +1926,7 @@ fn menu_binding_row(
     mut ui: LobbyOverlay,
     mut f: Flow,
     action: u64,
-    b: Inline[u16, 46],
+    b: Inline[u16, 48],
 ) -> Option[u8] {
     let name = client_core.action_name(action)
     let cells = menu_setting_row(mut ui, mut f, name)
@@ -3955,12 +4052,49 @@ fn menu_spawn_valid(choice: DeployChoice, model: LobbyOverlayModel) -> bool {
     }
     for marker in model.squad_spawns {
         if let Some(spawn) = marker {
-            if spawn.entity_id == choice.spawn_target {
-                return true
+            if spawn.kind == choice.spawn_kind && spawn.target == choice.spawn_target {
+                return spawn.refusal == SQUAD_SPAWN_READY
             }
         }
     }
     false
+}
+
+fn squad_spawn_label(kind: u8) -> String noalloc {
+    if kind == server.SPAWN_SQUAD_LEADER {
+        "LEAD"
+    } else if kind == server.SPAWN_SQUAD_BEACON {
+        "BCN"
+    } else {
+        "VEH"
+    }
+}
+
+/// Why a squad spawn cannot be chosen, for the status line, or "" when it can.
+fn squad_spawn_refusal(spawn: SquadSpawnChoice) -> String noalloc {
+    if spawn.refusal == SQUAD_SPAWN_IN_COMBAT {
+        "Unavailable: squad leader in combat"
+    } else if spawn.refusal == SQUAD_SPAWN_DOWN {
+        "Unavailable: squad leader down"
+    } else if spawn.refusal == SQUAD_SPAWN_COOLDOWN {
+        "Unavailable: beacon cooling down"
+    } else {
+        ""
+    }
+}
+
+/// The short caption under an unavailable squad spawn chip.
+fn squad_spawn_caption(mut t: Bytes, spawn: SquadSpawnChoice) {
+    list.clear(mut t)
+    if spawn.refusal == SQUAD_SPAWN_IN_COMBAT {
+        menu_append(mut t, "IN COMBAT")
+    } else if spawn.refusal == SQUAD_SPAWN_DOWN {
+        menu_append(mut t, "DOWN")
+    } else if spawn.refusal == SQUAD_SPAWN_COOLDOWN {
+        menu_append(mut t, "COOLDOWN ")
+        menu_number(mut t, int.widen(spawn.cooldown_s))
+        menu_append(mut t, " S")
+    }
 }
 
 fn menu_class_name(class: u8) -> String noalloc {
@@ -4063,6 +4197,7 @@ fn menu_deploy_map(
     let names: Inline[String, 5] = ["A3", "B-2", "R-17", "EAST", "S-6"]
     let cap = ts_caption(u)
     let chip_h = us(u, 24.0f32)
+    let note_h = us(u, 16.0f32)
     let mut refusal = ""
     for i in 0u64 .. 5u64 {
         let id: u16 = int.narrow(i)
@@ -4108,27 +4243,44 @@ fn menu_deploy_map(
     }
     for marker in model.squad_spawns {
         if let Some(spawn) = marker {
-            let chip = menu_map_chip(map, spawn.x_fraction, spawn.z_fraction, chip_h, chip_h)
-            let selected = choice.spawn_kind == server.SPAWN_SQUADMATE
-                && choice.spawn_target == spawn.entity_id
-            if menu_chip(
-                mut ui,
-                chip,
-                "+",
-                if selected {
-                    col_ochre()
-                } else {
-                    col_ink()
-                },
-                if selected {
-                    col_ink()
-                } else {
-                    col_paper()
-                },
-                col_enamel_green(),
-                true,
-            ) {
-                choose_spawn(mut choice, server.SPAWN_SQUADMATE, spawn.entity_id)
+            let label = squad_spawn_label(spawn.kind)
+            let chip_w = px(str_width(ui.face, cap, label)) + 2.0f32 * us(u, 8.0f32)
+            let chip = menu_map_chip(map, spawn.x_fraction, spawn.z_fraction, chip_w, chip_h)
+            let selected = choice.spawn_kind == spawn.kind && choice.spawn_target == spawn.target
+            let enabled = spawn.refusal == SQUAD_SPAWN_READY
+            if !enabled && ui_im.rect_contains(chip, ui.ctx.input.pointer) {
+                refusal = squad_spawn_refusal(spawn)
+            }
+            let (bg, fg) = if selected {
+                (col_ochre(), col_ink())
+            } else if enabled {
+                (col_ink(), col_paper())
+            } else {
+                (col_paper(), col_ink_muted())
+            }
+            if menu_chip(mut ui, chip, label, bg, fg, col_enamel_green(), enabled) {
+                choose_spawn(mut choice, spawn.kind, spawn.target)
+            }
+            if !enabled {
+                squad_spawn_caption(mut ui.text, spawn)
+                let note_w = px(text_width(ui.face, cap, ui.text)) + 2.0f32 * us(u, 4.0f32)
+                let below = float.le(chip.y + chip.h + note_h, map.y + map.h)
+                let note = ui_im.rect(
+                    std.float.clamp_f32(
+                        chip.x + (chip.w - note_w) * 0.5f32,
+                        map.x,
+                        map.x + map.w - note_w,
+                    ),
+                    if below {
+                        chip.y + chip.h
+                    } else {
+                        chip.y - note_h
+                    },
+                    note_w,
+                    note_h,
+                )
+                ui_im.draw.rect_filled(mut ui.ctx, note, col_signal_red())
+                menu_text(mut ui, cap, note, ALIGN_CENTER, col_paper(), false)
             }
         }
     }

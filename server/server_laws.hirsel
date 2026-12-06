@@ -1383,7 +1383,7 @@ fn law_3_254_bot_loopback_udp_soak(
         let ticket = fleet_control.sign_join_ticket(
             key,
             match_id,
-            (bi >> 3u64) + 1u64,
+            bi / 5u64 + 1u64,
             make_player_id(bi),
             "Tester",
             now_ms,
@@ -3810,6 +3810,10 @@ fn law_lobby_squad_cohesion_and_sealed_loadout(
             && srv.rules.combatants.squad_id[bi] == sid
             && srv.rules.combatants.team[bi] == game_rules.TEAM_B_U8,
     )
+    // Squads hold five: neither the bot fill nor a lobby squad joining it ever goes past that.
+    for s in 0u64 .. game_rules.MAX_SQUADS {
+        require(srv.rules.squads.squads[s].member_count <= 5u8, "a squad grew past five soldiers")?
+    }
     // The retired public desktop key, in the shape the old direct-playtest path admitted.
     let desktop = fleet_control.sign_join_ticket(
         b"ramshoot-wave1-directory-ticket-key-v1",
@@ -8355,5 +8359,203 @@ fn law_player_name_event_round_trip() -> Result[(), String] {
             )?
         }
     }
+    Ok(())
+}
+
+fn squad_redeploy(mut srv: MatchServer, pid: u64, kind: u8, target: u16) -> u8 {
+    let req = LoadoutRequest(
+        class_id: srv.rules.combatants.class_id[pid],
+        primary_weapon_id: srv.rules.weapons.primary_id[pid],
+        optic_id: game_rules.OPTIC_STOCK,
+        spawn_kind: kind,
+        spawn_target_id: target,
+        flags: 0u8,
+    )
+    apply_loadout(mut srv, pid, req)
+}
+
+fn kill_for_redeploy(mut srv: MatchServer, pid: u64) {
+    let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(pid))
+    game_rules.finalize_death(mut srv.rules, pid)
+    srv.rules.combatants.respawn_cooldown_ticks[pid] = 0u16
+}
+
+// The squad spawns through the authoritative loadout path: the leader takes squadmates beside
+// them unless they are under fire; the beacon takes one squadmate per cooldown until an enemy
+// blast (never a friendly one) destroys it; a squad vehicle takes a squadmate into a free seat
+// only while a living squadmate crews it.
+@test
+fn law_squad_spawns_on_leader_beacon_and_vehicle(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let cfg = default_test_server_cfg(14077u64, 0x14077a01u64, false)
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let _ = result.unwrap(fill_bots(mut srv, 24u16))
+    // A squad of at least two with its leader, and an enemy to shoot at them.
+    let mut leader = SERVER_MAX_PLAYERS
+    let mut mate = SERVER_MAX_PLAYERS
+    for sid in 0u64 .. game_rules.MAX_SQUADS {
+        let sq = srv.rules.squads.squads[sid]
+        if sq.member_count >= 2u8 && sq.team == game_rules.TEAM_A_U8 {
+            leader = int.widen(sq.leader_id)
+            mate = if sq.members[0] == sq.leader_id {
+                int.widen(sq.members[1])
+            } else {
+                int.widen(sq.members[0])
+            }
+            break
+        }
+    }
+    let mut enemy = SERVER_MAX_PLAYERS
+    let mut friend = SERVER_MAX_PLAYERS
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if !player_present(srv, pid) || pid == leader || pid == mate {
+            continue
+        }
+        if srv.rules.combatants.team[pid] == game_rules.TEAM_B_U8 && enemy == SERVER_MAX_PLAYERS {
+            enemy = pid
+        } else if srv.rules.combatants.team[pid] == game_rules.TEAM_A_U8
+            && friend == SERVER_MAX_PLAYERS {
+            friend = pid
+        }
+    }
+    require(
+        leader < SERVER_MAX_PLAYERS
+            && mate < SERVER_MAX_PLAYERS
+            && enemy < SERVER_MAX_PLAYERS
+            && friend < SERVER_MAX_PLAYERS,
+        "the bot fill left no squad of two with an enemy",
+    )?
+    let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(leader))
+    let lp = bot_position(srv, leader)
+    require(spawn_supported(srv.map.world, lp), "the leader must stand on support")?
+    // Leader under real fire: refused as in combat.
+    kill_for_redeploy(mut srv, mate)
+    require(
+        game_rules.apply_damage(
+            mut srv.rules,
+            int.truncate(enemy),
+            int.truncate(leader),
+            game_rules.WPN_SIDEARM,
+            10.0f32,
+            HitLimb,
+        )
+            > 0i32,
+        "the enemy shot must wound the leader",
+    )?
+    require(
+        squad_redeploy(mut srv, mate, SPAWN_SQUAD_LEADER, 0u16) == LOADOUT_LEADER_IN_COMBAT
+            && srv.rules.combatants.life_state[mate] == game_rules.LIFE_DEAD,
+        "a spawn on a leader under fire must be refused as in combat",
+    )?
+    srv.rules.combatants.in_combat_ticks[leader] = 0u16
+    require(
+        squad_redeploy(mut srv, mate, SPAWN_SQUAD_LEADER, 0u16) == LOADOUT_ACCEPTED,
+        "a spawn on a quiet leader must be accepted",
+    )?
+    let mp = bot_position(srv, mate)
+    let dx = mp.x - lp.x
+    let dy = mp.y - lp.y
+    let dz = mp.z - lp.z
+    require(
+        srv.rules.combatants.life_state[mate] == game_rules.LIFE_ALIVE
+            && spawn_supported(srv.map.world, mp)
+            && float.le(dx * dx + dz * dz, 2.0f32 * 2.0f32)
+            && float.le(float.abs(dy), 1.0f32),
+        "a leader spawn must stand on support beside the leader",
+    )?
+    // A downed leader takes nobody.
+    kill_for_redeploy(mut srv, mate)
+    srv.rules.combatants.life_state[leader] = game_rules.LIFE_DOWNED
+    require(
+        squad_redeploy(mut srv, mate, SPAWN_SQUAD_LEADER, 0u16) == LOADOUT_LEADER_DOWN,
+        "a spawn on a downed leader must be refused",
+    )?
+    srv.rules.combatants.life_state[leader] = game_rules.LIFE_ALIVE
+    // Beacon: refused before it stands; the leader plants it; one spawn, then the cooldown.
+    require(
+        squad_redeploy(mut srv, mate, SPAWN_SQUAD_BEACON, 0u16) == LOADOUT_NO_BEACON,
+        "a beacon spawn with no beacon must be refused",
+    )?
+    require(
+        !game_rules.squad_place_beacon(mut srv.rules, mate),
+        "only the squad leader may plant the beacon",
+    )?
+    require(game_rules.squad_place_beacon(mut srv.rules, leader), "the leader must plant a beacon")?
+    require(
+        squad_redeploy(mut srv, mate, SPAWN_SQUAD_BEACON, 0u16) == LOADOUT_ACCEPTED,
+        "a beacon spawn must be accepted",
+    )?
+    let bp = bot_position(srv, mate)
+    let bx = bp.x - lp.x
+    let bz = bp.z - lp.z
+    require(
+        spawn_supported(srv.map.world, bp) && float.le(bx * bx + bz * bz, 0.01f32),
+        "a beacon spawn must stand on the beacon",
+    )?
+    kill_for_redeploy(mut srv, mate)
+    require(
+        squad_redeploy(mut srv, mate, SPAWN_SQUAD_BEACON, 0u16) == LOADOUT_BEACON_COOLDOWN,
+        "a second beacon spawn inside the cooldown must be refused",
+    )?
+    // A friendly rocket at the beacon leaves it; an enemy one destroys it. The leader walks off
+    // first, so the blasts find only the beacon.
+    game_rules.set_player_position(mut srv.rules, leader, lp.x, lp.y, lp.z + 20.0f32)
+    let at = math3d.vec3.new(lp.x, lp.y + 0.3f32, lp.z)
+    let r = game_rules.weapon_spec(game_rules.WPN_RPG7).carve.splash_radius_m
+    apply_explosion_splash(mut srv, friend, game_rules.WPN_RPG7, at, r)
+    let sid: u64 = int.widen(srv.rules.combatants.squad_id[leader])
+    require(srv.rules.squads.squads[sid].beacon_hp > 0i32, "a friendly blast destroyed the beacon")?
+    apply_explosion_splash(mut srv, enemy, game_rules.WPN_RPG7, at, r)
+    srv.rules.squads.squads[sid].beacon_cooldown_ticks = 0u16
+    require(
+        squad_redeploy(mut srv, mate, SPAWN_SQUAD_BEACON, 0u16) == LOADOUT_NO_BEACON,
+        "a beacon spawn after an enemy rocket destroyed it must be refused",
+    )?
+    // Squad vehicle: refused while no squadmate crews it, then a free seat aboard.
+    let mut vslot = vehicles.NO_SLOT
+    for vi in 0u32 .. srv.battlefield.slot_count {
+        let v = srv.battlefield.slots[vi]
+        if v.active
+            && !v.destroyed
+            && v.seat_count >= 2u8
+            && v.seats[0] == vehicles.NO_OCCUPANT
+            && v.seats[1] == vehicles.NO_OCCUPANT {
+            vslot = vi
+            break
+        }
+    }
+    require(vslot != vehicles.NO_SLOT, "the map needs an empty two-seat vehicle")?
+    let target: u16 = int.truncate(vslot)
+    require(
+        squad_redeploy(mut srv, mate, SPAWN_SQUAD_VEHICLE, target) == LOADOUT_VEHICLE_UNAVAILABLE,
+        "a vehicle no squadmate crews must be refused",
+    )?
+    let _ = game_rules.apply_damage(
+        mut srv.rules,
+        int.truncate(enemy),
+        int.truncate(leader),
+        game_rules.WPN_SIDEARM,
+        10.0f32,
+        HitLimb,
+    )
+    require(
+        vehicles.enter_seat(mut srv.battlefield, vslot, int.truncate(leader), 0u64) == Seated,
+        "the leader must take the driver seat",
+    )?
+    require(
+        squad_redeploy(mut srv, mate, SPAWN_SQUAD_VEHICLE, target) == LOADOUT_ACCEPTED,
+        "a crewed squad vehicle under fire must still take the squadmate",
+    )?
+    let (seat_slot, seat) = vehicles.find_player_seat(srv.battlefield, int.truncate(mate))
+    require(
+        seat_slot == vslot
+            && seat != 0u64
+            && srv.rules.combatants.life_state[mate] == game_rules.LIFE_ALIVE,
+        "the squadmate must spawn into a free seat of that vehicle",
+    )?
+    close_match_server(take srv)
     Ok(())
 }

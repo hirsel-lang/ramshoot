@@ -267,6 +267,10 @@ pub type MatchServer {
     conquest_sync_cursor: u8,
     score_sync_cursor: u64,
     name_sync_cursor: u64,
+    // Last squad spawn state sent per squad; a changed squad is resent at once, and one squad per
+    // tick is resent in rotation so late joiners converge.
+    squad_sync_sent: Inline[u64, 64],
+    squad_sync_cursor: u64,
     ch0_aux_seq: u16,
     voip_recv_talkers: List[Inline[u16, 6]],
     voip_recv_ticks: List[Inline[u32, 6]],
@@ -649,6 +653,8 @@ fn build_match(
         conquest_sync_cursor: 0u8,
         score_sync_cursor: 0u64,
         name_sync_cursor: 0u64,
+        squad_sync_sent: [0u64; 64],
+        squad_sync_cursor: 0u64,
         ch0_aux_seq: 1u16,
         voip_recv_talkers: take voip_recv_talkers,
         voip_recv_ticks: take voip_recv_ticks,
@@ -1656,6 +1662,86 @@ pub fn expire_idle_peers(mut srv: MatchServer, now_ns: u64, idle_ns: u64) waits 
     }
 }
 
+// The free seat a dead player may spawn into: a live hull of the player's team crewed by a
+// living squadmate, gunner and passenger seats before the driver's.
+pub fn squad_vehicle_seat(srv: MatchServer, slot: u64, vehicle: u16) -> Option[(u32, u64)] noalloc {
+    let vslot: u32 = int.widen(vehicle)
+    if slot >= SERVER_MAX_PLAYERS || vslot >= srv.battlefield.slot_count {
+        return None
+    }
+    let my_squad = srv.rules.combatants.squad_id[slot]
+    if my_squad == game_rules.UNASSIGNED_SQUAD {
+        return None
+    }
+    let v = srv.battlefield.slots[vslot]
+    if !v.active || v.destroyed {
+        return None
+    }
+    let n: u64 = int.widen(v.seat_count)
+    let mut crewed = false
+    let mut free: Option[u64] = None
+    for k in 0u64 .. n {
+        let occ = v.seats[k]
+        if occ == vehicles.NO_OCCUPANT {
+            if k > 0u64 && option.is_none(free) {
+                free = Some(k)
+            }
+            continue
+        }
+        let oid: u64 = int.widen(occ)
+        if oid < SERVER_MAX_PLAYERS
+            && oid != slot
+            && player_present(srv, oid)
+            && srv.rules.combatants.squad_id[oid] == my_squad
+            && srv.rules.combatants.life_state[oid] == game_rules.LIFE_ALIVE {
+            crewed = true
+        }
+    }
+    if !crewed {
+        return None
+    }
+    if option.is_none(free) && n > 0u64 && v.seats[0] == vehicles.NO_OCCUPANT {
+        free = Some(0u64)
+    }
+    match free {
+        Some(seat) => Some((vslot, seat)),
+        None => None,
+    }
+}
+
+// A supported standing spot within a stride of the leader, never down a drop: the ring around
+// the leader first, then the leader's own column.
+fn beside_leader_spawn(world: voxel.World, leader: math3d.Vec3) -> Option[math3d.Vec3] noalloc {
+    let ring: Inline[
+        (f32, f32),
+        9,
+    ] = [
+        (1.2f32, 0.0f32),
+        (-1.2f32, 0.0f32),
+        (0.0f32, 1.2f32),
+        (0.0f32, -1.2f32),
+        (0.85f32, 0.85f32),
+        (-0.85f32, 0.85f32),
+        (0.85f32, -0.85f32),
+        (-0.85f32, -0.85f32),
+        (0.0f32, 0.0f32),
+    ]
+    for i in 0u64 .. 9u64 {
+        let (ox, oz) = ring[i]
+        // From one voxel above the leader's feet down to two below.
+        for step in 0i32 .. 4i32 {
+            let y = leader.y
+                + conquest_map.VOXEL_SIZE_M -
+                float.from_int(step) * conquest_map.VOXEL_SIZE_M
+            let q = math3d.vec3.new(leader.x + ox, y, leader.z + oz)
+            if spawn_supported(world, q) {
+                return Some(q)
+            }
+        }
+    }
+    None
+}
+
 fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     if !valid_primary_loadout(req.class_id, req.primary_weapon_id, req.optic_id) {
         return LOADOUT_INVALID
@@ -1667,8 +1753,16 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
             return LOADOUT_INVALID
         }
         SpawnFlag(int.narrow(req.spawn_target_id))
-    } else if req.spawn_kind == SPAWN_SQUADMATE {
-        SpawnSquadmate(req.spawn_target_id)
+    } else if req.spawn_kind == SPAWN_SQUAD_LEADER {
+        SpawnSquadLeader
+    } else if req.spawn_kind == SPAWN_SQUAD_BEACON {
+        SpawnSquadBeacon
+    } else if req.spawn_kind == SPAWN_SQUAD_VEHICLE {
+        let Some((vslot, _)) = squad_vehicle_seat(srv, slot, req.spawn_target_id) else {
+            return LOADOUT_VEHICLE_UNAVAILABLE
+        }
+        let vp = vehicles.vehicle_position_m(srv.battlefield, vslot)
+        SpawnSquadVehicle(vp.x, vp.y, vp.z)
     } else {
         return LOADOUT_INVALID
     }
@@ -1691,9 +1785,11 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
             DeniedRespawnCooldown => LOADOUT_RESPAWN_COOLDOWN,
             DeniedFlagNotOwned => LOADOUT_FLAG_NOT_OWNED,
             DeniedFlagContested => LOADOUT_FLAG_CONTESTED,
-            DeniedInvalidSquadmate => LOADOUT_INVALID_SQUADMATE,
-            DeniedSquadmateNotAlive => LOADOUT_SQUADMATE_NOT_ALIVE,
-            DeniedSquadmateInCombat => LOADOUT_SQUADMATE_IN_COMBAT,
+            DeniedNoSquad => LOADOUT_NO_SQUAD,
+            DeniedLeaderNotAlive => LOADOUT_LEADER_DOWN,
+            DeniedLeaderInCombat => LOADOUT_LEADER_IN_COMBAT,
+            DeniedNoBeacon => LOADOUT_NO_BEACON,
+            DeniedBeaconCooldown => LOADOUT_BEACON_COOLDOWN,
             _ => LOADOUT_SPAWN_DENIED,
         }
     }
@@ -1703,6 +1799,13 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
             return LOADOUT_SPAWN_BLOCKED
         }
         pad
+    } else if req.spawn_kind == SPAWN_SQUAD_LEADER {
+        let Some(beside) = beside_leader_spawn(srv.map.world, requested) else {
+            return LOADOUT_SPAWN_BLOCKED
+        }
+        beside
+    } else if req.spawn_kind == SPAWN_SQUAD_VEHICLE {
+        requested
     } else {
         let Some(supported) = supported_spawn(srv.map.world, requested) else {
             return LOADOUT_SPAWN_BLOCKED
@@ -1718,6 +1821,13 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     let _ = game_rules.spawn_player(mut srv.rules, slot, target)
     // `spawn_player` restores the target's nominal point; keep the supported column instead.
     game_rules.set_player_position(mut srv.rules, slot, pos.x, pos.y, pos.z)
+    if req.spawn_kind == SPAWN_SQUAD_VEHICLE {
+        if let Some((vslot, seat)) = squad_vehicle_seat(srv, slot, req.spawn_target_id) {
+            let _ = vehicles.enter_seat(mut srv.battlefield, vslot, int.truncate(slot), seat)
+            // The first command after the spawn must not read its weapon slot as a seat switch.
+            srv.peer_prev_seat_slot[slot] = int.truncate(seat)
+        }
+    }
     reset_dated_life(mut srv, slot)
     let primary = game_rules.weapon_spec(req.primary_weapon_id)
     srv.rules.weapons.primary_id[slot] = req.primary_weapon_id
@@ -2333,6 +2443,108 @@ fn queue_ch0_to_peer(
     srv.peers[pid].ch0_queue[index] = ev
     srv.peers[pid].ch0_count += 1u8
     true
+}
+
+fn decimetres_u16(v: f32) -> u32 noalloc {
+    let r: Result[
+        i16,
+        FloatError,
+    ] = float
+        .to_int(float.round(float.widen(std.float.clamp_f32(v * 10.0f32, -32767.0f32, 32767.0f32))))
+    let d: i16 = match r {
+        Ok(x) => x,
+        Error(_) => 0i16,
+    }
+    let u: u16 = int.truncate(d)
+    int.widen(u)
+}
+
+pub fn squad_sync_event(
+    srv: MatchServer,
+    sid: u64,
+    seq: u16,
+) -> netcode.types.ControlEvent noalloc {
+    let sq = srv.rules.squads.squads[sid]
+    let lid: u64 = int.widen(sq.leader_id)
+    let leader_up = sq.member_count > 0u8
+        && lid < SERVER_MAX_PLAYERS
+        && player_present(srv, lid)
+        && srv.rules.combatants.life_state[lid] == game_rules.LIFE_ALIVE
+    let mut flags: u8 = sq.team & 3u8
+    if sq.beacon_hp > 0i32 {
+        flags = flags | SQUAD_SYNC_BEACON
+    }
+    if leader_up {
+        flags = flags | SQUAD_SYNC_LEADER_ALIVE
+        if srv.rules.combatants.in_combat_ticks[lid] > 0u16 {
+            flags = flags | SQUAD_SYNC_LEADER_IN_COMBAT
+        }
+    }
+    if sq.beacon_cooldown_ticks > 0u16 {
+        flags = flags | SQUAD_SYNC_BEACON_COOLDOWN
+    }
+    let hz: u32 = order.max(srv.tick_hz, 1u32)
+    let cd_tenths: u32 = order.min(
+        (int.widen(sq.beacon_cooldown_ticks) : u32) * 10u32 / hz + 1u32,
+        255u32,
+    )
+    let cd: u32 = if sq.beacon_cooldown_ticks > 0u16 {
+        cd_tenths
+    } else {
+        0u32
+    }
+    netcode.types.ControlEvent(
+        seq: seq,
+        kind: CH0_EV_SQUAD_SYNC,
+        flags: flags,
+        actor_id: sq.leader_id,
+        target_id: int.truncate(sid),
+        param_a: decimetres_u16(sq.beacon_x) | (decimetres_u16(sq.beacon_z) << 16u32),
+        param_b: decimetres_u16(sq.beacon_y) | (cd << 16u32),
+    )
+}
+
+fn squad_sync_signature(ev: netcode.types.ControlEvent) -> u64 noalloc {
+    // Position bits only matter while a beacon stands; the cooldown only as on/off.
+    let beacon = (ev.flags & SQUAD_SYNC_BEACON) != 0u8
+    let pos: u64 = if beacon {
+        int.widen(ev.param_a) ^ ((int.widen(ev.param_b & 65535u32) : u64) << 32u64)
+    } else {
+        0u64
+    }
+    pos ^ ((int.widen(ev.flags) : u64) << 48u64) ^ ((int.widen(ev.actor_id) : u64) << 56u64) ^ 1u64
+}
+
+// Changed squads go out at once (two per tick at most); one more rides the rotation.
+fn emit_squad_sync(mut srv: MatchServer) -> u32 noalloc {
+    let mut emitted: u32 = 0u32
+    let mut changed_sent = 0u64
+    for sid in 0u64 .. game_rules.MAX_SQUADS {
+        if changed_sent >= 2u64 {
+            break
+        }
+        let probe = squad_sync_event(srv, sid, 0u16)
+        let sig = squad_sync_signature(probe)
+        if sig == srv.squad_sync_sent[sid] {
+            continue
+        }
+        let seq = next_aux_ch0_seq(mut srv)
+        let ev = squad_sync_event(srv, sid, seq)
+        let queued = queue_ch0_to_active_peers(mut srv, ev, 2u8)
+        emitted += queued
+        if queued > 0u32 {
+            srv.squad_sync_sent[sid] = sig
+        }
+        changed_sent += 1u64
+    }
+    let sid = srv.squad_sync_cursor
+    srv.squad_sync_cursor = (sid + 1u64) % game_rules.MAX_SQUADS
+    if srv.squad_sync_sent[sid] != 0u64 {
+        let seq = next_aux_ch0_seq(mut srv)
+        let ev = squad_sync_event(srv, sid, seq)
+        emitted += queue_ch0_to_active_peers(mut srv, ev, 2u8)
+    }
+    emitted
 }
 
 fn queue_ch0_to_active_peers(
@@ -3022,6 +3234,15 @@ fn apply_explosion_splash(
     let splash_r_sq = splash_r * splash_r
     let shooter_team = srv.rules.combatants.team[shooter_pid]
     let shooter_id: u16 = int.truncate(shooter_pid)
+    let _ = game_rules.squad_beacon_blast(
+        mut srv.rules,
+        shooter_id,
+        wpn_id,
+        hit_pos.x,
+        hit_pos.y,
+        hit_pos.z,
+        splash_r,
+    )
     for vid in 0u64 .. SERVER_MAX_PLAYERS {
         if !player_present(srv, vid)
             || srv.rules.combatants.life_state[vid] != game_rules.LIFE_ALIVE
@@ -3423,6 +3644,14 @@ fn prepare_movement(mut srv: MatchServer) {
             }
         }
         let (vslot, vseat) = player_seat(srv.battlefield, pid16, occupied)
+        // A squad leader on foot and on the ground plants the squad beacon on the press.
+        if alive
+            && vslot == vehicles.NO_SLOT
+            && (cmd.buttons & BTN_BEACON) != 0u16
+            && (prev_btn & BTN_BEACON) == 0u16
+            && spawn_supported(srv.map.world, math3d.vec3.new(cur_px, cur_py, cur_pz)) {
+            let _ = game_rules.squad_place_beacon(mut srv.rules, pid)
+        }
         if alive && vslot != vehicles.NO_SLOT {
             // Seat switch when player explicitly changes `weapon_slot` (`0..seat_count-1`).
             let sc_u8 = srv.battlefield.slots[vslot].seat_count
@@ -3976,6 +4205,9 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             ch0_emitted += 1u32
             srv.stats.ch0_events_broadcast += 1u64
         }
+    }
+    if srv.active_players > 0u16 {
+        ch0_emitted += emit_squad_sync(mut srv)
     }
     // Send one full row in rotation so reconnects and missed snapshots converge. A
     // previously used slot sends a TeamNone tombstone after its player disconnects.

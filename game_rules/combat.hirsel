@@ -2,7 +2,7 @@
 // Fixed-Capacity CombatEvent Ring & Zero-Alloc `step_conquest_tick`.
 pub const MAX_SQUADS: u64 = 64u64
 
-pub const MAX_SQUAD_MEMBERS: u64 = 8u64
+pub const MAX_SQUAD_MEMBERS: u64 = 5u64
 
 pub const EVENT_RING_CAP: u64 = 256u64
 
@@ -90,6 +90,15 @@ pub const IN_COMBAT_DURATION_S: f32 = 5.0f32
 
 pub const RESPAWN_COOLDOWN_S: f32 = 3.0f32
 
+// A fresh spawn shrugs off enemy fire this long, or until the soldier fires or lands a hit.
+pub const SPAWN_PROTECT_S: f32 = 2.0f32
+
+// A squad beacon soaks this much blast damage before it is destroyed.
+pub const BEACON_HP: i32 = 60i32
+
+// After one squadmate spawns on the beacon, the next must wait this long.
+pub const BEACON_SPAWN_COOLDOWN_S: f32 = 5.0f32
+
 // Only meaningful weapon/blast body hits (>= 20 raw dmg, never limbs or falls) start a bleed.
 // An untreated bleed drains 3 HP/s down to 15 HP, then clots on its own without downing the player.
 pub const BLEED_MIN_DAMAGE: i32 = 20i32
@@ -155,23 +164,37 @@ pub type CombatantRow: cross {
     box_z: f32,
     box_ticks: u16,
     box_cooldown_ticks: u16,
+    spawn_protect_ticks: u16,
 }
 
+// One beacon per squad, placed by its leader: `beacon_hp == 0` means none stands.
 pub type Squad: cross {
     id: u8,
     team: u8,
     leader_id: u16,
     member_count: u8,
-    members: Inline[u16, 8],
+    members: Inline[u16, 5],
     order_flag_id: u8,
     order_active: u8,
+    beacon_hp: i32,
+    beacon_x: f32,
+    beacon_y: f32,
+    beacon_z: f32,
+    beacon_cooldown_ticks: u16,
 }
 
 pub type SquadManager: cross {
     squads: Inline[Squad, 64],
 }
 
-pub type SpawnTarget: cross = SpawnTeamHQ | SpawnFlag(u8) | SpawnSquadmate(u16)
+// `SpawnSquadVehicle` carries the seat position the server already checked (a squad hull with
+// a free seat); the rules only check that the player is dead and off cooldown.
+pub type SpawnTarget: cross =
+    SpawnTeamHQ
+    | SpawnFlag(u8)
+    | SpawnSquadLeader
+    | SpawnSquadBeacon
+    | SpawnSquadVehicle(f32, f32, f32)
 
 pub type SpawnResult: cross =
     SpawnAllowed(f32, f32, f32)
@@ -179,9 +202,11 @@ pub type SpawnResult: cross =
     | DeniedRespawnCooldown
     | DeniedFlagNotOwned
     | DeniedFlagContested
-    | DeniedInvalidSquadmate
-    | DeniedSquadmateNotAlive
-    | DeniedSquadmateInCombat
+    | DeniedNoSquad
+    | DeniedLeaderNotAlive
+    | DeniedLeaderInCombat
+    | DeniedNoBeacon
+    | DeniedBeaconCooldown
 
 pub type CombatEventKind: codec + key + cross =
     EvKill
@@ -318,9 +343,14 @@ fn empty_squad(id: u8) -> Squad {
         team: TEAM_NONE_U8,
         leader_id: INVALID_PLAYER_ID,
         member_count: 0u8,
-        members: [INVALID_PLAYER_ID; 8],
+        members: [INVALID_PLAYER_ID; 5],
         order_flag_id: NO_FLAG_ORDER,
         order_active: 0u8,
+        beacon_hp: 0i32,
+        beacon_x: 0.0f32,
+        beacon_y: 0.0f32,
+        beacon_z: 0.0f32,
+        beacon_cooldown_ticks: 0u16,
     )
 }
 
@@ -418,6 +448,93 @@ pub fn squad_set_order(
     true
 }
 
+pub fn squad_leader_of(m: ConquestMatch, pid: u64) -> Option[u64] noalloc {
+    if pid >= MAX_PLAYERS {
+        return None
+    }
+    let sid: u64 = int.widen(m.combatants.squad_id[pid])
+    if sid >= MAX_SQUADS || m.squads.squads[sid].member_count == 0u8 {
+        return None
+    }
+    let lid: u64 = int.widen(m.squads.squads[sid].leader_id)
+    if lid < MAX_PLAYERS {
+        Some(lid)
+    } else {
+        None
+    }
+}
+
+// The leader plants (or moves) the squad's one beacon at their feet.
+pub fn squad_place_beacon(mut m: ConquestMatch, pid: u64) -> bool {
+    if pid >= MAX_PLAYERS || m.combatants.life_state[pid] != LIFE_ALIVE {
+        return false
+    }
+    let sid: u64 = int.widen(m.combatants.squad_id[pid])
+    if sid >= MAX_SQUADS {
+        return false
+    }
+    let leader: u64 = int.widen(m.squads.squads[sid].leader_id)
+    if leader != pid {
+        return false
+    }
+    m.squads.squads[sid].beacon_hp = BEACON_HP
+    m.squads.squads[sid].beacon_x = m.combatants.px[pid]
+    m.squads.squads[sid].beacon_y = m.combatants.py[pid]
+    m.squads.squads[sid].beacon_z = m.combatants.pz[pid]
+    true
+}
+
+pub fn squad_clear_beacon(mut m: ConquestMatch, sid: u64) noalloc {
+    if sid < MAX_SQUADS {
+        m.squads.squads[sid].beacon_hp = 0i32
+    }
+}
+
+// A blast at (x, y, z) wounds every enemy beacon within `radius_m` on the weapon's blast
+// profile; a beacon at 0 HP is gone. Returns how many beacons the blast destroyed.
+pub fn squad_beacon_blast(
+    mut m: ConquestMatch,
+    attacker_id: u16,
+    weapon_id: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+    radius_m: f32,
+) -> u32 {
+    let aid: u64 = int.widen(attacker_id)
+    let att_team = if aid < MAX_PLAYERS {
+        m.combatants.team[aid]
+    } else {
+        TEAM_NONE_U8
+    }
+    let mut destroyed = 0u32
+    for sid in 0u64 .. MAX_SQUADS {
+        let sq = m.squads.squads[sid]
+        if sq.beacon_hp <= 0i32 || sq.team == att_team {
+            continue
+        }
+        let dx = sq.beacon_x - x
+        let dy = sq.beacon_y - y
+        let dz = sq.beacon_z - z
+        let d = float.sqrt(dx * dx + dy * dy + dz * dz)
+        if float.gt(d, radius_m) {
+            continue
+        }
+        let dmg = round_hp(explosion_damage_at(weapon_id, d, radius_m))
+        if dmg <= 0i32 {
+            continue
+        }
+        let left = sq.beacon_hp - dmg
+        if left <= 0i32 {
+            m.squads.squads[sid].beacon_hp = 0i32
+            destroyed += 1u32
+        } else {
+            m.squads.squads[sid].beacon_hp = left
+        }
+    }
+    destroyed
+}
+
 pub fn new_conquest_match(
     seed: u64,
     tick_hz: u32,
@@ -513,15 +630,16 @@ pub fn new_conquest_match(
                 box_z: 0.0f32,
                 box_ticks: 0u16,
                 box_cooldown_ticks: 0u16,
+                spawn_protect_ticks: 0u16,
             ),
         )
         init_player_weapons(mut weapons, i, class_id)
-        // Assign into team-segregated 8-player squads: TeamA -> 0..15, TeamB -> 16..31.
+        // Assign into team-segregated 5-player squads: TeamA -> 0..25, TeamB -> 32..57.
         let team_slot = i >> 1u64
         let sq_base: u64 = if team == TEAM_A_U8 {
             0u64
         } else {
-            16u64
+            32u64
         }
         let sq_id: u8 = int.truncate(sq_base + (team_slot / MAX_SQUAD_MEMBERS))
         let _ = squad_join(mut squads, mut combatants, i, sq_id)
@@ -743,7 +861,14 @@ fn apply_wound(
     if raw_dmg <= 0i32 {
         return 0i32
     }
-    // Mark victim and attacker as in-combat (blocks squad spawning while under fire).
+    // A fresh spawn takes no enemy damage; landing a hit ends the attacker's own protection.
+    if aid < MAX_PLAYERS && aid != vid {
+        if m.combatants.spawn_protect_ticks[vid] > 0u16 {
+            return 0i32
+        }
+        m.combatants.spawn_protect_ticks[aid] = 0u16
+    }
+    // Mark victim and attacker as in-combat (blocks squad-leader spawning while under fire).
     let combat_lock = seconds_to_ticks(IN_COMBAT_DURATION_S, m.tick_hz)
     m.combatants.in_combat_ticks[vid] = combat_lock
     if aid < MAX_PLAYERS {
@@ -1172,25 +1297,39 @@ pub fn validate_spawn_target(m: ConquestMatch, pid: u64, target: SpawnTarget) ->
             }
             SpawnAllowed(pt.px, pt.py, pt.pz)
         },
-        SpawnSquadmate(mate_id) => {
-            let mid: u64 = int.widen(mate_id)
-            if mid >= MAX_PLAYERS || mid == pid {
-                return DeniedInvalidSquadmate
+        SpawnSquadLeader => {
+            let lid = match squad_leader_of(m, pid) {
+                Some(l) => l,
+                None => return DeniedNoSquad,
             }
-            let my_sq = m.combatants.squad_id[pid]
-            if my_sq == UNASSIGNED_SQUAD || m.combatants.squad_id[mid] != my_sq {
-                return DeniedInvalidSquadmate
+            // A dead leader (or a leader asking for themselves) has nobody standing to spawn on.
+            if lid == pid || m.combatants.life_state[lid] != LIFE_ALIVE {
+                return DeniedLeaderNotAlive
             }
-            if m.combatants.team[mid] != m.combatants.team[pid] {
-                return DeniedInvalidSquadmate
+            if m.combatants.in_combat_ticks[lid] > 0u16 {
+                return DeniedLeaderInCombat
             }
-            if m.combatants.life_state[mid] != LIFE_ALIVE {
-                return DeniedSquadmateNotAlive
+            SpawnAllowed(m.combatants.px[lid], m.combatants.py[lid], m.combatants.pz[lid])
+        },
+        SpawnSquadBeacon => {
+            let sid: u64 = int.widen(m.combatants.squad_id[pid])
+            if sid >= MAX_SQUADS {
+                return DeniedNoSquad
             }
-            if m.combatants.in_combat_ticks[mid] > 0u16 {
-                return DeniedSquadmateInCombat
+            let sq = m.squads.squads[sid]
+            if sq.beacon_hp <= 0i32 {
+                return DeniedNoBeacon
             }
-            SpawnAllowed(m.combatants.px[mid] + 1.0f32, m.combatants.py[mid], m.combatants.pz[mid])
+            if sq.beacon_cooldown_ticks > 0u16 {
+                return DeniedBeaconCooldown
+            }
+            SpawnAllowed(sq.beacon_x, sq.beacon_y, sq.beacon_z)
+        },
+        SpawnSquadVehicle(vx, vy, vz) => {
+            if m.combatants.squad_id[pid] == UNASSIGNED_SQUAD {
+                return DeniedNoSquad
+            }
+            SpawnAllowed(vx, vy, vz)
         },
     }
 }
@@ -1217,6 +1356,16 @@ pub fn spawn_player(mut m: ConquestMatch, pid: u64, target: SpawnTarget) -> Spaw
             m.combatants.resupply_ticks[pid] = 0u16
             m.combatants.gadget_resupply_ticks[pid] = 0u16
             m.combatants.in_combat_ticks[pid] = 0u16
+            m.combatants.spawn_protect_ticks[pid] = seconds_to_ticks(SPAWN_PROTECT_S, m.tick_hz)
+            let on_beacon = match target {
+                SpawnSquadBeacon => true,
+                _ => false,
+            }
+            if on_beacon {
+                let sid: u64 = int.widen(m.combatants.squad_id[pid])
+                m.squads.squads[sid]
+                    .beacon_cooldown_ticks = seconds_to_ticks(BEACON_SPAWN_COOLDOWN_S, m.tick_hz)
+            }
             begin_combatant_life(mut m, pid)
             init_player_weapons(mut m.weapons, pid, m.combatants.class_id[pid])
             res
@@ -1247,6 +1396,9 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
                 clear_ammo_box(mut m, pid)
             }
         }
+        if m.combatants.spawn_protect_ticks[pid] > 0u16 {
+            m.combatants.spawn_protect_ticks[pid] -= 1u16
+        }
         let life = m.combatants.life_state[pid]
         if life == LIFE_ALIVE {
             let outcome = step_player_weapon(
@@ -1260,6 +1412,7 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
                 m.dt,
             )
             if outcome.fired {
+                m.combatants.spawn_protect_ticks[pid] = 0u16
                 m.accepted_fire[pid] = Some(outcome)
                 m.combatants.shot_sequence[
                     pid
@@ -1313,6 +1466,11 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
             }
         } else if m.combatants.respawn_cooldown_ticks[pid] > 0u16 {
             m.combatants.respawn_cooldown_ticks[pid] -= 1u16
+        }
+    }
+    for sid in 0u64 .. MAX_SQUADS {
+        if m.squads.squads[sid].beacon_cooldown_ticks > 0u16 {
+            m.squads.squads[sid].beacon_cooldown_ticks -= 1u16
         }
     }
     // 2. Step Conquest flag capture/neutralization & emit structured events + squad order bonuses.
