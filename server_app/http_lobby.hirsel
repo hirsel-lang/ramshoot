@@ -27,7 +27,9 @@ type LobbyOp: send =
     | JoinCode(fleet_control.JoinByCodeReq)
     | Read(String)
     | Edit(String, String, Bytes, MemberEdit)
-    | Mint(u64, String, Bytes, u8, u8)
+    // Squad, player, member token, team, class, and the name a squadless ticket carries (a squad
+    // member's ticket carries the name the squad holds).
+    | Mint(u64, String, Bytes, u8, u8, String)
     | JoinRoom(RoomJoin)
 
 type LobbyTicket: send {
@@ -137,10 +139,10 @@ fn grant_digest(raw: Inline[u8, 32]) -> u64 {
 // What a call holds when its transaction runs: the seat it was given, or the answer it already has.
 type SeatStep = Seated(u64, u64) | Answered(Result[LobbyReply, fleet_control.SquadError])
 
-fn lobby_ticket(key: Bytes, match_id: u64, squad_id: u64, player: String, now_ms: u64, team: u8,
-    class_id: u8, weapon_id: u8, context: fleet_control.GrantContext) -> LobbyTicket {
+fn lobby_ticket(key: Bytes, match_id: u64, squad_id: u64, player: String, name: String, now_ms: u64,
+    team: u8, class_id: u8, weapon_id: u8, context: fleet_control.GrantContext) -> LobbyTicket {
     let fleet_control.TicketGrant(ticket: take ticket, traffic: take traffic) =
-        fleet_control.grant_join_ticket(key, match_id, squad_id, player, now_ms,
+        fleet_control.grant_join_ticket(key, match_id, squad_id, player, name, now_ms,
         fleet_control.DIRECTORY_TICKET_TTL_MS, context)
     LobbyTicket(ticket: take ticket, traffic: take traffic, team: team, class_id: class_id,
         weapon_id: weapon_id)
@@ -203,8 +205,8 @@ fn lobby_transaction(mut tx: store.Tx, input: LobbyTransaction) -> Result[LobbyR
                     let r = fleet_control.deploy_squad(mut tx, h, caller,
                         fleet_control.DeployReq(leader: take member, match_id: target, team: team))?
                     let leader = rec0.members[i]
-                    let ticket = lobby_ticket(key, target, r.squad_id, leader.player_id, now_ms,
-                        team, leader.class_id, leader.weapon_id, input.context)
+                    let ticket = lobby_ticket(key, target, r.squad_id, leader.player_id,
+                        leader.name, now_ms, team, leader.class_id, leader.weapon_id, input.context)
                     Ok(Snapshot(take r, Some(take ticket)))
                 },
                 Leave => {
@@ -222,10 +224,10 @@ fn lobby_transaction(mut tx: store.Tx, input: LobbyTransaction) -> Result[LobbyR
                 },
             }
         },
-        Mint(squad_id, take player, take token, team, class_id) => {
+        Mint(squad_id, take player, take token, team, class_id, name) => {
             if squad_id == 0u64 {
-                return Ok(Ticket(lobby_ticket(key, match_id, 0u64, player, now_ms, team, class_id,
-                    class_id, input.context)))
+                return Ok(Ticket(lobby_ticket(key, match_id, 0u64, player, name, now_ms, team,
+                    class_id, class_id, input.context)))
             }
             let (rec, i) = fleet_control.authorize_member(tx, h, fleet_control.MemberAccess(
                 squad_id: squad_id, player_id: take player, token: take token))?
@@ -234,7 +236,7 @@ fn lobby_transaction(mut tx: store.Tx, input: LobbyTransaction) -> Result[LobbyR
             }
             refresh_lease(mut tx, input.tables, squad_id, input.due_ms)?
             let member = rec.members[i]
-            Ok(Ticket(lobby_ticket(key, match_id, squad_id, member.player_id, now_ms,
+            Ok(Ticket(lobby_ticket(key, match_id, squad_id, member.player_id, member.name, now_ms,
                 rec.assigned_team, member.class_id, member.weapon_id, input.context)))
         },
         // Rooms are served by the room driver, outside any squad transaction.
@@ -583,6 +585,16 @@ fn player_field(fields: LobbyFields, key: String) -> Result[String, fleet_contro
     Ok(take player)
 }
 
+// The name a player shows. The match refuses a ticket with any other name, so a bad one is
+// refused here before it is signed.
+fn name_field(fields: LobbyFields) -> Result[String, fleet_control.SquadError] {
+    let name = required_field(fields, "name", read_json_string)?
+    if !fleet_control.valid_player_name(name) {
+        return Error(InvalidArg)
+    }
+    Ok(take name)
+}
+
 fn optional_number(fields: LobbyFields, name: String, fallback: u64) -> Result[u64,
     fleet_control.SquadError] {
     if let Some(_) = map.get(fields, name) {
@@ -626,8 +638,8 @@ fn creation_op(joining: bool, fields: LobbyFields, rnd: Random, now_ms: u64) -> 
     let (class_id, weapon_id) = loadout_fields(fields)?
     let mut token: Bytes = list.with_capacity(16u64)
     host.random(rnd, mut token)
-    let member = fleet_control.SquadMember(player_id: take player, class_id: class_id,
-        weapon_id: weapon_id, token_hash: std.sha256.hash(token))
+    let member = fleet_control.SquadMember(player_id: take player, name: name_field(fields)?,
+        class_id: class_id, weapon_id: weapon_id, token_hash: std.sha256.hash(token))
     if joining {
         let code = required_field(fields, "invite_code", read_json_string)?
         return Ok((JoinCode(fleet_control.JoinByCodeReq(invite_code: take code, member: take member,
@@ -654,14 +666,14 @@ fn ticket_op(fields: LobbyFields, listed_match: u64) -> Result[LobbyOp, fleet_co
     let squad = optional_number(fields, "squad_id", 0u64)?
     let player = player_field(fields, "player_id")?
     if squad != 0u64 {
-        return Ok(Mint(squad, take player, member_token(fields)?, 0u8, 0u8))
+        return Ok(Mint(squad, take player, member_token(fields)?, 0u8, 0u8, ""))
     }
     let team = optional_number(fields, "team", 0u64)?
     let class = optional_number(fields, "class_id", 0u64)?
     if team > 2u64 || class > 3u64 {
         return Error(InvalidArg)
     }
-    Ok(Mint(0u64, take player, [], int.narrow(team), int.narrow(class)))
+    Ok(Mint(0u64, take player, [], int.narrow(team), int.narrow(class), name_field(fields)?))
 }
 
 // A room join: `room` names an invite room, and without it the join takes a public seat.
@@ -687,7 +699,7 @@ fn room_op(fields: LobbyFields) -> Result[LobbyOp, fleet_control.SquadError] {
         return Error(InvalidArg)
     }
     Ok(JoinRoom(RoomJoin(code: take code, match_id: match_id, player: take player,
-        team: int.narrow(team), class_id: int.narrow(class))))
+        name: name_field(fields)?, team: int.narrow(team), class_id: int.narrow(class))))
 }
 
 fn edit_op(reference: String, verb: String, fields: LobbyFields) -> Result[LobbyOp,
@@ -808,6 +820,8 @@ fn append_ticket(mut out: String, entry: LobbyTicket, place: TicketPlace, sealed
     string.push(mut out, ",")
     json_text(mut out, "player_id", t.player_id)
     string.push(mut out, ",")
+    json_text(mut out, "name", t.name)
+    string.push(mut out, ",")
     json_number(mut out, "issued_ms", t.issued_ms)
     string.push(mut out, ",")
     json_number(mut out, "expires_ms", t.expires_ms)
@@ -872,6 +886,8 @@ fn append_squad(mut out: String, rec: fleet_control.SquadRecord, token: Option[B
         let m = rec.members[i]
         string.push(mut out, "{")
         json_text(mut out, "player_id", m.player_id)
+        string.push(mut out, ",")
+        json_text(mut out, "name", m.name)
         string.push(mut out, ",")
         json_number(mut out, "class_id", int.widen(m.class_id))
         string.push(mut out, ",")

@@ -19,6 +19,7 @@ pub type LobbyTicket: send {
 
 pub type LobbyPlayer: send {
     player_id: String,
+    name: String,
     class_id: u8,
     weapon_id: u8,
 }
@@ -214,9 +215,9 @@ fn lobby_decode_ticket(fields: LobbyJson, take owner: fleet_control.GrantRecipie
     let (class, weapon) = lobby_loadout(fields)?
     let ticket = fleet_control.JoinTicket(match_id: lobby_number(fields, "match_id")?,
         squad_id: lobby_number(fields, "squad_id")?, player_id: lobby_text(fields, "player_id")?,
-        issued_ms: issued, expires_ms: expires, context: fleet_control.GrantContext(epoch: epoch,
-        reservation: reservation, instance: instance, carrier: fleet_control.GRANT_NATIVE),
-        mac: mac)
+        name: lobby_text(fields, "name")?, issued_ms: issued, expires_ms: expires,
+        context: fleet_control.GrantContext(epoch: epoch, reservation: reservation,
+        instance: instance, carrier: fleet_control.GRANT_NATIVE), mac: mac)
     let mut recipient = take owner
     let traffic = fleet_control.consume_grant(mut recipient, ticket, sealed, now)?
     Ok(LobbyTicket(ticket: take ticket, traffic: take traffic, address: lobby_address(fields)?,
@@ -241,7 +242,8 @@ fn lobby_decode_squad(fields: LobbyJson) -> Result[client_hud.LobbySquad, String
     for member in records {
         let (class, weapon) = lobby_loadout(member)?
         list.push(mut members, client_hud.LobbyMember(player_id: lobby_text(member, "player_id")?,
-            class_id: class, weapon_id: weapon, ready: lobby_bool(member, "ready")?))
+            name: lobby_text(member, "name")?, class_id: class, weapon_id: weapon,
+            ready: lobby_bool(member, "ready")?))
     }
     let order = if let Some(raw) = map.get(fields, "deploy_order") {
         if raw == "null" {
@@ -484,6 +486,8 @@ fn lobby_member_body(player: LobbyPlayer, extra_key: String, extra_value: String
         "player_id"
     }, player.player_id)
     list.push(mut body, b',')
+    lobby_json_pair(mut body, "name", player.name)
+    list.push(mut body, b',')
     lobby_json_number(mut body, "class_id", int.widen(player.class_id))
     list.push(mut body, b',')
     lobby_json_number(mut body, "weapon_id", int.widen(player.weapon_id))
@@ -493,11 +497,16 @@ fn lobby_member_body(player: LobbyPlayer, extra_key: String, extra_value: String
     take body
 }
 
-fn lobby_credential_body(player: String, key: String, creds: Option[LobbyCredentials],
+// `name` is sent only on a squadless ticket: a squad member's ticket carries the squad's name.
+fn lobby_credential_body(player: String, name: String, key: String, creds: Option[LobbyCredentials],
     match_id: u64, squad_id: u64, class: u8, seed: Bytes) -> Bytes {
     let mut body: Bytes = list.with_capacity(160u64)
     list.push(mut body, b'{')
     lobby_json_pair(mut body, key, player)
+    if name != "" {
+        list.push(mut body, b',')
+        lobby_json_pair(mut body, "name", name)
+    }
     if let Some(identity) = creds {
         list.push(mut body, b',')
         lobby_json_pair(mut body, "member_token", identity.member_token)
@@ -578,7 +587,7 @@ fn lobby_execute(client: std.http_client.Client, worker: LobbyNetWorker,
         LaunchSquad(code, creds, match_id, squad_id) => {
             let (take owner, take seed) = fleet_control.new_grant_recipient(worker.random,
                 fleet_control.GRANT_NATIVE, match_id, squad_id, creds.player_id) ?=> lobby_fault
-            let body = lobby_credential_body(creds.player_id, "leader_id", Some(clone(creds)),
+            let body = lobby_credential_body(creds.player_id, "", "leader_id", Some(clone(creds)),
                 match_id, 0u64, 0u8, seed)
             let path = lobby_squad_path(code, "/deploy") ?=> lobby_fault
             let data = lobby_request(client, worker, path, take body)?
@@ -592,8 +601,8 @@ fn lobby_execute(client: std.http_client.Client, worker: LobbyNetWorker,
             Ok(SquadLaunched(take squad, take entry))
         },
         LeaveSquad(code, creds) => {
-            let body = lobby_credential_body(creds.player_id, "player_id", Some(clone(creds)), 0u64,
-                0u64, 0u8, [])
+            let body = lobby_credential_body(creds.player_id, "", "player_id", Some(clone(creds)),
+                0u64, 0u64, 0u8, [])
             let path = lobby_squad_path(code, "/leave") ?=> lobby_fault
             let _ = lobby_request(client, worker, path, take body)?
             Ok(SquadLeft)
@@ -601,8 +610,11 @@ fn lobby_execute(client: std.http_client.Client, worker: LobbyNetWorker,
         MintTicket(player, match_id, squad_id, creds) => {
             let (take owner, take seed) = fleet_control.new_grant_recipient(worker.random,
                 fleet_control.GRANT_NATIVE, match_id, squad_id, player.player_id) ?=> lobby_fault
-            let body = lobby_credential_body(player.player_id, "player_id", clone(creds), match_id,
-                squad_id, player.class_id, seed)
+            let body = lobby_credential_body(player.player_id, if squad_id == 0u64 {
+                player.name
+            } else {
+                ""
+            }, "player_id", clone(creds), match_id, squad_id, player.class_id, seed)
             let data = lobby_request(client, worker, "/api/v1/tickets", take body)?
             let entry = lobby_decode_minted(data, take owner, host.wall_ms(
                 worker.clock)) ?=> lobby_refused_grant
@@ -791,14 +803,14 @@ fn lobby_fault_text(take fault: LobbyFault) -> String {
     take text
 }
 
-fn request_direct_lobby_ticket(worker: LobbyNetwork, clk: Clock, take player_id: String) -> Result[
-    LobbyTicket, String] waits {
+fn request_direct_lobby_ticket(worker: LobbyNetwork, clk: Clock, take player_id: String,
+    take name: String) -> Result[LobbyTicket, String] waits {
     let ServerAwake(match_id) = direct_lobby_event(worker, clk, 1u64, WakeServer,
         16000000000u64)? else {
         return Error("Unexpected response while waking the match")
     }
-    let player = LobbyPlayer(player_id: take player_id, class_id: game_rules.CLASS_ENGINEER,
-        weapon_id: game_rules.WPN_LMG)
+    let player = LobbyPlayer(player_id: take player_id, name: take name,
+        class_id: game_rules.CLASS_ENGINEER, weapon_id: game_rules.WPN_LMG)
     let TicketMinted(take ticket) = direct_lobby_event(worker, clk, 2u64,
         MintTicket(take player, match_id, 0u64, None), 6000000000u64)? else {
         return Error("Unexpected response while requesting a join ticket")
@@ -819,6 +831,9 @@ pub type LobbyHostAction =
     | EditDesktopSettings(client_core.SettingsEdit)
     | SaveDesktopSettings
     | ResolveDisplayTrial(bool)
+    // The first-launch prompt: keep this name, or offer another.
+    | ChooseName(client_core.PlayerName)
+    | SuggestName
 
 /// What started the request in flight, so Retry can start it again.
 pub type LobbyAttempt: cross = Requested(client_hud.LobbyAction) | Background | SquadPull
@@ -854,8 +869,9 @@ pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
 }
 
 fn flow_player(flow: LobbyFlow, choice: client_hud.DeployChoice) -> LobbyPlayer {
-    LobbyPlayer(player_id: clone(flow.model.player_id), class_id: choice.class_id,
-        weapon_id: choice.weapon_id)
+    LobbyPlayer(player_id: clone(flow.model.player_id),
+        name: client_core.player_name_text(flow.model.desktop_settings.name),
+        class_id: choice.class_id, weapon_id: choice.weapon_id)
 }
 
 /// Shows the failure panel. A failed background read the player already dismissed stays quiet.
@@ -1015,6 +1031,8 @@ fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.Dep
             let _ = flow_submit(mut flow, worker, Requested(action),
                 JoinSquad(take player, client_hud.invite_input_text(code)))
         },
+        ChoosePlayerName(name) => return ChooseName(name),
+        SuggestPlayerName => return SuggestName,
         CopySquadCode => {
             if let Some(squad) = flow.model.squad {
                 return CopyInvite(clone(squad.invite_code))

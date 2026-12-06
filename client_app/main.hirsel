@@ -180,18 +180,35 @@ fn gfx_result[T](take result: Result[T, gfx.GfxError]) -> Result[T, String] {
     }
 }
 
-fn player_name(rnd: Random) -> String {
+// The identity a join or squad seat is claimed under, new each launch. Players see the name
+// from the settings instead.
+fn new_player_id(rnd: Random) -> String {
     let mut random_id: Bytes = list.with_capacity(8u64)
     host.random(rnd, mut random_id)
-    let mut name = string.with_capacity(24u64)
-    string.push(mut name, "PLAYER-")
-    string.push_u64(mut name, (list.word_be(random_id, 0u64) : u64) % 10000000000u64)
-    take name
+    let mut id = string.with_capacity(24u64)
+    string.push(mut id, "PLAYER-")
+    string.push_u64(mut id, (list.word_be(random_id, 0u64) : u64) % 10000000000u64)
+    take id
+}
+
+fn suggest_name(rnd: Random) -> client_core.PlayerName {
+    let mut seed: Bytes = list.with_capacity(8u64)
+    host.random(rnd, mut seed)
+    client_core.suggest_player_name(list.word_be(seed, 0u64))
+}
+
+// The name a match shows for this player: the chosen one, or a suggestion when none is chosen yet
+// (a solo or headless run that skips the lobby's prompt).
+fn match_name(settings: client_core.PlayerSettings, rnd: Random) -> String {
+    if client_core.player_name_valid(settings.name) {
+        return client_core.player_name_text(settings.name)
+    }
+    client_core.player_name_text(suggest_name(rnd))
 }
 
 // The loopback server's config and the client's grant for it. The ticket key is random to this
 // run, like a dedicated server's; `entropy` supplies the cookie keys and the grant instance.
-fn loopback_grant(entropy: Bytes, clk: Clock, rnd: Random, hz: u32) -> Result[(
+fn loopback_grant(entropy: Bytes, clk: Clock, rnd: Random, hz: u32, name: String) -> Result[(
     server.MatchServerConfig, fleet_control.ClientGrant), String] {
     let mut key: Bytes = list.with_capacity(32u64)
     host.random(rnd, mut key)
@@ -201,22 +218,23 @@ fn loopback_grant(entropy: Bytes, clk: Clock, rnd: Random, hz: u32) -> Result[(
         cookie_k0: list.word_be(entropy, 0u64), cookie_k1: list.word_be(entropy, 8u64),
         ticket_key: take key, enable_fow: true,
         max_slots_per_source: server.DEFAULT_MAX_SLOTS_PER_SOURCE)
-    let grant = fleet_control.grant_join_ticket(config.ticket_key, MATCH_ID, 0u64, player_name(rnd),
-        host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS, fleet_control.GrantContext(
-        epoch: server.configured_match_epoch(config), reservation: 1u64,
+    let grant = fleet_control.grant_join_ticket(config.ticket_key, MATCH_ID, 0u64,
+        new_player_id(rnd), name, host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS,
+        fleet_control.GrantContext(epoch: server.configured_match_epoch(config), reservation: 1u64,
         instance: std.sha256.hash(entropy), carrier: fleet_control.GRANT_NATIVE))
     let client = fleet_control.practice_grant(take grant)?
     Ok((take config, take client))
 }
 
 fn prepare_match_connection(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
-    practice_hz: u32) -> Result[(SessionConnect, Option[Task[Result[(), String]]]), String] waits {
+    practice_hz: u32, name: String) -> Result[(SessionConnect, Option[Task[Result[(), String]]]),
+    String] waits {
     let mut entropy: Bytes = list.with_capacity(24u64)
     host.random(rnd, mut entropy)
     let nonce: u64 = list.word_be(entropy, 16u64)
     if let Some(origin) = options.remote {
         let worker = start_lobby_network(network, clk, rnd, tasks, System, clone(origin))
-        let minted = request_direct_lobby_ticket(worker, clk, player_name(rnd))
+        let minted = request_direct_lobby_ticket(worker, clk, new_player_id(rnd), clone(name))
         stop_lobby_network(take worker)
         let LobbyTicket(ticket: take sealed, traffic: take traffic, address, team, class_id, ..) =
             minted?
@@ -224,7 +242,7 @@ fn prepare_match_connection(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
         return Ok((SessionConnect(endpoint: address, grant: take grant, nonce: nonce, team: team,
             class_id: class_id, choose_deploy: false), None))
     }
-    let (take config, take grant) = loopback_grant(entropy, clk, rnd, practice_hz)?
+    let (take config, take grant) = loopback_grant(entropy, clk, rnd, practice_hz, name)?
     let (addr, take worker) = start_practice_server(network, clk, tasks, take config, options.bots)?
     Ok((SessionConnect(endpoint: addr, grant: take grant, nonce: nonce, team: game_rules.TEAM_A_U8,
         class_id: game_rules.CLASS_ENGINEER, choose_deploy: false), Some(take worker)))
@@ -437,9 +455,9 @@ fn new_live_match(take session: DesktopSession, take practice_worker: Option[Tas
 }
 
 fn open_live_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
-    practice_hz: u32) -> Result[LiveMatch, String] waits {
+    practice_hz: u32, name: String) -> Result[LiveMatch, String] waits {
     let (take connect, take practice_worker) = prepare_match_connection(network, clk, rnd, tasks,
-        options, practice_hz)?
+        options, practice_hz, name)?
     let session = start_desktop_session(network, clk, tasks, take connect)
     match channel.receive(session.pictures) {
         Ok(take picture) => Ok(new_live_match(take session, take practice_worker, take picture)),
@@ -1048,11 +1066,22 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
                 input.settings)
         },
         ResolveDisplayTrial(keep) => end_display_trial(mut lobby, mut gpu, mut input, keep),
+        ChooseName(name) => {
+            if client_core.edit_settings(mut input.settings, SetName(name)) {
+                lobby.flow.model.desktop_settings = input.settings
+                lobby.flow.model.desktop_settings_notice = request_desktop_settings_save(mut saver,
+                    input.settings)
+            }
+        },
+        SuggestName => {
+            lobby.overlay.name_draft = suggest_name(rnd)
+        },
         StartPractice => {
             let options = Options(lobby: false, remote: None, bots: 8u16, frames: None,
                 headless: false, null_audio: false, capture_dir: None, capture_ui: false,
                 capture_bleed: false)
-            match open_live_match(network, clk, rnd, tasks, options, SOLO_HZ) {
+            match open_live_match(network, clk, rnd, tasks, options, SOLO_HZ,
+                match_name(input.settings, rnd)) {
                 Ok(take game) => {
                     let mut choice = client_hud.initial_deploy_choice()
                     choice.class_id = game_rules.CLASS_ENGINEER
@@ -1353,7 +1382,8 @@ fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge
     audio_notice: String, out: Stdout, config: DesktopSettingsStartup) -> Result[u64,
     String] waits {
     if options.headless {
-        let mut game = open_live_match(network, clk, rnd, tasks, options, SOLO_HZ)?
+        let mut game = open_live_match(network, clk, rnd, tasks, options, SOLO_HZ,
+            match_name(config.values, rnd))?
         let result = run_match(mut game, mut gpu, mut audio, mut pool, clk, out, options.frames,
             config.values)
         close_live_match(take game)
@@ -1363,9 +1393,10 @@ fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge
     let game = if options.lobby {
         None
     } else {
-        Some(open_live_match(network, clk, rnd, tasks, options, SOLO_HZ)?)
+        Some(open_live_match(network, clk, rnd, tasks, options, SOLO_HZ,
+            match_name(config.values, rnd))?)
     }
-    let mut flow = new_lobby_flow(player_name(rnd))
+    let mut flow = new_lobby_flow(new_player_id(rnd))
     flow.model.audio_notice = clone(audio_notice)
     flow.model.desktop_settings = config.values
     flow.model.desktop_settings_notice = clone(config.notice)
@@ -1377,6 +1408,11 @@ fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge
     let worker = start_lobby_network(network, clk, rnd, tasks, System, LIVE_LOBBY_URL)
     let mut saver = start_desktop_settings_saver(tasks, config.dir)
     let mut lobby = new_desktop_lobby(take flow, take game)
+    lobby.overlay.name_draft = if client_core.player_name_valid(config.values.name) {
+        config.values.name
+    } else {
+        suggest_name(rnd)
+    }
     let result = run_desktop_lobby(mut lobby, worker, mut gpu, mut audio, mut pool, network, clk,
         rnd, tasks, out, options.frames, mut saver)
     if let Some(take notice) = close_desktop_settings_saver(take saver) {
