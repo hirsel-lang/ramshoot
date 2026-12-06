@@ -22,16 +22,13 @@ its dedicated IPv4 allocation.
 
 ## Site
 
-The poster, browser demo and icons are a separate Fly app, `hirsel-ramshoot-site`
+The landing page and icons are a separate Fly app, `hirsel-ramshoot-site`
 (Caddy, `deploy/site`). The game server answers every GET it does not route itself
 with `fly-replay: app=hirsel-ramshoot-site`, and Fly Proxy replays the request to
-the site app, so the site shares the `ramshoot.hirsel.ai` origin with the lobby,
-`/status.json` and the `/ws/arena` WebSocket, and a site deploy never restarts a
-match. `.github/workflows/site.yml` runs `deploy/deploy-site.sh` on each push to
-`main` that touches the site or the packages its WASM builds from, using the
+the site app, so the site shares the `ramshoot.hirsel.ai` origin with the lobby
+and `/status.json`, and a site deploy never restarts a match. The page points
+players to the desktop downloads in the latest GitHub release.
+`.github/workflows/site.yml` runs `deploy/deploy-site.sh` on each push to `main`
+that touches `site/`, the brand assets or the site deploy files, using the
 `FLY_SITE_API_TOKEN` deploy token scoped to the site app, then checks that
-`ramshoot.hirsel.ai` serves the new `ramshoot_demo.wasm`.
-
-For the browser tests, run `server_app` locally, the site image on another port,
-and `node web_demo/fly_proxy.cjs PORT SERVER_URL SITE_URL [CERT KEY]` in front of
-both, which replays the same way.
+`ramshoot.hirsel.ai` serves the new `index.html`.

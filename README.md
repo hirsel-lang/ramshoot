@@ -2,9 +2,7 @@
 
 Ramshoot is a 254-player first-person shooter built around 120 Hz conquest and a destructible voxel battlefield. The game and simulation are written entirely in Hirsel.
 
-**[Play Swiss Works in your browser](https://ramshoot.hirsel.ai/)** · [Download for Linux x86-64](https://github.com/hirsel-lang/ramshoot/releases/latest)
-
-The browser demo runs the same voxel destruction and player movement code in a freestanding Hirsel WebAssembly module under 2.2 MB. Click the model to carve a hole, or choose **Walk around (WASD)** to explore at street level.
+**[Download for Linux x86-64 or macOS Apple Silicon](https://github.com/hirsel-lang/ramshoot/releases/latest)** · [ramshoot.hirsel.ai](https://ramshoot.hirsel.ai/)
 
 | Component | Specs |
 | --- | --- |
@@ -42,7 +40,7 @@ To run a dedicated match and the local interactive homepage, start the server an
 ./target/ramshoot-client --connect http://127.0.0.1:8080
 ```
 
-Run `HIRSEL="$HIRSEL" python3 web_demo/build_web.py` with Binaryen 130 and Node to build the poster, browser demo and icons into `target/site/srv`. Each push to `main` that touches the site or the packages its WASM builds from deploys it with `.github/workflows/site.yml`; see `deploy/README.md`.
+Run `python3 site/build.py` to build the landing page and icons into `target/site/srv`. Each push to `main` that touches the site deploys it with `.github/workflows/site.yml`; see `deploy/README.md`.
 
 On the Ramshoot build host, set `HIRSEL=/workspace/code/ramshoot-toolchain/CURRENT/hirsel`
 to use the pinned toolchain. Run the tests from the repository root.
