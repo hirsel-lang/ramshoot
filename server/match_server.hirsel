@@ -240,6 +240,8 @@ pub type MatchServer {
     peer_prev_seat_slot: Inline[u8, 254],
     // Consecutive ticks a downed player has held Interact; `GIVE_UP_HOLD_S` of them gives up.
     peer_give_up_ticks: Inline[u16, 254],
+    // True after a bandage completes while BTN_BANDAGE is still held, preventing back-to-back spend.
+    peer_bandage_hold_used: Inline[bool, 254],
     peer_veh_id: Inline[u16, 254],
     peer_seat_idx: Inline[u8, 254],
     peer_fired_this_tick: Inline[bool, 254],
@@ -561,6 +563,7 @@ fn build_match(cfg: MatchServerConfig, start_ns: u64, bound_addr: Addr, take udp
         peer_cur_buttons: [0u16; 254],
         peer_prev_seat_slot: [0u8; 254],
         peer_give_up_ticks: [0u16; 254],
+        peer_bandage_hold_used: [false; 254],
         peer_veh_id: [0u16; 254],
         peer_seat_idx: [0u8; 254],
         peer_fired_this_tick: [false; 254],
@@ -1005,6 +1008,7 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
     srv.rules.combatants.revive_progress[slot] = 0.0f32
     srv.rules.combatants.bandages_left[slot] = cs.starting_bandages
     srv.rules.combatants.bandage_progress[slot] = 0.0f32
+    srv.peer_bandage_hold_used[slot] = false
     srv.rules.combatants.bleed_tick_accum[slot] = 0u16
     srv.rules.combatants.kills[slot] = 0u32
     srv.rules.combatants.deaths[slot] = 0u32
@@ -1953,7 +1957,8 @@ fn snapshot_world_common(srv: MatchServer) -> SnapshotWorld noalloc {
     }
     SnapshotWorld(terrain_revision: int.truncate(list.len(srv.carve_journal)),
         rubble_live: rubble_live, vehicle_live: vehicle_live,
-        vehicle_generation: vehicle_generation, driver: None)
+        vehicle_generation: vehicle_generation, bandages_left: 0u8, bandage_progress_q8: 0u8,
+        bandage_ally_prompt: false, driver: None)
 }
 
 // The recipient's own hull when it drives (seat 0 of a live vehicle).
@@ -2558,6 +2563,66 @@ fn nearest_revive_target(srv: MatchServer, pid: u64) -> Option[u64] noalloc {
     best
 }
 
+fn nearest_bandage_ally(srv: MatchServer, pid: u64, bleeding_only: bool) -> Option[u64] noalloc {
+    if srv.rules.combatants.class_id[pid] != game_rules.CLASS_MEDIC ||
+        srv.rules.combatants.bandages_left[pid] == 0u8 || srv.peer_veh_id[pid] != 0u16 {
+        return None
+    }
+    let my_team = srv.rules.combatants.team[pid]
+    let px = srv.rules.combatants.px[pid]
+    let py = srv.rules.combatants.py[pid]
+    let pz = srv.rules.combatants.pz[pid]
+    let max_d2 = game_rules.BANDAGE_RANGE_M * game_rules.BANDAGE_RANGE_M
+    let mut best_bleed: Option[u64] = None
+    let mut best_bleed_d2 = max_d2
+    let mut best_hurt: Option[u64] = None
+    let mut best_hurt_d2 = max_d2
+    for other in 0u64 .. SERVER_MAX_PLAYERS {
+        if other == pid || !player_present(srv, other) || srv.rules.combatants.life_state[other] !=
+            game_rules.LIFE_ALIVE || srv.rules.combatants.team[other] != my_team ||
+            srv.peer_veh_id[other] != 0u16 {
+            continue
+        }
+        let is_bleeding = srv.rules.combatants.bleeding[other] != 0u8
+        let is_hurt = srv.rules.combatants.hp[other] < game_rules.MAX_HP
+        if !is_bleeding && (bleeding_only || !is_hurt) {
+            continue
+        }
+        let dx = srv.rules.combatants.px[other] - px
+        let dy = srv.rules.combatants.py[other] - py
+        let dz = srv.rules.combatants.pz[other] - pz
+        let d2 = dx * dx + dy * dy + dz * dz
+        if is_bleeding && float.le(d2, best_bleed_d2) {
+            best_bleed = Some(other)
+            best_bleed_d2 = d2
+        } else if !bleeding_only && is_hurt && float.le(d2, best_hurt_d2) {
+            best_hurt = Some(other)
+            best_hurt_d2 = d2
+        }
+    }
+    if option.is_some(best_bleed) {
+        best_bleed
+    } else {
+        best_hurt
+    }
+}
+
+fn choose_bandage_target(srv: MatchServer, pid: u64) -> Option[u64] noalloc {
+    if srv.rules.combatants.bandages_left[pid] == 0u8 {
+        return None
+    }
+    if srv.rules.combatants.bleeding[pid] != 0u8 {
+        return Some(pid)
+    }
+    if let Some(ally) = nearest_bandage_ally(srv, pid, true) {
+        return Some(ally)
+    }
+    if srv.rules.combatants.hp[pid] < game_rules.MAX_HP {
+        return Some(pid)
+    }
+    nearest_bandage_ally(srv, pid, false)
+}
+
 fn check_revive_prompt(srv: MatchServer, pid: u64) -> (bool, f32) noalloc {
     if srv.rules.combatants.life_state[pid] == game_rules.LIFE_DOWNED {
         return (false, srv.rules.combatants.revive_progress[pid])
@@ -2907,21 +2972,46 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     }
     vehicles.record_combat_frame(mut srv.combat_bridge, srv.battlefield, srv.rules)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
-        let buttons = srv.peer_cur_buttons[pid]
-        if (buttons & (BTN_BANDAGE | BTN_REVIVE)) == 0u16 || !player_present(srv, pid) ||
-            srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE {
+        if !player_present(srv, pid) || srv.rules.combatants.life_state[pid] !=
+            game_rules.LIFE_ALIVE {
+            game_rules.cancel_bandage(mut srv.rules, pid)
+            srv.peer_bandage_hold_used[pid] = false
             continue
+        }
+        let buttons = srv.peer_cur_buttons[pid]
+        if (buttons & BTN_BANDAGE) == 0u16 {
+            srv.peer_bandage_hold_used[pid] = false
         }
         let (slot, _) = player_seat(srv.battlefield, int.truncate(pid), occupied)
         if slot != vehicles.NO_SLOT {
+            game_rules.cancel_bandage(mut srv.rules, pid)
             continue
         }
         if (buttons & BTN_REVIVE) != 0u16 {
+            game_rules.cancel_bandage(mut srv.rules, pid)
             if let Some(target) = nearest_revive_target(srv, pid) {
                 let _ = game_rules.step_revive(mut srv.rules, pid, target)
             }
-        } else {
-            let _ = game_rules.step_bandage(mut srv.rules, pid)
+            continue
+        }
+        // Sprinting or firing interrupts an active bandage immediately.
+        let interrupt = (buttons & (netcode.types.BTN_SPRINT | netcode.types.BTN_FIRE |
+            BTN_FIRE_PRESS)) != 0u16
+        if interrupt {
+            game_rules.cancel_bandage(mut srv.rules, pid)
+            continue
+        }
+        let active = float.gt(srv.rules.combatants.bandage_progress[pid], 0.0f32)
+        let pressed = (buttons & BTN_BANDAGE) != 0u16 && !srv.peer_bandage_hold_used[pid]
+        if active || pressed {
+            if let Some(target) = choose_bandage_target(srv, pid) {
+                if game_rules.step_bandage_target(mut srv.rules, pid, target) && (buttons &
+                    BTN_BANDAGE) != 0u16 {
+                    srv.peer_bandage_hold_used[pid] = true
+                }
+            } else {
+                game_rules.cancel_bandage(mut srv.rules, pid)
+            }
         }
     }
     // 3. Step authoritative Conquest rules, weapons, bleeding, and flag capture transitions.
@@ -3171,6 +3261,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     }
     // 7. Capture kinematics and quantized entity states for the snapshot encoders.
     let mut has_downed_players = false
+    let mut has_bleeding_players = false
     for i in 0u64 .. SERVER_MAX_PLAYERS {
         if !player_present(srv, i) {
             srv.snapshot.kinematics[i].active = false
@@ -3178,6 +3269,8 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         }
         has_downed_players = has_downed_players || srv.rules.combatants.life_state[i] ==
             game_rules.LIFE_DOWNED
+        has_bleeding_players = has_bleeding_players || (srv.rules.combatants.life_state[i] ==
+            game_rules.LIFE_ALIVE && srv.rules.combatants.bleeding[i] != 0u8)
         srv.snapshot.entity_limit = order.max(srv.snapshot.entity_limit, i + 1u64)
         let (vslot, vseat) = player_seat(srv.battlefield, int.truncate(i), occupied)
         let vid: u16 = if vslot != vehicles.NO_SLOT {
@@ -3477,6 +3570,9 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         } else {
             None
         }
+        let ally_bandage = has_bleeding_players && srv.rules.combatants.life_state[pid] ==
+            game_rules.LIFE_ALIVE && srv.rules.combatants.bleeding[pid] == 0u8 && option.is_some(
+            nearest_bandage_ally(srv, pid, true))
         srv.snapshot.viewers[pid] = Some(ViewerFrame(addr: srv.peers[pid].peer_addr,
             ack_tracker: srv.peers[pid].ack_tracker, queue_mon: srv.peers[pid].queue_mon,
             controls: srv.peers[pid].ch0_queue, control_count: srv.peers[pid].ch0_count,
@@ -3485,7 +3581,10 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             weapon_id: game_rules.active_weapon_id(srv.rules.weapons, pid),
             state: weapon_aim_state(option.unwrap(columns.get(srv.rules.weapons, pid)))),
             receipt: pending_shot_receipt(srv.shot_receipts[pid]),
-            driver: driver_hull(srv, vid, seat_idx)))
+            driver: driver_hull(srv, vid, seat_idx),
+            bandages_left: srv.rules.combatants.bandages_left[pid],
+            bandage_progress_q8: bandage_progress_to_q8(srv.rules.combatants.bandage_progress[pid]),
+            bandage_ally_prompt: ally_bandage))
     }
     HotTickReport(
         server_tick: tick,

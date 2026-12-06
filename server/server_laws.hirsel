@@ -5052,3 +5052,231 @@ fn law_soldier_enters_drives_switches_and_exits_vehicles_over_real_input(clk: Cl
     require(float.gt(moved, 0.8f32),
         "human driver must move the tank with throttle after taking over from a bot")
 }
+
+// Lane bleed: bandage input over the real client->server path stops bleeding, spends one bandage,
+// replicates count/progress/ally-prompt in the authoritative snapshot, is interrupted by sprinting
+// or firing, lets Medics bandage teammates, and lets bleeding bots out of combat bandage themselves.
+@test
+fn law_bandage_input_over_wire_stops_bleed_spends_bandage_interrupts_and_bots_bandage(clk: Clock,
+    network: Net, tasks: Tasks) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(1409901u64, 0x14b1eed3u64, false)
+    cfg.tick_hz = 60u32
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, take cfg))
+    let res = exercise_bandage_over_wire(mut srv, clk, network)
+    close_match_server(take srv)
+    res
+}
+
+fn send_bandage_input_and_read_world(
+    mut srv: MatchServer,
+    mut cli: TestUdpClient,
+    clk: Clock,
+    now_ms: u64,
+    buttons: u16,
+    mut tx_meta: List[UdpTx],
+    mut rx_buf: Bytes,
+    mut rx_pkts: List[UdpPacket],
+    mut open_plain: Bytes,
+    empty_extra: Bytes,
+) -> Result[(netcode.types.OwnPlayerState, SnapshotWorld), String] waits {
+    let tick = srv.server_tick + 1u32
+    let mut cmd = netcode.types.empty_input_cmd(tick)
+    cmd.buttons = buttons
+    let _ = soak_send_input(mut cli, srv.bound_addr, host.mono_ns(clk), cmd, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let _ = server_step_and_send_tick(mut srv, clk)
+    let pkt = recv_one_udp(mut cli.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let (hdr, _) = result.unwrap(netcode.wire.open_packet(cli.opener, mut cli.net_cli.replay,
+        SERVER_MAX_DATAGRAM_BYTES, pkt, empty_extra, mut open_plain))
+    let Some(world) = read_snapshot_world(open_plain) else {
+        return Error("snapshot missing world bandage trailer")
+    }
+    let Some((length, _, _)) = read_snapshot_aim(open_plain, cli.epoch,
+        cli.net_cli.client_id) else {
+        return Error("snapshot missing aim trailer")
+    }
+    list.truncate(mut open_plain, length)
+    let mut auth_own = netcode.types.empty_own_player_state()
+    let Ok(_) = netcode.transport.client_handle_snapshot_payload(mut cli.net_cli, hdr.pkt_seq,
+        host.mono_ns(clk), open_plain, scoped fn(own: netcode.types.OwnPlayerState,
+        _ring: netcode.input.ClientInputRing) {
+        auth_own = own
+    }) else {
+        return Error("client_handle_snapshot_payload failed during bandage law")
+    }
+    while let Some(_) = netcode.transport.client_next_control_event(mut cli.net_cli) {}
+    Ok((auth_own, world))
+}
+
+fn exercise_bandage_over_wire(mut srv: MatchServer, clk: Clock, network: Net) -> Result[(),
+    String] waits {
+    let now_ms = 30000u64
+    let key = law_ticket_key()
+    let a_ticket = fleet_control.sign_join_ticket(key, srv.match_id, 1u64, "assault", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 30u8))
+    let m_ticket = fleet_control.sign_join_ticket(key, srv.match_id, 2u64, "medic", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 31u8))
+    let mut assault = handshake_one_client(network, clk, mut srv, take a_ticket, 0x1101u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, now_ms)?
+    let mut medic = handshake_one_client(network, clk, mut srv, take m_ticket, 0x1102u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_MEDIC, now_ms)?
+    let aid: u64 = int.widen(assault.net_cli.client_id)
+    let mid: u64 = int.widen(medic.net_cli.client_id)
+    // Put Assault and Medic on the same team (auto-balance otherwise splits 1v1).
+    let team_a = srv.rules.combatants.team[aid]
+    srv.rules.combatants.team[mid] = team_a
+    let enemy_team = if team_a == game_rules.TEAM_A_U8 {
+        game_rules.TEAM_B_U8
+    } else {
+        game_rules.TEAM_A_U8
+    }
+    let enemy_slot: u64 = 10u64
+    place_admitted_player(mut srv, enemy_slot, enemy_team, game_rules.CLASS_ASSAULT, None)
+    // Place Assault and Medic beside each other on level ground.
+    let p_a = math3d.vec3.new(26.0f32, 6.0f32, 51.0f32)
+    let p_m = math3d.vec3.new(27.5f32, 6.0f32, 51.0f32)
+    srv.peer_chars[aid] = default_player_capsule(p_a, 0.0f32)
+    game_rules.set_player_position(mut srv.rules, aid, p_a.x, p_a.y, p_a.z)
+    srv.peer_last_px[aid] = p_a.x
+    srv.peer_last_py[aid] = p_a.y
+    srv.peer_last_pz[aid] = p_a.z
+    srv.peer_chars[mid] = default_player_capsule(p_m, 0.0f32)
+    game_rules.set_player_position(mut srv.rules, mid, p_m.x, p_m.y, p_m.z)
+    srv.peer_last_px[mid] = p_m.x
+    srv.peer_last_py[mid] = p_m.y
+    srv.peer_last_pz[mid] = p_m.z
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let empty_extra: Bytes = list.new()
+    // 1. Verify starting bandage counts (4 Assault, 8 Medic) and trigger bleeding on Assault.
+    require(srv.rules.combatants.bandages_left[aid] == 4u8 &&
+        srv.rules.combatants.bandages_left[mid] == 8u8,
+        "Assault must spawn with 4 bandages and Medic with 8")?
+    let _ = game_rules.apply_damage(mut srv.rules, int.truncate(enemy_slot), int.truncate(aid),
+        game_rules.WPN_ASSAULT_RIFLE, 15.0f32, HitTorso)
+    require(srv.rules.combatants.bleeding[aid] == 1u8, "AR torso hit must start bleeding")?
+    // 2. Halfway through bandaging, snapshot carries bleeding + progress > 0; sprinting interrupts.
+    for _ in 0u32 .. 40u32 {
+        let _ = send_bandage_input_and_read_world(mut srv, mut assault, clk, now_ms, BTN_BANDAGE,
+            mut tx_meta, mut rx_buf, mut rx_pkts, mut open_plain, empty_extra)?
+    }
+    let (own_mid, w_mid) = send_bandage_input_and_read_world(mut srv, mut assault, clk, now_ms,
+        BTN_BANDAGE, mut tx_meta, mut rx_buf, mut rx_pkts, mut open_plain, empty_extra)?
+    let (_, _, bleeding_mid, _, _, _, _, _) = unpack_own_stance_flags(own_mid.stance_flags)
+    require(bleeding_mid && w_mid.bandages_left == 4u8 && w_mid.bandage_progress_q8 > 0u8 &&
+        w_mid.bandage_progress_q8 < 255u8,
+        "mid-bandage snapshot must show bleeding, 4 bandages, and nonzero progress")?
+    let mut w_sprint = w_mid
+    for _ in 0u32 .. 6u32 {
+        let (_, w) = send_bandage_input_and_read_world(mut srv, mut assault, clk, now_ms,
+            BTN_BANDAGE | netcode.types.BTN_SPRINT, mut tx_meta, mut rx_buf, mut rx_pkts,
+            mut open_plain, empty_extra)?
+        w_sprint = w
+        if w_sprint.bandage_progress_q8 == 0u8 {
+            break
+        }
+    }
+    require(w_sprint.bandage_progress_q8 == 0u8 && srv.rules.combatants.bleeding[aid] == 1u8 &&
+        srv.rules.combatants.bandages_left[aid] == 4u8,
+        "sprinting must interrupt bandaging without spending a bandage")?
+    // 3. Firing also interrupts bandaging.
+    for _ in 0u32 .. 25u32 {
+        let _ = send_bandage_input_and_read_world(mut srv, mut assault, clk, now_ms, BTN_BANDAGE,
+            mut tx_meta, mut rx_buf, mut rx_pkts, mut open_plain, empty_extra)?
+    }
+    let mut w_fire = w_mid
+    for _ in 0u32 .. 6u32 {
+        let (_, w) = send_bandage_input_and_read_world(mut srv, mut assault, clk, now_ms,
+            netcode.types.BTN_FIRE, mut tx_meta, mut rx_buf, mut rx_pkts, mut open_plain,
+            empty_extra)?
+        w_fire = w
+        if w_fire.bandage_progress_q8 == 0u8 {
+            break
+        }
+    }
+    require(w_fire.bandage_progress_q8 == 0u8 && srv.rules.combatants.bleeding[aid] == 1u8 &&
+        srv.rules.combatants.bandages_left[aid] == 4u8,
+        "firing must interrupt bandaging without spending a bandage")?
+    // 4. Clean bandage input over the real client->server wire stops the bleed and spends 1 bandage.
+    let mut final_own = own_mid
+    let mut final_world = w_mid
+    for step in 0u32 .. 160u32 {
+        let btn = if step < 4u32 {
+            BTN_BANDAGE
+        } else {
+            0u16
+        }
+        let (o, w) = send_bandage_input_and_read_world(mut srv, mut assault, clk, now_ms, btn,
+            mut tx_meta, mut rx_buf, mut rx_pkts, mut open_plain, empty_extra)?
+        final_own = o
+        final_world = w
+        if final_world.bandages_left == 3u8 {
+            break
+        }
+    }
+    let (_, _, bleeding_done, _, _, _, _, _) = unpack_own_stance_flags(final_own.stance_flags)
+    require(!bleeding_done && final_world.bandages_left == 3u8 && final_world.bandage_progress_q8 ==
+        0u8 && srv.rules.combatants.bleeding[aid] == 0u8,
+        "completing a bandage over the wire must stop bleeding and spend one bandage")?
+    // 5. Medic bandages bleeding Assault teammate over the real client->server wire.
+    let _ = game_rules.apply_damage(mut srv.rules, int.truncate(enemy_slot), int.truncate(aid),
+        game_rules.WPN_ASSAULT_RIFLE, 15.0f32, HitTorso)
+    require(srv.rules.combatants.bleeding[aid] == 1u8,
+        "second AR torso hit must restart bleeding on Assault")?
+    // Drain stale packets queued on Medic's socket and align Medic's client tick to the match.
+    while let Ok(_) = recv_one_udp(mut medic.sock, clk, 1000000u64, mut rx_buf, mut rx_pkts) {}
+    medic.net_cli.client_tick = srv.server_tick
+    medic.net_cli.input_ring.present = [false; 64]
+    let mut med_world = empty_snapshot_world()
+    let mut saw_ally_prompt = false
+    for step in 0u32 .. 120u32 {
+        let btn = if step == 0u32 {
+            0u16
+        } else {
+            BTN_BANDAGE
+        }
+        let (_, w) = send_bandage_input_and_read_world(mut srv, mut medic, clk, now_ms, btn,
+            mut tx_meta, mut rx_buf, mut rx_pkts, mut open_plain, empty_extra)?
+        med_world = w
+        if w.bandage_ally_prompt {
+            saw_ally_prompt = true
+        }
+        if srv.rules.combatants.bleeding[aid] == 0u8 {
+            break
+        }
+    }
+    require(saw_ally_prompt, "Medic near bleeding teammate must receive bandage_ally_prompt")?
+    require(srv.rules.combatants.bleeding[aid] == 0u8 && med_world.bandages_left == 7u8,
+        "Medic bandaging a teammate must stop ally bleed and spend one Medic bandage")?
+    // 6. Bleeding bot out of combat bandages itself (without sprint self-interrupting).
+    let bot_slot: u64 = 20u64
+    place_admitted_player(mut srv, bot_slot, game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER, None)
+    let bot = new_match_bot(srv, bot_slot, 0u64)
+    srv.bots[bot_slot] = Some(bot)
+    srv.bot_count = 1u16
+    let pb = math3d.vec3.new(30.0f32, 6.0f32, 51.0f32)
+    srv.peer_chars[bot_slot] = default_player_capsule(pb, 0.0f32)
+    game_rules.set_player_position(mut srv.rules, bot_slot, pb.x, pb.y, pb.z)
+    srv.peer_last_px[bot_slot] = pb.x
+    srv.peer_last_py[bot_slot] = pb.y
+    srv.peer_last_pz[bot_slot] = pb.z
+    // Remove enemy so bot is out of combat.
+    srv.peers[enemy_slot].active = false
+    srv.rules.combatants.life_state[enemy_slot] = game_rules.LIFE_DEAD
+    let _ = game_rules.apply_damage(mut srv.rules, int.truncate(enemy_slot), int.truncate(bot_slot),
+        game_rules.WPN_ASSAULT_RIFLE, 15.0f32, HitTorso)
+    require(srv.rules.combatants.bleeding[bot_slot] == 1u8 &&
+        srv.rules.combatants.bandages_left[bot_slot] == 4u8,
+        "Engineer bot must spawn with 4 bandages and bleed on close AR torso hit")?
+    for _ in 0u32 .. 200u32 {
+        law_sim_tick(mut srv)
+        if srv.rules.combatants.bleeding[bot_slot] == 0u8 {
+            break
+        }
+    }
+    require(srv.rules.combatants.bleeding[bot_slot] == 0u8 &&
+        srv.rules.combatants.bandages_left[bot_slot] == 3u8,
+        "bleeding bot out of combat must bandage itself and spend one bandage")
+}
