@@ -211,6 +211,26 @@ pub type BrowserClientConfig: codec + cross {
     now_ns: u64,
 }
 
+pub type SessionStepInput: codec {
+    now_ns: u64,
+    locked: bool,
+    settings_bytes: Option[Bytes],
+    key_events: List[BrowserKeyEvent],
+    button_events: List[BrowserButtonEvent],
+    pointer_dx_fp16: i64,
+    pointer_dy_fp16: i64,
+    inbound_packets: List[Bytes],
+    loadout_request_bytes: Option[Bytes],
+}
+
+pub type SessionStepOutput: codec {
+    outbound_packets: List[Bytes],
+    audio_events: List[client_core.AudioEvent],
+    snapshots_ingested: u64,
+    inputs_emitted: u64,
+    error: Option[String],
+}
+
 pub type FrameStepInput: codec {
     now_ns: u64,
     viewport_w: u16,
@@ -228,6 +248,99 @@ pub type FrameStepInput: codec {
 pub type PageUploadBytes: codec {
     dst_byte_offset: u64,
     data: Bytes,
+}
+
+pub type BrowserUploadBatch: codec {
+    page_uploads: List[PageUploadBytes],
+    occ_uploads: List[PageUploadBytes],
+    roof_uploads: List[PageUploadBytes],
+    remaining: u64,
+}
+
+// Inline `FrameStepOutput.page_uploads` budget kept well below the 1 MiB compute wire limit so
+// initial 128-chunk meshing + HUD + command stream never trigger `WireLimit`. Overflow pages and
+// cosmetic occupancy/roof uploads drain via `browser_client_drain_uploads`.
+const FRAME_INLINE_PAGE_UPLOAD_BYTES: u64 = 131072u64
+
+pub const BROWSER_ASSET_MESH_VERTEX: u8 = 0u8
+
+pub const BROWSER_ASSET_MESH_INDEX: u8 = 1u8
+
+pub const BROWSER_ASSET_PALETTE: u8 = 2u8
+
+pub const BROWSER_ASSET_FONT_ATLAS: u8 = 3u8
+
+pub const BROWSER_ASSET_CLOUDS: u8 = 4u8
+
+pub const BROWSER_ASSET_SIGN_MASKS: u8 = 5u8
+
+pub fn cloud_random(mut state: u32) -> u32 noalloc {
+    state = int.wrapping_add(int.wrapping_mul(state, 1664525u32), 1013904223u32)
+    state >> 8u32
+}
+
+pub fn cloud_boxes(seed: u64) -> Bytes {
+    let mut state: u32 = int.truncate(seed ^ (seed >> 32u64))
+    let mut boxes: Bytes = list.with_capacity(4096u64)
+    for _ in 0u64 .. 32u64 {
+        let x = cloud_random(mut state) % 1024u32
+        let z = cloud_random(mut state) % 1024u32
+        let anchor = (x * 64u32) | ((z * 64u32) << 16u32)
+        let y: f32 = float.from_int(120u32 + cloud_random(mut state) % 55u32)
+        let mut left: f32 = float.from_int(x)
+        let cz: f32 = float.from_int(z)
+        for _ in 0u64 .. 4u64 {
+            let width: f32 = float.from_int(12u32 + 4u32 * (cloud_random(mut state) % 10u32))
+            let depth: f32 = float.from_int(12u32 + 4u32 * (cloud_random(mut state) % 10u32))
+            let height: f32 = float.from_int(3u32 + cloud_random(mut state) % 7u32)
+            let offset: f32 = float.from_int(4u32 * (cloud_random(mut state) % 3u32))
+            let fields: Inline[
+                u32,
+                8,
+            ] = [
+                float.to_bits32(left + width * 0.5f32),
+                float.to_bits32(y + height * 0.5f32),
+                float.to_bits32(cz + offset),
+                anchor,
+                float.to_bits32(width * 0.5f32),
+                float.to_bits32(height * 0.5f32),
+                float.to_bits32(depth * 0.5f32),
+                0u32,
+            ]
+            for i in 0u64 .. 8u64 {
+                list.put_word_le(mut boxes, fields[i])
+            }
+            left += width
+        }
+    }
+    take boxes
+}
+
+pub fn sign_chunk_masks(layout: conquest_map.ConquestMapLayout) -> List[u32] {
+    let mut masks: List[u32] = list.with_capacity(128u64)
+    for c in 0u32 .. 128u32 {
+        let cx: f32 = float.from_int(c % 8u32)
+        let cy: f32 = float.from_int((c / 8u32) % 2u32)
+        let cz: f32 = float.from_int(c / 16u32)
+        let center = math3d.vec3.new(
+            cx * 16.0f32 + 8.0f32,
+            cy * 16.0f32 + 8.0f32,
+            cz * 16.0f32 + 8.0f32,
+        )
+        let mut mask = 0u32
+        for i in 0u64 .. int.widen(layout.stencil_count) {
+            let sign = layout.stencils[i]
+            let d = math3d.vec3.sub(sign.pos, center)
+            let limit = 8.001f32 + sign.scale_m * 0.5f32
+            if float.le(float.abs(d.x), limit)
+                && float.le(float.abs(d.y), limit)
+                && float.le(float.abs(d.z), limit) {
+                mask |= 1u32 << (int.truncate(i) : u32)
+            }
+        }
+        list.push(mut masks, mask)
+    }
+    take masks
 }
 
 pub type FrameHudSummary: codec + cross {
@@ -296,6 +409,10 @@ pub opaque type BrowserClient {
     tick_hz_u64: u64,
     last_frame_ns: u64,
     initial_pages_emitted: bool,
+    has_initial_occupancy: bool,
+    pending_page_uploads: List[PageUploadBytes],
+    pending_occ_uploads: List[PageUploadBytes],
+    pending_roof_uploads: List[PageUploadBytes],
     last_eye_delta_m: f32,
 }
 
@@ -309,15 +426,97 @@ fn advance_browser_tick_deadline(mut cli: BrowserClient, interval_ns: u64) noall
     cli.tick_deadline_ns = cli.tick_deadline_ns - cli.tick_whole_ns + interval_ns
 }
 
-fn collect_page_uploads(pool: ChunkPagePool, mut out: List[PageUploadBytes]) {
+fn collect_page_uploads(
+    pool: ChunkPagePool,
+    mut inline_out: List[PageUploadBytes],
+    mut inline_bytes: u64,
+    mut overflow_out: List[PageUploadBytes],
+) {
     for i in 0u64 .. list.len(pool.upload_spans) {
         let span = pool.upload_spans[i]
-        let mut data: Bytes = list.with_capacity(span.word_count * 4u64)
+        let byte_len = span.word_count * 4u64
+        let mut data: Bytes = list.with_capacity(byte_len)
         for w in 0u64 .. span.word_count {
             list.put_word_le(mut data, pool.upload_words[span.src_word_offset + w])
         }
-        list.push(mut out, PageUploadBytes(dst_byte_offset: span.dst_byte_offset, data: take data))
+        let item = PageUploadBytes(dst_byte_offset: span.dst_byte_offset, data: take data)
+        if inline_bytes + byte_len <= FRAME_INLINE_PAGE_UPLOAD_BYTES {
+            list.push(mut inline_out, take item)
+            inline_bytes += byte_len
+        } else {
+            list.push(mut overflow_out, take item)
+        }
     }
+}
+
+fn enqueue_cosmetic_uploads(mut cli: BrowserClient) {
+    if !cli.has_initial_occupancy {
+        for c in 0u64 .. 128u64 {
+            let mut data: Bytes = list.with_capacity(4096u64)
+            for w in 0u64 .. 1024u64 {
+                list.put_word_le(mut data, cli.pool.occ_l0_words[c * 1024u64 + w])
+            }
+            list.push(
+                mut cli.pending_occ_uploads,
+                PageUploadBytes(dst_byte_offset: OCC_L0_BYTES + c * 4096u64, data: take data),
+            )
+        }
+        cli.has_initial_occupancy = true
+    }
+    for c in 0u64 .. 128u64 {
+        if cli.pool.dirty_occ_chunks[c] {
+            let mut data: Bytes = list.with_capacity(4096u64)
+            for w in 0u64 .. 1024u64 {
+                list.put_word_le(mut data, cli.pool.occ_l0_words[c * 1024u64 + w])
+            }
+            list.push(
+                mut cli.pending_occ_uploads,
+                PageUploadBytes(dst_byte_offset: c * 4096u64, data: take data),
+            )
+        }
+    }
+    for tile in 0u64 .. 64u64 {
+        if cli.pool.upload_roof_cols[tile] {
+            for row in 0u64 .. 32u64 {
+                let off = (tile / 8u64 * 32u64 + row) * 256u64 + tile % 8u64 * 32u64
+                let mut data: Bytes = list.with_capacity(32u64)
+                for x in 0u64 .. 32u64 {
+                    list.push(mut data, cli.pool.roof_heights[off + x])
+                }
+                list.push(
+                    mut cli.pending_roof_uploads,
+                    PageUploadBytes(dst_byte_offset: off, data: take data),
+                )
+            }
+        }
+    }
+}
+
+fn drain_upload_queue(
+    mut queue: List[PageUploadBytes],
+    mut out: List[PageUploadBytes],
+    budget_in: u64,
+) -> u64 {
+    let mut budget = budget_in
+    let n = list.len(queue)
+    let mut taken = 0u64
+    let mut kept: List[PageUploadBytes] = list.new()
+    for i in 0u64 .. n {
+        let len = list.len(queue[i].data)
+        if taken == i && (len <= budget || list.len(out) == 0u64) {
+            list.push(mut out, clone(queue[i]))
+            if len <= budget {
+                budget -= len
+            } else {
+                budget = 0u64
+            }
+            taken += 1u64
+        } else {
+            list.push(mut kept, clone(queue[i]))
+        }
+    }
+    queue = take kept
+    budget
 }
 
 fn hud_summary_from(
@@ -444,38 +643,48 @@ pub fn browser_client_open(config: BrowserClientConfig) -> BrowserClient {
         tick_hz_u64: hz_u64,
         last_frame_ns: config.now_ns,
         initial_pages_emitted: false,
+        has_initial_occupancy: false,
+        pending_page_uploads: list.new(),
+        pending_occ_uploads: list.new(),
+        pending_roof_uploads: list.new(),
         last_eye_delta_m: 0.0f32,
     )
 }
 
-/// Runs one complete client frame step: ingests local plaintext snapshots, steps fixed-rate client
-/// inputs and emits outbound local input/loadout packets, publishes and adopts the client view,
-/// drains audio events, composes the HUD, and encodes the `hgfx` binary draw command stream via
-/// the exact same `step_match_frame` path desktop `client_app/main.hirsel` calls.
-pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -> FrameStepOutput {
+fn run_browser_session_step(
+    mut cli: BrowserClient,
+    now_ns: u64,
+    locked: bool,
+    settings_bytes: Option[Bytes],
+    key_events: List[BrowserKeyEvent],
+    button_events: List[BrowserButtonEvent],
+    pointer_dx_fp16: i64,
+    pointer_dy_fp16: i64,
+    inbound_packets: List[Bytes],
+    loadout_request_bytes: Option[Bytes],
+) -> SessionStepOutput {
     let mut outbound: List[Bytes] = list.with_capacity(8u64)
-    let mut page_uploads: List[PageUploadBytes] = list.new()
     let mut audio_events: List[client_core.AudioEvent] = list.with_capacity(16u64)
     let mut error_out: Option[String] = None
     let mut snapshots_ingested = 0u64
     let mut inputs_emitted = 0u64
 
-    if let Some(raw_settings) = step.settings_bytes {
+    if let Some(raw_settings) = settings_bytes {
         if let Some(decoded) = client_core.decode_settings(raw_settings) {
             cli.controls.settings = decoded
         }
     }
-    if step.locked != cli.locked {
+    if locked != cli.locked {
         client_core.reset_capture(mut cli.controls)
-        cli.locked = step.locked
+        cli.locked = locked
     }
     cli.controls.optic_gain = client_core.live_optic(cli.shown, cli.controls.settings).gain
     client_core.hold_look_cone(mut cli.controls.look, cli.shown.view.own.life_state)
     cli.controls.captured = cli.locked
-    for kev in step.key_events {
+    for kev in key_events {
         client_core.capture_key(mut cli.controls, kev.key, kev.down, cli.locked)
     }
-    for bev in step.button_events {
+    for bev in button_events {
         client_core.capture_button(
             mut cli.controls,
             bev.code,
@@ -484,16 +693,16 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
             bev.host_time_ns,
         )
     }
-    if cli.locked && (step.pointer_dx_fp16 != 0i64 || step.pointer_dy_fp16 != 0i64) {
-        client_core.input_mouse(mut cli.controls, step.pointer_dx_fp16, step.pointer_dy_fp16)
+    if cli.locked && (pointer_dx_fp16 != 0i64 || pointer_dy_fp16 != 0i64) {
+        client_core.input_mouse(mut cli.controls, pointer_dx_fp16, pointer_dy_fp16)
     }
 
-    for pkt in step.inbound_packets {
+    for pkt in inbound_packets {
         match client_core.ingest_session_core_view(
             mut cli.session,
             mut cli.session_camera,
             pkt,
-            step.now_ns,
+            now_ns,
         ) {
             Ok(true) => {
                 snapshots_ingested += 1u64
@@ -507,7 +716,7 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
         }
     }
 
-    if let Some(raw_loadout) = step.loadout_request_bytes {
+    if let Some(raw_loadout) = loadout_request_bytes {
         match client_core.session_core_build_local_loadout_bytes(
             mut cli.session,
             raw_loadout,
@@ -522,7 +731,7 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
             },
         }
     }
-    match client_core.session_core_poll_loadout_retry(mut cli.session, step.now_ns, 0u64) {
+    match client_core.session_core_poll_loadout_retry(mut cli.session, now_ns, 0u64) {
         Ok((_, Some(counter))) => {
             client_core.encode_local_packet(
                 11u8,
@@ -545,7 +754,7 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
         mut cli.controls,
         cli.shown.view.own,
         cli.shown.view.iv,
-        step.now_ns,
+        now_ns,
     )
     let cur_cmd = client_core.control_command(cli.controls, cli.locked)
     if client_core.take_control_command(mut cli.controls, mut cli.last_cmd, cur_cmd) {
@@ -556,15 +765,15 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
         }
     }
 
-    if step.now_ns > cli.tick_deadline_ns + client_core.SESSION_STALL_NS {
-        client_core.session_core_resume_after_stall(mut cli.session, step.now_ns)
-        cli.prev_tick_ns = step.now_ns
-        cli.tick_deadline_ns = step.now_ns + cli.tick_whole_ns
+    if now_ns > cli.tick_deadline_ns + client_core.SESSION_STALL_NS {
+        client_core.session_core_resume_after_stall(mut cli.session, now_ns)
+        cli.prev_tick_ns = now_ns - order.min(now_ns, cli.tick_whole_ns)
+        cli.tick_deadline_ns = now_ns
     }
 
     let mut ticks_run = 0u64
-    while step.now_ns >= cli.tick_deadline_ns && ticks_run < MAX_LOCAL_TICKS_PER_STEP {
-        client_core.session_core_render(mut cli.session, step.now_ns)
+    while now_ns >= cli.tick_deadline_ns && ticks_run < MAX_LOCAL_TICKS_PER_STEP {
+        client_core.session_core_render(mut cli.session, now_ns)
         let (
             cmd,
             press,
@@ -573,11 +782,11 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
             cli.session.hud.vm,
             cli.prev_tick_ns,
             cli.tick_deadline_ns,
-            step.now_ns,
+            now_ns,
         )
         match client_core.session_core_build_local_input(
             mut cli.session,
-            step.now_ns,
+            now_ns,
             cmd,
             press,
             mut cli.outbound_buf,
@@ -604,9 +813,65 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
         cli.session_camera,
         mut cli.revisions,
         mut cli.shown,
-        step.now_ns,
+        now_ns,
         mut audio_events,
     )
+    SessionStepOutput(
+        outbound_packets: take outbound,
+        audio_events: take audio_events,
+        snapshots_ingested: snapshots_ingested,
+        inputs_emitted: inputs_emitted,
+        error: take error_out,
+    )
+}
+
+/// Decoupled 60 Hz session step (inputs, snapshot ingestion, prediction, audio) without GPU frame
+/// encoding, keeping client ticks lock-step with the server even when GPU presentation is slow.
+pub fn browser_client_step_session(
+    mut cli: BrowserClient,
+    step: SessionStepInput,
+) -> SessionStepOutput {
+    run_browser_session_step(
+        mut cli,
+        step.now_ns,
+        step.locked,
+        step.settings_bytes,
+        step.key_events,
+        step.button_events,
+        step.pointer_dx_fp16,
+        step.pointer_dy_fp16,
+        step.inbound_packets,
+        step.loadout_request_bytes,
+    )
+}
+
+/// Runs one complete client frame step: ingests local plaintext snapshots, steps fixed-rate client
+/// inputs and emits outbound local input/loadout packets, publishes and adopts the client view,
+/// drains audio events, composes the HUD, and encodes the `hgfx` binary draw command stream via
+/// the exact same `step_match_frame` path desktop `client_app/main.hirsel` calls.
+pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -> FrameStepOutput {
+    let mut page_uploads: List[PageUploadBytes] = list.new()
+    let SessionStepOutput(
+        outbound_packets: take outbound_init,
+        audio_events: take audio_init,
+        snapshots_ingested: snapshots_ingested,
+        inputs_emitted: inputs_emitted,
+        error: take err_init,
+    ) = run_browser_session_step(
+        mut cli,
+        step.now_ns,
+        step.locked,
+        step.settings_bytes,
+        step.key_events,
+        step.button_events,
+        step.pointer_dx_fp16,
+        step.pointer_dy_fp16,
+        step.inbound_packets,
+        step.loadout_request_bytes,
+    )
+    let outbound = take outbound_init
+    let audio_events = take audio_init
+    let mut error_out = take err_init
 
     let frame_interval_ns = step.now_ns - order.min(step.now_ns, cli.last_frame_ns)
     cli.last_frame_ns = step.now_ns
@@ -631,9 +896,15 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
         }
     }
 
+    let mut inline_page_bytes = 0u64
     if !cli.initial_pages_emitted {
         seed_browser_pool(mut cli.pool, cli.shown)
-        collect_page_uploads(cli.pool, mut page_uploads)
+        collect_page_uploads(
+            cli.pool,
+            mut page_uploads,
+            mut inline_page_bytes,
+            mut cli.pending_page_uploads,
+        )
         cli.initial_pages_emitted = true
     }
 
@@ -678,9 +949,18 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
             }
         },
     }
-    collect_page_uploads(cli.pool, mut page_uploads)
+    collect_page_uploads(
+        cli.pool,
+        mut page_uploads,
+        mut inline_page_bytes,
+        mut cli.pending_page_uploads,
+    )
     let cosmetic_dirty = cli.pool.cosmetic_dirty
-    if cosmetic_dirty {
+        || list.len(cli.pending_page_uploads) != 0u64
+        || list.len(cli.pending_occ_uploads) != 0u64
+        || list.len(cli.pending_roof_uploads) != 0u64
+    if cli.pool.cosmetic_dirty {
+        enqueue_cosmetic_uploads(mut cli)
         pool_clear_cosmetic_dirty(mut cli.pool)
     }
 
@@ -722,4 +1002,60 @@ pub fn browser_client_latch_view(
     let eye = math3d.vec3.new(pos.x, pos.y + cli.last_eye_delta_m, pos.z)
     latch_late_view(mut cli.encoder, yaw_rad, pitch_rad, eye)
     clone(cli.encoder.camera_ubo_bytes)
+}
+
+/// Returns one static GPU asset payload (`BROWSER_ASSET_*`) so each call stays well below the
+/// 1 MiB Wasm32 compute wire limit without duplicating rig, palette, font, or map tables in JS.
+pub fn browser_client_static_asset(cli: BrowserClient, kind: u8) -> Bytes {
+    if kind == BROWSER_ASSET_MESH_VERTEX {
+        clone(rig_vertex_bytes(cli.scene.catalog))
+    } else if kind == BROWSER_ASSET_MESH_INDEX {
+        clone(rig_index_bytes(cli.scene.catalog))
+    } else if kind == BROWSER_ASSET_PALETTE {
+        clone(cli.pool.material_lut.gpu_palette_bytes)
+    } else if kind == BROWSER_ASSET_FONT_ATLAS {
+        client_hud.type_atlas_r8()
+    } else if kind == BROWSER_ASSET_CLOUDS {
+        cloud_boxes(cli.shown.presented.replica.map.layout.seed)
+    } else if kind == BROWSER_ASSET_SIGN_MASKS {
+        let masks = sign_chunk_masks(cli.shown.presented.replica.map.layout)
+        let mut out: Bytes = list.with_capacity(list.len(masks) * 4u64)
+        for m in masks {
+            list.put_word_le(mut out, m)
+        }
+        take out
+    } else {
+        list.new()
+    }
+}
+
+/// Drains queued voxel chunk page, L0 occupancy, and roof-height uploads within `max_bytes`.
+pub fn browser_client_drain_uploads(mut cli: BrowserClient, max_bytes: u64) -> BrowserUploadBatch {
+    let mut pages: List[PageUploadBytes] = list.new()
+    let mut occ: List[PageUploadBytes] = list.new()
+    let mut roof: List[PageUploadBytes] = list.new()
+    let mut budget = order.max(max_bytes, 4096u64)
+    budget = drain_upload_queue(mut cli.pending_page_uploads, mut pages, budget)
+    budget = drain_upload_queue(mut cli.pending_occ_uploads, mut occ, budget)
+    let _ = drain_upload_queue(mut cli.pending_roof_uploads, mut roof, budget)
+    let remaining = list.len(cli.pending_page_uploads)
+        + list.len(cli.pending_occ_uploads)
+        + list.len(cli.pending_roof_uploads)
+    BrowserUploadBatch(
+        page_uploads: take pages,
+        occ_uploads: take occ,
+        roof_uploads: take roof,
+        remaining: remaining,
+    )
+}
+
+/// Updates the active WebGPU resource IDs and video pass parameters after a canvas resize.
+pub fn browser_client_set_resources(
+    mut cli: BrowserClient,
+    resources: RenderResourceIds,
+    video: VideoPasses,
+) -> bool {
+    cli.encoder.res = resources
+    cli.encoder.video = video
+    true
 }
