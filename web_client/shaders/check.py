@@ -36,6 +36,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build as wgsl_build  # noqa: E402
 
