@@ -9,7 +9,15 @@ type RatePolicy {
 
 const MINT_RATE: RatePolicy = RatePolicy(burst: 16u64, interval_ms: 2000u64)
 
+const MINT_AGGREGATE_BURST: u64 = 1024u64
+
+const MINT_AGGREGATE_INTERVAL_MS: u64 = 10u64
+
 const CREATE_RATE: RatePolicy = RatePolicy(burst: 4u64, interval_ms: 60000u64)
+
+const CREATE_AGGREGATE_BURST: u64 = 256u64
+
+const CREATE_AGGREGATE_INTERVAL_MS: u64 = 250u64
 
 const INVITE_RATE: RatePolicy = RatePolicy(burst: 8u64, interval_ms: 30000u64)
 
@@ -424,6 +432,46 @@ fn lobby_authorize(mut tx: store.Tx, input: LobbyCheck) -> Result[(), fleet_cont
     }
 }
 
+fn new_admission(
+    policy: RatePolicy,
+    aggregate_burst: u64,
+    aggregate_interval_ms: u64,
+    rnd: Random,
+    now_ns: u64,
+) -> Result[netcode.admission.Admission, String] {
+    let mut hash_key: Bytes = list.with_capacity(16u64)
+    host.random(rnd, mut hash_key)
+    let limits = netcode.admission.Limits(
+        source_sets: RATE_SOURCES_MAX / 4u64,
+        per_source_burst: policy.burst,
+        per_source_refill_ns: policy.interval_ms * 1000000u64,
+        aggregate_burst: aggregate_burst,
+        aggregate_refill_ns: aggregate_interval_ms * 1000000u64,
+    )
+    match netcode.admission.new(
+        limits,
+        list.word_be(hash_key, 0u64),
+        list.word_be(hash_key, 8u64),
+        now_ns,
+    ) {
+        Ok(take limiter) => Ok(take limiter),
+        Error(_) => Error("could not initialize lobby admission limiter"),
+    }
+}
+
+fn admit_netcode(
+    mut limiter: netcode.admission.Admission,
+    source: Ip,
+    now_ns: u64,
+) -> bool noalloc {
+    match netcode.admission.admit(mut limiter, source, now_ns) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+
+// Hirsel gap: netcode.admission has no non-spending check/peek for conditional-charge limiters
+// (invite misses, failed joins, and room provisioning retries).
 // One GCRA bucket per client IP: `ready_ms` is when the bucket is full again.
 type RateSource {
     ip: Ip,
@@ -492,11 +540,37 @@ fn serve_lobby(take job: LobbyJob) waits {
         let _ = channel.try_send(ready, Error("could not install the lobby store schema"))
         return
     }
+    let mut now_ns = host.mono_ns(clock)
+    let Ok(
+        take mint_limiter,
+    ) = new_admission(
+        MINT_RATE,
+        MINT_AGGREGATE_BURST,
+        MINT_AGGREGATE_INTERVAL_MS,
+        random,
+        now_ns,
+    ) else {
+        let _ = channel.try_send(ready, Error("could not initialize the mint limiter"))
+        return
+    }
+    let Ok(
+        take create_limiter,
+    ) = new_admission(
+        CREATE_RATE,
+        CREATE_AGGREGATE_BURST,
+        CREATE_AGGREGATE_INTERVAL_MS,
+        random,
+        now_ns,
+    ) else {
+        let _ = channel.try_send(ready, Error("could not initialize the squad create limiter"))
+        return
+    }
     let _ = channel.try_send(ready, Ok(()))
     let _ = take ready
     let mut driver = new_room_driver(take rooms, network, clock, random, tasks, take activity)
-    let mut mint_sources: List[RateSource] = list.new()
-    let mut create_sources: List[RateSource] = list.new()
+    let mut mint_sources = take mint_limiter
+    let mut create_sources = take create_limiter
+    let mut room_mint_sources: List[RateSource] = list.new()
     let mut join_sources: List[RateSource] = list.new()
     let mut lookup_sources: List[RateSource] = list.new()
     let mut next_due: Option[u64] = None
@@ -511,7 +585,8 @@ fn serve_lobby(take job: LobbyJob) waits {
             None => Never,
         }
         let received = channel.receive_until(inbox, deadline)
-        let now = host.mono_ns(clock) / 1000000u64
+        now_ns = order.max(now_ns, host.mono_ns(clock))
+        let now = now_ns / 1000000u64
         while let Some(due) = next_due {
             if due > now {
                 break
@@ -554,7 +629,7 @@ fn serve_lobby(take job: LobbyJob) waits {
                     take join,
                     caller,
                     now,
-                    mut mint_sources,
+                    mut room_mint_sources,
                     mut join_sources,
                 )
                 let _ = channel.try_send(reply, take answer)
@@ -597,16 +672,20 @@ fn serve_lobby(take job: LobbyJob) waits {
             Edit(ref, ..) => option.is_some(fleet_control.normalize_invite_code(ref)),
             _ => false,
         }
+        let is_join_code = match op {
+            JoinCode(_) => true,
+            _ => false,
+        }
         let admitted = match op {
-            Create(_) => admit_source(mut create_sources, CREATE_RATE, source, now, true),
-            JoinCode(_) => admit_source(mut join_sources, INVITE_RATE, source, now, true),
+            Create(_) => admit_netcode(mut create_sources, source, now_ns),
+            JoinCode(_) => admit_source(mut join_sources, INVITE_RATE, source, now, false),
             _ => !lookup || admit_source(mut lookup_sources, INVITE_RATE, source, now, false),
         }
         let is_create = match op {
             Create(_) => true,
             _ => false
         }
-        let due_ms = now + squad_idle_ms
+        let due_ms = int.saturating_add(now, squad_idle_ms)
         let issued_ms = host.wall_ms(clock)
         // A mint is authorized, then takes a seat hold from the match, so its ticket can only
         // admit into that seat. A transaction that then fails hands the hold back.
@@ -614,7 +693,7 @@ fn serve_lobby(take job: LobbyJob) waits {
             Answered(Ok(RateLimited))
         } else if !needs_match {
             Seated(0u64, 0u64)
-        } else if !admit_source(mut mint_sources, MINT_RATE, source, now, true) {
+        } else if !admit_netcode(mut mint_sources, source, now_ns) {
             Answered(Ok(RateLimited))
         } else {
             let check = LobbyCheck(
@@ -699,6 +778,11 @@ fn serve_lobby(take job: LobbyJob) waits {
         if is_create && next_due == None {
             if let Ok(Snapshot(..)) = answer {
                 next_due = Some(due_ms)
+            }
+        }
+        if is_join_code {
+            if let Error(_) = answer {
+                let _ = admit_source(mut join_sources, INVITE_RATE, source, now, true)
             }
         }
         if lookup {

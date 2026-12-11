@@ -458,3 +458,256 @@ fn law_player_name_rules() -> Result[(), String] {
     }
     Ok(())
 }
+
+type LawFleetTables: shareable + send {
+    squads: SquadTables,
+    rooms: RoomTables,
+}
+
+fn law_fleet_schema(mut d: store.Declare) -> Result[LawFleetTables, store.Error] {
+    let squads = squad_schema(mut d)?
+    let rooms = rooms_schema(mut d)?
+    Ok(LawFleetTables(squads: take squads, rooms: take rooms))
+}
+
+fn law_room_rec(code: String, creator: String, generation: u64) -> RoomRecord {
+    RoomRecord(
+        code: clone(code),
+        class: Named,
+        zone: "ams",
+        creator: clone(creator),
+        sequence: generation,
+        generation: generation,
+        match_id: 1000u64 + generation,
+        owner: Pending,
+        settings: RoomSettings(
+            title: "Squad_Room",
+            listed: false,
+            max_players: 8u16,
+            bots: 0u16,
+            friendly_fire: game_rules.FriendlyOff,
+        ),
+        created_ms: 1000u64,
+    )
+}
+
+fn law_check_squad_and_room_caps(mut tx: store.Tx, tables: LawFleetTables) -> Result[(), String] {
+    let caller = store.Caller(issuer: 0u8, subject: [])
+    let alice_tok = b"auth-law-alice01"
+    let bob_tok = b"auth-law-bob--01"
+    let alice = SquadMember(
+        player_id: "alice",
+        name: "Alice",
+        class_id: 0u8,
+        weapon_id: 0u8,
+        token_hash: std.sha256.hash(alice_tok),
+    )
+    let bob = SquadMember(
+        player_id: "bob",
+        name: "Bob_2",
+        class_id: 1u8,
+        weapon_id: 1u8,
+        token_hash: std.sha256.hash(bob_tok),
+    )
+    let Ok(
+        s1,
+    ) = create_squad(
+        mut tx,
+        tables.squads,
+        caller,
+        CreateSquadReq(
+            squad_id: 42u64,
+            zone: "ams",
+            member: clone(alice),
+            invite_seeds: [0u32, 1u32, 2u32, 3u32],
+            now_ms: 1000u64,
+        ),
+    ) else {
+        return Error("create_squad 42 failed")
+    }
+    let Ok(
+        s2,
+    ) = join_squad_by_code(
+        mut tx,
+        tables.squads,
+        caller,
+        JoinByCodeReq(invite_code: clone(s1.invite_code), member: bob, now_ms: 2000u64),
+    ) else {
+        return Error("join_squad_by_code failed")
+    }
+    require(s2.version == 2u64 && list.len(s2.members) == 2u64, "joined squad state mismatch")?
+    // Wrong token for alice must be refused as NotMember with zero state mutation.
+    let bad_tok = set_ready(
+        mut tx,
+        tables.squads,
+        caller,
+        SetReadyReq(
+            member: MemberAccess(squad_id: 42u64, player_id: "alice", token: clone(bob_tok)),
+            ready: true,
+        ),
+    )
+    require(
+        match bad_tok {
+            Error(NotMember) => true,
+            _ => false,
+        },
+        "wrong token was not refused as NotMember",
+    )?
+    // Non-leader with valid member token must be refused as NotLeader on kick and deploy.
+    let bob_access = MemberAccess(squad_id: 42u64, player_id: "bob", token: clone(bob_tok))
+    let bad_kick = kick_squad_member(
+        mut tx,
+        tables.squads,
+        caller,
+        KickReq(leader: clone(bob_access), player_id: "alice"),
+    )
+    require(
+        match bad_kick {
+            Error(NotLeader) => true,
+            _ => false,
+        },
+        "non-leader kick was not refused as NotLeader",
+    )?
+    let bad_deploy = deploy_squad(
+        mut tx,
+        tables.squads,
+        caller,
+        DeployReq(leader: take bob_access, match_id: 101u64, team: 1u8),
+    )
+    require(
+        match bad_deploy {
+            Error(NotLeader) => true,
+            _ => false,
+        },
+        "non-leader deploy was not refused as NotLeader",
+    )?
+    let Ok(unchanged) = squad_by_ref(tx, tables.squads, "42", 2000u64) else {
+        return Error("squad 42 vanished after refused edits")
+    }
+    require(
+        unchanged.version == 2u64
+            && unchanged.ready_mask == 0u8
+            && list.len(unchanged.members) == 2u64
+            && unchanged.assigned_match == None,
+        "refused squad actions mutated persisted state",
+    )?
+    // Valid leader controls succeed.
+    let alice_access = MemberAccess(squad_id: 42u64, player_id: "alice", token: clone(alice_tok))
+    let Ok(
+        r_ready,
+    ) = set_ready(
+        mut tx,
+        tables.squads,
+        caller,
+        SetReadyReq(member: clone(alice_access), ready: true),
+    ) else {
+        return Error("leader set_ready failed")
+    }
+    require(r_ready.version == 3u64 && r_ready.ready_mask == 1u8, "leader ready did not persist")?
+    let Ok(
+        (),
+    ) = kick_squad_member(
+        mut tx,
+        tables.squads,
+        caller,
+        KickReq(leader: take alice_access, player_id: "bob"),
+    ) else {
+        return Error("leader kick failed")
+    }
+    // Reusing an expired invite code for a new squad must survive deleting the expired squad.
+    let Ok(
+        s_new,
+    ) = create_squad(
+        mut tx,
+        tables.squads,
+        caller,
+        CreateSquadReq(
+            squad_id: 43u64,
+            zone: "ams",
+            member: take alice,
+            invite_seeds: [0u32, 1u32, 2u32, 3u32],
+            now_ms: 1000u64 + INVITE_TTL_MS,
+        ),
+    ) else {
+        return Error("expired invite code could not be reused")
+    }
+    require(s_new.invite_code == s1.invite_code, "reused invite code differed")?
+    let Ok(s_old) = squad_by_ref(tx, tables.squads, "42", 1000u64 + INVITE_TTL_MS) else {
+        return Error("old squad 42 missing before delete")
+    }
+    let Ok(()) = delete_squad(mut tx, tables.squads, s_old) else {
+        return Error("delete_squad 42 failed")
+    }
+    require(
+        match squad_by_ref(tx, tables.squads, "42", 1000u64 + INVITE_TTL_MS) {
+            Error(NotFound) => true,
+            _ => false,
+        },
+        "deleted squad 42 remained readable",
+    )?
+    let Ok(
+        resolved,
+    ) = squad_by_ref(tx, tables.squads, clone(s_new.invite_code), 1000u64 + INVITE_TTL_MS) else {
+        return Error("deleting old squad clobbered reused invite code")
+    }
+    require(resolved.squad_id == 43u64, "reused invite code did not resolve to squad 43")?
+    // Room per-creator live cap: 2 allowed, 3rd refused as CreatorRooms with zero mutation.
+    let Ok(_) = open_room(mut tx, tables.rooms, law_room_rec("RM-A1", "192.0.2.1", 1u64)) else {
+        return Error("first named room failed")
+    }
+    let Ok(_) = open_room(mut tx, tables.rooms, law_room_rec("RM-A2", "192.0.2.1", 2u64)) else {
+        return Error("second named room failed")
+    }
+    let over = open_room(mut tx, tables.rooms, law_room_rec("RM-A3", "192.0.2.1", 3u64))
+    require(
+        match over {
+            Error(CreatorRooms) => true,
+            _ => false,
+        },
+        "third room for same creator was not refused as CreatorRooms",
+    )?
+    let Ok(none_a3) = find_room(tx, tables.rooms, "RM-A3") else {
+        return Error("find_room RM-A3 failed")
+    }
+    let Ok(rooms_after_refusal) = all_rooms(tx, tables.rooms) else {
+        return Error("all_rooms failed")
+    }
+    require(
+        option.is_none(none_a3) && list.len(rooms_after_refusal) == 2u64,
+        "refused room mutated room table",
+    )?
+    // Another creator succeeds independently.
+    let Ok(_) = open_room(mut tx, tables.rooms, law_room_rec("RM-B1", "192.0.2.2", 4u64)) else {
+        return Error("other creator room failed")
+    }
+    // Wrong generation close is a no-op; right generation frees capacity for the first creator.
+    let Ok(wrong_close) = close_room(mut tx, tables.rooms, "RM-A1", 99u64) else {
+        return Error("close_room wrong generation errored")
+    }
+    require(!wrong_close, "wrong generation closed room")?
+    let Ok(right_close) = close_room(mut tx, tables.rooms, "RM-A1", 1u64) else {
+        return Error("close_room right generation errored")
+    }
+    require(right_close, "right generation did not close room")?
+    let Ok(_) = open_room(mut tx, tables.rooms, law_room_rec("RM-A3", "192.0.2.1", 5u64)) else {
+        return Error("creator did not regain room capacity after close")
+    }
+    Ok(())
+}
+
+@test
+fn law_squad_auth_and_room_creator_caps(clock: Clock, random: Random) -> Result[(), String] waits {
+    let opening = store.writer_opening(Memory, 67108864u64, store.default_settings())
+    let Ok(take opened) = store.memory(clock, random, opening) else {
+        return Error("could not open memory store")
+    }
+    let mut db = take opened
+    let Ok(tables) = store.bind_declaration(mut db, Migrate, law_fleet_schema) else {
+        return Error("could not bind fleet law schema")
+    }
+    match store.run(mut db, Some(10000000u64), tables, law_check_squad_and_room_caps) {
+        Ok(Committed(done)) => Ok(done.value),
+        Ok(Aborted(aborted)) => Error(clone(aborted.value)),
+        _ => Error("fleet law store transaction failed"),
+    }
+}
