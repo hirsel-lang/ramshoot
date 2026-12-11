@@ -205,6 +205,12 @@ fn new_shard_encoder(hz: u32, slice: netcode.types.ViewerSlice) -> ShardEncoder 
     )
 }
 
+fn admit_plain_to_encoder(mut encoder: ShardEncoder, id: u16, conn_id: u16, addr: Addr) {
+    let slot: u64 = int.widen(id)
+    netcode.transport.activate_peer(mut encoder.net, id, conn_id, addr)
+    encoder.sealers[slot - encoder.net.viewers.start] = None
+}
+
 fn admit_to_encoder(
     mut encoder: ShardEncoder,
     id: u16,
@@ -295,9 +301,8 @@ fn viewer_srtt_ns(encoder: ShardEncoder, viewer: u16) -> u64 noalloc {
     option.unwrap_or(netcode.transport.server_rewind_rtt_ns(encoder.net, viewer), 0u64)
 }
 
-fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: DatagramBatch) {
+fn begin_snapshot_world(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: DatagramBatch) {
     clear_datagram_batch(mut batch)
-    let slice = encoder.net.viewers
     encoder.net.server_tick = frame.tick
     netcode.baseline.begin_world_tick(mut encoder.net.world_ring, frame.tick)
     for i in 0u64 .. frame.entity_limit {
@@ -308,117 +313,240 @@ fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: 
             frame.entities[i],
         )
     }
+}
+
+fn build_viewer_snapshot_plain(
+    mut encoder: ShardEncoder,
+    frame: SnapshotFrame,
+    mut batch: DatagramBatch,
+    id: u64,
+    viewer: ViewerFrame,
+) -> Option[(u32, bool)] {
+    let slice = encoder.net.viewers
+    let local = id - slice.start
+    let cid: u16 = int.truncate(id)
+    encoder.net.peers[local].ack_tracker = viewer.ack_tracker
+    encoder.net.peers[local].queue_mon = viewer.queue_mon
+    encoder.net.peers[local].ch0_queue = viewer.controls
+    encoder.net.peers[local].ch0_count = viewer.control_count
+    encoder.net.peers[local].ch1_len = 0u64
+    let mut has_carve = false
+    if let Some(index) = viewer.carve {
+        let carve = frame.carves[index]
+        let mut fragment = netcode.types.empty_block_fragment()
+        fragment.block_id = carve.block_id
+        fragment.frag_count = 1u8
+        fragment.payload_len = int.truncate(carve.count * VOXEL_CARVE_WIRE_BYTES)
+        for cmd in 0u64 .. carve.count {
+            for byte in 0u64 .. VOXEL_CARVE_WIRE_BYTES {
+                fragment.payload[cmd * VOXEL_CARVE_WIRE_BYTES + byte] = carve.commands[cmd][byte]
+            }
+        }
+        if let Ok(()) = netcode.transport.queue_block_fragment(mut encoder.net, cid, fragment) {
+            has_carve = true
+        } else {
+            batch.ch1_overflows += 1u64
+        }
+    }
+    list.clear(mut encoder.aim_trailer)
+    let mut world = frame.world
+    world.driver = viewer.driver
+    world.bandages_left = viewer.bandages_left
+    world.bandage_progress_q8 = viewer.bandage_progress_q8
+    world.bandage_ally_prompt = viewer.bandage_ally_prompt
+    world.support = viewer.support
+    world.vehicle_respawn_s = viewer.vehicle_respawn_s
+    let max_entities = encoder.net.scheduler.max_entities
+    append_snapshot_trailer(
+        mut encoder.aim_trailer,
+        viewer.aim,
+        viewer.receipt,
+        frame.shots,
+        id,
+        scoped fn(shooter: u64) -> bool noalloc {
+            !frame.use_fow
+                || frame.kinematics[shooter].team == frame.kinematics[id].team
+                || netcode.priority.vis_matrix_get(
+                    frame.visibility,
+                    max_entities,
+                    cid,
+                    int.truncate(shooter),
+                )
+        },
+        world,
+    )
+    if let Ok(
+        (seq, len, _),
+    ) = netcode.transport.server_build_snapshot_plain_with_trailer(
+        mut encoder.net,
+        cid,
+        frame.now_ns,
+        viewer.own,
+        frame.kinematics,
+        frame.visibility,
+        frame.use_fow,
+        frame.entity_limit,
+        list.len(encoder.aim_trailer),
+    ) {
+        if len > 0u64 {
+            return Some((seq, has_carve))
+        }
+    }
+    None
+}
+
+fn record_viewer_output(
+    encoder: ShardEncoder,
+    mut batch: DatagramBatch,
+    id: u64,
+    viewer: ViewerFrame,
+    carve_seq: Option[u32],
+) {
+    let slice = encoder.net.viewers
+    let local = id - slice.start
+    let cid: u16 = int.truncate(id)
+    let sent = viewer.control_count - encoder.net.peers[local].ch0_count
+    batch.viewers[
+        batch.viewer_count
+    ] = ViewerOutput(
+        id: id,
+        controls_sent: sent,
+        carve_seq: carve_seq,
+        view_delay_ticks: viewer_report_delay_ticks(encoder.net.scheduler, cid),
+    )
+    batch.viewer_count += 1u64
+}
+
+fn write_plain_snapshot(
+    mut encoder: ShardEncoder,
+    client_id: u16,
+    pkt_seq: u32,
+) -> Result[(u64, netcode.transport.SnapshotSend), netcode.types.WireError] noalloc {
+    let Some(pending) = encoder.net.snapshot_to_seal else {
+        return Error(InvalidValue)
+    }
+    let trailer_len = list.len(encoder.aim_trailer)
+    if pending.viewer != client_id
+        || pending.sequence != pkt_seq
+        || pending.trailer_bytes != trailer_len {
+        return Error(InvalidValue)
+    }
+    let Some(local) = netcode.types.slice_local(encoder.net.viewers, client_id) else {
+        return Error(InvalidValue)
+    }
+    let counter = encoder.net.peers[local].next_send_seq - 1u64
+    let wire_seq: u32 = int.truncate(counter)
+    if counter == 0u64 || wire_seq != pkt_seq {
+        return Error(InvalidValue)
+    }
+    let plain_len = list.len(encoder.net.scratch.plain)
+    let total = netcode.types.OUTER_HEADER_BYTES + plain_len + trailer_len
+    if total > encoder.net.config.max_datagram_bytes
+        || total > list.capacity(encoder.net.scratch.sealed) {
+        return Error(Oversize)
+    }
+    let hdr = netcode.types.PacketOuterHeader(
+        pkt_type: netcode.types.PKT_SNAPSHOT,
+        conn_id: encoder.net.peers[local].conn_id,
+        pkt_seq: pkt_seq,
+    )
+    list.clear(mut encoder.net.scratch.sealed)
+    netcode.wire.write_outer_header(mut encoder.net.scratch.sealed, hdr)?
+    for i in 0u64 .. plain_len {
+        assert(list.push_within(mut encoder.net.scratch.sealed, encoder.net.scratch.plain[i]))
+    }
+    for i in 0u64 .. trailer_len {
+        assert(list.push_within(mut encoder.net.scratch.sealed, encoder.aim_trailer[i]))
+    }
+    encoder.net.snapshot_to_seal = None
+    Ok((
+        total,
+        netcode.transport.SnapshotSend(
+            viewer: client_id,
+            activation: encoder.net.peers[local].activation,
+            counter: counter,
+        ),
+    ))
+}
+
+fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: DatagramBatch) {
+    begin_snapshot_world(mut encoder, frame, mut batch)
+    let slice = encoder.net.viewers
     for id in slice.start .. slice.end {
         let Some(viewer) = frame.viewers[id] else {
             continue
         }
         let local = id - slice.start
         let cid: u16 = int.truncate(id)
-        encoder.net.peers[local].ack_tracker = viewer.ack_tracker
-        encoder.net.peers[local].queue_mon = viewer.queue_mon
-        encoder.net.peers[local].ch0_queue = viewer.controls
-        encoder.net.peers[local].ch0_count = viewer.control_count
-        encoder.net.peers[local].ch1_len = 0u64
-        let mut has_carve = false
-        if let Some(index) = viewer.carve {
-            let carve = frame.carves[index]
-            let mut fragment = netcode.types.empty_block_fragment()
-            fragment.block_id = carve.block_id
-            fragment.frag_count = 1u8
-            fragment.payload_len = int.truncate(carve.count * VOXEL_CARVE_WIRE_BYTES)
-            for cmd in 0u64 .. carve.count {
-                for byte in 0u64 .. VOXEL_CARVE_WIRE_BYTES {
-                    fragment.payload[
-                        cmd * VOXEL_CARVE_WIRE_BYTES + byte
-                    ] = carve.commands[cmd][byte]
-                }
-            }
-            if let Ok(()) = netcode.transport.queue_block_fragment(mut encoder.net, cid, fragment) {
-                has_carve = true
-            } else {
-                batch.ch1_overflows += 1u64
-            }
-        }
         let mut carve_seq: Option[u32] = None
-        list.clear(mut encoder.aim_trailer)
-        let mut world = frame.world
-        world.driver = viewer.driver
-        world.bandages_left = viewer.bandages_left
-        world.bandage_progress_q8 = viewer.bandage_progress_q8
-        world.bandage_ally_prompt = viewer.bandage_ally_prompt
-        world.support = viewer.support
-        world.vehicle_respawn_s = viewer.vehicle_respawn_s
-        let max_entities = encoder.net.scheduler.max_entities
-        append_snapshot_trailer(
-            mut encoder.aim_trailer,
-            viewer.aim,
-            viewer.receipt,
-            frame.shots,
-            id,
-            scoped fn(shooter: u64) -> bool noalloc {
-                !frame.use_fow
-                    || frame.kinematics[shooter].team == frame.kinematics[id].team
-                    || netcode.priority.vis_matrix_get(
-                        frame.visibility,
-                        max_entities,
-                        cid,
-                        int.truncate(shooter),
+        if let Some(
+            (seq, has_carve),
+        ) = build_viewer_snapshot_plain(mut encoder, frame, mut batch, id, viewer) {
+            let Some(take key) = replace(mut encoder.sealers[local], None) else {
+                fail("active snapshot viewer lost its sealer")
+            }
+            let mut sealer = take key
+            let sealed = netcode.transport.server_seal_snapshot_with_trailer(
+                mut encoder.net,
+                mut sealer,
+                cid,
+                seq,
+                encoder.aim_trailer,
+            )
+            encoder.sealers[local] = Some(take sealer)
+            if let Ok((wlen, send)) = sealed {
+                if wlen <= SERVER_MAX_DATAGRAM_BYTES {
+                    append_datagram(
+                        mut batch,
+                        encoder.net.scratch.sealed,
+                        viewer.addr,
+                        DSCP_SNAPSHOT,
                     )
-            },
-            world,
-        )
-        if let Ok(
-            (seq, len, _),
-        ) = netcode.transport.server_build_snapshot_plain_with_trailer(
-            mut encoder.net,
-            cid,
-            frame.now_ns,
-            viewer.own,
-            frame.kinematics,
-            frame.visibility,
-            frame.use_fow,
-            frame.entity_limit,
-            list.len(encoder.aim_trailer),
-        ) {
-            if len > 0u64 {
-                let Some(take key) = replace(mut encoder.sealers[local], None) else {
-                    fail("active snapshot viewer lost its sealer")
-                }
-                let mut sealer = take key
-                let sealed = netcode.transport.server_seal_snapshot_with_trailer(
-                    mut encoder.net,
-                    mut sealer,
-                    cid,
-                    seq,
-                    encoder.aim_trailer,
-                )
-                encoder.sealers[local] = Some(take sealer)
-                if let Ok((wlen, send)) = sealed {
-                    if wlen <= SERVER_MAX_DATAGRAM_BYTES {
-                        append_datagram(
-                            mut batch,
-                            encoder.net.scratch.sealed,
-                            viewer.addr,
-                            DSCP_SNAPSHOT,
-                        )
-                        assert(list.push_within(mut batch.snapshot_sends, send))
-                        if has_carve {
-                            carve_seq = Some(seq)
-                        }
+                    assert(list.push_within(mut batch.snapshot_sends, send))
+                    if has_carve {
+                        carve_seq = Some(seq)
                     }
                 }
             }
         }
-        let sent = viewer.control_count - encoder.net.peers[local].ch0_count
-        batch.viewers[
-            batch.viewer_count
-        ] = ViewerOutput(
-            id: id,
-            controls_sent: sent,
-            carve_seq: carve_seq,
-            view_delay_ticks: viewer_report_delay_ticks(encoder.net.scheduler, cid),
-        )
-        batch.viewer_count += 1u64
+        record_viewer_output(encoder, mut batch, id, viewer, carve_seq)
+    }
+}
+
+// Plaintext local-wire snapshot encoder: runs the exact same world ring, scheduling, FOW, carve
+// and trailer encoding as `encode_snapshots` without reaching `packet.Sealer`.
+fn encode_snapshots_plain(
+    mut encoder: ShardEncoder,
+    frame: SnapshotFrame,
+    mut batch: DatagramBatch,
+) {
+    begin_snapshot_world(mut encoder, frame, mut batch)
+    let slice = encoder.net.viewers
+    for id in slice.start .. slice.end {
+        let Some(viewer) = frame.viewers[id] else {
+            continue
+        }
+        let cid: u16 = int.truncate(id)
+        let mut carve_seq: Option[u32] = None
+        if let Some(
+            (seq, has_carve),
+        ) = build_viewer_snapshot_plain(mut encoder, frame, mut batch, id, viewer) {
+            if let Ok((wlen, send)) = write_plain_snapshot(mut encoder, cid, seq) {
+                if wlen <= SERVER_MAX_DATAGRAM_BYTES {
+                    append_datagram(
+                        mut batch,
+                        encoder.net.scratch.sealed,
+                        viewer.addr,
+                        DSCP_SNAPSHOT,
+                    )
+                    assert(list.push_within(mut batch.snapshot_sends, send))
+                    if has_carve {
+                        carve_seq = Some(seq)
+                    }
+                }
+            }
+        }
+        record_viewer_output(encoder, mut batch, id, viewer, carve_seq)
     }
 }
 

@@ -10993,3 +10993,209 @@ fn law_bot_engineer_mends_a_friendly_hull_under_60_percent(
     close_match_server(take srv)
     Ok(())
 }
+
+// Socket-free, clock-free `MatchCore` runs the exact same simulation, bot AI, replay protection,
+// dated aim validation, loadout handling and P3 snapshot encoder over the plaintext local wire.
+// An independent `netcode.transport.NetClient` observer feeds plaintext dated inputs, checks
+// replay rejection and hostile datagrams, decodes every plaintext snapshot + trailer, verifies
+// tick/input acknowledgement progression, and observes seat release on plaintext disconnect.
+@test
+fn law_match_core_local_plaintext_tick_and_snapshot_loop() -> Result[(), String] {
+    let start_ns: u64 = 1_000_000_000u64
+    let hz: u32 = 60u32
+    let dt_ns: u64 = 1_000_000_000u64 / 60u64
+    let cfg = default_test_server_cfg(14084u64, 0x14084a01u64, false)
+    let mut core = match_core_open(cfg, start_ns)
+    require(match_core_fill_bots(mut core, 7u16), "fill_bots on MatchCore failed")?
+    let peer = Addr(ip: net.LOCALHOST_V4, port: 41084u16)
+    let resp = match_core_admit_local(
+        mut core,
+        peer,
+        0x14084u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "LocalPilot",
+        start_ns,
+    )
+    require(
+        resp.accepted
+            && resp.reject_reason == REJECT_NONE
+            && resp.tick_hz == hz
+            && resp.conn_id == resp.client_id + 1u16
+            && resp.map_seed == cfg.seed
+            && resp.match_epoch == configured_match_epoch(cfg),
+        "match_core_admit_local returned an unexpected ConnectResponse",
+    )?
+    let st0 = match_core_status(core)
+    require(
+        st0.humans == 1u16 && st0.bots == 7u16 && st0.tick == 0u32,
+        "MatchCore status did not reflect 1 admitted human and 7 bots",
+    )?
+    // Hostile / degenerate datagrams: empty, truncated outer header, unknown conn_id, oversize.
+    let empty: Bytes = list.new()
+    let truncated: Bytes = [netcode.types.PKT_INPUT, 1u8, 0u8]
+    let unknown_conn: Bytes = [netcode.types.PKT_INPUT, 99u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+    let oversized: Bytes = [netcode.types.PKT_INPUT; 2048]
+    require(
+        list.len(match_core_ingest_plain(mut core, peer, empty, start_ns)) == 0u64
+            && list.len(match_core_ingest_plain(mut core, peer, truncated, start_ns)) == 0u64
+            && list.len(match_core_ingest_plain(mut core, peer, unknown_conn, start_ns)) == 0u64
+            && list.len(match_core_ingest_plain(mut core, peer, oversized, start_ns)) == 0u64
+            && core.srv.stats.inputs_ingested == 0u64
+            && core.srv.stats.replays_rejected == 0u64,
+        "hostile plaintext datagrams altered MatchCore state or emitted replies",
+    )?
+    // Control ping over plaintext local wire returns an addressed PingResponse.
+    let mut ping_buf: Bytes = list.with_capacity(PING_WIRE_BYTES)
+    require(encode_ping_request(mut ping_buf, 777u64), "encode_ping_request failed")?
+    let ping_replies = match_core_ingest_plain(mut core, peer, ping_buf, start_ns)
+    require(list.len(ping_replies) == 1u64, "ping did not emit exactly one LocalDatagram")?
+    let Some(pong) = decode_ping_response(ping_replies[0].data) else {
+        return Error("ping reply did not decode")
+    }
+    require(
+        ping_replies[0].to == peer
+            && pong.echo_ts_us == 777u64
+            && pong.players == 8u16
+            && pong.tick_hz == 60u16,
+        "ping reply did not match admitted MatchCore state",
+    )?
+    // Drive an independent NetClient over the plaintext local wire for 10 ticks.
+    let mut client = netcode.transport.new_net_client(
+        ramshoot_net_config(hz),
+        resp.client_id,
+        resp.conn_id,
+    )
+    let presses: Inline[InputFire, 64] = [empty_input_fire(); 64]
+    let mut life = resp.life_sequence
+    let mut decoded_snaps: u64 = 0u64
+    let mut max_ack: u32 = 0u32
+    let mut saw_remote_entity = false
+    for step in 1u64 ..= 10u64 {
+        let now_ns = start_ns + step * dt_ns
+        let raw_cmd = netcode.types.InputCmd(
+            tick: 0u32,
+            move_x: 0i8,
+            move_y: 127i8,
+            yaw_q16: 16384u16,
+            pitch_q16: 0i16,
+            buttons: 0u16,
+            weapon_slot: 0u8,
+            subtick_fire: 0u8,
+        )
+        let Ok(
+            (seq, _),
+        ) = netcode.transport.client_step_and_build_input(
+            mut client,
+            now_ns,
+            raw_cmd,
+            0u8,
+            0u8,
+            scoped fn(_cmd: netcode.types.InputCmd) {},
+        ) else {
+            return Error("client_step_and_build_input failed")
+        }
+        require(
+            pack_dated_input_plain(mut client, seq, life, 0u32, presses),
+            "pack_dated_input_plain failed",
+        )?
+        let ingest_out = match_core_ingest_plain(mut core, peer, client.scratch.sealed, now_ns)
+        require(list.len(ingest_out) == 0u64, "input datagram should not emit control reply")?
+        // Replay check on step 1: feeding the exact same plaintext packet again must be rejected.
+        if step == 1u64 {
+            let before_ingested = core.srv.stats.inputs_ingested
+            let _ = match_core_ingest_plain(mut core, peer, client.scratch.sealed, now_ns)
+            require(
+                core.srv.stats.replays_rejected == 1u64
+                    && core.srv.stats.inputs_ingested == before_ingested,
+                "MatchCore failed to reject replayed plaintext input",
+            )?
+        }
+        let tick_out = match_core_step_tick(mut core, now_ns)
+        require(
+            tick_out.report.bound_zero_ok
+                && tick_out.report.server_tick == int.narrow(step)
+                && tick_out.report.snapshots_built == 1u32
+                && tick_out.report.movement_ns == 0u64
+                && tick_out.report.gameplay_ns == 0u64
+                && tick_out.report.snapshots_ns == 0u64
+                && list.len(tick_out.packets) == 1u64
+                && tick_out.packets[0].to == peer
+                && list.len(tick_out.packets[0].data) <= SERVER_MAX_DATAGRAM_BYTES,
+            "MatchCore tick output violated zero-bound, addressing, timing or MTU invariants",
+        )?
+        let wire = tick_out.packets[0].data
+        let Ok(hdr) = netcode.wire.read_outer_header(wire) else {
+            return Error("plaintext snapshot outer header failed to decode")
+        }
+        require(
+            hdr.pkt_type == netcode.types.PKT_SNAPSHOT && hdr.conn_id == resp.conn_id,
+            "plaintext snapshot outer header had wrong type or conn_id",
+        )?
+        let mut plain: Bytes = list.new()
+        list.append(mut plain, list.slice(wire, netcode.types.OUTER_HEADER_BYTES, list.len(wire)))
+        let Some(
+            (body_len, aim, _),
+        ) = read_snapshot_aim(plain, resp.match_epoch, resp.client_id) else {
+            return Error("plaintext snapshot aim trailer failed to decode")
+        }
+        require(option.is_some(read_snapshot_world(plain)), "snapshot world section missing")?
+        require(option.is_some(read_snapshot_shots(plain)), "snapshot shots section missing")?
+        life = aim.life
+        list.truncate(mut plain, body_len)
+        let mut own_ack: u32 = 0u32
+        let Ok(
+            (snap_hdr, _),
+        ) = netcode.transport.client_handle_snapshot_payload(
+            mut client,
+            hdr.pkt_seq,
+            now_ns,
+            plain,
+            scoped fn(own: netcode.types.OwnPlayerState, _ring: netcode.input.ClientInputRing) {
+                own_ack = own.ack_input_tick
+            },
+        ) else {
+            return Error("client_handle_snapshot_payload refused MatchCore plaintext snapshot")
+        }
+        require(
+            snap_hdr.server_tick == tick_out.report.server_tick,
+            "decoded snapshot server_tick did not match HotTickReport",
+        )?
+        if own_ack > max_ack {
+            max_ack = own_ack
+        }
+        if snap_hdr.entity_count > 0u8 {
+            saw_remote_entity = true
+        }
+        decoded_snaps += 1u64
+    }
+    require(
+        decoded_snaps == 10u64
+            && max_ack >= 1u32
+            && saw_remote_entity
+            && core.srv.stats.inputs_ingested == 10u64
+            && core.srv.stats.bound_zero_refusals == 0u64,
+        "plaintext tick/snapshot loop did not advance inputs, acknowledgements and remote entities",
+    )?
+    // Plaintext disconnect releases the seat cleanly without touching shards or sockets.
+    let mut disc: Bytes = list.with_capacity(netcode.types.OUTER_HEADER_BYTES)
+    let disc_hdr = netcode.types.PacketOuterHeader(
+        pkt_type: netcode.types.PKT_DISCONNECT,
+        conn_id: resp.conn_id,
+        pkt_seq: 99u32,
+    )
+    let Ok(()) = netcode.wire.write_outer_header(mut disc, disc_hdr) else {
+        return Error("write_outer_header failed for disconnect")
+    }
+    let _ = match_core_ingest_plain(mut core, peer, disc, start_ns + 11u64 * dt_ns)
+    let after_disc = match_core_status(core)
+    let post_tick = match_core_step_tick(mut core, start_ns + 12u64 * dt_ns)
+    require(
+        after_disc.humans == 0u16
+            && after_disc.bots == 7u16
+            && post_tick.report.snapshots_built == 0u32
+            && list.len(post_tick.packets) == 0u64,
+        "plaintext disconnect did not release the local viewer seat",
+    )?
+    Ok(())
+}

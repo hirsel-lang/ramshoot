@@ -25,7 +25,7 @@ pub const PLAYER_EYE_HEIGHT_M: f32 = 1.55f32
 
 pub const TANK_HE_SPLASH_RADIUS_M: f32 = 7.0f32
 
-pub type MatchServerConfig: send {
+pub type MatchServerConfig: send + codec {
     match_id: u64,
     seed: u64,
     zone: String,
@@ -54,7 +54,7 @@ pub const DEFAULT_MAX_SLOTS_PER_SOURCE: u16 = 8u16
 // REJECT_MATCH_FULL rather than letting a ticket be reused.
 pub const SERVER_SPENT_TICKET_CAPACITY: u64 = 4096u64
 
-pub type HotTickReport: key + send + cross {
+pub type HotTickReport: key + send + cross + codec {
     server_tick: u32,
     active_players: u16,
     snapshots_built: u32,
@@ -777,7 +777,7 @@ pub fn fill_bots(mut srv: MatchServer, count: u16) -> Result[(), NetError] {
     Ok(())
 }
 
-pub type MatchStatus: cross {
+pub type MatchStatus: cross + codec {
     tick: u32,
     humans: u16,
     // Unexpired seat holds not yet admitted. They are promised, not joined.
@@ -1433,9 +1433,49 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
             Admit(id: client_id, conn_id: conn_id, addr: peer, sealer: take s_sealer),
         )
     }
-    place_admitted_player(mut srv, slot, team, req.desired_class & 127u8, lobby_squad)
+    let resp = finalize_admitted_player(
+        mut srv,
+        slot,
+        client_id,
+        conn_id,
+        team,
+        req.desired_class,
+        lobby_squad,
+        srtt_ns,
+        req.ticket.name,
+        req.client_nonce,
+        server_nonce,
+        now_ns,
+    )
+    srv.peer_admission[
+        slot
+    ] = Some(PeerAdmission(response: resp, ticket_mac: req.ticket.mac, proof: req.proof))
+    list.push(
+        mut srv.spent_tickets,
+        SpentTicket(mac: req.ticket.mac, expires_ms: req.ticket.expires_ms),
+    )
+    if let Ok(_) = encode_accept(mut srv.ctrl_tx_buf, resp, key, req.ticket.mac) {
+        stage_control_reply(mut srv, peer)
+    }
+}
+
+fn finalize_admitted_player(
+    mut srv: MatchServer,
+    slot: u64,
+    client_id: u16,
+    conn_id: u16,
+    team: u8,
+    desired_class: u8,
+    lobby_squad: Option[u64],
+    srtt_ns: u64,
+    name: String,
+    client_nonce: u64,
+    server_nonce: u64,
+    now_ns: u64,
+) -> ConnectResponse {
+    place_admitted_player(mut srv, slot, team, desired_class & 127u8, lobby_squad)
     srv.peer_srtt_ns[slot] = srtt_ns
-    if (req.desired_class & CONNECT_DEPLOY_SELECT) != 0u8 {
+    if (desired_class & CONNECT_DEPLOY_SELECT) != 0u8 {
         srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     }
     for vi in 0u16 .. int.narrow(srv.battlefield.slot_count) {
@@ -1448,16 +1488,19 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     }
     srv.active_players += 1u16
     srv.stats.handshakes_completed += 1u64
-    srv.peer_name[slot] = pack_player_name(req.ticket.name)
+    srv.peer_name[slot] = pack_player_name(name)
     let named = player_name_event(next_aux_ch0_seq(mut srv), client_id, srv.peer_name[slot])
     let _ = queue_ch0_to_active_peers(mut srv, named, 1u8)
-    let resp = ConnectResponse(
+    // Only an admission or an opened session packet holds off the idle timeout. Challenges and
+    // refused connects are unauthenticated and must not keep an empty server awake.
+    srv.last_human_udp_ns = now_ns
+    ConnectResponse(
         match_epoch: srv.match_epoch,
         tick_hz: srv.tick_hz,
         life_sequence: srv.rules.combatants.life_sequence[slot],
         accepted: true,
         reject_reason: REJECT_NONE,
-        client_nonce: req.client_nonce,
+        client_nonce: client_nonce,
         server_nonce: server_nonce,
         client_id: client_id,
         conn_id: conn_id,
@@ -1466,19 +1509,102 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         team: srv.rules.combatants.team[slot],
         class_id: srv.rules.combatants.class_id[slot],
     )
-    srv.peer_admission[
-        slot
-    ] = Some(PeerAdmission(response: resp, ticket_mac: req.ticket.mac, proof: req.proof))
-    list.push(
-        mut srv.spent_tickets,
-        SpentTicket(mac: req.ticket.mac, expires_ms: req.ticket.expires_ms),
+}
+
+fn rejected_connect_response(
+    srv: MatchServer,
+    client_nonce: u64,
+    reason: u8,
+) -> ConnectResponse noalloc {
+    ConnectResponse(
+        match_epoch: 0u64,
+        tick_hz: 0u32,
+        life_sequence: 0u32,
+        accepted: false,
+        reject_reason: reason,
+        client_nonce: client_nonce,
+        server_nonce: 0u64,
+        client_id: 0u16,
+        conn_id: 0u16,
+        server_tick: srv.server_tick,
+        map_seed: 0u64,
+        team: game_rules.TEAM_NONE_U8,
+        class_id: game_rules.CLASS_ASSAULT,
     )
-    // Only an admission or an opened session packet holds off the idle timeout. Challenges and
-    // refused connects are unauthenticated and must not keep an empty server awake.
-    srv.last_human_udp_ns = now_ns
-    if let Ok(_) = encode_accept(mut srv.ctrl_tx_buf, resp, key, req.ticket.mac) {
-        stage_control_reply(mut srv, peer)
+}
+
+// Admits a local viewer directly into a single-unit match core without a UDP handshake or AEAD
+// keys. Uses the same team selection, bot eviction, spawn placement, FOW visibility and
+// `ConnectResponse` layout as `handle_connect_req`.
+pub fn admit_local_viewer(
+    mut srv: MatchServer,
+    peer: Addr,
+    client_nonce: u64,
+    desired_team: u8,
+    desired_class: u8,
+    name: String,
+    now_ns: u64,
+) -> ConnectResponse {
+    if option.is_none(srv.encoder) {
+        return rejected_connect_response(srv, client_nonce, REJECT_MATCH_FULL)
     }
+    let mut team = choose_admission_team(srv, desired_team, None)
+    let mut evict: Option[u16] = None
+    let mut free = if srv.active_players < admission_line(srv) {
+        find_free_slot(srv)
+    } else {
+        None
+    }
+    if option.is_none(free) {
+        evict = find_bot_on_team(srv, team)
+        if option.is_none(evict) {
+            evict = find_bot(srv)
+            team = choose_admission_team(srv, desired_team, evict)
+        }
+        if option.is_none(evict) {
+            evict = find_bot(srv)
+        }
+        free = evict
+    }
+    let Some(client_id) = free else {
+        return rejected_connect_response(srv, client_nonce, REJECT_MATCH_FULL)
+    }
+    let slot: u64 = int.widen(client_id)
+    let conn_id: u16 = client_id + 1u16
+    srv.server_nonce_seq = int.wrapping_add(srv.server_nonce_seq, 0x9e3779b97f4a7c15u64)
+    let server_nonce = srv.server_nonce_seq
+    if let Some(bot_id) = evict {
+        remove_bot(mut srv, int.widen(bot_id))
+    }
+    srv.openers[slot] = None
+    let mut player = netcode.transport.empty_server_peer(client_id)
+    player.active = true
+    player.conn_id = conn_id
+    player.peer_addr = peer
+    srv.peers[slot] = player
+    srv.peer_session[slot] = server_nonce
+    srv.peer_last_udp_ns[slot] = now_ns
+    let Some(take owned) = replace(mut srv.encoder, None) else {
+        fail("single-unit match core lost its encoder")
+    }
+    let mut encoder = take owned
+    admit_plain_to_encoder(mut encoder, client_id, conn_id, peer)
+    let srtt_ns = viewer_srtt_ns(encoder, client_id)
+    srv.encoder = Some(take encoder)
+    finalize_admitted_player(
+        mut srv,
+        slot,
+        client_id,
+        conn_id,
+        team,
+        desired_class,
+        None,
+        srtt_ns,
+        name,
+        client_nonce,
+        server_nonce,
+        now_ns,
+    )
 }
 
 // Enforces the 6-talker cap per receiver without decoding any audio.
@@ -1619,7 +1745,9 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits
     }
 }
 
-fn release_peer(mut srv: MatchServer, slot: u64) waits {
+// Releases a peer's match state and single-unit encoder slot without touching shard channels.
+// Returns false when a sharded match must also forward `Remove` to its owning shard Unit.
+fn release_peer_state(mut srv: MatchServer, slot: u64) -> bool {
     let id: u16 = int.truncate(slot)
     let _ = vehicles.exit_seat(mut srv.battlefield, id)
     vehicles.clear_shooter_bullets(mut srv.bullets, id)
@@ -1653,7 +1781,15 @@ fn release_peer(mut srv: MatchServer, slot: u64) waits {
         let mut encoder = take owned
         remove_from_encoder(mut encoder, id)
         srv.encoder = Some(take encoder)
+        true
     } else {
+        false
+    }
+}
+
+fn release_peer(mut srv: MatchServer, slot: u64) waits {
+    let id: u16 = int.truncate(slot)
+    if !release_peer_state(mut srv, slot) {
         send_shard(srv.shards[shard_for_slot(srv, slot)].requests, Remove(id: id))
     }
 }
@@ -2120,6 +2256,72 @@ pub fn ingest_datagram(
         return NoReply
     }
     ingest_staged(mut srv, peer, recv_ns, now_ms)
+}
+
+fn handle_plain_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) {
+    let n = list.len(srv.rx_pkt_scratch)
+    if n > SERVER_MAX_DATAGRAM_BYTES {
+        return
+    }
+    let Ok(hdr) = netcode.wire.read_outer_header(srv.rx_pkt_scratch) else {
+        return
+    }
+    let Some(slot) = find_slot_by_conn_id(srv, hdr.conn_id) else {
+        return
+    }
+    // Never accept plaintext frames on a seat admitted with AEAD keys.
+    if option.is_some(srv.openers[slot]) {
+        return
+    }
+    let seq64 = netcode.wire.expand_seq_u32(srv.peers[slot].replay.most_recent, hdr.pkt_seq)
+    if !netcode.wire.replay_check(srv.peers[slot].replay, seq64) {
+        srv.stats.replays_rejected += 1u64
+        return
+    }
+    netcode.wire.replay_advance(mut srv.peers[slot].replay, seq64)
+    let payload_len = n - netcode.types.OUTER_HEADER_BYTES
+    list.clear(mut srv.open_plain)
+    assert(list.fill_within(mut srv.open_plain, payload_len, 0u8))
+    if payload_len > 0u64 {
+        list.copy_from_slice(
+            mut srv.open_plain,
+            0u64,
+            list.slice(srv.rx_pkt_scratch, netcode.types.OUTER_HEADER_BYTES, n),
+        )
+    }
+    srv.last_human_udp_ns = now_ns
+    srv.peer_last_udp_ns[slot] = now_ns
+    if hdr.pkt_type == netcode.types.PKT_DISCONNECT {
+        let _ = release_peer_state(mut srv, slot)
+    } else if hdr.pkt_type == netcode.types.PKT_INPUT {
+        ingest_peer_input(mut srv, slot, peer, now_ns, hdr)
+    } else if hdr.pkt_type == PKT_LOADOUT_REQ {
+        handle_loadout(mut srv, slot)
+    }
+}
+
+// Socket-free, AEAD-free plaintext local ingress for a single-unit `MatchCore`. Enforces the same
+// outer-header framing, replay window, dated aim validation and loadout handling as `ingest_datagram`.
+pub fn ingest_plain_datagram(
+    mut srv: MatchServer,
+    peer: Addr,
+    datagram: Bytes,
+    recv_ns: u64,
+) -> IngressReply {
+    if !stage_datagram(mut srv.rx_pkt_scratch, datagram) {
+        return NoReply
+    }
+    srv.ingress_reply = NoReply
+    list.clear(mut srv.ctrl_tx_buf)
+    let pkt_type = srv.rx_pkt_scratch[0]
+    if pkt_type == PKT_PING_REQ {
+        handle_ping(mut srv, peer)
+    } else if pkt_type == netcode.types.PKT_INPUT
+        || pkt_type == netcode.types.PKT_DISCONNECT
+        || pkt_type == PKT_LOADOUT_REQ {
+        handle_plain_client_packet(mut srv, peer, recv_ns)
+    }
+    replace(mut srv.ingress_reply, NoReply)
 }
 
 fn send_ingress_reply(mut udp: NativeUdp, mut srv: MatchServer, reply: IngressReply) waits {
@@ -5162,41 +5364,97 @@ fn simulate_movement(mut srv: MatchServer) {
     }
 }
 
-// Phase spans are profiling only: a caller that drives the core without a host clock (`None`)
-// reads them as zero and the simulation is unchanged.
-fn phase_ns(timing: Option[Clock], prev: u64) -> u64 {
-    match timing {
-        Some(clk) => host.mono_ns(clk),
-        None => prev,
-    }
-}
-
-fn inner_hot_tick(
-    mut srv: MatchServer,
-    timing: Option[Clock],
-    sim_now_ns: u64,
-    start_ns: u64,
-) -> HotTickReport {
-    simulate_movement(mut srv)
-    let moved_ns = phase_ns(timing, start_ns)
-    let mut report = finish_gameplay(mut srv, sim_now_ns)
-    let gameplay_ns = phase_ns(timing, moved_ns)
-    let Some(take owned) = replace(mut srv.encoder, None) else {
-        fail("single-unit match server lost its encoder")
-    }
-    let mut encoder = take owned
-    encode_snapshots(mut encoder, srv.snapshot, mut srv.batch)
-    srv.encoder = Some(take encoder)
+fn finish_single_unit_batch(mut srv: MatchServer, mut report: HotTickReport) {
     let batch = replace(mut srv.batch, new_datagram_batch(0u64))
     merge_viewer_output(mut srv, batch.viewers, batch.viewer_count)
     srv.stats.ch1_queue_overflows += batch.ch1_overflows
     report.snapshots_built = int.narrow(batch.packet_count)
     report.max_datagram_bytes = batch.max_bytes
     srv.batch = take batch
+}
+
+fn finish_single_unit_snapshots(mut srv: MatchServer, mut report: HotTickReport) {
+    let Some(take owned) = replace(mut srv.encoder, None) else {
+        fail("single-unit match server lost its encoder")
+    }
+    let mut encoder = take owned
+    encode_snapshots(mut encoder, srv.snapshot, mut srv.batch)
+    srv.encoder = Some(take encoder)
+    finish_single_unit_batch(mut srv, mut report)
+}
+
+fn finish_single_unit_snapshots_plain(mut srv: MatchServer, mut report: HotTickReport) {
+    let Some(take owned) = replace(mut srv.encoder, None) else {
+        fail("single-unit match core lost its encoder")
+    }
+    let mut encoder = take owned
+    encode_snapshots_plain(mut encoder, srv.snapshot, mut srv.batch)
+    srv.encoder = Some(take encoder)
+    finish_single_unit_batch(mut srv, mut report)
+}
+
+fn core_sim_now_ns(srv: MatchServer, now_ns: u64) -> u64 noalloc {
+    let tick_u64: u64 = int.widen(srv.server_tick)
+    order.max(now_ns, srv.match_start_ns + (tick_u64 + 1u64) * srv.tick_dt_ns)
+}
+
+fn finalize_tick_report(mut srv: MatchServer, report: HotTickReport) -> HotTickReport noalloc {
+    if !report.bound_zero_ok {
+        srv.stats.bound_zero_refusals += 1u64
+        return report
+    }
+    srv.stats.max_datagram_sent = order.max(srv.stats.max_datagram_sent, report.max_datagram_bytes)
+    report
+}
+
+// Pure untimed single-unit match step (plaintext local wire): zero host clock, zero sockets,
+// zero shard Units, zero AEAD handles. Runs the exact same simulation as the native shell.
+fn inner_core_tick_plain(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
+    simulate_movement(mut srv)
+    let mut report = finish_gameplay(mut srv, sim_now_ns)
+    finish_single_unit_snapshots_plain(mut srv, mut report)
+    report
+}
+
+// Pure untimed single-unit match step with AEAD-sealed snapshots (native untimed drivers).
+fn inner_core_tick_sealed(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
+    simulate_movement(mut srv)
+    let mut report = finish_gameplay(mut srv, sim_now_ns)
+    finish_single_unit_snapshots(mut srv, mut report)
+    report
+}
+
+// Native shell timed single-unit step: reads the host monotonic clock between the exact same
+// core phases as `inner_core_tick_sealed` and `inner_core_tick_plain`.
+fn inner_timed_tick(
+    mut srv: MatchServer,
+    clk: Clock,
+    sim_now_ns: u64,
+    start_ns: u64,
+) -> HotTickReport {
+    simulate_movement(mut srv)
+    let moved_ns = host.mono_ns(clk)
+    let mut report = finish_gameplay(mut srv, sim_now_ns)
+    let gameplay_ns = host.mono_ns(clk)
+    finish_single_unit_snapshots(mut srv, mut report)
+    let snap_ns = host.mono_ns(clk)
     report.movement_ns = moved_ns - start_ns
     report.gameplay_ns = gameplay_ns - moved_ns
-    report.snapshots_ns = phase_ns(timing, gameplay_ns) - gameplay_ns
+    report.snapshots_ns = snap_ns - gameplay_ns
     report
+}
+
+// Single-unit pure match tick for `MatchCore` (plaintext local wire, zero host clock, non-waits).
+pub fn step_core_tick_plain(mut srv: MatchServer, now_ns: u64) -> HotTickReport {
+    let sim_now_ns = core_sim_now_ns(srv, now_ns)
+    let bounded = bound bytes 0 {
+        inner_core_tick_plain(mut srv, sim_now_ns)
+    }
+    let report = match bounded {
+        Ok(r) => r,
+        Error(_) => empty_hot_tick_report(srv),
+    }
+    finalize_tick_report(mut srv, report)
 }
 
 fn step_shard_movement(
@@ -5328,6 +5586,13 @@ fn step_shard_snapshots(mut srv: MatchServer, mut report: HotTickReport) waits {
     }
 }
 
+fn native_timing_ns(timing: Option[Clock], prev: u64) -> u64 {
+    match timing {
+        Some(clk) => host.mono_ns(clk),
+        None => prev,
+    }
+}
+
 fn inner_sharded_tick(
     mut srv: MatchServer,
     timing: Option[Clock],
@@ -5339,7 +5604,7 @@ fn inner_sharded_tick(
     if !step_shard_movement(mut srv, mut worker_ns, mut last_shard) {
         return empty_hot_tick_report(srv)
     }
-    let moved_ns = phase_ns(timing, start_ns)
+    let moved_ns = native_timing_ns(timing, start_ns)
     let game = bound bytes 0 {
         finish_gameplay(mut srv, sim_now_ns)
     }
@@ -5347,13 +5612,13 @@ fn inner_sharded_tick(
         return empty_hot_tick_report(srv)
     }
     let mut report = r
-    let gameplay_ns = phase_ns(timing, moved_ns)
+    let gameplay_ns = native_timing_ns(timing, moved_ns)
     step_shard_snapshots(mut srv, mut report)
     report.movement_ns = moved_ns - start_ns
     report.movement_worker_ns = worker_ns
     report.movement_last_shard = last_shard
     report.gameplay_ns = gameplay_ns - moved_ns
-    let snapshots_done = phase_ns(timing, gameplay_ns)
+    let snapshots_done = native_timing_ns(timing, gameplay_ns)
     let snapshot_span = snapshots_done - gameplay_ns
     report.snapshots_ns = if snapshot_span >= report.udp_ns {
         snapshot_span - report.udp_ns
@@ -5365,8 +5630,7 @@ fn inner_sharded_tick(
 
 // The native shell's tick time: the host clock, never earlier than this tick's cadence slot.
 fn native_tick_ns(srv: MatchServer, clk: Clock) -> u64 {
-    let tick_u64: u64 = int.widen(srv.server_tick)
-    order.max(host.mono_ns(clk), srv.match_start_ns + (tick_u64 + 1u64) * srv.tick_dt_ns)
+    core_sim_now_ns(srv, host.mono_ns(clk))
 }
 
 // Simulation and packet building run under zero-byte bounds. Unit handoffs and socket I/O run
@@ -5389,12 +5653,12 @@ fn send_single_unit_tick(
     timing: Option[Clock],
 ) -> HotTickReport waits {
     if single_unit_egress(srv, report) {
-        let flush_start = phase_ns(timing, 0u64)
+        let flush_start = native_timing_ns(timing, 0u64)
         let sent = match srv.udp {
             Some(mut udp) => flush_batch(mut udp.sock, srv.batch),
             None => fail("a match core without a native socket was driven through the UDP shell"),
         }
-        let sent_ns = phase_ns(timing, flush_start)
+        let sent_ns = native_timing_ns(timing, flush_start)
         accept_tick_sends(mut srv, sent, sent_ns)
         report.udp_ns = sent_ns - flush_start
     }
@@ -5425,26 +5689,29 @@ pub fn server_step_tick(
     now_ns: u64,
     timing: Option[Clock],
 ) -> HotTickReport waits {
-    let start = phase_ns(timing, now_ns)
-    let tick_u64: u64 = int.widen(srv.server_tick)
-    let sim_now_ns = order.max(now_ns, srv.match_start_ns + (tick_u64 + 1u64) * srv.tick_dt_ns)
+    let sim_now_ns = core_sim_now_ns(srv, now_ns)
     let report = if list.len(srv.shards) != 0u64 {
+        let start = native_timing_ns(timing, now_ns)
         inner_sharded_tick(mut srv, timing, sim_now_ns, start)
+    } else if let Some(clk) = timing {
+        let start = host.mono_ns(clk)
+        let bounded = bound bytes 0 {
+            inner_timed_tick(mut srv, clk, sim_now_ns, start)
+        }
+        match bounded {
+            Ok(r) => r,
+            Error(_) => empty_hot_tick_report(srv),
+        }
     } else {
         let bounded = bound bytes 0 {
-            inner_hot_tick(mut srv, timing, sim_now_ns, start)
+            inner_core_tick_sealed(mut srv, sim_now_ns)
         }
         match bounded {
             Ok(r) => r,
             Error(_) => empty_hot_tick_report(srv),
         }
     }
-    if !report.bound_zero_ok {
-        srv.stats.bound_zero_refusals += 1u64
-        return report
-    }
-    srv.stats.max_datagram_sent = order.max(srv.stats.max_datagram_sent, report.max_datagram_bytes)
-    report
+    finalize_tick_report(mut srv, report)
 }
 
 // Moves a single-unit tick's snapshots into a local queue, sent at `sent_ns`.
