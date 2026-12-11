@@ -7,16 +7,32 @@ Ramshoot is a 254-player first-person shooter built around 120 Hz conquest and a
 | Component | Specs |
 | --- | --- |
 | Linux desktop | Vulkan 1.3, Wayland and PipeWire |
-| macOS backend | Metal 3, Cocoa and CoreAudio |
+| macOS backend | Metal 3, Cocoa and CoreAudio (Apple Silicon, macOS 26+) |
 | Windowing and audio | Zero SDL3 dependencies |
 
 See the [254-player benchmark](BENCH-254.md) for tick measurements and the [architecture](DESIGN.md) for implementation details.
 
 ## Play on Linux
 
-Extract `ramshoot-linux-x86_64.tar.gz` from the release and run `./play-ramshoot.sh` inside the extracted directory. The launcher starts a local match with bots.
+Extract `ramshoot-linux-x86_64.tar.gz` from the release and run `./play-ramshoot.sh` inside the extracted directory to open the lobby (pass `--solo` for a local match with bots).
 
 For an application menu entry, install [the launcher template](assets/brand/ramshoot.desktop.example) as `~/.local/share/applications/ramshoot.desktop` and set `Exec` to the full path of `play-ramshoot.sh`. Install [the 256 px icon](assets/brand/icon-256.png) as `~/.local/share/icons/hicolor/256x256/apps/ramshoot.png`.
+
+## Play on macOS
+
+Requires **Apple Silicon (arm64)** and **macOS 26 (Tahoe) or newer**.
+
+1. Download `ramshoot-macos-arm64.tar.gz` from the [latest release](https://github.com/hirsel-lang/ramshoot/releases/latest).
+2. Extract it and clear the browser quarantine attribute once in Terminal (the alpha bundle is ad-hoc signed, not notarized):
+
+```sh
+tar -xzf ramshoot-macos-arm64.tar.gz
+xattr -dr com.apple.quarantine ramshoot-macos-arm64
+```
+
+3. Double-click `ramshoot-macos-arm64/Ramshoot.app` in Finder (or drag `Ramshoot.app` into `/Applications`) to open the lobby.
+
+You can also launch from Terminal with `./ramshoot-macos-arm64/play-ramshoot.sh` (lobby) or `./ramshoot-macos-arm64/ramshoot-client --solo` (local match with bots), or symlink `ramshoot-client` onto your `PATH`. Voice capture stays closed until you press Push-to-Talk or switch to Open Mic, keeping Bluetooth headphones in stereo audio mode until you talk.
 
 ## Build from source
 
