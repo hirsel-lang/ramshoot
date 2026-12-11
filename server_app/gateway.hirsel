@@ -1,0 +1,222 @@
+// Private Match Gateway forwarder bridge.
+// Each accepted browser session opens its own dedicated private loopback UDP forwarding socket
+// and registers a generation-tagged trusted association with the owning match (`server.GatewayRequest`).
+// The forwarder transfers opaque datagrams <= SERVER_MAX_DATAGRAM_BYTES only between that browser
+// session and the match's private loopback gateway address — reading zero game state and creating
+// zero game messages. Closing the session revokes its exact `(generation, forwarder)` association
+// and frees its match slot immediately.
+pub const GATEWAY_QUEUE: u64 = 64u64
+
+pub const GATEWAY_WAIT_MS: u64 = 500u64
+
+const GATEWAY_UDP_OPTS: UdpOptions = UdpOptions(
+    slots: 32u32,
+    slot_bytes: 1536u32,
+    recv_bytes: 65536u32,
+    send_bytes: 65536u32,
+)
+
+pub type GatewayTarget: send {
+    match_id: u64,
+    gateway_addr: Addr,
+    requests: Sender[server.GatewayRequest],
+}
+
+pub type GatewaySession {
+    sock: UdpSocket,
+    forwarder: Addr,
+    match_gateway: Addr,
+    match_id: u64,
+    generation: u64,
+    client_ip: Ip,
+    requests: Sender[server.GatewayRequest],
+    tx_meta: List[UdpTx],
+    rx_buf: Bytes,
+    rx_pkts: List[UdpPacket],
+    closed: bool,
+}
+
+fn request_gateway_open(
+    requests: Sender[server.GatewayRequest],
+    clk: Clock,
+    forwarder: Addr,
+    client_ip: Ip,
+    wait_ns: u64,
+) -> Result[server.GatewayAssociation, String] waits {
+    let (
+        take tx,
+        take rx,
+    ): (
+        Sender[Result[server.GatewayAssociation, server.GatewayError]],
+        Receiver[Result[server.GatewayAssociation, server.GatewayError]],
+    ) = channel.new(1u64)
+    let req = server
+        .OpenAssociation(server.GatewayOpen(
+        forwarder: forwarder,
+        client_ip: client_ip,
+        reply: take tx,
+    ))
+    if let Error(_) = channel.try_send(requests, take req) {
+        return Error("match gateway request queue is full or closed")
+    }
+    let deadline = At(clk, host.mono_ns(clk) + wait_ns)
+    match channel.receive_until(rx, deadline) {
+        Ok(Ok(assoc)) => Ok(assoc),
+        Ok(Error(GatewayDisabled)) => Error("match gateway ingress is disabled"),
+        Ok(Error(InvalidForwarder)) => Error("gateway forwarder address is invalid"),
+        Ok(Error(DuplicateForwarder)) => Error("gateway forwarder address is already active"),
+        Ok(Error(GatewayFull)) => Error("match gateway association table is full"),
+        Ok(Error(GenerationExhausted)) => Error("match gateway generation counter exhausted"),
+        Error(_) => Error("match did not answer gateway association open in time"),
+    }
+}
+
+fn request_gateway_close(
+    requests: Sender[server.GatewayRequest],
+    clk: Clock,
+    generation: u64,
+    forwarder: Addr,
+    wait_ns: u64,
+) -> bool waits {
+    let (take tx, take rx): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let req = server
+        .CloseAssociation(server.GatewayClose(
+        generation: generation,
+        forwarder: forwarder,
+        reply: take tx,
+    ))
+    if let Error(_) = channel.try_send(requests, take req) {
+        return false
+    }
+    let deadline = At(clk, host.mono_ns(clk) + wait_ns)
+    match channel.receive_until(rx, deadline) {
+        Ok(closed) => closed,
+        Error(_) => false,
+    }
+}
+
+// Resolves the live gateway target for `match_id` (primary match or any Ready hosted room).
+// Returns `Error(NotFound)` for unknown, pending, or retired matches.
+pub fn resolve_gateway_target(
+    lobby: Sender[LobbyMessage],
+    clk: Clock,
+    match_id: u64,
+    wait_ns: u64,
+) -> Result[GatewayTarget, fleet_control.SquadError] waits {
+    let (
+        take tx,
+        take rx,
+    ): (
+        Sender[Result[GatewayTarget, fleet_control.SquadError]],
+        Receiver[Result[GatewayTarget, fleet_control.SquadError]],
+    ) = channel.new(1u64)
+    if let Error(_) = channel.try_send(lobby, LookupGateway(match_id, take tx)) {
+        return Error(Storage)
+    }
+    let deadline = At(clk, host.mono_ns(clk) + wait_ns)
+    match channel.receive_until(rx, deadline) {
+        Ok(Ok(take target)) => Ok(take target),
+        Ok(Error(err)) => Error(err),
+        Error(_) => Error(Storage),
+    }
+}
+
+// Opens a dedicated private loopback forwarding socket and binds it to a fresh generation-tagged
+// gateway association on the target match.
+pub fn open_gateway_session(
+    network: Net,
+    clk: Clock,
+    take target: GatewayTarget,
+    client_ip: Ip,
+    wait_ns: u64,
+) -> Result[GatewaySession, String] waits {
+    let GatewayTarget(match_id, gateway_addr, requests: take requests) = take target
+    let Ok(
+        (take sock, forwarder),
+    ) = host.udp_bind(network, Addr(ip: net.LOCALHOST_V4, port: 0u16), GATEWAY_UDP_OPTS) else {
+        return Error("could not bind private gateway forwarding socket")
+    }
+    let assoc = request_gateway_open(requests, clk, forwarder, client_ip, wait_ns)?
+    Ok(GatewaySession(
+        sock: take sock,
+        forwarder: forwarder,
+        match_gateway: gateway_addr,
+        match_id: match_id,
+        generation: assoc.generation,
+        client_ip: client_ip,
+        requests: take requests,
+        tx_meta: list.with_capacity(1u64),
+        rx_buf: list.with_capacity(32u64 * 1536u64),
+        rx_pkts: list.with_capacity(32u64),
+        closed: false,
+    ))
+}
+
+// Forwards one opaque browser datagram verbatim to the pinned match private gateway address.
+pub fn gateway_forward_to_match(
+    mut session: GatewaySession,
+    datagram: Bytes,
+) -> Result[u64, NetError] waits {
+    if session.closed {
+        return Error(Refused)
+    }
+    let len = list.len(datagram)
+    if len == 0u64 || len > server.SERVER_MAX_DATAGRAM_BYTES {
+        return Error(Oversize(max: int.narrow(server.SERVER_MAX_DATAGRAM_BYTES)))
+    }
+    list.clear(mut session.tx_meta)
+    assert(list.push_within(
+        mut session.tx_meta,
+        UdpTx(to: session.match_gateway, at: 0u64, len: len, ecn: 0u8, dscp: 0u8),
+    ))
+    host.udp_send(mut session.sock, datagram, session.tx_meta, Never)
+}
+
+// Receives one opaque match datagram from the pinned match private gateway address, discarding
+// any foreign sender or truncated/oversize arrival.
+pub fn gateway_recv_from_match(
+    mut session: GatewaySession,
+    clk: Clock,
+    wait_ns: u64,
+) -> Result[Option[Bytes], NetError] waits {
+    if session.closed {
+        return Error(Refused)
+    }
+    let deadline = host.mono_ns(clk) + wait_ns
+    loop {
+        list.clear(mut session.rx_buf)
+        list.clear(mut session.rx_pkts)
+        let got = match host.udp_recv(
+            mut session.sock,
+            mut session.rx_buf,
+            mut session.rx_pkts,
+            At(clk, deadline),
+        ) {
+            Ok(n) => n,
+            Error(TimedOut) => return Ok(None),
+            Error(e) => return Error(e),
+        }
+        for i in 0u64 .. got {
+            let UdpPacket(peer, at, len, truncated, ..) = session.rx_pkts[i]
+            if peer == session.match_gateway
+                && !truncated
+                && len > 0u64
+                && len <= server.SERVER_MAX_DATAGRAM_BYTES {
+                return Ok(Some(clone(list.slice(session.rx_buf, at, at + len))))
+            }
+        }
+        if host.mono_ns(clk) >= deadline {
+            return Ok(None)
+        }
+    }
+}
+
+// Closes the gateway session and revokes its exact `(generation, forwarder)` association on the
+// owning match so any subsequent or late datagram is rejected with zero state mutation.
+pub fn close_gateway_session(mut session: GatewaySession, clk: Clock, wait_ns: u64) -> bool waits {
+    if session.closed {
+        return false
+    }
+    session.closed = true
+    request_gateway_close(session.requests, clk, session.generation, session.forwarder, wait_ns)
+}

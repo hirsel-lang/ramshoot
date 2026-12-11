@@ -80,6 +80,7 @@ pub type ServerStats: key + send + cross {
     cookies_rejected: u64,
     replays_rejected: u64,
     auth_failed: u64,
+    gateway_rejected: u64,
     inputs_ingested: u64,
     snapshots_sent: u64,
     max_datagram_sent: u64,
@@ -103,6 +104,7 @@ pub fn empty_server_stats() -> ServerStats noalloc {
         cookies_rejected: 0u64,
         replays_rejected: 0u64,
         auth_failed: 0u64,
+        gateway_rejected: 0u64,
         inputs_ingested: 0u64,
         snapshots_sent: 0u64,
         max_datagram_sent: 0u64,
@@ -185,10 +187,14 @@ pub type MatchServer {
     seats: Option[SeatBook],
     peer_reservation: Inline[u64, 254],
     peer_claim: Inline[u64, 254],
+    peer_carrier: Inline[u8, 254],
+    peer_generation: Inline[u64, 254],
+    peer_source_ip: Inline[Ip, 254],
     spent_tickets: List[SpentTicket],
     ticket_clock_ms: u64,
     server_nonce_seq: u64,
     udp: Option[NativeUdp],
+    gateway: Option[GatewayIngress],
     server_tick: u32,
     cookie_k0: u64,
     cookie_k1: u64,
@@ -555,10 +561,14 @@ fn build_match(
         seats: None,
         peer_reservation: [0u64; 254],
         peer_claim: [0u64; 254],
+        peer_carrier: [0u8; 254],
+        peer_generation: [0u64; 254],
+        peer_source_ip: [net.UNSPECIFIED_V4; 254],
         spent_tickets: list.with_capacity(SERVER_SPENT_TICKET_CAPACITY),
         ticket_clock_ms: 0u64,
         server_nonce_seq: cfg.cookie_k1,
         udp: take udp,
+        gateway: None,
         server_tick: 0u32,
         cookie_k0: cfg.cookie_k0,
         cookie_k1: cfg.cookie_k1,
@@ -878,22 +888,31 @@ fn stage_control_reply(mut srv: MatchServer, to: Addr) noalloc {
     }
 }
 
-fn send_control_datagram(mut udp: NativeUdp, ctrl_tx_buf: Bytes, to: Addr) -> bool waits {
+fn send_control_on_socket(
+    mut sock: UdpSocket,
+    mut ctrl_tx_meta: List[UdpTx],
+    ctrl_tx_buf: Bytes,
+    to: Addr,
+) -> bool waits {
     if list.len(ctrl_tx_buf) == 0u64 {
         return false
     }
     match netcode_io.udp.udp_send_one(
-        mut udp.sock,
+        mut sock,
         to,
         SERVER_MAX_DATAGRAM_BYTES,
         ctrl_tx_buf,
         0u8,
         DSCP_REALTIME,
-        mut udp.ctrl_tx_meta,
+        mut ctrl_tx_meta,
     ) {
         Ok(sent) => sent == 1u64,
         Error(_) => false,
     }
+}
+
+fn send_control_datagram(mut udp: NativeUdp, ctrl_tx_buf: Bytes, to: Addr) -> bool waits {
+    send_control_on_socket(mut udp.sock, mut udp.ctrl_tx_meta, ctrl_tx_buf, to)
 }
 
 fn squad_base(team: u8) -> u64 noalloc {
@@ -946,7 +965,7 @@ fn find_bot_on_team(srv: MatchServer, team: u8) -> Option[u16] noalloc {
 fn source_slots(srv: MatchServer, ip: Ip) -> u16 noalloc {
     let mut n = 0u16
     for i in 0u64 .. SERVER_MAX_PLAYERS {
-        if srv.peers[i].active && srv.peers[i].peer_addr.ip == ip {
+        if srv.peers[i].active && srv.peer_source_ip[i] == ip {
             n += 1u16
         }
     }
@@ -1202,16 +1221,17 @@ fn handle_ping(mut srv: MatchServer, peer: Addr) {
     }
 }
 
-fn handle_challenge_req(mut srv: MatchServer, peer: Addr, now_ns: u64) {
+fn handle_challenge_req(mut srv: MatchServer, ingress: IngressSource, now_ns: u64) {
     let Ok(client_nonce) = netcode.wire.decode_challenge_request(srv.rx_pkt_scratch) else {
         return
     }
-    let cookie = netcode.wire.compute_challenge_cookie(srv.cookie_k0, srv.cookie_k1, now_ns, peer)
+    let (k0, k1) = ingress_cookie_keys(srv, ingress)
+    let cookie = netcode.wire.compute_challenge_cookie(k0, k1, now_ns, ingress.peer)
     list.clear(mut srv.ctrl_tx_buf)
     if let Ok(
         _,
     ) = netcode.wire.encode_challenge_response(mut srv.ctrl_tx_buf, client_nonce, cookie) {
-        stage_control_reply(mut srv, peer)
+        stage_control_reply(mut srv, ingress.peer)
     }
 }
 
@@ -1236,7 +1256,13 @@ fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reas
     }
 }
 
-fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64) waits {
+fn handle_connect_req(
+    mut srv: MatchServer,
+    ingress: IngressSource,
+    now_ns: u64,
+    now_ms: u64,
+) waits {
+    let peer = ingress.peer
     if list.len(srv.rx_pkt_scratch) < 17u64 {
         return
     }
@@ -1244,7 +1270,8 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     let cookie = read_u64_le(srv.rx_pkt_scratch, 9u64)
     // The source address is unproven until the cookie checks, so a bad cookie gets no reply: a
     // spoofed sender must not turn a 17-byte request into a 55-byte reject at a victim.
-    if !netcode.wire.verify_challenge_cookie(srv.cookie_k0, srv.cookie_k1, now_ns, peer, cookie) {
+    let (k0, k1) = ingress_cookie_keys(srv, ingress)
+    if !netcode.wire.verify_challenge_cookie(k0, k1, now_ns, peer, cookie) {
         srv.stats.cookies_rejected += 1u64
         return
     }
@@ -1263,7 +1290,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         req.ticket,
         srv.match_id,
         srv.match_epoch,
-        fleet_control.GRANT_NATIVE,
+        ingress.carrier,
         srv.ticket_clock_ms,
     )
         || !fleet_control.valid_player_name(req.ticket.name) {
@@ -1284,6 +1311,8 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     for slot in 0u64 .. SERVER_MAX_PLAYERS {
         if let Some(admission) = srv.peer_admission[slot] {
             if srv.peers[slot].peer_addr == peer
+                && srv.peer_carrier[slot] == ingress.carrier
+                && srv.peer_generation[slot] == ingress.generation
                 && admission.response.client_nonce == req.client_nonce
                 && admission.ticket_mac == req.ticket.mac
                 && admission.proof == req.proof {
@@ -1325,7 +1354,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
             }
         }
     }
-    if source_slots(srv, peer.ip) >= srv.max_slots_per_source {
+    if source_slots(srv, ingress.source_ip) >= srv.max_slots_per_source {
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_SOURCE_FULL)
         return
     }
@@ -1408,6 +1437,9 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     }
     srv.peer_reservation[slot] = reservation
     srv.peer_claim[slot] = seat_claim
+    srv.peer_carrier[slot] = ingress.carrier
+    srv.peer_generation[slot] = ingress.generation
+    srv.peer_source_ip[slot] = ingress.source_ip
     if let Some(sid) = lobby_squad {
         srv.lobby_squad_map[sid] = lobby_id
         srv.lobby_players[slot] = clone(req.ticket.player_id)
@@ -1577,6 +1609,9 @@ pub fn admit_local_viewer(
         remove_bot(mut srv, int.widen(bot_id))
     }
     srv.openers[slot] = None
+    srv.peer_carrier[slot] = fleet_control.GRANT_NATIVE
+    srv.peer_generation[slot] = 0u64
+    srv.peer_source_ip[slot] = peer.ip
     let mut player = netcode.transport.empty_server_peer(client_id)
     player.active = true
     player.conn_id = conn_id
@@ -1679,6 +1714,7 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits
     let prox_r_sq = VOIP_PROXIMITY_RADIUS_M * VOIP_PROXIMITY_RADIUS_M
     let tick = srv.server_tick
     let mut recipients: Inline[Option[Addr], 254] = [None; 254]
+    let mut recipient_gateway: Inline[bool, 254] = [false; 254]
     let mut any_recipients = false
     for dst in 0u64 .. SERVER_MAX_PLAYERS {
         if dst == speaker_slot || !srv.peers[dst].active {
@@ -1702,12 +1738,17 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits
             continue
         }
         recipients[dst] = Some(srv.peers[dst].peer_addr)
+        recipient_gateway[dst] = srv.peer_carrier[dst] == fleet_control.GRANT_WEBTRANSPORT
         any_recipients = true
     }
     if !any_recipients {
         return
     }
-    let frame = VoiceFrame(plain: clone(srv.voip_tx_plain), recipients: recipients)
+    let frame = VoiceFrame(
+        plain: clone(srv.voip_tx_plain),
+        recipients: recipients,
+        recipient_gateway: recipient_gateway,
+    )
     let local = replace(mut srv.encoder, None)
     if let Some(take owned) = take local {
         let mut encoder = take owned
@@ -1770,6 +1811,9 @@ fn release_peer_state(mut srv: MatchServer, slot: u64) -> bool {
     srv.peer_name[slot] = NO_NAME
     srv.peer_reservation[slot] = 0u64
     srv.peer_claim[slot] = 0u64
+    srv.peer_carrier[slot] = 0u8
+    srv.peer_generation[slot] = 0u64
+    srv.peer_source_ip[slot] = net.UNSPECIFIED_V4
     srv.peers[slot].active = false
     srv.peer_admission[slot] = None
     srv.peer_loadout[slot] = None
@@ -2027,11 +2071,21 @@ fn handle_loadout(mut srv: MatchServer, slot: u64) {
     )
 }
 
-fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
+fn handle_sealed_client_packet(mut srv: MatchServer, ingress: IngressSource, now_ns: u64) waits {
+    let peer = ingress.peer
     let Ok(hdr) = netcode.wire.read_outer_header(srv.rx_pkt_scratch) else {
         return
     }
     let Some(slot) = find_slot_by_conn_id(srv, hdr.conn_id) else {
+        return
+    }
+    if srv.peer_carrier[slot] != ingress.carrier
+        || srv.peer_generation[slot] != ingress.generation
+        || (
+            srv.peer_carrier[slot] == fleet_control.GRANT_WEBTRANSPORT
+                && srv.peers[slot].peer_addr != peer
+        ) {
+        srv.stats.gateway_rejected += 1u64
         return
     }
     let opener_opt = replace(mut srv.openers[slot], None)
@@ -2101,7 +2155,9 @@ fn ingest_peer_input(
     if !valid_press_samples(bundle, input_aim) {
         return
     }
-    srv.peers[slot].peer_addr = addr
+    if srv.peer_carrier[slot] == fleet_control.GRANT_NATIVE {
+        srv.peers[slot].peer_addr = addr
+    }
     srv.peers[slot].packets_recv_total += 1u64
     netcode.wire.record_received_seq(mut srv.peers[slot].ack_tracker, seq, now_ns)
     netcode.clock.note_client_packet_arrival(mut srv.peers[slot].queue_mon, now_ns)
@@ -2219,7 +2275,7 @@ fn stage_datagram(mut scratch: Bytes, datagram: Bytes) -> bool noalloc {
 
 fn ingest_staged(
     mut srv: MatchServer,
-    peer: Addr,
+    ingress: IngressSource,
     recv_ns: u64,
     now_ms: u64,
 ) -> IngressReply waits {
@@ -2227,24 +2283,24 @@ fn ingest_staged(
     list.clear(mut srv.ctrl_tx_buf)
     let pkt_type = srv.rx_pkt_scratch[0]
     if pkt_type == PKT_PING_REQ {
-        handle_ping(mut srv, peer)
+        handle_ping(mut srv, ingress.peer)
     } else if pkt_type == netcode.types.PKT_CHALLENGE_REQ {
-        handle_challenge_req(mut srv, peer, recv_ns)
+        handle_challenge_req(mut srv, ingress, recv_ns)
     } else if pkt_type == netcode.types.PKT_CONNECT_REQ {
-        handle_connect_req(mut srv, peer, recv_ns, now_ms)
+        handle_connect_req(mut srv, ingress, recv_ns, now_ms)
     } else if pkt_type == netcode.types.PKT_INPUT
         || pkt_type == netcode.types.PKT_DISCONNECT
         || pkt_type == PKT_VOIP
         || pkt_type == PKT_LOADOUT_REQ {
-        handle_sealed_client_packet(mut srv, peer, recv_ns)
+        handle_sealed_client_packet(mut srv, ingress, recv_ns)
     }
     replace(mut srv.ingress_reply, NoReply)
 }
 
-// Admits one datagram from `peer`, received at `recv_ns`, with ticket time `now_ms`. It reads no
-// socket or clock. A reply waits in the control slot or the voice batch, as the result names,
-// until the driver sends it with `send_ingress_reply` or drains it with `drain_ingress_reply`.
-// A sharded match still relays voice through its shard Units' sockets.
+// Admits one direct public UDP datagram from `peer`, received at `recv_ns`, with ticket time
+// `now_ms`. It reads no socket or clock. A reply waits in the control slot or the voice batch, as
+// the result names, until the driver sends it with `send_ingress_reply` or drains it with
+// `drain_ingress_reply`. A sharded match still relays voice through its shard Units' sockets.
 pub fn ingest_datagram(
     mut srv: MatchServer,
     peer: Addr,
@@ -2255,7 +2311,7 @@ pub fn ingest_datagram(
     if !stage_datagram(mut srv.rx_pkt_scratch, datagram) {
         return NoReply
     }
-    ingest_staged(mut srv, peer, recv_ns, now_ms)
+    ingest_staged(mut srv, public_ingress(peer), recv_ns, now_ms)
 }
 
 fn handle_plain_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) {
@@ -2324,14 +2380,46 @@ pub fn ingest_plain_datagram(
     replace(mut srv.ingress_reply, NoReply)
 }
 
-fn send_ingress_reply(mut udp: NativeUdp, mut srv: MatchServer, reply: IngressReply) waits {
+fn flush_single_unit_batch(
+    mut udp: NativeUdp,
+    mut gw_opt: Option[GatewayIngress],
+    batch: DatagramBatch,
+) -> u64 waits {
+    if let Some(take gw0) = replace(mut gw_opt, None) {
+        let mut gw = take gw0
+        let mut gw_sock = replace(mut gw.sock, None)
+        let sent = flush_batch_routed(mut udp.sock, mut gw_sock, batch)
+        gw.sock = take gw_sock
+        gw_opt = Some(take gw)
+        return sent
+    }
+    flush_batch(mut udp.sock, batch)
+}
+
+fn send_ingress_reply(
+    mut udp: NativeUdp,
+    mut gw_opt: Option[GatewayIngress],
+    from_gateway: bool,
+    mut srv: MatchServer,
+    reply: IngressReply,
+) waits {
     match reply {
         NoReply => {},
         ControlReply(to) => {
-            let _ = send_control_datagram(mut udp, srv.ctrl_tx_buf, to)
+            if from_gateway {
+                if let Some(take gw0) = replace(mut gw_opt, None) {
+                    let mut gw = take gw0
+                    let _ = send_gateway_control(mut gw, srv.ctrl_tx_buf, to)
+                    gw_opt = Some(take gw)
+                }
+            } else {
+                let _ = send_control_datagram(mut udp, srv.ctrl_tx_buf, to)
+            }
         },
         VoiceRelay => {
-            srv.stats.voip_packets_relayed += flush_batch(mut udp.sock, srv.batch)
+            srv
+                .stats
+                .voip_packets_relayed += flush_single_unit_batch(mut udp, mut gw_opt, srv.batch)
         },
     }
 }
@@ -2374,24 +2462,48 @@ pub fn server_poll_udp(
     max_batches: u64,
 ) -> u64 waits {
     let mut udp = take_native_udp(mut srv)
+    let mut gw_opt = replace(mut srv.gateway, None)
     let mut total_pkts: u64 = 0u64
     for batch in 0u64 .. max_batches {
         list.clear(mut udp.rx_buf)
         list.clear(mut udp.rx_pkts)
-        let got = recv_match_udp(
-            mut udp,
-            clk,
-            if batch == 0u64 {
-                wait_ns
-            } else {
-                0u64
-            },
-        )
-        if got == 0u64 {
+        let has_gw = option.is_some(gw_opt)
+        if let Some(take gw0) = replace(mut gw_opt, None) {
+            let mut gw = take gw0
+            list.clear(mut gw.rx_buf)
+            list.clear(mut gw.rx_pkts)
+            gw_opt = Some(take gw)
+        }
+        let batch_wait = if batch == 0u64 {
+            wait_ns
+        } else {
+            0u64
+        }
+        let mut got_pub = 0u64
+        let mut got_gw = 0u64
+        if !has_gw {
+            got_pub = recv_match_udp(mut udp, clk, batch_wait)
+        } else {
+            let deadline = host.mono_ns(clk) + batch_wait
+            loop {
+                got_pub = try_recv_group(mut udp)
+                if let Some(take gw0) = replace(mut gw_opt, None) {
+                    let mut gw = take gw0
+                    got_gw = try_recv_gateway(mut gw)
+                    gw_opt = Some(take gw)
+                }
+                let now = host.mono_ns(clk)
+                if got_pub != 0u64 || got_gw != 0u64 || now >= deadline {
+                    break
+                }
+                host.sleep_until(clk, order.min(deadline, now + UDP_GROUP_RECHECK_NS))
+            }
+        }
+        if got_pub == 0u64 && got_gw == 0u64 {
             break
         }
         let recv_ns = host.mono_ns(clk)
-        for i in 0u64 .. got {
+        for i in 0u64 .. got_pub {
             let UdpPacket(peer: p_peer, at: p_at, len: p_len, ..) = udp.rx_pkts[i]
             if !stage_datagram(mut srv.rx_pkt_scratch, list.slice(udp.rx_buf, p_at, p_at + p_len)) {
                 continue
@@ -2399,13 +2511,50 @@ pub fn server_poll_udp(
             // A sharded match relays voice through its shard sockets inside the ingest, so the
             // sockets are back in the core while it runs.
             srv.udp = Some(take udp)
-            let reply = ingest_staged(mut srv, p_peer, recv_ns, now_ms)
+            srv.gateway = replace(mut gw_opt, None)
+            let reply = ingest_staged(mut srv, public_ingress(p_peer), recv_ns, now_ms)
             udp = take_native_udp(mut srv)
-            send_ingress_reply(mut udp, mut srv, reply)
+            gw_opt = replace(mut srv.gateway, None)
+            send_ingress_reply(mut udp, mut gw_opt, false, mut srv, reply)
             total_pkts += 1u64
+        }
+        if got_gw != 0u64 {
+            let Some(take gw_taken) = replace(mut gw_opt, None) else {
+                fail("gateway ingress disappeared while draining packets")
+            }
+            let mut gw = take gw_taken
+            for i in 0u64 .. got_gw {
+                let UdpPacket(peer: p_peer, at: p_at, len: p_len, ..) = gw.rx_pkts[i]
+                let Some(assoc) = find_gateway_by_forwarder(gw, p_peer) else {
+                    srv.stats.gateway_rejected += 1u64
+                    continue
+                }
+                if !stage_datagram(
+                    mut srv.rx_pkt_scratch,
+                    list.slice(gw.rx_buf, p_at, p_at + p_len),
+                ) {
+                    continue
+                }
+                srv.udp = Some(take udp)
+                srv.gateway = Some(take gw)
+                let reply = ingest_staged(mut srv, gateway_ingress(assoc), recv_ns, now_ms)
+                udp = take_native_udp(mut srv)
+                let Some(take gw_back) = replace(mut srv.gateway, None) else {
+                    fail("gateway ingress disappeared after packet ingest")
+                }
+                gw_opt = Some(take gw_back)
+                send_ingress_reply(mut udp, mut gw_opt, true, mut srv, reply)
+                let Some(take gw_next) = replace(mut gw_opt, None) else {
+                    fail("gateway ingress disappeared after reply send")
+                }
+                gw = take gw_next
+                total_pkts += 1u64
+            }
+            gw_opt = Some(take gw)
         }
     }
     srv.udp = Some(take udp)
+    srv.gateway = replace(mut gw_opt, None)
     total_pkts
 }
 
@@ -5201,6 +5350,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             pid
         ] = Some(ViewerFrame(
             addr: srv.peers[pid].peer_addr,
+            gateway: srv.peer_carrier[pid] == fleet_control.GRANT_WEBTRANSPORT,
             ack_tracker: srv.peers[pid].ack_tracker,
             queue_mon: srv.peers[pid].queue_mon,
             controls: srv.peers[pid].ch0_queue,
@@ -5274,21 +5424,43 @@ fn receive_batch(from: Inbox[DatagramOutcome]) -> DatagramOutcome waits {
 }
 
 fn take_shard_udp(mut srv: MatchServer, shard: u64, reply: Client[DatagramOutcome]) -> ShardUdp {
+    let gw_socket: Option[UdpSocket] = if let Some(mut gw) = srv.gateway {
+        if shard < list.len(gw.shard_sockets) {
+            replace(mut gw.shard_sockets[shard], None)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
     if let Some(mut udp) = srv.udp {
         if let Some(take socket) = replace(mut udp.shard_sockets[shard], None) {
-            return ShardUdp(shard: shard, socket: take socket, reply: conn.client(reply))
+            return ShardUdp(
+                shard: shard,
+                socket: take socket,
+                gateway_socket: take gw_socket,
+                reply: conn.client(reply),
+            )
         }
     }
     fail("match shard has no socket to send on")
 }
 
 fn return_shard_udp(mut srv: MatchServer, take batch: DatagramOutcome) {
-    let DatagramOutcome(shard, socket: take socket, ..) = take batch
+    let DatagramOutcome(shard, socket: take socket, gateway_socket: take gw_socket, ..) = take batch
     match srv.udp {
         Some(mut udp) => {
             udp.shard_sockets[shard] = Some(take socket)
         },
         None => fail("a sharded match lost its native sockets"),
+    }
+    if let Some(take gs) = take gw_socket {
+        match srv.gateway {
+            Some(mut gw) => {
+                gw.shard_sockets[shard] = Some(take gs)
+            },
+            None => fail("a sharded match lost its gateway sockets"),
+        }
     }
 }
 
@@ -5654,10 +5826,11 @@ fn send_single_unit_tick(
 ) -> HotTickReport waits {
     if single_unit_egress(srv, report) {
         let flush_start = native_timing_ns(timing, 0u64)
-        let sent = match srv.udp {
-            Some(mut udp) => flush_batch(mut udp.sock, srv.batch),
-            None => fail("a match core without a native socket was driven through the UDP shell"),
-        }
+        let mut udp = take_native_udp(mut srv)
+        let mut gw_opt = replace(mut srv.gateway, None)
+        let sent = flush_single_unit_batch(mut udp, mut gw_opt, srv.batch)
+        srv.udp = Some(take udp)
+        srv.gateway = take gw_opt
         let sent_ns = native_timing_ns(timing, flush_start)
         accept_tick_sends(mut srv, sent, sent_ns)
         report.udp_ns = sent_ns - flush_start

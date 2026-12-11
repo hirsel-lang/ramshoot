@@ -11335,3 +11335,903 @@ fn law_match_core_local_plaintext_tick_and_snapshot_loop() -> Result[(), String]
     )?
     Ok(())
 }
+
+fn law_browser_context(epoch: u64, id: u8) -> fleet_control.GrantContext {
+    fleet_control.GrantContext(
+        epoch: epoch,
+        reservation: int.widen(id),
+        instance: [id; 32],
+        carrier: fleet_control.GRANT_WEBTRANSPORT,
+    )
+}
+
+fn law_bind_forwarder(network: Net) -> Result[(UdpSocket, Addr), String] waits {
+    let Ok(
+        (take sock, addr),
+    ) = host.udp_bind(network, Addr(ip: net.LOCALHOST_V4, port: 0u16), TEST_CLIENT_UDP_OPTS) else {
+        return Error("failed to bind loopback gateway forwarding socket")
+    }
+    Ok((take sock, addr))
+}
+
+fn law_gateway_challenge(
+    mut sock: UdpSocket,
+    gw_addr: Addr,
+    clk: Clock,
+    mut srv: MatchServer,
+    nonce: u64,
+    now_ms: u64,
+) -> Result[u64, String] waits {
+    let mut tx_buf: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let Ok(_) = netcode.wire.encode_challenge_request(mut tx_buf, nonce) else {
+        return Error("encode_challenge_request failed")
+    }
+    let _ = send_one_udp(mut sock, gw_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let ch_resp = recv_one_udp(mut sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let Ok((echoed, cookie)) = netcode.wire.decode_challenge_response(ch_resp) else {
+        return Error("decode_challenge_response failed")
+    }
+    require(echoed == nonce, "gateway challenge echoed wrong nonce")?
+    Ok(cookie)
+}
+
+fn law_gateway_handshake(
+    take sock_in: UdpSocket,
+    gw_addr: Addr,
+    clk: Clock,
+    mut srv: MatchServer,
+    take ticket: fleet_control.JoinTicket,
+    client_nonce: u64,
+    desired_team: u8,
+    desired_class: u8,
+    now_ms: u64,
+) -> Result[(TestUdpClient, Bytes, Bytes), String] waits {
+    let mut sock = take sock_in
+    let cookie = law_gateway_challenge(mut sock, gw_addr, clk, mut srv, client_nonce, now_ms)?
+    let mut tx_buf: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let ticket_mac = ticket.mac
+    let traffic = fleet_control.ticket_traffic(srv.ticket_key, ticket.mac)
+    let key = fleet_control.confirmation_key(traffic)
+    let mut req = ConnectRequest(
+        revision: MATCH_WIRE_REVISION,
+        client_nonce: client_nonce,
+        cookie: cookie,
+        desired_team: desired_team,
+        desired_class: desired_class,
+        ticket: take ticket,
+        proof: [0u8; 32],
+    )
+    req.proof = connect_proof(key, req)
+    let _ = encode_connect_request(mut tx_buf, take req)?
+    let req_bytes = clone(tx_buf)
+    let _ = send_one_udp(mut sock, gw_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let resp_bytes = recv_one_udp(mut sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let resp = verify_response(resp_bytes, key, ticket_mac)?
+    require(resp.accepted, "gateway browser connect was not accepted")?
+    let (take c_sealer, take c_opener) = import_traffic_pair(traffic.c2s, traffic.s2c)?
+    let cfg = ramshoot_net_config(srv.tick_hz)
+    let net_cli = netcode.transport.new_net_client(cfg, resp.client_id, resp.conn_id)
+    Ok((
+        TestUdpClient(
+            sock: take sock,
+            nonce: client_nonce,
+            ticket_mac: ticket_mac,
+            server_nonce: resp.server_nonce,
+            net_cli: take net_cli,
+            epoch: resp.match_epoch,
+            life: resp.life_sequence,
+            press_history: [empty_input_fire(); 64],
+            fire_held: false,
+            receipt_ack: 0u32,
+            sealer: take c_sealer,
+            opener: take c_opener,
+            snapshots_ok: 0u64,
+            max_wire_seen: 0u64,
+            last_snap_hdr: netcode.types.SnapshotHeader(
+                server_tick: 0u32,
+                input_queue_q4: 0i8,
+                input_starved_bits: 0u8,
+                duel_count: 0u8,
+                entity_count: 0u8,
+            ),
+            last_world: empty_snapshot_world(),
+        ),
+        take req_bytes,
+        take resp_bytes,
+    ))
+}
+
+fn law_gateway_verify_source_cap(
+    network: Net,
+    clk: Clock,
+    mut srv: MatchServer,
+    gw_addr: Addr,
+    key: Bytes,
+    match_id: u64,
+    ip_b1: Ip,
+    ip_b3: Ip,
+    now_ms: u64,
+) -> Result[(), String] waits {
+    let (take sock_b3, fwd_b3) = law_bind_forwarder(network)?
+    let Ok(assoc_b3) = open_gateway_association(mut srv, fwd_b3, ip_b3) else {
+        return Error("open_gateway_association B3 failed")
+    }
+    let b3_ticket = fleet_control.sign_join_ticket(
+        key,
+        match_id,
+        0u64,
+        "browser-3",
+        "BrowserThree",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_browser_context(srv.match_epoch, 4u8),
+    )
+    let (
+        take b3_cli,
+        _,
+        _,
+    ) = law_gateway_handshake(
+        take sock_b3,
+        gw_addr,
+        clk,
+        mut srv,
+        take b3_ticket,
+        2003u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ENGINEER,
+        now_ms,
+    )?
+    // 3 browser + 1 native = 4 slots on 127.0.0.1 sockets despite max_slots_per_source == 2!
+    require(
+        srv.active_players == 4u16,
+        "3 browser + 1 native from distinct client IPs must bypass loopback single-IP collision",
+    )?
+    let (take sock_same1, fwd_same1) = law_bind_forwarder(network)?
+    let (take sock_same2, fwd_same2) = law_bind_forwarder(network)?
+    let Ok(assoc_same1) = open_gateway_association(mut srv, fwd_same1, ip_b1) else {
+        return Error("open same1 failed")
+    }
+    let Ok(assoc_same2) = open_gateway_association(mut srv, fwd_same2, ip_b1) else {
+        return Error("open same2 failed")
+    }
+    let same1_ticket = fleet_control.sign_join_ticket(
+        key,
+        match_id,
+        0u64,
+        "b1-tab2",
+        "TabTwo",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_browser_context(srv.match_epoch, 5u8),
+    )
+    let (
+        take same1_cli,
+        _,
+        _,
+    ) = law_gateway_handshake(
+        take sock_same1,
+        gw_addr,
+        clk,
+        mut srv,
+        take same1_ticket,
+        2004u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    let mut sock_cap = take sock_same2
+    let cap_cookie = law_gateway_challenge(mut sock_cap, gw_addr, clk, mut srv, 2005u64, now_ms)?
+    let cap_ticket = fleet_control.sign_join_ticket(
+        key,
+        match_id,
+        0u64,
+        "b1-tab3",
+        "TabThree",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_browser_context(srv.match_epoch, 6u8),
+    )
+    let cap_req = law_signed_request(
+        key,
+        ConnectRequest(
+            revision: MATCH_WIRE_REVISION,
+            client_nonce: 2005u64,
+            cookie: cap_cookie,
+            desired_team: game_rules.TEAM_A_U8,
+            desired_class: game_rules.CLASS_ASSAULT,
+            ticket: take cap_ticket,
+            proof: [0u8; 32],
+        ),
+    )
+    let mut tx_buf: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let _ = encode_connect_request(mut tx_buf, take cap_req)?
+    let _ = send_one_udp(mut sock_cap, gw_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let cap_resp = decode_connect_response(
+        recv_one_udp(mut sock_cap, clk, 100000000u64, mut rx_buf, mut rx_pkts)?,
+    )?
+    require(
+        !cap_resp.accepted
+            && cap_resp.reject_reason == REJECT_SOURCE_FULL
+            && srv.active_players == 5u16,
+        "third browser session from the same client_ip must hit REJECT_SOURCE_FULL",
+    )?
+    let _ = take same1_cli
+    let _ = take sock_cap
+    let _ = take b3_cli
+    require(
+        close_gateway_association(mut srv, assoc_same1.generation, fwd_same1)
+            && close_gateway_association(mut srv, assoc_same2.generation, fwd_same2)
+            && close_gateway_association(mut srv, assoc_b3.generation, fwd_b3)
+            && srv.active_players == 3u16,
+        "closing extra browser associations must leave native + B1 + B2 active",
+    )
+}
+
+fn law_gateway_verify_reopen(
+    take sock_reopen: UdpSocket,
+    gw_addr: Addr,
+    clk: Clock,
+    mut srv: MatchServer,
+    key: Bytes,
+    match_id: u64,
+    expected_gen: u64,
+    now_ms: u64,
+) -> Result[(), String] waits {
+    let b1_fresh_ticket = fleet_control.sign_join_ticket(
+        key,
+        match_id,
+        0u64,
+        "browser-1",
+        "BrowserOne",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_browser_context(srv.match_epoch, 9u8),
+    )
+    let (
+        take b1_reopened_cli,
+        _,
+        _,
+    ) = law_gateway_handshake(
+        take sock_reopen,
+        gw_addr,
+        clk,
+        mut srv,
+        take b1_fresh_ticket,
+        2099u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    let reopen_slot: u64 = int.widen(b1_reopened_cli.net_cli.client_id)
+    let ok = srv.active_players == 3u16
+        && srv.peer_generation[reopen_slot] == expected_gen
+        && srv.peer_carrier[reopen_slot] == fleet_control.GRANT_WEBTRANSPORT
+    let _ = take b1_reopened_cli
+    require(ok, "reopened browser session must admit cleanly on its new generation")
+}
+
+// G-114 trust-boundary & lifecycle law for private generation-tagged gateway ingress:
+// Exercises two live browser sessions + a third browser session (past max_slots_per_source on
+// 127.0.0.1) + a native UDP control on real loopback sockets:
+// - distinct carrier generations, per-client-IP source cap without 127.0.0.1 collision
+// - cookie isolation across generations and carriers
+// - direct public UDP refuses browser-carrier grants; private gateway refuses native grants
+// - same-generation retry hits cached acceptance cleanly (exact bytes, zero extra state/spend)
+// - wrong-identity, wrong-generation, forged-AEAD and forged-hit inputs refuse with zero state writes
+// - close & reopen allocates a strictly newer generation and rejects all late/old datagrams
+@test
+fn law_gateway_association_trust_boundary_and_lifecycle(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let now_ms: u64 = 40000u64
+    let match_id: u64 = 14095u64
+    let key = law_ticket_key()
+    let mut cfg = default_test_server_cfg(match_id, 0x14095u64, false)
+    cfg.max_slots_per_source = 2u16
+    let Ok(take opened) = new_match_server(network, clk, tasks, take cfg) else {
+        return Error("new_match_server failed")
+    }
+    let mut srv = take opened
+    let Ok(gw_addr) = enable_gateway(mut srv, network) else {
+        close_match_server(take srv)
+        return Error("enable_gateway failed")
+    }
+    let result = law_gateway_run_lifecycle(clk, network, mut srv, gw_addr, key, match_id, now_ms)
+    close_match_server(take srv)
+    result
+}
+
+fn law_gateway_run_lifecycle(
+    clk: Clock,
+    network: Net,
+    mut srv: MatchServer,
+    gw_addr: Addr,
+    key: Bytes,
+    match_id: u64,
+    now_ms: u64,
+) -> Result[(), String] waits {
+    let pub_addr = srv.bound_addr
+    require(gw_addr != pub_addr, "gateway socket must be distinct from public UDP socket")?
+    // 1. Invalid forwarders (public IP, port 0, server's own addresses) are refused cleanly.
+    let ip_pub = result.unwrap(std.net.parse_ip("203.0.113.10"))
+    let ip_b1 = result.unwrap(std.net.parse_ip("198.51.100.11"))
+    let ip_b2 = result.unwrap(std.net.parse_ip("198.51.100.12"))
+    let ip_b3 = result.unwrap(std.net.parse_ip("198.51.100.13"))
+    require(
+        open_gateway_association(mut srv, Addr(ip: ip_pub, port: 40001u16), ip_b1)
+            == Error(InvalidForwarder)
+            && open_gateway_association(mut srv, Addr(ip: net.LOCALHOST_V4, port: 0u16), ip_b1)
+                == Error(InvalidForwarder)
+            && open_gateway_association(mut srv, pub_addr, ip_b1) == Error(InvalidForwarder)
+            && open_gateway_association(mut srv, gw_addr, ip_b1) == Error(InvalidForwarder)
+            && gateway_association_count(srv) == 0u64,
+        "invalid gateway forwarders must be refused with zero associations registered",
+    )?
+    // 2. Open two dedicated loopback forwarding sockets for two browser clients + native control.
+    let (take sock_b1, fwd_b1) = law_bind_forwarder(network)?
+    let (take sock_b2, fwd_b2) = law_bind_forwarder(network)?
+    let Ok(assoc_b1) = open_gateway_association(mut srv, fwd_b1, ip_b1) else {
+        return Error("open_gateway_association B1 failed")
+    }
+    let Ok(assoc_b2) = open_gateway_association(mut srv, fwd_b2, ip_b2) else {
+        return Error("open_gateway_association B2 failed")
+    }
+    require(
+        assoc_b1.generation >= 1u64
+            && assoc_b2.generation > assoc_b1.generation
+            && open_gateway_association(mut srv, fwd_b1, ip_b1) == Error(DuplicateForwarder)
+            && gateway_association_count(srv) == 2u64,
+        "gateway associations must receive strictly increasing distinct generations and reject duplicates",
+    )?
+    // Native UDP control on public socket.
+    let native_ticket = fleet_control.sign_join_ticket(
+        key,
+        match_id,
+        0u64,
+        "native-ctrl",
+        "NativeCtrl",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_grant_context(srv.match_epoch, 1u8),
+    )
+    let mut native_cli = handshake_one_client(
+        network,
+        clk,
+        mut srv,
+        take native_ticket,
+        1001u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    let b1_ticket = fleet_control.sign_join_ticket(
+        key,
+        match_id,
+        0u64,
+        "browser-1",
+        "BrowserOne",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_browser_context(srv.match_epoch, 2u8),
+    )
+    let b2_ticket = fleet_control.sign_join_ticket(
+        key,
+        match_id,
+        0u64,
+        "browser-2",
+        "BrowserTwo",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_browser_context(srv.match_epoch, 3u8),
+    )
+    let (
+        take b1_cli_in,
+        b1_req_bytes,
+        b1_resp_bytes,
+    ) = law_gateway_handshake(
+        take sock_b1,
+        gw_addr,
+        clk,
+        mut srv,
+        take b1_ticket,
+        2001u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    let mut b1_cli = take b1_cli_in
+    let (
+        take b2_cli_in,
+        _,
+        _,
+    ) = law_gateway_handshake(
+        take sock_b2,
+        gw_addr,
+        clk,
+        mut srv,
+        take b2_ticket,
+        2002u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    let mut b2_cli = take b2_cli_in
+    let b1_slot: u64 = int.widen(b1_cli.net_cli.client_id)
+    let b2_slot: u64 = int.widen(b2_cli.net_cli.client_id)
+    let nat_slot: u64 = int.widen(native_cli.net_cli.client_id)
+    require(
+        srv.active_players == 3u16
+            && srv.peer_carrier[nat_slot] == fleet_control.GRANT_NATIVE
+            && srv.peer_generation[nat_slot] == 0u64
+            && srv.peer_carrier[b1_slot] == fleet_control.GRANT_WEBTRANSPORT
+            && srv.peer_generation[b1_slot] == assoc_b1.generation
+            && srv.peer_source_ip[b1_slot] == ip_b1
+            && srv.peer_carrier[b2_slot] == fleet_control.GRANT_WEBTRANSPORT
+            && srv.peer_generation[b2_slot] == assoc_b2.generation
+            && srv.peer_source_ip[b2_slot] == ip_b2,
+        "mixed native + 2 browser sessions must admit with distinct generations and client IPs",
+    )?
+    // 3. Prove no loopback single-IP collision (4 active slots on 127.0.0.1 despite cap 2) while
+    //    a single real client_ip STILL hits REJECT_SOURCE_FULL at cap 2.
+    law_gateway_verify_source_cap(
+        network,
+        clk,
+        mut srv,
+        gw_addr,
+        key,
+        match_id,
+        ip_b1,
+        ip_b3,
+        now_ms,
+    )?
+    let mut tx_buf: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    // 4. Direct public UDP refuses browser-carrier grants; private gateway refuses native grants
+    //    and unregistered senders.
+    let (take sock_pub_probe, _) = law_bind_forwarder(network)?
+    let mut pub_probe = take sock_pub_probe
+    let pub_cookie = law_gateway_challenge(
+        mut pub_probe,
+        srv.bound_addr,
+        clk,
+        mut srv,
+        3001u64,
+        now_ms,
+    )?
+    let spent_before_carrier = list.len(srv.spent_tickets)
+    let pub_wt_ticket = fleet_control.sign_join_ticket(
+        key,
+        match_id,
+        0u64,
+        "direct-wt",
+        "DirectWt",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_browser_context(srv.match_epoch, 7u8),
+    )
+    let pub_wt_req = law_signed_request(
+        key,
+        ConnectRequest(
+            revision: MATCH_WIRE_REVISION,
+            client_nonce: 3001u64,
+            cookie: pub_cookie,
+            desired_team: game_rules.TEAM_A_U8,
+            desired_class: game_rules.CLASS_ASSAULT,
+            ticket: take pub_wt_ticket,
+            proof: [0u8; 32],
+        ),
+    )
+    let _ = encode_connect_request(mut tx_buf, take pub_wt_req)?
+    let _ = send_one_udp(mut pub_probe, srv.bound_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let pub_wt_resp = decode_connect_response(
+        recv_one_udp(mut pub_probe, clk, 100000000u64, mut rx_buf, mut rx_pkts)?,
+    )?
+    require(
+        !pub_wt_resp.accepted
+            && pub_wt_resp.reject_reason == REJECT_INVALID_TICKET
+            && list.len(srv.spent_tickets) == spent_before_carrier
+            && srv.active_players == 3u16,
+        "direct public UDP must refuse browser-carrier grants with zero state writes",
+    )?
+    // Unregistered loopback socket sending to private gateway is dropped with gateway_rejected += 1.
+    let gw_rej_before = srv.stats.gateway_rejected
+    let Ok(_) = netcode.wire.encode_challenge_request(mut tx_buf, 3002u64) else {
+        return Error("encode_challenge_request failed")
+    }
+    let _ = send_one_udp(mut pub_probe, gw_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    require(
+        srv.stats.gateway_rejected == gw_rej_before + 1u64
+            && result
+                .is_err(recv_one_udp(mut pub_probe, clk, 20000000u64, mut rx_buf, mut rx_pkts)),
+        "unregistered loopback sender to private gateway must be silently rejected",
+    )?
+    let _ = take pub_probe
+    // Native grant sent over B2's trusted gateway socket must be refused with REJECT_INVALID_TICKET.
+    let gw_nat_cookie = law_gateway_challenge(
+        mut b2_cli.sock,
+        gw_addr,
+        clk,
+        mut srv,
+        3003u64,
+        now_ms,
+    )?
+    let gw_nat_ticket = fleet_control.sign_join_ticket(
+        key,
+        match_id,
+        0u64,
+        "gw-native",
+        "GwNative",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_grant_context(srv.match_epoch, 8u8),
+    )
+    let gw_nat_req = law_signed_request(
+        key,
+        ConnectRequest(
+            revision: MATCH_WIRE_REVISION,
+            client_nonce: 3003u64,
+            cookie: gw_nat_cookie,
+            desired_team: game_rules.TEAM_B_U8,
+            desired_class: game_rules.CLASS_ASSAULT,
+            ticket: take gw_nat_ticket,
+            proof: [0u8; 32],
+        ),
+    )
+    let _ = encode_connect_request(mut tx_buf, take gw_nat_req)?
+    let _ = send_one_udp(mut b2_cli.sock, gw_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let gw_nat_resp = decode_connect_response(
+        recv_one_udp(mut b2_cli.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?,
+    )?
+    require(
+        !gw_nat_resp.accepted
+            && gw_nat_resp.reject_reason == REJECT_INVALID_TICKET
+            && list.len(srv.spent_tickets) == spent_before_carrier
+            && srv.active_players == 3u16,
+        "private gateway must refuse native-carrier grants with zero state writes",
+    )?
+    // 5. Same-generation retry hits cached acceptance cleanly (exact bytes, zero extra state/spend).
+    let hs_before_retry = srv.stats.handshakes_completed
+    let spent_before_retry = list.len(srv.spent_tickets)
+    let _ = send_one_udp(mut b1_cli.sock, gw_addr, b1_req_bytes, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let b1_retry_resp = recv_one_udp(mut b1_cli.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    require(
+        b1_retry_resp == b1_resp_bytes
+            && srv.stats.handshakes_completed == hs_before_retry
+            && list.len(srv.spent_tickets) == spent_before_retry
+            && srv.active_players == 3u16,
+        "same-generation retry must return exact cached acceptance bytes with zero extra admission",
+    )?
+    // 6. Live mixed tick delivers sealed snapshots to native UDP AND both browser gateway sessions.
+    let rep = server_step_and_send_scheduled_tick(mut srv)
+    require(
+        rep.bound_zero_ok && rep.snapshots_built == 3u32,
+        "mixed native+browser tick must encode 3 snapshots under bound bytes 0",
+    )?
+    let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let empty_extra: Bytes = list.new()
+    let snap_nat = recv_one_udp(mut native_cli.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let snap_b1 = recv_one_udp(mut b1_cli.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let snap_b2 = recv_one_udp(mut b2_cli.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let now_ns = host.mono_ns(clk)
+    let _ = soak_decode_snapshot(
+        mut native_cli,
+        snap_nat,
+        now_ns,
+        rep.server_tick,
+        mut open_plain,
+        empty_extra,
+    )?
+    let _ = soak_decode_snapshot(
+        mut b1_cli,
+        snap_b1,
+        now_ns,
+        rep.server_tick,
+        mut open_plain,
+        empty_extra,
+    )?
+    let _ = soak_decode_snapshot(
+        mut b2_cli,
+        snap_b2,
+        now_ns,
+        rep.server_tick,
+        mut open_plain,
+        empty_extra,
+    )?
+    // 7. G-114 wrong-identity, wrong-generation, forged-AEAD, and forged-hit refusal (zero writes).
+    let mut fire_cmd = netcode.types.empty_input_cmd(0u32)
+    fire_cmd.move_y = 127i8
+    fire_cmd.buttons = netcode.types.BTN_FIRE
+    prepare_test_input(mut b1_cli, now_ns, fire_cmd)?
+    let valid_b1_input = clone(b1_cli.net_cli.scratch.sealed)
+    let in_before = srv.stats.inputs_ingested
+    let auth_before = srv.stats.auth_failed
+    let gw_rej_before_inj = srv.stats.gateway_rejected
+    let b1_pkts_before = srv.peers[b1_slot].packets_recv_total
+    let b1_last_ns_before = srv.peer_last_udp_ns[b1_slot]
+    let b2_hp_before = srv.rules.combatants.hp[b2_slot]
+    // (a) Wrong-identity: B1's validly sealed input sent over B2's gateway socket AND over native UDP.
+    let _ = send_one_udp(mut b2_cli.sock, gw_addr, valid_b1_input, mut tx_meta)?
+    let _ = send_one_udp(mut native_cli.sock, srv.bound_addr, valid_b1_input, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    // (b) Wrong-generation direct ingress on B1's real forwarder address.
+    let wrong_gen_no_reply = match ingest_gateway_datagram(
+        mut srv,
+        fwd_b1,
+        assoc_b1.generation + 99u64,
+        valid_b1_input,
+        now_ns + 1000u64,
+        now_ms,
+    ) {
+        NoReply => true,
+        _ => false,
+    }
+    require(
+        wrong_gen_no_reply
+            && srv.stats.gateway_rejected == gw_rej_before_inj + 3u64
+            && srv.stats.inputs_ingested == in_before
+            && srv.stats.auth_failed == auth_before
+            && srv.peers[b1_slot].packets_recv_total == b1_pkts_before
+            && srv.peer_last_udp_ns[b1_slot] == b1_last_ns_before
+            && srv.rules.combatants.hp[b2_slot] == b2_hp_before,
+        "wrong-identity and wrong-generation sealed packets must be rejected with zero state writes",
+    )?
+    // (c) Forged-AEAD packet on B1's real forwarding socket fails auth with zero replay/input write.
+    let mut forged_aead = clone(valid_b1_input)
+    let tail = list.len(forged_aead) - 1u64
+    forged_aead[tail] ^= 0x5au8
+    let _ = send_one_udp(mut b1_cli.sock, gw_addr, forged_aead, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    require(
+        srv.stats.auth_failed == auth_before + 1u64
+            && srv.stats.inputs_ingested == in_before
+            && srv.peers[b1_slot].packets_recv_total == b1_pkts_before
+            && srv.rules.combatants.hp[b2_slot] == b2_hp_before,
+        "forged AEAD hit packet must fail auth without advancing replay or mutating state",
+    )?
+    // Forged-life fire input (genuinely sealed with wrong life_sequence) must not ingest or harm B2.
+    let saved_life = b1_cli.life
+    b1_cli.life = saved_life + 7u32
+    prepare_test_input(mut b1_cli, now_ns + 2000u64, fire_cmd)?
+    let forged_life_pkt = clone(b1_cli.net_cli.scratch.sealed)
+    b1_cli.life = saved_life
+    let _ = send_one_udp(mut b1_cli.sock, gw_addr, forged_life_pkt, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    require(
+        srv.stats.inputs_ingested == in_before
+            && srv.peers[b1_slot].packets_recv_total == b1_pkts_before
+            && srv.rules.combatants.hp[b2_slot] == b2_hp_before,
+        "forged-life fire input must be ignored with zero combat or input state mutation",
+    )?
+    // Genuine valid_b1_input at the original unspent sequence STILL succeeds after forged attempts!
+    let _ = send_one_udp(mut b1_cli.sock, gw_addr, valid_b1_input, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    require(
+        srv.stats.inputs_ingested == in_before + 1u64
+            && srv.peers[b1_slot].packets_recv_total == b1_pkts_before + 1u64,
+        "valid input after forged attempt must still authenticate and ingest cleanly",
+    )?
+    // 8. Close & Reopen lifecycle + rejection of late/old datagrams with zero state mutation.
+    require(
+        !close_gateway_association(mut srv, assoc_b1.generation + 1u64, fwd_b1)
+            && !close_gateway_association(mut srv, assoc_b1.generation, fwd_b2)
+            && srv.peers[b1_slot].active,
+        "mismatched close calls must return false with zero state mutation",
+    )?
+    require(
+        close_gateway_association(mut srv, assoc_b1.generation, fwd_b1)
+            && !srv.peers[b1_slot].active
+            && srv.active_players == 2u16
+            && srv.peers[b2_slot].active
+            && srv.peers[nat_slot].active,
+        "closing B1 association must release B1 while keeping B2 and native control alive",
+    )?
+    // Late datagram on closed forwarder (both sealed input and old connect request) -> zero mutation.
+    prepare_test_input(mut b1_cli, now_ns + 5000u64, fire_cmd)?
+    let late_b1_input = clone(b1_cli.net_cli.scratch.sealed)
+    let gw_rej_after_close = srv.stats.gateway_rejected
+    let in_after_close = srv.stats.inputs_ingested
+    let _ = send_one_udp(mut b1_cli.sock, gw_addr, late_b1_input, mut tx_meta)?
+    let _ = send_one_udp(mut b1_cli.sock, gw_addr, b1_req_bytes, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    require(
+        srv.stats.gateway_rejected == gw_rej_after_close + 2u64
+            && srv.stats.inputs_ingested == in_after_close
+            && srv.active_players == 2u16
+            && result
+                .is_err(recv_one_udp(mut b1_cli.sock, clk, 20000000u64, mut rx_buf, mut rx_pkts)),
+        "late datagrams after close must be rejected with zero replies and zero state mutation",
+    )?
+    // Reopen on the EXACT same loopback forwarder address: must receive strictly newer generation.
+    let Ok(assoc_b1_reopen) = open_gateway_association(mut srv, fwd_b1, ip_b1) else {
+        return Error("reopen_gateway_association B1 failed")
+    }
+    require(
+        assoc_b1_reopen.generation > assoc_b1.generation,
+        "reopened association must receive a strictly newer distinct generation",
+    )?
+    // Late old-generation datagram after reopen is rejected with zero state writes.
+    let gw_rej_reopen = srv.stats.gateway_rejected
+    let cookies_reopen = srv.stats.cookies_rejected
+    let stale_after_reopen = match ingest_gateway_datagram(
+        mut srv,
+        fwd_b1,
+        assoc_b1.generation,
+        late_b1_input,
+        now_ns + 6000u64,
+        now_ms,
+    ) {
+        NoReply => true,
+        _ => false,
+    }
+    // Old ConnectRequest carrying generation-1 cookie sent over the reopened socket fails cookie check.
+    let _ = send_one_udp(mut b1_cli.sock, gw_addr, b1_req_bytes, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    require(
+        stale_after_reopen
+            && srv.stats.gateway_rejected == gw_rej_reopen + 1u64
+            && srv.stats.cookies_rejected == cookies_reopen + 1u64
+            && srv.active_players == 2u16
+            && result
+                .is_err(recv_one_udp(mut b1_cli.sock, clk, 20000000u64, mut rx_buf, mut rx_pkts)),
+        "old-generation datagrams and old-generation cookies must be rejected after reopen",
+    )?
+    // Fresh reopen handshake with a newly minted ticket succeeds cleanly on the new generation.
+    let TestUdpClient(sock: take sock_b1_reopen, ..) = take b1_cli
+    law_gateway_verify_reopen(
+        take sock_b1_reopen,
+        gw_addr,
+        clk,
+        mut srv,
+        key,
+        match_id,
+        assoc_b1_reopen.generation,
+        now_ms,
+    )?
+    let _ = take b2_cli
+    let _ = take native_cli
+    Ok(())
+}
+
+// Verifies that a sharded match (`shards = 2`) with `enable_gateway` routes mixed native UDP and
+// browser gateway snapshots cleanly across shard worker socket groups under `bound bytes 0`.
+@test
+fn law_gateway_sharded_mixed_delivery(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let now_ms: u64 = 50000u64
+    let match_id: u64 = 14096u64
+    let key = law_ticket_key()
+    let mut cfg = default_test_server_cfg(match_id, 0x14096u64, false)
+    cfg.shards = 2u64
+    cfg.max_slots_per_source = 2u16
+    let Ok(take opened) = new_match_server(network, clk, tasks, take cfg) else {
+        return Error("sharded new_match_server failed")
+    }
+    let mut srv = take opened
+    let Ok(gw_addr) = enable_gateway(mut srv, network) else {
+        close_match_server(take srv)
+        return Error("sharded enable_gateway failed")
+    }
+    let res = law_gateway_run_sharded(clk, network, mut srv, gw_addr, key, match_id, now_ms)
+    close_match_server(take srv)
+    res
+}
+
+fn law_gateway_run_sharded(
+    clk: Clock,
+    network: Net,
+    mut srv: MatchServer,
+    gw_addr: Addr,
+    key: Bytes,
+    match_id: u64,
+    now_ms: u64,
+) -> Result[(), String] waits {
+    let ip_b1 = result.unwrap(std.net.parse_ip("198.51.100.21"))
+    let (take sock_b1, fwd_b1) = law_bind_forwarder(network)?
+    let Ok(assoc_b1) = open_gateway_association(mut srv, fwd_b1, ip_b1) else {
+        return Error("sharded open_gateway_association failed")
+    }
+    let nat_ticket = fleet_control.sign_join_ticket(
+        key,
+        match_id,
+        0u64,
+        "sharded-nat",
+        "ShardedNat",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_grant_context(srv.match_epoch, 21u8),
+    )
+    let mut nat_cli = handshake_one_client(
+        network,
+        clk,
+        mut srv,
+        take nat_ticket,
+        5001u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    let b1_ticket = fleet_control.sign_join_ticket(
+        key,
+        match_id,
+        0u64,
+        "sharded-wt",
+        "ShardedWt",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_browser_context(srv.match_epoch, 22u8),
+    )
+    let (
+        take b1_cli_in,
+        _,
+        _,
+    ) = law_gateway_handshake(
+        take sock_b1,
+        gw_addr,
+        clk,
+        mut srv,
+        take b1_ticket,
+        5002u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    let mut b1_cli = take b1_cli_in
+    let rep = server_step_and_send_scheduled_tick(mut srv)
+    require(
+        rep.bound_zero_ok && rep.snapshots_built == 2u32,
+        "sharded mixed native+browser tick must build 2 snapshots under bound bytes 0",
+    )?
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let empty_extra: Bytes = list.new()
+    let snap_nat = recv_one_udp(mut nat_cli.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let snap_b1 = recv_one_udp(mut b1_cli.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let now_ns = host.mono_ns(clk)
+    let _ = soak_decode_snapshot(
+        mut nat_cli,
+        snap_nat,
+        now_ns,
+        rep.server_tick,
+        mut open_plain,
+        empty_extra,
+    )?
+    let _ = soak_decode_snapshot(
+        mut b1_cli,
+        snap_b1,
+        now_ns,
+        rep.server_tick,
+        mut open_plain,
+        empty_extra,
+    )?
+    let _ = take b1_cli
+    let _ = take nat_cli
+    require(
+        close_gateway_association(mut srv, assoc_b1.generation, fwd_b1)
+            && srv.active_players == 1u16,
+        "closing sharded browser association must release only the browser peer",
+    )
+}

@@ -82,8 +82,12 @@ type LobbyCall: send {
     reply: Sender[Result[LobbyReply, fleet_control.SquadError]],
 }
 
+pub type LobbyMessage: send =
+    Call(LobbyCall)
+    | LookupGateway(u64, Sender[Result[GatewayTarget, fleet_control.SquadError]])
+
 type LobbyJob: send {
-    inbox: Receiver[LobbyCall],
+    inbox: Receiver[LobbyMessage],
     clock: Clock,
     random: Random,
     ready: Sender[Result[(), String]],
@@ -91,6 +95,8 @@ type LobbyJob: send {
     match_id: u64,
     squad_idle_ms: u64,
     seats: Sender[server.SeatRequest],
+    gateway: Sender[server.GatewayRequest],
+    gateway_addr: Addr,
     network: Net,
     tasks: Tasks,
     rooms: RoomConfig,
@@ -491,6 +497,8 @@ fn serve_lobby(take job: LobbyJob) waits {
         match_id,
         squad_idle_ms,
         seats: take seats,
+        gateway: take gateway,
+        gateway_addr,
         network,
         tasks,
         rooms: take rooms,
@@ -630,10 +638,33 @@ fn serve_lobby(take job: LobbyJob) waits {
                 sweep_rooms(mut driver, mut store_db, tables, now)
             }
         }
-        let call = match take received {
-            Ok(take call) => take call,
+        let message = match take received {
+            Ok(take message) => take message,
             Error(Empty) => continue,
             Error(_) => return,
+        }
+        let call = match take message {
+            Call(take call) => take call,
+            LookupGateway(target_match_id, take reply) => {
+                sweep_rooms(mut driver, mut store_db, tables, now)
+                let answer: Result[
+                    GatewayTarget,
+                    fleet_control.SquadError,
+                ] = if target_match_id == match_id {
+                    Ok(GatewayTarget(
+                        match_id: match_id,
+                        gateway_addr: gateway_addr,
+                        requests: channel.sender(gateway),
+                    ))
+                } else {
+                    match find_gateway_target(driver, target_match_id) {
+                        Some(take target) => Ok(take target),
+                        None => Error(fleet_control.NotFound),
+                    }
+                }
+                let _ = channel.try_send(reply, take answer)
+                continue
+            },
         }
         let LobbyCall(op: take call_op, instance, carrier, source, reply: take reply) = take call
         let op = match take call_op {
@@ -826,13 +857,15 @@ fn start_lobby(
     match_id: u64,
     squad_idle_ms: u64,
     take seats: Sender[server.SeatRequest],
+    take gateway: Sender[server.GatewayRequest],
+    gateway_addr: Addr,
     take rooms: RoomConfig,
     take activity: Sender[()],
-) -> Result[(Sender[LobbyCall], Task[()]), String] waits {
+) -> Result[(Sender[LobbyMessage], Task[()]), String] waits {
     let (
         take calls,
         take inbox,
-    ): (Sender[LobbyCall], Receiver[LobbyCall]) = channel.new(LOBBY_QUEUE)
+    ): (Sender[LobbyMessage], Receiver[LobbyMessage]) = channel.new(LOBBY_QUEUE)
     let (
         take ready,
         take started,
@@ -852,6 +885,8 @@ fn start_lobby(
             match_id: match_id,
             squad_idle_ms: squad_idle_ms,
             seats: take seats,
+            gateway: take gateway,
+            gateway_addr: gateway_addr,
             network: network,
             tasks: tasks,
             rooms: take rooms,
@@ -1255,6 +1290,7 @@ fn identity_place(identity: StatusIdentity) -> TicketPlace {
         endpoint: clone(identity.endpoint),
         udp_ipv4: clone(identity.udp_ipv4),
         tick_hz: identity.tick_hz,
+        wt_url: room_wt_url(identity.wt_url, identity.match_id),
     )
 }
 
@@ -1264,6 +1300,10 @@ fn append_endpoint(mut out: String, place: TicketPlace) {
     json_text(mut out, "udp_ipv4", place.udp_ipv4)
     string.push(mut out, ",")
     json_number(mut out, "tick_hz", int.widen(place.tick_hz))
+    if let Some(wt) = place.wt_url {
+        string.push(mut out, ",")
+        json_text(mut out, "wt_url", wt)
+    }
 }
 
 fn grant_decimal(n: u64) -> String {
@@ -1470,13 +1510,13 @@ fn send_lobby_op(
         _,
     ) = channel.try_send(
         state.lobby,
-        LobbyCall(
+        Call(LobbyCall(
             op: take op,
             instance: std.sha256.hash(seed),
             carrier: carrier,
             source: source,
             reply: take tx,
-        ),
+        )),
     ) {
         return lobby_error(Storage)
     }
@@ -1665,12 +1705,6 @@ fn lobby_route(
                         || !std.hex.decode(mut raw, string.as_bytes(hex))
                         || (carrier != 1u64 && carrier != 2u64) {
                         return lobby_error(InvalidArg)
-                    }
-                    // Rooms admit native UDP only until the browser carrier opens.
-                    if let JoinRoom(_) = op {
-                        if carrier != int.widen(fleet_control.GRANT_NATIVE) {
-                            return lobby_error(InvalidArg)
-                        }
                     }
                     (take raw, (int.narrow(carrier) : u8))
                 },

@@ -1,0 +1,459 @@
+// Private trusted generation-tagged gateway association at match ingress.
+// Browser WebTransport sessions terminate outside the match tick and encoder Units; each accepted
+// browser session owns a dedicated private loopback UDP forwarding socket pinned to a strictly
+// monotonic carrier generation. Public UDP ingress never consults this table and continues to
+// refuse browser-carrier (`GRANT_WEBTRANSPORT`) grants.
+pub const GATEWAY_ASSOCIATIONS_MAX: u64 = SERVER_MAX_PLAYERS
+
+pub const GATEWAY_REQUESTS_PER_DRAIN: u64 = 64u64
+
+pub type GatewayError: key + send + cross =
+    GatewayDisabled
+    | InvalidForwarder
+    | DuplicateForwarder
+    | GatewayFull
+    | GenerationExhausted
+
+pub type GatewayAssociation: key + send + cross {
+    forwarder: Addr,
+    client_ip: Ip,
+    generation: u64,
+    carrier: u8,
+}
+
+pub type GatewayOpen: send {
+    forwarder: Addr,
+    client_ip: Ip,
+    reply: Sender[Result[GatewayAssociation, GatewayError]],
+}
+
+pub type GatewayClose: send {
+    generation: u64,
+    forwarder: Addr,
+    reply: Sender[bool],
+}
+
+pub type GatewayRequest: send = OpenAssociation(GatewayOpen) | CloseAssociation(GatewayClose)
+
+pub type IngressSource: key + send + cross {
+    carrier: u8,
+    generation: u64,
+    peer: Addr,
+    source_ip: Ip,
+}
+
+pub type GatewayIngress {
+    sock: Option[UdpSocket],
+    shard_sockets: List[Option[UdpSocket]],
+    bound_addr: Addr,
+    rx_buf: Bytes,
+    rx_pkts: List[UdpPacket],
+    ctrl_tx_meta: List[UdpTx],
+    associations: List[GatewayAssociation],
+    next_generation: u64,
+}
+
+fn public_ingress(peer: Addr) -> IngressSource noalloc {
+    IngressSource(
+        carrier: fleet_control.GRANT_NATIVE,
+        generation: 0u64,
+        peer: peer,
+        source_ip: peer.ip,
+    )
+}
+
+fn gateway_ingress(assoc: GatewayAssociation) -> IngressSource noalloc {
+    IngressSource(
+        carrier: assoc.carrier,
+        generation: assoc.generation,
+        peer: assoc.forwarder,
+        source_ip: assoc.client_ip,
+    )
+}
+
+// Native UDP keeps the exact existing SipHash-2-4 cookie keys. Gateway associations derive
+// generation-scoped keys so a cookie from generation G1 can never validate in generation G2
+// even if the OS reuses the same loopback ephemeral port after close and reopen.
+fn ingress_cookie_keys(srv: MatchServer, ingress: IngressSource) -> (u64, u64) noalloc {
+    if ingress.generation == 0u64 {
+        return (srv.cookie_k0, srv.cookie_k1)
+    }
+    let k0 = netcode.wire.siphash24_3words(
+        srv.cookie_k0,
+        srv.cookie_k1,
+        ingress.generation,
+        int.widen(ingress.carrier),
+        0x4757434f4f4b4931u64,
+    )
+    let k1 = netcode.wire.siphash24_3words(
+        srv.cookie_k1,
+        srv.cookie_k0,
+        ingress.generation,
+        int.widen(ingress.carrier),
+        0x4757434f4f4b4932u64,
+    )
+    (k0, k1)
+}
+
+// Binds the match's private loopback gateway UDP ingress socket (and matching shard sockets for
+// sharded matches). Never binds a public address.
+pub fn enable_gateway(mut srv: MatchServer, network: Net) -> Result[Addr, NetError] waits {
+    if option.is_some(srv.gateway) {
+        return Error(InUse)
+    }
+    if option.is_none(srv.udp) {
+        return Error(Refused)
+    }
+    let bind = Addr(ip: net.LOCALHOST_V4, port: 0u16)
+    let opts = UdpOptions(
+        slots: SERVER_UDP_SLOTS,
+        slot_bytes: SERVER_UDP_SLOT_BYTES,
+        recv_bytes: DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+        send_bytes: DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+    )
+    let shards = list.len(srv.shards)
+    let mut shard_sockets: List[Option[UdpSocket]] = list.with_capacity(shards)
+    let (take sock, bound_addr) = if shards == 0u64 {
+        host.udp_bind(network, bind, opts)?
+    } else {
+        let mut group: List[UdpSocket] = list.with_capacity(shards + 1u64)
+        let addr = host.udp_bind_group(
+            network,
+            bind,
+            opts,
+            int.narrow(shards + 1u64),
+            Hash,
+            mut group,
+        )?
+        let lead = option.unwrap(list.pop(mut group))
+        for _ in 0u64 .. shards {
+            list.push(mut shard_sockets, list.pop(mut group))
+        }
+        (take lead, addr)
+    }
+    let rx_cap: u64 = int.widen(SERVER_UDP_SLOTS) * int.widen(SERVER_UDP_SLOT_BYTES)
+    srv
+        .gateway = Some(GatewayIngress(
+        sock: Some(take sock),
+        shard_sockets: take shard_sockets,
+        bound_addr: bound_addr,
+        rx_buf: list.with_capacity(rx_cap),
+        rx_pkts: list.with_capacity(int.widen(SERVER_UDP_SLOTS)),
+        ctrl_tx_meta: list.with_capacity(1u64),
+        associations: list.with_capacity(GATEWAY_ASSOCIATIONS_MAX),
+        next_generation: 1u64,
+    ))
+    Ok(bound_addr)
+}
+
+// Enables socket-free gateway associations on a single-unit core match for deterministic drivers.
+pub fn enable_gateway_core(mut srv: MatchServer) -> Result[(), NetError] {
+    if option.is_some(srv.gateway) {
+        return Error(InUse)
+    }
+    if list.len(srv.shards) != 0u64 {
+        return Error(Refused)
+    }
+    srv
+        .gateway = Some(GatewayIngress(
+        sock: None,
+        shard_sockets: list.new(),
+        bound_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        rx_buf: list.new(),
+        rx_pkts: list.new(),
+        ctrl_tx_meta: list.new(),
+        associations: list.with_capacity(GATEWAY_ASSOCIATIONS_MAX),
+        next_generation: 1u64,
+    ))
+    Ok(())
+}
+
+pub fn gateway_addr(srv: MatchServer) -> Option[Addr] noalloc {
+    match srv.gateway {
+        Some(gw) => Some(gw.bound_addr),
+        None => None,
+    }
+}
+
+pub fn gateway_association_count(srv: MatchServer) -> u64 noalloc {
+    match srv.gateway {
+        Some(gw) => list.len(gw.associations),
+        None => 0u64,
+    }
+}
+
+fn find_gateway_by_forwarder(
+    gw: GatewayIngress,
+    forwarder: Addr,
+) -> Option[GatewayAssociation] noalloc {
+    for i in 0u64 .. list.len(gw.associations) {
+        if gw.associations[i].forwarder == forwarder {
+            return Some(gw.associations[i])
+        }
+    }
+    None
+}
+
+fn find_gateway_exact(
+    gw: GatewayIngress,
+    forwarder: Addr,
+    generation: u64,
+) -> Option[GatewayAssociation] noalloc {
+    if generation == 0u64 {
+        return None
+    }
+    for i in 0u64 .. list.len(gw.associations) {
+        if gw.associations[i].forwarder == forwarder
+            && gw.associations[i].generation == generation {
+            return Some(gw.associations[i])
+        }
+    }
+    None
+}
+
+fn valid_gateway_forwarder(srv: MatchServer, gw_addr: Addr, forwarder: Addr) -> bool noalloc {
+    if forwarder.port == 0u16 || forwarder == srv.bound_addr || forwarder == gw_addr {
+        return false
+    }
+    if let Loopback = net.class(forwarder.ip) {
+        true
+    } else {
+        false
+    }
+}
+
+// Registers one dedicated private loopback forwarding socket for a browser session and assigns
+// a fresh strictly monotonic carrier generation.
+pub fn open_gateway_association(
+    mut srv: MatchServer,
+    forwarder: Addr,
+    client_ip: Ip,
+) -> Result[GatewayAssociation, GatewayError] {
+    let Some(take taken) = replace(mut srv.gateway, None) else {
+        return Error(GatewayDisabled)
+    }
+    let mut gw = take taken
+    if !valid_gateway_forwarder(srv, gw.bound_addr, forwarder) {
+        srv.gateway = Some(take gw)
+        return Error(InvalidForwarder)
+    }
+    if option.is_some(find_gateway_by_forwarder(gw, forwarder)) {
+        srv.gateway = Some(take gw)
+        return Error(DuplicateForwarder)
+    }
+    if list.len(gw.associations) >= GATEWAY_ASSOCIATIONS_MAX {
+        srv.gateway = Some(take gw)
+        return Error(GatewayFull)
+    }
+    if gw.next_generation == 0u64 {
+        srv.gateway = Some(take gw)
+        return Error(GenerationExhausted)
+    }
+    let gen = gw.next_generation
+    gw.next_generation = int.wrapping_add(gen, 1u64)
+    let assoc = GatewayAssociation(
+        forwarder: forwarder,
+        client_ip: client_ip,
+        generation: gen,
+        carrier: fleet_control.GRANT_WEBTRANSPORT,
+    )
+    assert(list.push_within(mut gw.associations, assoc))
+    srv.gateway = Some(take gw)
+    Ok(assoc)
+}
+
+// Closes the exact `(generation, forwarder)` association and releases any active peer bound to
+// that generation. A wrong or stale `(generation, forwarder)` pair returns false with zero state
+// mutation.
+pub fn close_gateway_association(
+    mut srv: MatchServer,
+    generation: u64,
+    forwarder: Addr,
+) -> bool waits {
+    let Some(take taken) = replace(mut srv.gateway, None) else {
+        return false
+    }
+    let mut gw = take taken
+    let mut found: Option[u64] = None
+    if generation != 0u64 {
+        for i in 0u64 .. list.len(gw.associations) {
+            if gw.associations[i].generation == generation
+                && gw.associations[i].forwarder == forwarder {
+                found = Some(i)
+                break
+            }
+        }
+    }
+    let Some(at) = found else {
+        srv.gateway = Some(take gw)
+        return false
+    }
+    let last = list.len(gw.associations) - 1u64
+    gw.associations[at] = gw.associations[last]
+    list.truncate(mut gw.associations, last)
+    srv.gateway = Some(take gw)
+    for slot in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.peers[slot].active
+            && srv.peer_carrier[slot] == fleet_control.GRANT_WEBTRANSPORT
+            && srv.peer_generation[slot] == generation {
+            release_peer(mut srv, slot)
+        }
+    }
+    true
+}
+
+// Drains queued gateway association open/close requests between UDP polls.
+pub fn serve_gateway_requests(mut srv: MatchServer, inbox: Receiver[GatewayRequest]) waits {
+    for _ in 0u64 .. GATEWAY_REQUESTS_PER_DRAIN {
+        let Ok(take request) = channel.try_receive(inbox) else {
+            break
+        }
+        match take request {
+            OpenAssociation(take open) => {
+                let outcome = open_gateway_association(mut srv, open.forwarder, open.client_ip)
+                let _ = channel.try_send(open.reply, outcome)
+            },
+            CloseAssociation(take close) => {
+                let ok = close_gateway_association(mut srv, close.generation, close.forwarder)
+                let _ = channel.try_send(close.reply, ok)
+            },
+        }
+    }
+}
+
+fn try_recv_gateway(mut gw: GatewayIngress) -> u64 waits {
+    let mut total = 0u64
+    if let Some(take lead) = replace(mut gw.sock, None) {
+        let mut socket = take lead
+        if let Ok(n) = host.udp_try_recv(mut socket, mut gw.rx_buf, mut gw.rx_pkts) {
+            total = n
+        }
+        gw.sock = Some(take socket)
+    }
+    for i in 0u64 .. list.len(gw.shard_sockets) {
+        if total == int.widen(SERVER_UDP_SLOTS) {
+            break
+        }
+        let Some(take owned) = replace(mut gw.shard_sockets[i], None) else {
+            fail("gateway shard socket is out for sending during input collection")
+        }
+        let mut socket = take owned
+        if let Ok(n) = host.udp_try_recv(mut socket, mut gw.rx_buf, mut gw.rx_pkts) {
+            total += n
+        }
+        gw.shard_sockets[i] = Some(take socket)
+    }
+    total
+}
+
+// Socket-free trusted gateway datagram ingestion: requires an active association matching BOTH
+// `forwarder` and `generation`. Wrong/stale generations and closed associations are rejected with
+// zero state mutation.
+pub fn ingest_gateway_datagram(
+    mut srv: MatchServer,
+    forwarder: Addr,
+    generation: u64,
+    datagram: Bytes,
+    recv_ns: u64,
+    now_ms: u64,
+) -> IngressReply waits {
+    let assoc = match srv.gateway {
+        Some(gw) => find_gateway_exact(gw, forwarder, generation),
+        None => None,
+    }
+    let Some(active) = assoc else {
+        srv.stats.gateway_rejected += 1u64
+        return NoReply
+    }
+    if !stage_datagram(mut srv.rx_pkt_scratch, datagram) {
+        return NoReply
+    }
+    ingest_staged(mut srv, gateway_ingress(active), recv_ns, now_ms)
+}
+
+fn send_gateway_control(mut gw: GatewayIngress, ctrl_tx_buf: Bytes, to: Addr) -> bool waits {
+    let Some(take lead) = replace(mut gw.sock, None) else {
+        return false
+    }
+    let mut socket = take lead
+    let sent = send_control_on_socket(mut socket, mut gw.ctrl_tx_meta, ctrl_tx_buf, to)
+    gw.sock = Some(take socket)
+    sent
+}
+
+// Sends a batch whose packets may target native public UDP peers, private gateway peers, or a mix.
+// Pure-native batches take the single-syscall fast path with zero overhead; mixed batches flush
+// contiguous runs in index order so the returned count is always an exact prefix of `snapshot_sends`.
+fn flush_batch_routed(
+    mut public_sock: UdpSocket,
+    mut gateway_sock: Option[UdpSocket],
+    batch: DatagramBatch,
+) -> u64 waits {
+    if batch.packet_count == 0u64 {
+        return 0u64
+    }
+    let mut any_gw = false
+    let mut any_pub = false
+    for i in 0u64 .. batch.packet_count {
+        if batch.packet_gateway[i] {
+            any_gw = true
+        } else {
+            any_pub = true
+        }
+    }
+    if !any_gw {
+        return flush_batch(mut public_sock, batch)
+    }
+    if !any_pub {
+        let Some(take gw) = replace(mut gateway_sock, None) else {
+            return 0u64
+        }
+        let mut gs = take gw
+        let sent = flush_batch(mut gs, batch)
+        gateway_sock = Some(take gs)
+        return sent
+    }
+    let mut total_sent = 0u64
+    let mut at = 0u64
+    while at < batch.packet_count {
+        let is_gw = batch.packet_gateway[at]
+        let mut end = at + 1u64
+        while end < batch.packet_count && batch.packet_gateway[end] == is_gw {
+            end += 1u64
+        }
+        let want = end - at
+        let sent = if is_gw {
+            let Some(take gw) = replace(mut gateway_sock, None) else {
+                break
+            }
+            let mut gs = take gw
+            let n = match host.udp_send(
+                mut gs,
+                list.slice(batch.data, 0u64, batch.data_len),
+                list.slice(batch.packets, at, end),
+                Never,
+            ) {
+                Ok(k) => k,
+                Error(_) => 0u64,
+            }
+            gateway_sock = Some(take gs)
+            n
+        } else {
+            match host.udp_send(
+                mut public_sock,
+                list.slice(batch.data, 0u64, batch.data_len),
+                list.slice(batch.packets, at, end),
+                Never,
+            ) {
+                Ok(k) => k,
+                Error(_) => 0u64,
+            }
+        }
+        total_sent += sent
+        if sent < want {
+            break
+        }
+        at = end
+    }
+    total_sent
+}

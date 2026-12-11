@@ -4,16 +4,19 @@
 pub fn host_tick(
     mut srv: server.MatchServer,
     seats: Receiver[server.SeatRequest],
+    gateway: Receiver[server.GatewayRequest],
     clk: Clock,
     deadline: u64,
 ) -> (server.HotTickReport, u64) waits {
     let mut now = host.mono_ns(clk)
     while now < deadline {
         server.serve_seat_requests(mut srv, seats, host.wall_ms(clk))
+        server.serve_gateway_requests(mut srv, gateway)
         let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), deadline - now, 1u64)
         now = host.mono_ns(clk)
     }
     server.serve_seat_requests(mut srv, seats, host.wall_ms(clk))
+    server.serve_gateway_requests(mut srv, gateway)
     let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 0u64, 1u64)
     let _ = server.server_step_fow(mut srv, host.wall_ms(clk))
     (server.server_step_and_send_tick(mut srv, clk), now)
@@ -30,14 +33,17 @@ pub type HostedMatch {
     task: Task[()],
     stop: Sender[()],
     seats: Sender[server.SeatRequest],
+    gateway: Sender[server.GatewayRequest],
     status: Latest[server.MatchStatus],
     udp: Addr,
+    gateway_addr: Addr,
     match_id: u64,
     epoch: u64,
 }
 
 pub type HostOpened: send {
     udp: Addr,
+    gateway: Addr,
     epoch: u64,
 }
 
@@ -47,6 +53,7 @@ pub type HostStart {
     task: Task[()],
     stop: Sender[()],
     seats: Sender[server.SeatRequest],
+    gateway: Sender[server.GatewayRequest],
     status: Latest[server.MatchStatus],
     opened: Receiver[Result[HostOpened, String]],
 }
@@ -59,6 +66,7 @@ type HostJob: send {
     policy: server.SeatPolicy,
     bots: u16,
     seats: Receiver[server.SeatRequest],
+    gateway: Receiver[server.GatewayRequest],
     stop: Receiver[()],
     status: Latest[server.MatchStatus],
     ready: Sender[Result[HostOpened, String]],
@@ -73,6 +81,7 @@ fn drive_hosted_match(take job: HostJob) waits {
         policy,
         bots,
         seats: take seats,
+        gateway: take gateway,
         stop: take stop,
         status: take status,
         ready: take ready,
@@ -81,6 +90,14 @@ fn drive_hosted_match(take job: HostJob) waits {
         Ok(take opened) => take opened,
         Error(error) => {
             let _ = channel.try_send(ready, Error(match_open_failure(error)))
+            return
+        },
+    }
+    let gw_addr = match server.enable_gateway(mut srv, network) {
+        Ok(addr) => addr,
+        Error(_) => {
+            let _ = channel.try_send(ready, Error("could not open hosted match gateway ingress"))
+            server.close_match_server(take srv)
             return
         },
     }
@@ -95,7 +112,10 @@ fn drive_hosted_match(take job: HostJob) waits {
         return
     }
     latest.publish(status, arc.new(server.match_status(srv)))
-    let _ = channel.try_send(ready, Ok(HostOpened(udp: srv.bound_addr, epoch: srv.match_epoch)))
+    let _ = channel.try_send(
+        ready,
+        Ok(HostOpened(udp: srv.bound_addr, gateway: gw_addr, epoch: srv.match_epoch)),
+    )
     let _ = take ready
     let hz: u64 = int.widen(srv.tick_hz)
     let start = host.mono_ns(clock)
@@ -106,7 +126,7 @@ fn drive_hosted_match(take job: HostJob) waits {
             _ => break,
         }
         tick += 1u64
-        let (report, _) = host_tick(mut srv, seats, clock, tick_deadline(start, tick, hz))
+        let (report, _) = host_tick(mut srv, seats, gateway, clock, tick_deadline(start, tick, hz))
         if !report.bound_zero_ok {
             break
         }
@@ -155,6 +175,10 @@ pub fn spawn_hosted_match(
         take seat_calls,
         take seat_inbox,
     ): (Sender[server.SeatRequest], Receiver[server.SeatRequest]) = channel.new(SEAT_QUEUE)
+    let (
+        take gw_calls,
+        take gw_inbox,
+    ): (Sender[server.GatewayRequest], Receiver[server.GatewayRequest]) = channel.new(GATEWAY_QUEUE)
     let (take stop, take stopped): (Sender[()], Receiver[()]) = channel.new(1u64)
     let (
         take ready,
@@ -172,6 +196,7 @@ pub fn spawn_hosted_match(
         policy: policy,
         bots: bots,
         seats: take seat_inbox,
+        gateway: take gw_inbox,
         stop: take stopped,
         status: latest.handle(status),
         ready: take ready,
@@ -185,6 +210,7 @@ pub fn spawn_hosted_match(
         task: take worker,
         stop: take stop,
         seats: take seat_calls,
+        gateway: take gw_calls,
         status: take status,
         opened: take opened,
     ))
@@ -203,6 +229,7 @@ pub fn start_hosted_match(
         task: take worker,
         stop: take stop,
         seats: take seats,
+        gateway: take gateway,
         status: take status,
         opened: take opened,
     ) = spawn_hosted_match(network, clk, tasks, take config, policy, bots)?
@@ -213,8 +240,10 @@ pub fn start_hosted_match(
             task: take worker,
             stop: take stop,
             seats: take seats,
+            gateway: take gateway,
             status: take status,
             udp: started.udp,
+            gateway_addr: started.gateway,
             match_id: match_id,
             epoch: started.epoch,
         )),

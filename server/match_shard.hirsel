@@ -35,6 +35,7 @@ type ViewerCarve: cross {
 // baselines, rate limit, scheduler and sealer for the lifetime of the peer.
 type ViewerFrame: shareable + cross {
     addr: Addr,
+    gateway: bool,
     ack_tracker: netcode.wire.SequenceAckTracker,
     queue_mon: netcode.clock.ServerQueueMonitor,
     controls: Inline[netcode.types.ControlEvent, 8],
@@ -70,6 +71,7 @@ type SnapshotFrame: shareable + cross {
 type VoiceFrame: shareable + cross {
     plain: Bytes,
     recipients: Inline[Option[Addr], 254],
+    recipient_gateway: Inline[bool, 254],
 }
 
 type ViewerOutput: cross {
@@ -83,6 +85,7 @@ type ViewerOutput: cross {
 type DatagramBatch {
     data: Bytes,
     packets: List[UdpTx],
+    packet_gateway: List[bool],
     viewers: List[ViewerOutput],
     snapshot_sends: List[netcode.transport.SnapshotSend],
     data_len: u64,
@@ -110,12 +113,14 @@ type ShardRequest: cross =
 type ShardUdp: cross {
     shard: u64,
     socket: UdpSocket,
+    gateway_socket: Option[UdpSocket],
     reply: Client[DatagramOutcome],
 }
 
 type DatagramOutcome: cross {
     shard: u64,
     socket: UdpSocket,
+    gateway_socket: Option[UdpSocket],
     viewers: List[ViewerOutput],
     max_bytes: u64,
     ch1_overflows: u64,
@@ -161,6 +166,8 @@ fn new_datagram_batch(span: u64) -> DatagramBatch {
         span,
         UdpTx(to: Addr(ip: net.LOCALHOST_V4, port: 0u16), at: 0u64, len: 0u64, ecn: 0u8, dscp: 0u8),
     )
+    let mut packet_gateway: List[bool] = list.with_capacity(span)
+    list.fill(mut packet_gateway, span, false)
     let mut viewers: List[ViewerOutput] = list.with_capacity(span)
     list.fill(
         mut viewers,
@@ -170,6 +177,7 @@ fn new_datagram_batch(span: u64) -> DatagramBatch {
     DatagramBatch(
         data: take data,
         packets: take packets,
+        packet_gateway: take packet_gateway,
         viewers: take viewers,
         snapshot_sends: list.with_capacity(span),
         data_len: 0u64,
@@ -230,11 +238,18 @@ fn remove_from_encoder(mut encoder: ShardEncoder, id: u16) {
     encoder.sealers[local] = None
 }
 
-fn append_datagram(mut batch: DatagramBatch, data: Bytes, addr: Addr, dscp: u8) noalloc {
+fn append_datagram(
+    mut batch: DatagramBatch,
+    data: Bytes,
+    addr: Addr,
+    dscp: u8,
+    gateway: bool,
+) noalloc {
     let at = batch.data_len
     let len = list.len(data)
     list.copy_from_slice(mut batch.data, at, data)
     batch.packets[batch.packet_count] = UdpTx(to: addr, at: at, len: len, ecn: 0u8, dscp: dscp)
+    batch.packet_gateway[batch.packet_count] = gateway
     batch.packet_count += 1u64
     batch.data_len += len
     if len > batch.max_bytes {
@@ -501,6 +516,7 @@ fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: 
                         encoder.net.scratch.sealed,
                         viewer.addr,
                         DSCP_SNAPSHOT,
+                        viewer.gateway,
                     )
                     assert(list.push_within(mut batch.snapshot_sends, send))
                     if has_carve {
@@ -538,6 +554,7 @@ fn encode_snapshots_plain(
                         encoder.net.scratch.sealed,
                         viewer.addr,
                         DSCP_SNAPSHOT,
+                        viewer.gateway,
                     )
                     assert(list.push_within(mut batch.snapshot_sends, send))
                     if has_carve {
@@ -581,7 +598,13 @@ fn encode_voice(mut encoder: ShardEncoder, frame: VoiceFrame, mut batch: Datagra
         )
         encoder.sealers[local] = Some(take sealer)
         if let Ok(_) = sealed {
-            append_datagram(mut batch, encoder.voice_sealed, addr, DSCP_REALTIME)
+            append_datagram(
+                mut batch,
+                encoder.voice_sealed,
+                addr,
+                DSCP_REALTIME,
+                frame.recipient_gateway[id],
+            )
         }
     }
 }
@@ -605,11 +628,17 @@ fn send_shard_batch(
     bounded: bool,
     compute_ns: u64,
 ) -> Result[(), Closed[DatagramOutcome]] waits {
-    let ShardUdp(shard, socket: take original, reply: take reply) = take udp
+    let ShardUdp(
+        shard,
+        socket: take original,
+        gateway_socket: take gw_original,
+        reply: take reply,
+    ) = take udp
     let mut socket = take original
+    let mut gateway_socket = take gw_original
     let start = host.mono_ns(clock)
     let sent = if bounded {
-        flush_batch(mut socket, batch)
+        flush_batch_routed(mut socket, mut gateway_socket, batch)
     } else {
         0u64
     }
@@ -622,6 +651,7 @@ fn send_shard_batch(
         DatagramOutcome(
             shard: shard,
             socket: take socket,
+            gateway_socket: take gateway_socket,
             viewers: take viewers,
             max_bytes: batch.max_bytes,
             ch1_overflows: batch.ch1_overflows,

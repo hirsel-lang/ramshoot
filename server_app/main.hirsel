@@ -4,6 +4,7 @@ type Options {
     http_bind: Option[Addr],
     site_region: String,
     public_endpoint: Option[String],
+    wt_url: Option[String],
     udp_ipv4: String,
     tick_hz: u32,
     bots: u16,
@@ -18,7 +19,7 @@ type Options {
 }
 
 const USAGE: String =
-    "ramshoot-server [--bind IP:PORT] [--udp-buffer-bytes N] [--http-bind IP:PORT] [--region NAME] [--public-endpoint HOST:PORT] [--tick-hz 60|120] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--idle-shutdown-secs N] [--seed U64] [--match-id U64] [--room-ports FIRST-LAST] [--no-fow]\n"
+    "ramshoot-server [--bind IP:PORT] [--udp-buffer-bytes N] [--http-bind IP:PORT] [--region NAME] [--public-endpoint HOST:PORT] [--wt-url HTTPS_URL] [--tick-hz 60|120] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--idle-shutdown-secs N] [--seed U64] [--match-id U64] [--room-ports FIRST-LAST] [--no-fow]\n"
 
 const PEER_IDLE_NS: u64 = 30000000000u64
 
@@ -75,6 +76,7 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
         http_bind: None,
         site_region: "standalone",
         public_endpoint: None,
+        wt_url: None,
         udp_ipv4: "",
         tick_hz: 120u32,
         bots: 64u16,
@@ -132,6 +134,13 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
                     return Error("--public-endpoint expects HOST:PORT or [IPv6]:PORT")
                 }
                 opts.public_endpoint = Some(clone(raw))
+                continue
+            },
+            "--wt-url" => {
+                if !std.string.starts_with(raw, "https://") || string.byte_len(raw) <= 8u64 {
+                    return Error("--wt-url expects an https:// URL")
+                }
+                opts.wt_url = Some(clone(raw))
                 continue
             },
             _ => {},
@@ -267,6 +276,13 @@ fn run_server(
             return Error(take message)
         },
     }
+    let gw_addr = match server.enable_gateway(mut srv, network) {
+        Ok(addr) => addr,
+        Error(_) => {
+            server.close_match_server(take srv)
+            return Error("could not initialize the private gateway ingress")
+        },
+    }
     if let Error(_) = server.fill_bots(mut srv, opts.bots) {
         server.close_match_server(take srv)
         return Error("could not populate the requested bots")
@@ -284,6 +300,10 @@ fn run_server(
         take seat_calls,
         take seat_inbox,
     ): (Sender[server.SeatRequest], Receiver[server.SeatRequest]) = channel.new(SEAT_QUEUE)
+    let (
+        take gw_calls,
+        take gw_inbox,
+    ): (Sender[server.GatewayRequest], Receiver[server.GatewayRequest]) = channel.new(GATEWAY_QUEUE)
     let heartbeat = server.build_directory_heartbeat(srv, host.wall_ms(clk))
     let http = if let Some(addr) = opts.http_bind {
         let endpoint: String = match opts.public_endpoint {
@@ -311,6 +331,8 @@ fn run_server(
             server.match_status(srv),
             key,
             take seat_calls,
+            take gw_calls,
+            gw_addr,
             LobbyPolicy(
                 trust_fly_client_ip: trust_proxy,
                 squad_idle_ms: SQUAD_IDLE_MS,
@@ -338,7 +360,7 @@ fn run_server(
     string.push(mut line, "\(opts.match_id)")
     string.push(mut line, "\n")
     let _ = stdout.write(out, line)
-    let result = run_ticks(mut srv, clk, out, opts, http, seat_inbox)
+    let result = run_ticks(mut srv, clk, out, opts, http, seat_inbox, gw_inbox)
     server.close_match_server(take srv)
     if let Some(take service) = take http {
         stop_status_http(take service)
@@ -353,6 +375,7 @@ fn run_ticks(
     opts: Options,
     http: Option[StatusHttp],
     seats: Receiver[server.SeatRequest],
+    gateway: Receiver[server.GatewayRequest],
 ) -> Result[server.MatchStatus, String] waits {
     let hz: u64 = int.widen(opts.tick_hz)
     let mut samples: List[u64] = list.with_capacity(hz)
@@ -363,7 +386,7 @@ fn run_ticks(
     let mut tick = 0u64
     loop {
         tick += 1u64
-        let (rep, now) = host_tick(mut srv, seats, clk, tick_deadline(start, tick, hz))
+        let (rep, now) = host_tick(mut srv, seats, gateway, clk, tick_deadline(start, tick, hz))
         if !rep.bound_zero_ok {
             return Error("match tick refused its allocation bound")
         }

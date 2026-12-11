@@ -342,6 +342,7 @@ fn law_hosted_lobby(
         tickets_b: 878i32,
     )
     let seat_calls = channel.sender(hosted.seats)
+    let gw_calls = channel.sender(hosted.gateway)
     match start_status_http(
         network,
         clk,
@@ -354,6 +355,8 @@ fn law_hosted_lobby(
         initial,
         key,
         take seat_calls,
+        take gw_calls,
+        hosted.gateway_addr,
         policy,
     ) {
         Ok(
@@ -1644,6 +1647,7 @@ fn law_room_lobby(
         tickets_b: 0i32,
     )
     let seat_calls = channel.sender(hosted.seats)
+    let gw_calls = channel.sender(hosted.gateway)
     let policy = LobbyPolicy(
         trust_fly_client_ip: law_loopback_proxy,
         squad_idle_ms: SQUAD_IDLE_MS,
@@ -1662,6 +1666,8 @@ fn law_room_lobby(
         initial,
         key,
         take seat_calls,
+        take gw_calls,
+        hosted.gateway_addr,
         policy,
     ) {
         Ok(
@@ -2392,6 +2398,391 @@ fn law_created_rooms_list_only_when_public(
     law_stop(take http)
     if !shown || leaked {
         return Error("the server list did not show the public room alone")
+    }
+    Ok(())
+}
+
+fn law_room_body_with_carrier(
+    room: Option[String],
+    player: String,
+    bound: Option[(u64, Bytes, u8)],
+) -> String {
+    let mut body = string.from("{")
+    law_revision(mut body)
+    if let Some((match_id, seed, carrier)) = bound {
+        string.push(mut body, ",")
+        json_number(mut body, "carrier", int.widen(carrier))
+        string.push(mut body, ",")
+        json_number(mut body, "match_id", match_id)
+        string.push(mut body, ",")
+        json_text(mut body, "recipient_hex", hex_string(seed))
+    }
+    string.push(mut body, ",")
+    if let Some(code) = room {
+        json_text(mut body, "room", code)
+        string.push(mut body, ",")
+    }
+    json_text(mut body, "player_id", player)
+    string.push(mut body, ",\"name\":\"Tester\"}")
+    take body
+}
+
+fn law_room_seat_with_carrier(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    addr: Addr,
+    source: String,
+    room: Option[String],
+    player: String,
+    carrier: u8,
+) -> Result[LawRoomSeat, String] waits {
+    let (
+        status,
+        take first,
+    ) = law_join_room(
+        network,
+        clk,
+        addr,
+        clone(source),
+        law_room_body_with_carrier(clone(room), clone(player), None),
+    )?
+    if status != 202u16 || !law_has(first, "\"state\":\"bind\"") {
+        return Error("room join did not return bind state")
+    }
+    let match_id = law_number(result.unwrap(lobby_fields(first)), "match_id")
+    let (
+        take recipient,
+        take seed,
+    ) = fleet_control.new_grant_recipient(rnd, carrier, match_id, 0u64, player)?
+    let (
+        again,
+        take body,
+    ) = law_join_room(
+        network,
+        clk,
+        addr,
+        source,
+        law_room_body_with_carrier(clone(room), clone(player), Some((match_id, seed, carrier))),
+    )?
+    if again != 200u16 {
+        return Error("carrier-bound room join did not return a seat")
+    }
+    let fields = result.unwrap(lobby_fields(body))
+    let ticket_fields = result.unwrap(lobby_fields(law_raw(fields, "ticket")))
+    let ticket = law_response_ticket(ticket_fields)
+    let mut envelope: Bytes = list.with_capacity(80u64)
+    assert(std.hex.decode(mut envelope, string.as_bytes(law_text(ticket_fields, "grant_hex"))))
+    let mut opener = take recipient
+    let traffic = fleet_control.consume_grant(mut opener, ticket, envelope, ticket.issued_ms)?
+    Ok(LawRoomSeat(
+        room: law_text(fields, "room"),
+        ticket: take ticket,
+        confirmation: clone(traffic.confirmation),
+        port: law_endpoint_port(ticket_fields),
+        joined: int.narrow(law_number(fields, "joined")),
+        held: int.narrow(law_number(fields, "held")),
+    ))
+}
+
+fn law_gateway_exchange(
+    mut session: GatewaySession,
+    clk: Clock,
+    data: Bytes,
+) -> Result[Bytes, String] waits {
+    let Ok(1u64) = gateway_forward_to_match(mut session, data) else {
+        return Error("gateway_forward_to_match failed")
+    }
+    let Ok(Some(take reply)) = gateway_recv_from_match(mut session, clk, 2000000000u64) else {
+        return Error("match gateway did not reply")
+    }
+    Ok(take reply)
+}
+
+fn law_gateway_room_connect(
+    mut session: GatewaySession,
+    clk: Clock,
+    seat: LawRoomSeat,
+    nonce: u64,
+) -> Result[(server.ConnectResponse, Bytes, Bytes), String] waits {
+    let mut out: Bytes = list.with_capacity(1536u64)
+    let Ok(_) = netcode.wire.encode_challenge_request(mut out, nonce) else {
+        return Error("encode_challenge_request failed")
+    }
+    let challenge = law_gateway_exchange(mut session, clk, out)?
+    let Ok((echoed, cookie)) = netcode.wire.decode_challenge_response(challenge) else {
+        return Error("decode_challenge_response failed")
+    }
+    if echoed != nonce {
+        return Error("gateway room challenge echoed wrong nonce")
+    }
+    let mut req = server.ConnectRequest(
+        revision: server.MATCH_WIRE_REVISION,
+        client_nonce: nonce,
+        cookie: cookie,
+        desired_team: game_rules.TEAM_A_U8,
+        desired_class: game_rules.CLASS_ASSAULT,
+        ticket: clone(seat.ticket),
+        proof: [0u8; 32],
+    )
+    req.proof = server.connect_proof(seat.confirmation, req)
+    let _ = server.encode_connect_request(mut out, take req)?
+    let req_bytes = clone(out)
+    let resp_bytes = law_gateway_exchange(mut session, clk, out)?
+    let resp = server.verify_response(resp_bytes, seat.confirmation, seat.ticket.mac)?
+    Ok((resp, take req_bytes, take resp_bytes))
+}
+
+// End-to-end live room + private gateway + native UDP law:
+// Verifies --wt-url CLI validation & advertisement in /api/v1/servers, two live browser sessions
+// over GatewaySession with distinct generations + same-generation cached retry + close/reopen
+// refusal of old ticket, alongside a native UDP control and direct-UDP refusal of browser grants.
+@test
+fn law_live_browser_gateway_and_native_room_play(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    // 1. CLI --wt-url accepts https:// and refuses http:// or empty.
+    if result.is_ok(parse_options(["--wt-url", "http://ramshoot.hirsel.ai:4433/wt"])) {
+        return Error("--wt-url accepted non-HTTPS URL")
+    }
+    let parsed_wt = result
+        .unwrap(parse_options([
+        "--region",
+        "ams",
+        "--bind",
+        "127.0.0.1:0",
+        "--wt-url",
+        "https://ramshoot.hirsel.ai:4433/wt",
+    ]))
+    if parsed_wt.wt_url != Some("https://ramshoot.hirsel.ai:4433/wt") {
+        return Error("--wt-url did not parse into Options")
+    }
+    // 2. Start a live lobby + primary match + 1 room port with wt_url configured.
+    let key = b"live-browser-gateway-room-key"
+    let config = server.MatchServerConfig(
+        match_id: 1u64,
+        seed: 7u64,
+        zone: "ams",
+        tick_hz: 60u32,
+        shards: 1u64,
+        bind_addr: std.net.localhost(0u16),
+        udp_buffer_bytes: 262144u32,
+        cookie_k0: 11u64,
+        cookie_k1: 13u64,
+        ticket_key: clone(key),
+        enable_fow: false,
+        max_slots_per_source: 2u16,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+    let hosted = start_hosted_match(
+        network,
+        clk,
+        tasks,
+        take config,
+        server.SeatPolicy(humans: 30u16, fill: 30u16),
+        0u16,
+    )?
+    let mut opts = parsed_wt
+    opts.room_ports = [0u16]
+    opts.udp_buffer_bytes = 262144u32
+    let initial = server.MatchStatus(
+        tick: 0u32,
+        humans: 0u16,
+        held: 0u16,
+        bots: 0u16,
+        carves: 0u64,
+        tickets_a: 0i32,
+        tickets_b: 0i32,
+    )
+    let seat_calls = channel.sender(hosted.seats)
+    let gw_calls = channel.sender(hosted.gateway)
+    let http = match start_status_http(
+        network,
+        clk,
+        rnd,
+        tasks,
+        err,
+        std.net.localhost(0u16),
+        opts,
+        "ramshoot.hirsel.ai:27015",
+        initial,
+        key,
+        take seat_calls,
+        take gw_calls,
+        hosted.gateway_addr,
+        LobbyPolicy(
+            trust_fly_client_ip: law_loopback_proxy,
+            squad_idle_ms: SQUAD_IDLE_MS,
+            room_grace_ms: 60000u64,
+            room_source_slots: 2u16,
+        ),
+    ) {
+        Ok(take h) => take h,
+        Error(take e) => {
+            stop_hosted_match(take hosted)
+            return Error(take e)
+        },
+    }
+    let lobby = LawLobby(
+        addr: http.addr,
+        epoch: hosted.epoch,
+        udp: hosted.udp,
+        http: take http,
+        hosted: take hosted,
+    )
+    // 3. Create a listed room and verify /api/v1/servers advertises wt_url for both official & room.
+    let code = law_created_code(
+        law_create_room(
+            network,
+            clk,
+            lobby.addr,
+            "203.0.113.100",
+            "Browser_Live",
+            true,
+            8u64,
+            0u64,
+        )?,
+    )?
+    let mut listed_wt = false
+    for _ in 0u64 .. 200u64 {
+        let servers = law_proxy_op(
+            network,
+            clk,
+            lobby.addr,
+            "203.0.113.100",
+            "GET",
+            "/api/v1/servers",
+            "",
+        )?
+        if law_has(servers.body, law_room_field(code))
+            && law_has(servers.body, "\"wt_url\":\"https://ramshoot.hirsel.ai:4433/wt?match_id=") {
+            listed_wt = true
+            break
+        }
+        law_pause(clk, 50u64)
+    }
+    if !listed_wt {
+        law_stop(take lobby)
+        return Error("listed room did not advertise wt_url in /api/v1/servers")
+    }
+    // 4. Seat two browser players (carrier 2) and one native UDP control (carrier 1) in the room.
+    let b1 = law_room_seat_with_carrier(
+        network,
+        clk,
+        rnd,
+        lobby.addr,
+        "203.0.113.101",
+        Some(clone(code)),
+        "browser-a",
+        fleet_control.GRANT_WEBTRANSPORT,
+    )?
+    let b2 = law_room_seat_with_carrier(
+        network,
+        clk,
+        rnd,
+        lobby.addr,
+        "203.0.113.102",
+        Some(clone(code)),
+        "browser-b",
+        fleet_control.GRANT_WEBTRANSPORT,
+    )?
+    let nat = law_room_seat_with_carrier(
+        network,
+        clk,
+        rnd,
+        lobby.addr,
+        "203.0.113.103",
+        Some(clone(code)),
+        "native-c",
+        fleet_control.GRANT_NATIVE,
+    )?
+    let room_match_id = b1.ticket.match_id
+    // Unknown match_id must resolve to NotFound.
+    match resolve_gateway_target(lobby.http.lobby_calls, clk, 999999999u64, 500000000u64) {
+        Error(NotFound) => {},
+        _ => {
+            law_stop(take lobby)
+            return Error("unknown match_id did not return NotFound from resolve_gateway_target")
+        },
+    }
+    let Ok(
+        take target1,
+    ) = resolve_gateway_target(lobby.http.lobby_calls, clk, room_match_id, 500000000u64) else {
+        law_stop(take lobby)
+        return Error("could not resolve gateway target for ready room")
+    }
+    let Ok(
+        take target2,
+    ) = resolve_gateway_target(lobby.http.lobby_calls, clk, room_match_id, 500000000u64) else {
+        law_stop(take lobby)
+        return Error("could not resolve second gateway target for ready room")
+    }
+    let ip1 = result.unwrap(std.net.parse_ip("203.0.113.101"))
+    let ip2 = result.unwrap(std.net.parse_ip("203.0.113.102"))
+    let mut sess1 = open_gateway_session(network, clk, take target1, ip1, 500000000u64)?
+    let mut sess2 = open_gateway_session(network, clk, take target2, ip2, 500000000u64)?
+    if sess1.generation == sess2.generation || sess1.forwarder == sess2.forwarder {
+        law_stop(take lobby)
+        return Error("two live browser gateway sessions collided on generation or forwarder")
+    }
+    // 5. Direct public UDP must refuse browser-carrier room grant BEFORE admitting through gateway.
+    let direct_refused = law_room_connect(network, clk, clone(b1), b1.port, 8100u64)?
+    if direct_refused.accepted || direct_refused.reject_reason != server.REJECT_INVALID_TICKET {
+        law_stop(take lobby)
+        return Error("direct public room UDP admitted a browser-carrier grant")
+    }
+    // 6. Admit Browser 1, verify same-generation cached retry, admit Browser 2 and Native control.
+    let (
+        r1,
+        b1_req_bytes,
+        b1_resp_bytes,
+    ) = law_gateway_room_connect(mut sess1, clk, clone(b1), 8101u64)?
+    if !r1.accepted {
+        law_stop(take lobby)
+        return Error("Browser 1 was not admitted through private gateway")
+    }
+    let retry_bytes = law_gateway_exchange(mut sess1, clk, b1_req_bytes)?
+    if retry_bytes != b1_resp_bytes {
+        law_stop(take lobby)
+        return Error("same-generation retry on hosted room did not return exact cached acceptance")
+    }
+    let (r2, _, _) = law_gateway_room_connect(mut sess2, clk, b2, 8102u64)?
+    let r_nat = law_room_connect(network, clk, nat, b1.port, 8103u64)?
+    if !r2.accepted || !r_nat.accepted {
+        law_stop(take lobby)
+        return Error("Browser 2 or Native control was not admitted to the shared room")
+    }
+    // 7. Close Browser 1 session, verify closed session refuses sends, reopen with new generation,
+    //    and verify replaying spent B1 ticket is refused with REJECT_INVALID_TICKET.
+    if !close_gateway_session(mut sess1, clk, 500000000u64) {
+        law_stop(take lobby)
+        return Error("close_gateway_session did not confirm association close")
+    }
+    if result.is_ok(gateway_forward_to_match(mut sess1, b"late")) {
+        law_stop(take lobby)
+        return Error("closed GatewaySession still forwarded datagrams")
+    }
+    let Ok(
+        take target3,
+    ) = resolve_gateway_target(lobby.http.lobby_calls, clk, room_match_id, 500000000u64) else {
+        law_stop(take lobby)
+        return Error("could not resolve gateway target for reopen")
+    }
+    let mut sess1_reopen = open_gateway_session(network, clk, take target3, ip1, 500000000u64)?
+    if sess1_reopen.generation <= sess1.generation {
+        law_stop(take lobby)
+        return Error("reopened GatewaySession did not advance generation")
+    }
+    let (reopen_spent, _, _) = law_gateway_room_connect(mut sess1_reopen, clk, b1, 8104u64)?
+    let _ = close_gateway_session(mut sess1_reopen, clk, 500000000u64)
+    let _ = close_gateway_session(mut sess2, clk, 500000000u64)
+    law_stop(take lobby)
+    if reopen_spent.accepted || reopen_spent.reject_reason != server.REJECT_INVALID_TICKET {
+        return Error("reopened browser session accepted a spent ticket")
     }
     Ok(())
 }
