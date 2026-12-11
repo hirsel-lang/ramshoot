@@ -254,6 +254,9 @@ pub type PredictedFrame {
     capsule: physics.character.Character,
     vehicle_id: u16,
     seat_idx: u8,
+    passenger_armed: bool,
+    vehicle_kind: u8,
+    hull_rotation: math3d.Quat,
     life_state: u8,
     weapon: game_rules.WeaponStateRow,
     pre_kick_aim: Option[game_rules.AimWeaponState],
@@ -277,6 +280,9 @@ pub fn empty_predicted_frame() -> PredictedFrame {
         capsule: cap,
         vehicle_id: 0u16,
         seat_idx: 0u8,
+        passenger_armed: false,
+        vehicle_kind: 0u8,
+        hull_rotation: math3d.quat.identity(),
         life_state: game_rules.LIFE_ALIVE,
         weapon: empty_weapon_row(),
         pre_kick_aim: None,
@@ -348,6 +354,10 @@ pub type MovementPredictor {
     history: InputHistory,
     current: PredictedFrame,
     weapon: WeaponPredictor,
+    pose_vehicle_id: u16,
+    pose_vehicle_kind: u8,
+    pose_vehicle_destroyed: bool,
+    pose_hull_rotation: math3d.Quat,
     seeded: bool,
     stats: ReconcileStats,
 }
@@ -365,6 +375,10 @@ pub fn new_movement_predictor(tick_hz: u32, class_id: u8) -> MovementPredictor {
         history: new_input_history(),
         current: cur,
         weapon: take wp,
+        pose_vehicle_id: 0u16,
+        pose_vehicle_kind: 0u8,
+        pose_vehicle_destroyed: false,
+        pose_hull_rotation: math3d.quat.identity(),
         seeded: false,
         stats: ReconcileStats(
             checks: 0u64,
@@ -380,6 +394,39 @@ pub fn new_movement_predictor(tick_hz: u32, class_id: u8) -> MovementPredictor {
             bound_refusals: 0u64,
         ),
     )
+}
+
+fn frame_with_vehicle_pose(f: PredictedFrame, p: MovementPredictor) -> PredictedFrame noalloc {
+    let mut out = f
+    if f.vehicle_id != 0u16 && f.vehicle_id == p.pose_vehicle_id {
+        out.vehicle_kind = p.pose_vehicle_kind
+        out.hull_rotation = p.pose_hull_rotation
+        out
+            .passenger_armed = !p.pose_vehicle_destroyed
+            && vehicles.passenger_fires(
+                server.vehicle_kind_from_u8(p.pose_vehicle_kind),
+                int.widen(f.seat_idx),
+            )
+    } else {
+        out.passenger_armed = false
+    }
+    out
+}
+
+/// Updates the hull kind, alive state, and orientation used to predict passenger shots and firing
+/// arcs when the local soldier rides in `vehicle_id`.
+pub fn predictor_set_vehicle_pose(
+    mut p: MovementPredictor,
+    vehicle_id: u16,
+    kind: u8,
+    destroyed: bool,
+    rotation: math3d.Quat,
+) noalloc {
+    p.pose_vehicle_id = vehicle_id
+    p.pose_vehicle_kind = kind
+    p.pose_vehicle_destroyed = destroyed
+    p.pose_hull_rotation = rotation
+    p.current = frame_with_vehicle_pose(p.current, p)
 }
 
 // Deterministic one-tick simulation of the local player from `prev` under `cmd`.
@@ -448,6 +495,22 @@ fn simulate_frame(
             gravity,
             dt,
         )
+    } else if prev.vehicle_id != 0u16
+        && prev.life_state == game_rules.LIFE_ALIVE
+        && prev.passenger_armed {
+        let (
+            weapon,
+            aim,
+        ) = passenger_weapon_predictor_step(
+            mut wp,
+            prev.weapon,
+            cmd,
+            prev.hull_rotation,
+            server.character_stance_to_u8(prev.capsule.stance),
+            dt,
+        )
+        next.weapon = weapon
+        next.pre_kick_aim = aim
     }
     next
 }
@@ -639,7 +702,7 @@ pub fn predictor_seed(
     base.capsule.vault_start = physics.character.CHARACTER_DEFAULT.vault_start
     base.capsule.vault_end = physics.character.CHARACTER_DEFAULT.vault_end
     base.capsule.vault_t = physics.character.CHARACTER_DEFAULT.vault_t
-    let mut f = apply_authoritative(base, own, aim)
+    let mut f = frame_with_vehicle_pose(apply_authoritative(base, own, aim), p)
     f.tick = local_tick
     history_invalidate_all(mut p.history)
     history_record(mut p.history, f)
@@ -657,7 +720,7 @@ fn predictor_seed_with_replay(
     let ack = own.ack_input_tick
     if ack > 0u32 && local_tick >= ack && (local_tick - ack) <= MAX_REPLAY_TICKS {
         if let Some(ack_rec) = history_get(p.history, ack) {
-            let mut seeded = apply_authoritative(ack_rec, own, aim)
+            let mut seeded = frame_with_vehicle_pose(apply_authoritative(ack_rec, own, aim), p)
             seeded.tick = ack
             history_record(mut p.history, seeded)
             let mut prev = seeded
@@ -705,7 +768,7 @@ pub fn reconcile_with_snapshot(
     }
     let ack = own.ack_input_tick
     let Some(predicted) = history_get(p.history, ack) else {
-        let mut f = apply_authoritative(p.current, own, aim)
+        let mut f = frame_with_vehicle_pose(apply_authoritative(p.current, own, aim), p)
         // An older baseline without its history cannot correct the current weapon row.
         if ack < p.current.tick {
             f.weapon = p.current.weapon
@@ -719,14 +782,82 @@ pub fn reconcile_with_snapshot(
     let seat_ok = predicted.vehicle_id == own.vehicle_id
         && (own.vehicle_id == 0u16 || predicted.seat_idx == own.seat_idx)
     if own.vehicle_id != 0u16 && seat_ok {
-        // Vehicle motion and orientation come from authoritative Box3D snapshots.
-        let vehicle_frame = apply_authoritative(predicted, own, aim)
+        // Vehicle motion and orientation come from authoritative Box3D snapshots. For armed
+        // passenger seats, reconcile and replay predicted weapon/ammo/recoil state cleanly across
+        // snapshots instead of overwriting newer local shots with stale ack ammo.
+        let vehicle_frame = frame_with_vehicle_pose(apply_authoritative(predicted, own, aim), p)
+        if !vehicle_frame.passenger_armed {
+            history_record(mut p.history, vehicle_frame)
+            p.current = frame_with_vehicle_pose(apply_authoritative(p.current, own, aim), p)
+            p.stats.in_sync += 1u64
+            p.stats.last_error_m = 0.0f32
+            p.stats.last_post_error_m = 0.0f32
+            return InSync
+        }
+        let (_, life, _, _, _, _, _, _) = server.unpack_own_stance_flags(own.stance_flags)
+        let life_ok = predicted.life_state == life
+        let corrected_weapon = reconcile_weapon_row(predicted.weapon, own, aim)
+        let ammo_ok = corrected_weapon.active_slot == predicted.weapon.active_slot
+            && weapon_row_active_mag(corrected_weapon) == weapon_row_active_mag(predicted.weapon)
+            && corrected_weapon.fire_cooldown_ticks == predicted.weapon.fire_cooldown_ticks
+        let state = server.weapon_aim_state(predicted.weapon)
+        let aim_ok = state.burst_index == aim.state.burst_index
+            && float.to_bits32(state.recoil_pitch_deg)
+                == float.to_bits32(aim.state.recoil_pitch_deg)
+            && float.to_bits32(state.recoil_yaw_deg) == float.to_bits32(aim.state.recoil_yaw_deg)
+        let veh_pos = authoritative_position(own)
+        let veh_vel = physics.math.v3(
+            cms_to_mps(own.veh_vel_x_cms),
+            cms_to_mps(own.veh_vel_y_cms),
+            cms_to_mps(own.veh_vel_z_cms),
+        )
         history_record(mut p.history, vehicle_frame)
-        p.current = apply_authoritative(p.current, own, aim)
-        p.stats.in_sync += 1u64
         p.stats.last_error_m = 0.0f32
         p.stats.last_post_error_m = 0.0f32
-        return InSync
+        if life_ok && ammo_ok && aim_ok {
+            p.current.capsule.position = veh_pos
+            p.current.capsule.velocity = veh_vel
+            p.current.life_state = life
+            p.current = frame_with_vehicle_pose(p.current, p)
+            p.stats.in_sync += 1u64
+            return InSync
+        }
+        if !ammo_ok {
+            p.stats.ammo_corrections += 1u64
+        }
+        let mut prev = vehicle_frame
+        let mut replayed: u32 = 0u32
+        if local_tick > ack && local_tick - ack <= MAX_REPLAY_TICKS {
+            let mut t = ack + 1u32
+            while t <= local_tick {
+                let Some(rec) = history_get(p.history, t) else {
+                    break
+                }
+                let next = simulate_frame(
+                    prev,
+                    rec.cmd,
+                    world,
+                    mut p.weapon,
+                    p.bodies,
+                    p.gravity,
+                    p.tick_hz,
+                    p.dt_s,
+                )
+                history_record(mut p.history, next)
+                prev = next
+                replayed += 1u32
+                t += 1u32
+            }
+        }
+        prev.capsule.position = veh_pos
+        prev.capsule.velocity = veh_vel
+        p.current = frame_with_vehicle_pose(prev, p)
+        p.stats.snaps += 1u64
+        p.stats.replayed_ticks += int.widen(replayed)
+        if replayed > p.stats.max_replay {
+            p.stats.max_replay = replayed
+        }
+        return Corrected(replayed)
     }
     let auth_pos = authoritative_position(own)
     let err = dist3(predicted.capsule.position, auth_pos)
@@ -770,7 +901,7 @@ pub fn reconcile_with_snapshot(
     if !ammo_ok {
         p.stats.ammo_corrections += 1u64
     }
-    let corrected = apply_authoritative(predicted, own, aim)
+    let corrected = frame_with_vehicle_pose(apply_authoritative(predicted, own, aim), p)
     p.stats.last_post_error_m = dist3(corrected.capsule.position, auth_pos)
     history_record(mut p.history, corrected)
     let mut prev = corrected
@@ -864,13 +995,21 @@ pub fn frame_aim_sample(
         raw_pitch_q16: sample.raw_pitch_q16,
         weapon_id: weapon_row_active_id(frame.weapon),
         stance: server.character_stance_to_u8(frame.capsule.stance),
-        move_speed_mps: float.sqrt(velocity.x * velocity.x + velocity.z * velocity.z),
+        move_speed_mps: if frame.passenger_armed {
+            0.0f32
+        } else {
+            float.sqrt(velocity.x * velocity.x + velocity.z * velocity.z)
+        },
         ads_phase: state.ads_phase,
         life_seed: seed,
         burst_index: state.burst_index,
         recoil_pitch_deg: state.recoil_pitch_deg,
         recoil_yaw_deg: state.recoil_yaw_deg,
-        spread_scale: 1.0f32,
+        spread_scale: if frame.passenger_armed {
+            game_rules.SEATED_SPREAD_SCALE
+        } else {
+            1.0f32
+        },
     ))
 }
 

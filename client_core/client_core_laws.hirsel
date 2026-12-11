@@ -4725,3 +4725,297 @@ fn law_socket_free_session_core_local_transport() -> Result[(), String] {
     )?
     Ok(())
 }
+
+// Local passenger shot prediction: firing from an armed jeep/heli passenger seat immediately
+// produces predicted ammo decrement, fire cooldown, recoil kick (including camera aim kick),
+// ×1.5 seated spread, and EvLocalShot carrying the hull's velocity inside ±100°, refuses shots
+// outside ±100°, and preserves newer predicted shots across snapshots acknowledging earlier ticks.
+@test
+fn law_passenger_shot_prediction_and_arc() -> Result[(), String] {
+    let replica = new_voxel_replica(LAW_SEED)
+    let mut p = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
+    let veh_id = server.SERVER_VEHICLE_ENTITY_BASE
+    // Identity hull rotation: physics forward is +Z, so hull heading is +pi/2 (yaw_q16 = 16384).
+    let hull_rot = math3d.quat.identity()
+    let ahead_yaw: u16 = 16384u16
+    let behind_yaw: u16 = 49152u16
+    predictor_set_vehicle_pose(mut p, veh_id, 0u8, false, hull_rot)
+    let mut own = netcode.types.empty_own_player_state()
+    own.ack_input_tick = 10u32
+    own.vehicle_id = veh_id
+    own.seat_idx = 2u8
+    own.veh_pos_x_mm = 10000i32
+    own.veh_pos_y_mm = 4000i32
+    own.veh_pos_z_mm = 10000i32
+    own.veh_vel_x_cms = 1500i16
+    own.ammo = 30u16
+    own
+        .stance_flags = server.pack_own_stance_flags(
+        game_rules.STANCE_STAND,
+        game_rules.LIFE_ALIVE,
+        false,
+        false,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        0.0f32,
+        true,
+    )
+    let base_aim = server.empty_aim_baseline(1u32, game_rules.WPN_ASSAULT_RIFLE)
+    predictor_seed(mut p, own, base_aim, 10u32)
+    require(p.current.passenger_armed, "jeep seat 2 must be predicted as an armed passenger seat")?
+    // 1. Firing outside ±100° arc (straight behind hull) must not spend ammo or kick recoil.
+    let mut behind_cmd = netcode.types.empty_input_cmd(11u32)
+    behind_cmd.yaw_q16 = behind_yaw
+    behind_cmd.buttons = netcode.types.BTN_FIRE | server.BTN_FIRE_PRESS
+    behind_cmd.weapon_slot = server.pack_embarked_slot(2u8, None)
+    let out_of_arc = predictor_step(mut p, replica.map.world, behind_cmd)
+    require(
+        option.is_none(out_of_arc.pre_kick_aim)
+            && weapon_row_active_mag(out_of_arc.weapon) == 30u16
+            && float.eq(out_of_arc.weapon.recoil_pitch, 0.0f32),
+        "passenger fire outside +-100 deg arc must be refused locally",
+    )?
+    // 2. Firing inside ±100° arc (ahead along hull) immediately predicts shot, ammo, cooldown,
+    //    recoil kick, camera aim recoil, and ×1.5 seated spread.
+    let mut ahead_cmd = netcode.types.empty_input_cmd(12u32)
+    ahead_cmd.yaw_q16 = ahead_yaw
+    ahead_cmd.buttons = netcode.types.BTN_FIRE | server.BTN_FIRE_PRESS
+    ahead_cmd.weapon_slot = server.pack_embarked_slot(2u8, None)
+    let fired = predictor_step(mut p, replica.map.world, ahead_cmd)
+    let Some(pre_kick) = fired.pre_kick_aim else {
+        return Error("passenger fire inside +-100 deg arc must produce immediate pre_kick_aim")
+    }
+    require(
+        weapon_row_active_mag(fired.weapon) == 29u16
+            && fired.weapon.fire_cooldown_ticks > 0u16
+            && float.gt(fired.weapon.recoil_pitch, 0.0f32),
+        "passenger shot must immediately decrement ammo, set fire cooldown, and kick recoil",
+    )?
+    let (_, pitch_rad) = own_view_aim(fired, 60u32, ahead_yaw, 0i16)
+    require(
+        float.gt(pitch_rad, 0.0f32),
+        "passenger camera aim must include predicted weapon recoil kick",
+    )?
+    // Compare predicted aim sample against the exact server AimInput with SEATED_SPREAD_SCALE (1.5x)
+    // and verify the angular spread offset from raw aim is 1.5x wider than standing on foot.
+    let sample = server.command_fire_sample(ahead_cmd, 0u8)
+    let seated_aim = frame_aim_sample(fired, 60u32, 0x99u64, 11u32, sample, pre_kick)
+    let server_oracle = game_rules
+        .aim_sample(game_rules.AimInput(
+        tick: 11u32,
+        tick_fraction: sample.tick_fraction,
+        tick_hz: 60u32,
+        raw_yaw_q16: sample.raw_yaw_q16,
+        raw_pitch_q16: sample.raw_pitch_q16,
+        weapon_id: game_rules.WPN_ASSAULT_RIFLE,
+        stance: game_rules.STANCE_STAND,
+        move_speed_mps: 0.0f32,
+        ads_phase: pre_kick.ads_phase,
+        life_seed: 0x99u64,
+        burst_index: pre_kick.burst_index,
+        recoil_pitch_deg: pre_kick.recoil_pitch_deg,
+        recoil_yaw_deg: pre_kick.recoil_yaw_deg,
+        spread_scale: game_rules.SEATED_SPREAD_SCALE,
+    ))
+    let mut foot_frame = fired
+    foot_frame.passenger_armed = false
+    foot_frame.vehicle_id = 0u16
+    foot_frame.capsule.velocity = physics.math.VEC3_ZERO
+    let foot_aim = frame_aim_sample(foot_frame, 60u32, 0x99u64, 11u32, sample, pre_kick)
+    let raw_yaw = (float.from_int(ahead_yaw) : f32) * (math3d.TAU / 65536.0f32)
+    let seated_off = float.abs(seated_aim.yaw_rad - raw_yaw) + float.abs(seated_aim.pitch_rad)
+    let foot_off = float.abs(foot_aim.yaw_rad - raw_yaw) + float.abs(foot_aim.pitch_rad)
+    require(
+        float.to_bits32(seated_aim.yaw_rad) == float.to_bits32(server_oracle.yaw_rad)
+            && float.to_bits32(seated_aim.pitch_rad) == float.to_bits32(server_oracle.pitch_rad)
+            && float.gt(seated_off, foot_off * 1.45f32),
+        "predicted passenger aim sample must match server SEATED_SPREAD_SCALE (1.5x)",
+    )?
+    // 3. Reconciling against an older snapshot acknowledging tick 11 (before the tick-12 shot)
+    //    must keep the predicted tick-12 shot intact under `bound bytes 0`.
+    let mut ack11 = own
+    ack11.ack_input_tick = 11u32
+    ack11.ammo = 30u16
+    let aim11 = server.AimBaseline(
+        life: 1u32,
+        raw_yaw_q16: behind_yaw,
+        raw_pitch_q16: 0i16,
+        weapon_id: game_rules.WPN_ASSAULT_RIFLE,
+        state: server.weapon_aim_state(out_of_arc.weapon),
+    )
+    let Ok(outcome) = reconcile_bounded(mut p, replica.map.world, ack11, aim11, 12u32) else {
+        return Error("passenger reconcile allocated under bound bytes 0")
+    }
+    require(
+        match outcome {
+            InSync => true,
+            _ => false,
+        }
+            && weapon_row_active_mag(p.current.weapon) == 29u16,
+        "reconciling a pre-shot ack tick must not clobber a newer predicted passenger shot",
+    )?
+    // 4. Through SessionCore, a moving jeep passenger's shot immediately emits EvLocalShot whose
+    //    direction carries the hull's lateral velocity (Galilean sum).
+    let admission = SessionAdmission(
+        match_epoch: 0x14098u64,
+        tick_hz: 60u32,
+        life_sequence: 1u32,
+        client_id: 0u16,
+        conn_id: 1u16,
+        server_tick: 10u32,
+        map_seed: LAW_SEED,
+        team: game_rules.TEAM_A_U8,
+        class_id: game_rules.CLASS_ASSAULT,
+    )
+    let mut core = new_session_core(admission, 1000000u64)?
+    predictor_set_vehicle_pose(mut core.predictor, veh_id, 0u8, false, hull_rot)
+    predictor_seed(mut core.predictor, own, base_aim, 10u32)
+    let mut fire_input = netcode.types.empty_input_cmd(0u32)
+    fire_input.yaw_q16 = ahead_yaw
+    fire_input.buttons = netcode.types.BTN_FIRE
+    fire_input.weapon_slot = server.pack_embarked_slot(2u8, None)
+    let _ = session_core_step_ordered_input(
+        mut core,
+        20000000u64,
+        fire_input,
+        Some(server.command_fire_sample(fire_input, 0u8)),
+    )?
+    let Some((_, pred_aim)) = core.predicted_shot_axis else {
+        return Error("SessionCore passenger fire must record predicted_shot_axis")
+    }
+    let aimed_v = math3d.vec3.new(pred_aim.forward_x, pred_aim.forward_y, pred_aim.forward_z)
+    let muzzle_v = game_rules.weapon_spec(game_rules.WPN_ASSAULT_RIFLE).muzzle_velocity_mps
+    let expected_dir = math3d
+        .vec3
+        .normalize(math3d.vec3.add(
+        math3d.vec3.scale(aimed_v, muzzle_v),
+        math3d.vec3.new(15.0f32, 0.0f32, 0.0f32),
+    ))
+    let mut saw_carried = false
+    while let Some(ev) = session_core_next_audio_event(mut core) {
+        match ev {
+            EvLocalShot(wpn, _, dir) => {
+                if wpn == game_rules.WPN_ASSAULT_RIFLE
+                    && float.lt(math3d.vec3.length(math3d.vec3.sub(dir, expected_dir)), 0.0005f32) {
+                    saw_carried = true
+                }
+            },
+            _ => {},
+        }
+    }
+    require(
+        saw_carried,
+        "moving jeep passenger must emit immediate EvLocalShot carrying hull velocity",
+    )
+}
+
+// Passenger weapon switching: while seated in an armed jeep/heli passenger seat, Q and the mouse
+// wheel cycle between Primary and Sidearm without losing 1-4 seat switching, and firing after the
+// switch spends Sidearm ammo while leaving Primary untouched.
+@test
+fn law_passenger_weapon_switching_and_fire() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let replica = new_voxel_replica(LAW_SEED)
+    let mut hm = new_hud_model(1u16, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, 60u32, layout)
+    hm
+        .vm
+        .vehicle = VehicleHud(
+        embarked: true,
+        kind: 0u8,
+        hull_hp: 500u16,
+        hull_max: 500u16,
+        seat: 2u8,
+        seats: 4u8,
+        occupied_mask: 5u8,
+    )
+    let mut input = new_controls()
+    input.captured = true
+    let mut prior = neutral_control_command()
+    let mut pending = neutral_control_command()
+    // 1. Pressing Q (evdev 16, ACT_CYCLE_WEAPON) switches passenger weapon to Sidearm while
+    //    staying in seat 2.
+    input_key(mut input, 16u32, true)
+    input_key(mut input, 16u32, false)
+    let sw_cmd = control_command(input, true)
+    require(take_control_command(mut input, mut prior, sw_cmd), "Q cycle press must hand off")?
+    merge_control_command(mut pending, sw_cmd)?
+    let (t0, _) = tick_command(mut pending, hm.vm, 0u64, 16666666u64, 16666666u64)
+    let (seat0, wpn0) = server.unpack_embarked_slot(t0.weapon_slot)
+    require(
+        seat0 == 2u8 && wpn0 == Some(game_rules.SLOT_SECONDARY),
+        "pressing Q in jeep passenger seat 2 must select sidearm without changing seat",
+    )?
+    // 2. Pressing 4 still requests seat 3 while preserving the selected sidearm.
+    input_key(mut input, 5u32, true)
+    input_key(mut input, 5u32, false)
+    let seat_cmd = control_command(input, true)
+    require(take_control_command(mut input, mut prior, seat_cmd), "seat key 4 must hand off")?
+    merge_control_command(mut pending, seat_cmd)?
+    let (t1, _) = tick_command(mut pending, hm.vm, 16666666u64, 33333332u64, 33333332u64)
+    let (seat1, wpn1) = server.unpack_embarked_slot(t1.weapon_slot)
+    require(
+        seat1 == 3u8 && wpn1 == Some(game_rules.SLOT_SECONDARY),
+        "pressing 4 while armed passenger must request seat 3 and keep sidearm selected",
+    )?
+    // 3. Mouse wheel notch cycles back to Primary.
+    hm.vm.vehicle.seat = 3u8
+    input_wheel(mut input, 65536i64)
+    let wheel_cmd = control_command(input, true)
+    require(take_control_command(mut input, mut prior, wheel_cmd), "mouse wheel must hand off")?
+    merge_control_command(mut pending, wheel_cmd)?
+    let (t2, _) = tick_command(mut pending, hm.vm, 33333332u64, 49999998u64, 49999998u64)
+    let (seat2, wpn2) = server.unpack_embarked_slot(t2.weapon_slot)
+    require(
+        seat2 == 3u8 && wpn2 == Some(game_rules.SLOT_PRIMARY),
+        "mouse wheel scroll in passenger seat must cycle back to primary",
+    )?
+    // 4. Driving MovementPredictor with the switched sidearm command switches slot, clears switch
+    //    cooldown, and fires Sidearm (decrementing secondary_mag while primary_mag stays full).
+    let mut p = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
+    let veh_id = server.SERVER_VEHICLE_ENTITY_BASE
+    predictor_set_vehicle_pose(mut p, veh_id, 0u8, false, math3d.quat.identity())
+    let mut own = netcode.types.empty_own_player_state()
+    own.ack_input_tick = 1u32
+    own.vehicle_id = veh_id
+    own.seat_idx = 2u8
+    own.ammo = 30u16
+    own
+        .stance_flags = server.pack_own_stance_flags(
+        game_rules.STANCE_STAND,
+        game_rules.LIFE_ALIVE,
+        false,
+        false,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        0.0f32,
+        true,
+    )
+    predictor_seed(mut p, own, server.empty_aim_baseline(1u32, game_rules.WPN_ASSAULT_RIFLE), 1u32)
+    let sidearm_slot = server.pack_embarked_slot(2u8, Some(game_rules.SLOT_SECONDARY))
+    let mut tick = 2u32
+    for _ in 0u32 .. 20u32 {
+        let mut c = netcode.types.empty_input_cmd(tick)
+        c.yaw_q16 = 16384u16
+        c.weapon_slot = sidearm_slot
+        let _ = predictor_step(mut p, replica.map.world, c)
+        tick += 1u32
+    }
+    require(
+        p.current.weapon.active_slot == game_rules.SLOT_SECONDARY
+            && weapon_row_active_id(p.current.weapon) == game_rules.WPN_SIDEARM
+            && p.current.weapon.switch_cooldown_ticks == 0u16,
+        "seated passenger must finish switching to sidearm",
+    )?
+    let sec_before = p.current.weapon.secondary_mag
+    let mut fire_c = netcode.types.empty_input_cmd(tick)
+    fire_c.yaw_q16 = 16384u16
+    fire_c.buttons = netcode.types.BTN_FIRE | server.BTN_FIRE_PRESS
+    fire_c.weapon_slot = sidearm_slot
+    let fired = predictor_step(mut p, replica.map.world, fire_c)
+    require(
+        option.is_some(fired.pre_kick_aim)
+            && fired.weapon.secondary_mag == sec_before - 1u16
+            && fired.weapon.primary_mag == 30u16,
+        "seated passenger must fire newly selected sidearm without touching primary ammo",
+    )
+}
