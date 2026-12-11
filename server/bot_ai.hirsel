@@ -163,6 +163,16 @@ const BOT_RPG_ADS_BLEND: f32 = 0.9f32
 // The heli's cyclic reaches 55 degrees at full deflection.
 const BOT_HELI_MAX_TILT_RAD: f32 = 0.9599311f32
 
+// A bot on foot steps laterally out of the path of any hull moving at or above
+// `game_rules.ROADKILL_MIN_MPS` heading toward it within this distance and time to impact.
+const BOT_DODGE_RANGE_M: f32 = 24.0f32
+
+const BOT_DODGE_MAX_TTC_S: f32 = 1.6f32
+
+const BOT_DODGE_MARGIN_M: f32 = 1.4f32
+
+const BOT_DODGE_PROBE_M: f32 = 2.5f32
+
 type MatchBot: cross {
     rank: u64,
     rng: u64,
@@ -1546,8 +1556,9 @@ fn bot_foot_tick(
         }
         bot.repair_slot = BOT_NO_HULL
     }
-    // Where to look: the target with its aim error, a remembered threat, the climb, or the way
-    // ahead.
+    // Where to look: the target with its aim error, a remembered threat, a dodge, the climb, or
+    // the way ahead.
+    let dodge = bot_dodge_vehicle(srv, bot, pos)
     let mut want_yaw = bot.yaw
     let mut want_pitch = 0.0f32
     let mut target_dist = 0.0f32
@@ -1562,6 +1573,11 @@ fn bot_foot_tick(
             physics.math.v3_scale(10.0f32, bot_view_dir(bot.frag_yaw, bot.frag_pitch)),
         )
         target_dist = 10.0f32
+    } else if !visible && option.is_some(dodge) {
+        let Some((dx, dz)) = dodge else {
+            fail("dodge disappeared")
+        }
+        want_yaw = bot_yaw_to(math3d.vec3.new(dx, 0.0f32, dz))
     } else if climbing {
         let d = physics.math.v3_sub(bot.goal, pos)
         if float.gt(d.x * d.x + d.z * d.z, 0.04f32) {
@@ -1630,7 +1646,7 @@ fn bot_foot_tick(
     let mut wx = wx0
     let mut wz = wz0
     let mut scale = 1.0f32
-    let want_bandage = !engaged
+    let mut want_bandage = !engaged
         && !throwing
         && srv.rules.combatants.bandages_left[pid] > 0u8
         && (
@@ -1770,6 +1786,17 @@ fn bot_foot_tick(
             }
         }
     }
+    // An oncoming vehicle moving at roadkill speed overrides standing/walking orders so the bot
+    // sidesteps off its corridor before the edge guard checks footing.
+    if let Some((dx, dz)) = dodge {
+        wx = dx
+        wz = dz
+        scale = 1.0f32
+        sprint = true
+        reviving = false
+        repairing = false
+        want_bandage = false
+    }
     // Never walk, strafe or back off over the edge of a canal, a crater or a carved hole. A drop
     // onto routed ground (off a truss or a roof) is fine, and is how a perched bot gets down. So
     // is the way out the escape search found: the guard measures every drop from the feet, so a
@@ -1858,6 +1885,109 @@ fn bot_foot_tick(
     }
     bot_board(srv, pid, mut bot, pos, mut cmd)
     cmd
+}
+
+// Whether a lateral dodge along `(dx, dz)` from `pos` has solid footing and no wall right beside
+// the bot.
+fn bot_dodge_side_clear(
+    srv: MatchServer,
+    bot: MatchBot,
+    pos: math3d.Vec3,
+    dx: f32,
+    dz: f32,
+) -> bool noalloc {
+    let (_, unsafe_way) = bot_edge_ahead(srv, bot, pos, dx, dz)
+    if unsafe_way {
+        return false
+    }
+    !bot_probe(
+        srv.map.world,
+        math3d.vec3.new(pos.x, pos.y + 0.9f32, pos.z),
+        math3d.vec3.new(dx, 0.0f32, dz),
+        BOT_DODGE_PROBE_M,
+    )
+        .hit
+}
+
+// If an active hull moving at or above `game_rules.ROADKILL_MIN_MPS` is closing on `pos` within
+// `BOT_DODGE_RANGE_M` and `BOT_DODGE_MAX_TTC_S` on a collision corridor, returns a unit XZ dodge
+// direction perpendicular to the vehicle's velocity.
+fn bot_dodge_vehicle(
+    srv: MatchServer,
+    bot: MatchBot,
+    pos: math3d.Vec3,
+) -> Option[(f32, f32)] noalloc {
+    let min_sq = game_rules.ROADKILL_MIN_MPS * game_rules.ROADKILL_MIN_MPS
+    let mut best: Option[(f32, f32)] = None
+    let mut best_ttc = BOT_DODGE_MAX_TTC_S + 1.0f32
+    for slot in 0u32 .. srv.battlefield.slot_count {
+        let s = srv.battlefield.slots[slot]
+        if !s.active || s.destroyed {
+            continue
+        }
+        let vel = vehicles.vehicle_velocity_mps(srv.battlefield, slot)
+        let speed_sq = vel.x * vel.x + vel.z * vel.z
+        if float.lt(speed_sq, min_sq) {
+            continue
+        }
+        let c = vehicles.vehicle_position_m(srv.battlefield, slot)
+        let h = vehicles.kind_half_extents_m(s.kind)
+        if float.gt(pos.y - c.y, h.y + 2.5f32) || float.gt(c.y - pos.y, h.y + 3.0f32) {
+            continue
+        }
+        let speed = float.sqrt(speed_sq)
+        let vx = vel.x / speed
+        let vz = vel.z / speed
+        let rx = pos.x - c.x
+        let rz = pos.z - c.z
+        let along = rx * vx + rz * vz
+        if float.lt(along, -h.z) || float.gt(along, BOT_DODGE_RANGE_M) {
+            continue
+        }
+        let ttc = physics.math.max_f32(0.0f32, along) / speed
+        if float.gt(ttc, BOT_DODGE_MAX_TTC_S) || !float.lt(ttc, best_ttc) {
+            continue
+        }
+        let perp_x = -vz
+        let perp_z = vx
+        let lat = rx * perp_x + rz * perp_z
+        let fwd = vehicles.vehicle_forward(srv.battlefield, slot)
+        let flat_len = float.sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
+        let fx = if float.gt(flat_len, 0.01f32) {
+            fwd.x / flat_len
+        } else {
+            vx
+        }
+        let fz = if float.gt(flat_len, 0.01f32) {
+            fwd.z / flat_len
+        } else {
+            vz
+        }
+        let proj_half = h.x * float.abs(-perp_x * fz + perp_z * fx)
+            + h.z * float.abs(perp_x * fx + perp_z * fz)
+        let clear_half = proj_half + BOT_DODGE_MARGIN_M
+        if float.ge(float.abs(lat), clear_half) {
+            continue
+        }
+        let mut sign = if float.gt(float.abs(lat), 0.15f32) {
+            if float.gt(lat, 0.0f32) {
+                1.0f32
+            } else {
+                -1.0f32
+            }
+        } else if bot.rank % 2u64 == 0u64 {
+            1.0f32
+        } else {
+            -1.0f32
+        }
+        if !bot_dodge_side_clear(srv, bot, pos, sign * perp_x, sign * perp_z)
+            && bot_dodge_side_clear(srv, bot, pos, -sign * perp_x, -sign * perp_z) {
+            sign = -sign
+        }
+        best = Some((sign * perp_x, sign * perp_z))
+        best_ttc = ttc
+    }
+    best
 }
 
 // The friendly hull an engineer bot should mend: the one it is mending while short of full, else
