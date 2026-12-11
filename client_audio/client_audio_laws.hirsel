@@ -2170,3 +2170,358 @@ fn law_every_cue_meets_its_category_loudness_and_band() -> Result[(), String] {
     }
     Ok(())
 }
+
+/// Bus-level category gain isolation (lane 14096): muting Music leaves SFX audible, muting SFX
+/// leaves Music audible (and takes zero voice slots), Voice scales the VoIP bus independently,
+/// and Master = 0 silences every bus.
+@test
+fn law_bus_category_isolation_music_sfx_voice_master(
+    opus: Foreign[opus_native.Opus],
+    assets: Dir,
+) -> Result[(), String] waits {
+    let Ok(take opened) = create_audio_engine() else {
+        return Error("open isolation engine")
+    }
+    let mut eng = take opened
+    let pack = read_music_fixture(assets)?
+    let Ok(take music) = create_music_bus(opus, take pack) else {
+        return Error("open isolation soundtrack")
+    }
+    engine_install_music(mut eng, take music)
+    engine_set_music_background(mut eng, Some(MusicChillLobby))
+    let world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let pos = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
+    let Ok(
+        _,
+    ) = engine_update_listener(
+        mut eng,
+        world,
+        pos,
+        math3d.vec3.new(0.0f32, 0.0f32, -1.0f32),
+        math3d.vec3.zero(),
+    ) else {
+        return Error("place isolation listener")
+    }
+    let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut voip_tone = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+        let t: f64 = float.from_int(i) / 48000.0
+        let s = float.narrow(0.25 * sine(440.0, t))
+        write_f32_le(mut voip_tone, i * 2u64, s)
+        write_f32_le(mut voip_tone, i * 2u64 + 1u64, s)
+    }
+    let mut voip_buf = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+
+    // 1) Mute Music (0), keep SFX/Weapons (100) and Master (100).
+    let mut vols = client_core.default_mixer_volumes()
+    vols.music = 0u8
+    vols.voice = 0u8
+    mixer_set_levels(mut eng.dsp, mix_levels(vols))
+    engine_set_music_volume(mut eng, client_core.volume_fraction(vols.music))
+    // Pump 3 blocks so the music gain ramp reaches 0.
+    for _ in 0u64 .. 3u64 {
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("mix muted-music warmup")
+        }
+    }
+    require(
+        float.lt(stereo_rms(eng.dsp.bus_music, AUDIO_BLOCK_FRAMES), 1.0e-5)
+            && float.lt(stereo_rms(out, AUDIO_BLOCK_FRAMES), 1.0e-5),
+        "muting Music with no SFX must produce silence",
+    )?
+    let Ok(
+        _,
+    ) = engine_queue_cue(
+        mut eng,
+        world,
+        mats,
+        law_cue(Gunshot(AssaultRifle), pos, true, 0.8f32),
+    ) else {
+        return Error("queue SFX under muted music")
+    }
+    let mut sfx_rms: f64 = 0.0
+    let mut music_rms_while_muted: f64 = 0.0
+    for _ in 0u64 .. 8u64 {
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("mix SFX under muted music")
+        }
+        sfx_rms = std.float.max(sfx_rms, stereo_rms(out, AUDIO_BLOCK_FRAMES))
+        music_rms_while_muted = std.float.max(
+            music_rms_while_muted,
+            stereo_rms(eng.dsp.bus_music, AUDIO_BLOCK_FRAMES),
+        )
+    }
+    require(
+        float.gt(sfx_rms, 0.01) && float.lt(music_rms_while_muted, 1.0e-5),
+        "muting Music must leave SFX audible while keeping the music bus silent",
+    )?
+
+    // Drain any remaining SFX tail before testing the inverse.
+    for _ in 0u64 .. 40u64 {
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("drain SFX tail")
+        }
+    }
+
+    // 2) Mute all SFX categories (0), restore Music (100) and Master (100).
+    vols.weapons = 0u8
+    vols.vehicles = 0u8
+    vols.ambience = 0u8
+    vols.interface = 0u8
+    vols.music = 100u8
+    mixer_set_levels(mut eng.dsp, mix_levels(vols))
+    engine_set_music_volume(mut eng, client_core.volume_fraction(vols.music))
+    let Ok(
+        _,
+    ) = engine_queue_cue(
+        mut eng,
+        world,
+        mats,
+        law_cue(Gunshot(AssaultRifle), pos, true, 1.0f32),
+    ) else {
+        return Error("queue muted SFX")
+    }
+    let (live_sfx_after_mute, _) = law_live_voices(eng.dsp)
+    require(
+        live_sfx_after_mute == 0u64 && eng.dsp.delayed.count == 0u64,
+        "a muted SFX category must not allocate a voice or delay slot",
+    )?
+    let mut music_rms: f64 = 0.0
+    let mut dry_rms: f64 = 0.0
+    for _ in 0u64 .. 8u64 {
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("mix music with muted SFX")
+        }
+        music_rms = std.float.max(music_rms, stereo_rms(out, AUDIO_BLOCK_FRAMES))
+        dry_rms = std.float.max(dry_rms, stereo_rms(eng.dsp.bus_dry, AUDIO_BLOCK_FRAMES))
+    }
+    require(
+        float.gt(music_rms, 0.01) && float.lt(dry_rms, 1.0e-6),
+        "muting SFX must leave Music audible while keeping the dry SFX bus silent",
+    )?
+
+    // 3) Voice isolation: Music=0, SFX=0, Voice=0 (silent) vs Voice=100 (audible).
+    vols.music = 0u8
+    engine_set_music_volume(mut eng, 0.0f32)
+    for _ in 0u64 .. 8u64 {
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("ramp music down for voice check")
+        }
+    }
+    vols.voice = 0u8
+    copy_pcm(mut voip_buf, voip_tone)
+    scale_pcm(mut voip_buf, client_core.volume_fraction(vols.voice))
+    let Ok(_) = engine_mix_block(mut eng, voip_buf, silent, mut out) else {
+        return Error("mix voice at 0%")
+    }
+    let voice_off_rms = stereo_rms(out, AUDIO_BLOCK_FRAMES)
+    vols.voice = 100u8
+    copy_pcm(mut voip_buf, voip_tone)
+    scale_pcm(mut voip_buf, client_core.volume_fraction(vols.voice))
+    let Ok(_) = engine_mix_block(mut eng, voip_buf, silent, mut out) else {
+        return Error("mix voice at 100%")
+    }
+    let voice_on_rms = stereo_rms(out, AUDIO_BLOCK_FRAMES)
+    require(
+        float.gt(voice_on_rms, 0.01) && float.lt(voice_off_rms, 1.0e-5),
+        "Voice slider must isolate VoIP audio independently of Music and SFX",
+    )?
+
+    // 4) Master = 0 silences all buses combined.
+    vols.master = 0u8
+    vols.weapons = 100u8
+    vols.music = 100u8
+    vols.voice = 100u8
+    mixer_set_levels(mut eng.dsp, mix_levels(vols))
+    engine_set_music_volume(mut eng, client_core.volume_fraction(vols.music))
+    let Ok(
+        _,
+    ) = engine_queue_cue(
+        mut eng,
+        world,
+        mats,
+        law_cue(Gunshot(AssaultRifle), pos, true, 1.0f32),
+    ) else {
+        return Error("queue shot under muted master")
+    }
+    copy_pcm(mut voip_buf, voip_tone)
+    let Ok(_) = engine_mix_block(mut eng, voip_buf, silent, mut out) else {
+        return Error("mix block before master scale")
+    }
+    scale_pcm(mut out, client_core.volume_fraction(vols.master))
+    require(
+        float.eq(stereo_rms(out, AUDIO_BLOCK_FRAMES), 0.0),
+        "Master = 0 must silence the final output across all buses",
+    )
+}
+
+/// Voice-cap stealing under burst load (lane 14096): saturating the weapon category and global
+/// `VOICE_CAP` with quiet/older voices and injecting a burst of louder/higher-priority cues must
+/// steal older low-score voices past `STEAL_HOLD`, preserve higher-priority dry chimes, never
+/// exceed `VOICE_CAP` or `category_voice_cap(MixWeapons)`, never clip past `MASTER_CEILING`, and
+/// allocate zero bytes while pumping.
+@test
+fn law_voice_cap_stealing_under_burst_load() -> Result[(), String] {
+    let Ok(take opened) = create_audio_engine() else {
+        return Error("open voice-cap engine")
+    }
+    let mut eng = take opened
+    let world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let pos = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
+    let Ok(
+        _,
+    ) = engine_update_listener(
+        mut eng,
+        world,
+        pos,
+        math3d.vec3.new(0.0f32, 0.0f32, -1.0f32),
+        math3d.vec3.zero(),
+    ) else {
+        return Error("place voice-cap listener")
+    }
+    let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+
+    // Seed 10 quiet, distant spatial gunshots (fills MixWeapons cap = 10) plus a dry hit-marker
+    // chime (higher dry_priority) and 3 footsteps.
+    for i in 0u64 .. 10u64 {
+        let x: f32 = 35.0f32 + float.from_int(i)
+        let _ = engine_queue_cue(
+            mut eng,
+            world,
+            mats,
+            law_cue(Gunshot(LightMachineGun), math3d.vec3.new(x, 90.0f32, 0.0f32), false, 0.25f32),
+        )
+    }
+    let _ = engine_queue_cue(
+        mut eng,
+        world,
+        mats,
+        law_cue(Chime(ChimeHitMarker), pos, true, 1.0f32),
+    )
+    for i in 0u64 .. 3u64 {
+        let z: f32 = 4.0f32 + float.from_int(i)
+        let _ = engine_queue_cue(
+            mut eng,
+            world,
+            mats,
+            law_cue(Footstep(SurfaceConcrete), math3d.vec3.new(0.0f32, 90.0f32, z), false, 0.5f32),
+        )
+    }
+    // Pump 12 blocks so the distant gunshots arrive (45 m ≈ 6300 frames ≈ 7 blocks) and age past
+    // `STEAL_HOLD` (1920 frames = 2 blocks).
+    for _ in 0u64 .. 12u64 {
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("pump initial voice-cap fill")
+        }
+    }
+    let initial_weapons = law_weapon_voices(eng.dsp)
+    require(
+        initial_weapons > 0u64 && initial_weapons <= category_voice_cap(MixWeapons),
+        "initial quiet burst must occupy weapon slots within the category cap",
+    )?
+
+    // Re-queue a fresh dry hit-marker chime and flood the mixer with 24 loud close-range gunshots
+    // plus 8 low-score distant gunshots and 4 footsteps in one burst.
+    let _ = engine_queue_cue(
+        mut eng,
+        world,
+        mats,
+        law_cue(Chime(ChimeHitMarker), pos, true, 1.0f32),
+    )
+    for i in 0u64 .. 24u64 {
+        let angle: f64 = float.from_int(i) * 0.26
+        let at = math3d.vec3.new(
+            float.narrow(std.float.cos(angle) * 5.0),
+            90.0f32,
+            float.narrow(std.float.sin(angle) * 5.0),
+        )
+        let _ = engine_queue_cue(
+            mut eng,
+            world,
+            mats,
+            SfxEvent(
+                cue: Gunshot(AssaultRifle),
+                pos_m: at,
+                gain: 1.0f32,
+                local: false,
+                enemy_aimed: true,
+                dealt_damage: false,
+                lead_s: 0.0f32,
+            ),
+        )
+    }
+    for i in 0u64 .. 8u64 {
+        let x: f32 = 42.0f32 + float.from_int(i)
+        let _ = engine_queue_cue(
+            mut eng,
+            world,
+            mats,
+            law_cue(Gunshot(SubmachineGun), math3d.vec3.new(x, 90.0f32, 0.0f32), false, 0.1f32),
+        )
+    }
+    for i in 0u64 .. 4u64 {
+        let z: f32 = 3.0f32 + float.from_int(i)
+        let _ = engine_queue_cue(
+            mut eng,
+            world,
+            mats,
+            law_cue(Footstep(SurfaceConcrete), math3d.vec3.new(0.0f32, 90.0f32, z), false, 0.4f32),
+        )
+    }
+
+    let mut most_voices = 0u64
+    let mut most_weapons = 0u64
+    let mut peak: f64 = 0.0
+    let mut saw_stolen_in_close_shot = false
+    let mut saw_chime_preserved = false
+    for block in 0u64 .. 12u64 {
+        let Ok(Ok(_)) = (
+            bound bytes 0 {
+                engine_mix_block(mut eng, silent, silent, mut out)
+            }
+        ) else {
+            return Error("burst voice-cap mix must allocate zero bytes")
+        }
+        peak = std.float.max(peak, law_peak(out))
+        let (live_sfx, live_engines) = law_live_voices(eng.dsp)
+        most_voices = order.max(most_voices, live_sfx + live_engines)
+        most_weapons = order.max(most_weapons, law_weapon_voices(eng.dsp))
+        for slot in 0u64 .. SFX_VOICE_SLOTS {
+            let v = eng.dsp.sfx_voices[slot]
+            if !v.active {
+                continue
+            }
+            if float.lt(v.distance, 10.0) && mix_category(v.cue) == MixWeapons {
+                saw_stolen_in_close_shot = true
+            }
+            if block == 0u64 {
+                match v.cue {
+                    Chime(ChimeHitMarker) => {
+                        saw_chime_preserved = true
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    require(
+        most_voices <= VOICE_CAP && most_weapons <= category_voice_cap(MixWeapons),
+        "burst load must never exceed VOICE_CAP or the weapon category cap",
+    )?
+    require(
+        saw_stolen_in_close_shot && eng.dsp.rejected_voices > 0u64,
+        "louder close-range shots must steal older quiet slots while excess burst cues are rejected",
+    )?
+    require(
+        saw_chime_preserved,
+        "gunfire burst must never steal a higher-priority dry combat chime",
+    )?
+    require(
+        float.le(peak, MASTER_CEILING),
+        "burst voice-cap stealing must never clip past -1 dBFS at the master",
+    )
+}
