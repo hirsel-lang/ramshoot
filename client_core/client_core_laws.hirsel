@@ -3759,6 +3759,8 @@ fn law_downed_look_turns_inside_its_cone() -> Result[(), String] {
         yaw_remainder: 0.0f64,
         pitch_remainder: 0.0f64,
         cone_yaw: None,
+        recoil_pitch_deg: 0.0f32,
+        recoil_compensated_deg: 0.0f32,
     )
     hold_look_cone(mut look, game_rules.LIFE_DOWNED)
     turn_look(mut look, settings, 1.0f32, far, far)
@@ -5017,5 +5019,173 @@ fn law_passenger_weapon_switching_and_fire() -> Result[(), String] {
             && fired.weapon.secondary_mag == sec_before - 1u16
             && fired.weapon.primary_mag == 30u16,
         "seated passenger must fire newly selected sidearm without touching primary ammo",
+    )
+}
+
+/// Recoil kick-recovery overshoot (lane 14100): pulling the mouse down during a burst to
+/// compensate for upward recoil kick must be absorbed against the pending recovery budget, so
+/// releasing the trigger never drags the crosshair below the player's target.
+@test
+fn law_recoil_recovery_does_not_overshoot_downward_compensation() -> Result[(), String] {
+    let dt: f32 = 1.0f32 / 60.0f32
+    let mut input = new_controls()
+    let mut wp = new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
+    let mut frame = empty_predicted_frame()
+    frame.weapon = weapon_predictor_row(wp)
+
+    // Convert a desired downward pitch correction in radians into positive `dy_fp16` counts.
+    let rad_per_fp16 = float.widen(input.settings.sensitivity_deg_per_count)
+        * (float.widen(math3d.PI) / 180.0)
+        / 65536.0
+    let mut peak_recoil: f32 = 0.0f32
+
+    // 1. Fire a 30-tick (6-round) burst while pulling down each tick to hold crosshair on 0 rad.
+    for t in 1u32 ..= 30u32 {
+        let mut cmd = fire_cmd(netcode.types.BTN_FIRE | server.BTN_FIRE_PRESS)
+        cmd.tick = t
+        cmd.yaw_q16 = int.narrow(input.look.yaw)
+        cmd.pitch_q16 = int.narrow(input.look.pitch)
+        let (
+            stepped,
+            _,
+        ) = weapon_predictor_step(mut wp, frame.weapon, cmd, 0.0f32, game_rules.STANCE_STAND, dt)
+        frame.weapon = stepped
+        track_recoil_recovery(mut input.look, frame.weapon.recoil_pitch, true)
+        if float.gt(frame.weapon.recoil_pitch, peak_recoil) {
+            peak_recoil = frame.weapon.recoil_pitch
+        }
+        let (
+            _,
+            view_pitch,
+        ) = own_view_aim(frame, 60u32, int.narrow(input.look.yaw), int.narrow(input.look.pitch))
+        if float.gt(view_pitch, 0.0f32) {
+            let counts = float.widen(view_pitch) / rad_per_fp16
+            let dy_fp16: i64 = result.unwrap_or(float.to_int(float.round(counts)), 0i64)
+            input_mouse(mut input, 0i64, dy_fp16)
+        }
+    }
+    require(float.gt(peak_recoil, 0.5f32), "burst must build measurable recoil pitch")?
+
+    // 2. Release the trigger and let recoil recover completely; view pitch must never overshoot
+    //    below the 0 rad target.
+    let mut min_pitch_rad: f32 = 0.0f32
+    let mut final_pitch_rad: f32 = 0.0f32
+    let bounded = bound bytes 0 {
+        for t in 31u32 ..= 90u32 {
+            let mut cmd = fire_cmd(0u16)
+            cmd.tick = t
+            cmd.yaw_q16 = int.narrow(input.look.yaw)
+            cmd.pitch_q16 = int.narrow(input.look.pitch)
+            let (
+                stepped,
+                _,
+            ) = weapon_predictor_step(
+                mut wp,
+                frame.weapon,
+                cmd,
+                0.0f32,
+                game_rules.STANCE_STAND,
+                dt,
+            )
+            frame.weapon = stepped
+            track_recoil_recovery(mut input.look, frame.weapon.recoil_pitch, true)
+            let (
+                _,
+                view_pitch,
+            ) = own_view_aim(frame, 60u32, int.narrow(input.look.yaw), int.narrow(input.look.pitch))
+            if float.lt(view_pitch, min_pitch_rad) {
+                min_pitch_rad = view_pitch
+            }
+            final_pitch_rad = view_pitch
+        }
+    }
+    let Ok(_) = bounded else {
+        return Error("recoil recovery absorption must allocate zero bytes")
+    }
+    require(
+        float.eq(frame.weapon.recoil_pitch, 0.0f32),
+        "recoil pitch must fully recover after 1 s off trigger",
+    )?
+    require(
+        float.ge(min_pitch_rad, -0.005f32) && float.le(float.abs(final_pitch_rad), 0.005f32),
+        "releasing trigger after downward recoil compensation must not overshoot below target",
+    )?
+
+    // 3. Partial downward compensation (~50%) must recover the uncompensated remainder back to 0
+    //    and stop cleanly without dragging below 0.
+    let mut partial_input = new_controls()
+    let mut partial_wp = new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
+    let mut partial_frame = empty_predicted_frame()
+    partial_frame.weapon = weapon_predictor_row(partial_wp)
+    for t in 1u32 ..= 20u32 {
+        let mut cmd = fire_cmd(netcode.types.BTN_FIRE | server.BTN_FIRE_PRESS)
+        cmd.tick = t
+        cmd.yaw_q16 = int.narrow(partial_input.look.yaw)
+        cmd.pitch_q16 = int.narrow(partial_input.look.pitch)
+        let (
+            stepped,
+            _,
+        ) = weapon_predictor_step(
+            mut partial_wp,
+            partial_frame.weapon,
+            cmd,
+            0.0f32,
+            game_rules.STANCE_STAND,
+            dt,
+        )
+        partial_frame.weapon = stepped
+        track_recoil_recovery(mut partial_input.look, partial_frame.weapon.recoil_pitch, true)
+        if t == 15u32 {
+            let (
+                _,
+                vp,
+            ) = own_view_aim(
+                partial_frame,
+                60u32,
+                int.narrow(partial_input.look.yaw),
+                int.narrow(partial_input.look.pitch),
+            )
+            let half_counts = float.widen(vp * 0.5f32) / rad_per_fp16
+            let dy: i64 = result.unwrap_or(float.to_int(float.round(half_counts)), 0i64)
+            input_mouse(mut partial_input, 0i64, dy)
+        }
+    }
+    let mut partial_min: f32 = 0.0f32
+    let mut partial_final: f32 = 0.0f32
+    for t in 21u32 ..= 80u32 {
+        let mut cmd = fire_cmd(0u16)
+        cmd.tick = t
+        cmd.yaw_q16 = int.narrow(partial_input.look.yaw)
+        cmd.pitch_q16 = int.narrow(partial_input.look.pitch)
+        let (
+            stepped,
+            _,
+        ) = weapon_predictor_step(
+            mut partial_wp,
+            partial_frame.weapon,
+            cmd,
+            0.0f32,
+            game_rules.STANCE_STAND,
+            dt,
+        )
+        partial_frame.weapon = stepped
+        track_recoil_recovery(mut partial_input.look, partial_frame.weapon.recoil_pitch, true)
+        let (
+            _,
+            vp,
+        ) = own_view_aim(
+            partial_frame,
+            60u32,
+            int.narrow(partial_input.look.yaw),
+            int.narrow(partial_input.look.pitch),
+        )
+        if float.lt(vp, partial_min) {
+            partial_min = vp
+        }
+        partial_final = vp
+    }
+    require(
+        float.ge(partial_min, -0.005f32) && float.le(float.abs(partial_final), 0.005f32),
+        "partial downward compensation must recover only the uncompensated remainder with zero overshoot",
     )
 }
