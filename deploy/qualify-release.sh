@@ -14,6 +14,8 @@ run_laws() {
             .passed == true and (.tests | length) > 0 and
             .summary == {passed: (.tests | length), failed: 0, timed_out: 0, cached: 0, not_run: 0} and
             all(.tests[]; .passed == true and .source == "executed");
+        select(.v == 2 and .exit == 0 and .outcome.kind == "Passed") |
+        .result |
         (.passed == true) as $passed |
         (if $route == "workspace" then
             [.members[] | select(.status != "skipped" or .reason != "no_test_suite")]
