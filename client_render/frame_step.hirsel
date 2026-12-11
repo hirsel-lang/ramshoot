@@ -1,0 +1,725 @@
+// Shared single-loop client frame step and Wasm32 compute export (Route A R3).
+// Both desktop `client_app/main.hirsel` and the Wasm32 compute export (`BrowserClient`) drive
+// `step_match_frame` for chunk remeshing, camera/optic/eye projection, HUD composition, local body
+// + viewmodel + screen-grade setup, scene preparation, and `hgfx` command stream encoding.
+// Zero host-clock, socket, or Foreign handle constructors are reachable from this file.
+const FRAME_STEP_NS_PER_SECOND: u64 = 1000000000u64
+
+const MAX_LOCAL_TICKS_PER_STEP: u64 = 4u64
+
+/// Computes the match camera for a shown view, player controls, viewport extent, and frame time.
+pub fn match_camera(
+    mut shown: client_core.ShownMatch,
+    input: client_core.ControlState,
+    viewport_w: u16,
+    viewport_h: u16,
+    now_ns: u64,
+) -> CameraParams noalloc {
+    let (
+        yaw,
+        pitch,
+    ) = client_core.view_aim(
+        shown.view.own,
+        shown.view.tick_hz,
+        int.narrow(input.look.yaw),
+        int.narrow(input.look.pitch),
+        client_core.death_focus(shown.view.vm),
+    )
+    let head = client_core.camera_eye_at(
+        mut shown.camera,
+        shown.presented.replica.map.world,
+        shown.view.own,
+        shown.view.vm.stance,
+        now_ns,
+    )
+    let (
+        eye,
+        seat_yaw,
+        seat_pitch,
+    ) = client_core.seat_view(mut shown, input.seat_look, head, yaw, pitch, now_ns)
+    let w: f32 = float.from_int(order.max(viewport_w, 1u16))
+    let h: f32 = float.from_int(order.max(viewport_h, 1u16))
+    CameraParams(
+        pos_m: eye,
+        yaw_rad: seat_yaw,
+        pitch_rad: seat_pitch,
+        fov_y_deg: client_core.live_optic(shown, input.settings).fov_y_deg,
+        aspect: w / h,
+        z_near: 0.1f32,
+        z_far: 256.0f32,
+        cull_widen_rad: 0.20f32,
+    )
+}
+
+/// Projects HUD world markers through the exact camera the frame is drawn from.
+pub fn hud_eye_for_camera(camera: CameraParams) -> client_core.HudEye noalloc {
+    client_core.HudEye(
+        x: camera.pos_m.x,
+        y: camera.pos_m.y,
+        z: camera.pos_m.z,
+        yaw_rad: camera.yaw_rad,
+        pitch_rad: camera.pitch_rad,
+        fov_y_deg: camera.fov_y_deg,
+    )
+}
+
+/// Result of one shared `step_match_frame` pass.
+pub type MatchFrameStep: cross {
+    base_cam: CameraParams,
+    eye_delta_m: f32,
+    cmd_bytes: u64,
+}
+
+/// Shared per-frame match presentation step called by BOTH desktop `client_app/main.hirsel` and
+/// `browser_client_step_frame`.
+///
+/// Updates dirty chunk pages, sets local-body/viewmodel/grade encoder state, prepares scene
+/// instances, invokes the caller's FX hook, and encodes the 8-byte-aligned `hgfx` command stream
+/// into `encoder.cmd_buf`. Allocates zero bytes on the hot path.
+pub fn step_match_frame(
+    mut encoder: FrameEncoderState,
+    mut pool: ChunkPagePool,
+    mut scene: SceneBuffers,
+    mut replica: client_core.VoxelReplica,
+    prediction: client_core.PredictedFrame,
+    vm: client_core.HudViewModel,
+    iv: client_core.InterpView,
+    client_id: u16,
+    hz: u32,
+    draw: ui_im.DrawList,
+    draw_viewmodel: bool,
+    cam: CameraParams,
+    viewport_w: u16,
+    viewport_h: u16,
+    extra_remesh: scoped fn() -> bool,
+    prepare_fx: scoped fn(ChunkPagePool, CameraParams, SceneBuffers, f32) -> (u32, u32, u32),
+) -> Result[MatchFrameStep, String] {
+    let _ = pool_begin_frame(mut pool)
+    let remeshed = pool_schedule_replica_dirty(mut pool, mut replica)
+    if remeshed != 0u32 && extra_remesh() {
+        let _ = pool_schedule_replica_dirty(mut pool, mut replica)
+    }
+    let map = replica.map.layout
+    let mut body = client_core.empty_remote_render()
+    body.entity_id = client_id
+    body.x = prediction.capsule.position.x
+    body.y = prediction.capsule.position.y
+    body.z = prediction.capsule.position.z
+    body.yaw_q16 = prediction.cmd.yaw_q16
+    body.pitch_q16 = prediction.cmd.pitch_q16
+    body.health = vm.health
+    scene
+        .speed_mps = math3d
+        .vec3
+        .length(math3d.vec3.new(
+        prediction.capsule.velocity.x,
+        0.0f32,
+        prediction.capsule.velocity.z,
+    ))
+    // Placing a breaching charge holds the hands down at the surface for the placing time.
+    let placing = prediction.weapon.active_slot == game_rules.SLOT_CHARGE
+        && prediction.weapon.fire_cooldown_ticks != 0u16
+    scene.equipment_action = if placing || client_core.fire_button_held(prediction.cmd) {
+        1.0f32
+    } else {
+        0.0f32
+    }
+    body.life_state = prediction.life_state
+    body.stance = vm.stance
+    body.class_id = vm.class_id
+    body.team = vm.local_team
+    body.reloading = prediction.weapon.reload_ticks_remaining != 0u16
+    body.vaulting = client_core.soldier_is_vaulting(prediction)
+    body.vehicle_id = prediction.vehicle_id
+    // On foot the seat carries the bail-out state, as it does for other soldiers.
+    body.seat_idx = if prediction.vehicle_id == 0u16 {
+        prediction.air.state
+    } else {
+        prediction.seat_idx
+    }
+    encoder.local_body = Some(body)
+    encoder.scene_time = float.narrow(iv.server_est_tick) / (float.from_int(hz) : f32)
+    encoder
+        .draw_viewmodel = draw_viewmodel
+        && prediction.life_state == game_rules.LIFE_ALIVE
+        && (
+            prediction.vehicle_id == 0u16
+                || client_core.rider_armed(iv, prediction.vehicle_id, prediction.seat_idx)
+        )
+    encoder.grade = if prediction.life_state == game_rules.LIFE_DOWNED {
+        let down_tick: f64 = float.from_int(vm.downed_server_tick)
+        let since: f64 = (iv.server_est_tick - down_tick) / (float.from_int(hz) : f64)
+        downed_screen_grade(float.narrow(since), game_rules.DOWNED_DURATION_S)
+    } else {
+        no_screen_grade()
+    }
+    // Both GPU camera passes add the stance offset to the supplied base height.
+    let standing_eye = client_core.player_eye_height_m()
+    let mut base_cam = cam
+    base_cam
+        .pos_m
+        .y -= client_core.presented_eye_height_m(body.life_state, body.stance) - standing_eye
+    let eye_delta_m = if body.vehicle_id == 0u16 {
+        client_core.presented_eye_height_m(body.life_state, body.stance) - standing_eye
+    } else {
+        0.0f32
+    }
+    let encode_cam = offset_camera(base_cam, eye_delta_m, 0.0f32, 0.0f32)
+    let prepared = prepare_scene(mut encoder, pool, mut scene, encode_cam, iv, prediction.weapon)
+    let (fx_solid, fx_alpha, light_count) = prepare_fx(pool, encode_cam, scene, encoder.scene_time)
+    encoder.fx_solid_count = fx_solid
+    encoder.fx_alpha_count = fx_alpha
+    encoder.light_count = light_count
+    let cmd_bytes = if let Ok(()) = prepared {
+        encode_prepared_frame(
+            mut encoder,
+            pool,
+            mut scene,
+            encode_cam,
+            map,
+            draw,
+            viewport_w,
+            viewport_h,
+        )
+    } else {
+        0u64
+    }
+    if cmd_bytes == 0u64 {
+        return Error("scene exceeds the resident block descriptor capacity")
+    }
+    Ok(MatchFrameStep(base_cam: base_cam, eye_delta_m: eye_delta_m, cmd_bytes: cmd_bytes))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wasm32 Compute Export (`BrowserClient`)
+// ---------------------------------------------------------------------------------------------
+pub type BrowserKeyEvent: codec + cross {
+    key: u32,
+    down: bool,
+}
+
+pub type BrowserButtonEvent: codec + cross {
+    code: u16,
+    down: bool,
+    host_time_ns: Option[u64],
+}
+
+pub type BrowserClientConfig: codec + cross {
+    admission: client_core.SessionAdmission,
+    resources: RenderResourceIds,
+    video: VideoPasses,
+    now_ns: u64,
+}
+
+pub type FrameStepInput: codec {
+    now_ns: u64,
+    viewport_w: u16,
+    viewport_h: u16,
+    locked: bool,
+    settings_bytes: Option[Bytes],
+    key_events: List[BrowserKeyEvent],
+    button_events: List[BrowserButtonEvent],
+    pointer_dx_fp16: i64,
+    pointer_dy_fp16: i64,
+    inbound_packets: List[Bytes],
+    loadout_request_bytes: Option[Bytes],
+}
+
+pub type PageUploadBytes: codec {
+    dst_byte_offset: u64,
+    data: Bytes,
+}
+
+pub type FrameHudSummary: codec + cross {
+    life_state: u8,
+    health: u8,
+    mag: u16,
+    reserve: u16,
+    tickets_a: i32,
+    tickets_b: i32,
+    score: u32,
+    kills: u32,
+    deaths: u32,
+    deploy_seq: u8,
+    active_slot: u8,
+    weapon_id: u8,
+    client_tick: u32,
+    snapshots: u64,
+    ui_vertices: u32,
+    ui_commands: u32,
+}
+
+pub type FrameStepOutput: codec {
+    outbound_packets: List[Bytes],
+    cmd_bytes: Bytes,
+    camera_ubo_bytes: Bytes,
+    cull_ubo_bytes: Bytes,
+    frame_bytes: Bytes,
+    block_desc_bytes: Bytes,
+    sun_blocks_bytes: Bytes,
+    glass_bytes: Bytes,
+    rig_instance_bytes: Bytes,
+    rig_pose_bytes: Bytes,
+    decal_bytes: Bytes,
+    ui_vertex_bytes: Bytes,
+    ui_index_bytes: Bytes,
+    page_uploads: List[PageUploadBytes],
+    cosmetic_dirty: bool,
+    audio_events: List[client_core.AudioEvent],
+    hud_summary: FrameHudSummary,
+    camera: CameraParams,
+    eye_delta_m: f32,
+    snapshots_ingested: u64,
+    inputs_emitted: u64,
+    error: Option[String],
+}
+
+pub opaque type BrowserClient {
+    session: client_core.SessionCore,
+    revisions: List[u32],
+    session_camera: client_core.ViewCamera,
+    shown: client_core.ShownMatch,
+    controls: client_core.ControlState,
+    pending_cmd: client_core.ControlCommand,
+    last_cmd: client_core.ControlCommand,
+    locked: bool,
+    pool: ChunkPagePool,
+    encoder: FrameEncoderState,
+    scene: SceneBuffers,
+    hud: client_hud.HudRenderer,
+    outbound_buf: Bytes,
+    tick_deadline_ns: u64,
+    prev_tick_ns: u64,
+    tick_whole_ns: u64,
+    tick_step_rem: u64,
+    tick_rem: u64,
+    tick_hz_u64: u64,
+    last_frame_ns: u64,
+    initial_pages_emitted: bool,
+    last_eye_delta_m: f32,
+}
+
+fn advance_browser_tick_deadline(mut cli: BrowserClient, interval_ns: u64) noalloc {
+    cli.tick_deadline_ns += cli.tick_whole_ns
+    cli.tick_rem += cli.tick_step_rem
+    if cli.tick_rem >= cli.tick_hz_u64 {
+        cli.tick_deadline_ns += 1u64
+        cli.tick_rem -= cli.tick_hz_u64
+    }
+    cli.tick_deadline_ns = cli.tick_deadline_ns - cli.tick_whole_ns + interval_ns
+}
+
+fn collect_page_uploads(pool: ChunkPagePool, mut out: List[PageUploadBytes]) {
+    for i in 0u64 .. list.len(pool.upload_spans) {
+        let span = pool.upload_spans[i]
+        let mut data: Bytes = list.with_capacity(span.word_count * 4u64)
+        for w in 0u64 .. span.word_count {
+            list.put_word_le(mut data, pool.upload_words[span.src_word_offset + w])
+        }
+        list.push(mut out, PageUploadBytes(dst_byte_offset: span.dst_byte_offset, data: take data))
+    }
+}
+
+fn hud_summary_from(
+    cli: BrowserClient,
+    ui_vertices: u32,
+    ui_commands: u32,
+) -> FrameHudSummary noalloc {
+    let vm = view cli.shown.view.vm
+    let pid: u64 = int.widen(cli.session.client_id)
+    let (score, kills, deaths) = if pid < 254u64 {
+        (cli.session.hud.scores[pid], cli.session.hud.kills[pid], cli.session.hud.deaths[pid])
+    } else {
+        (0u32, 0u32, 0u32)
+    }
+    FrameHudSummary(
+        life_state: vm.life_state,
+        health: vm.health,
+        mag: vm.mag,
+        reserve: vm.reserve,
+        tickets_a: vm.tickets_a,
+        tickets_b: vm.tickets_b,
+        score: score,
+        kills: kills,
+        deaths: deaths,
+        deploy_seq: cli.shown.view.deploy_seq,
+        active_slot: vm.active_slot,
+        weapon_id: vm.weapon_id,
+        client_tick: cli.session.net.client_tick,
+        snapshots: cli.session.stats.snapshots,
+        ui_vertices: ui_vertices,
+        ui_commands: ui_commands,
+    )
+}
+
+fn open_browser_session(
+    admission: client_core.SessionAdmission,
+    now_ns: u64,
+) -> client_core.SessionCore {
+    let Ok(take opened) = client_core.new_session_core(admission, now_ns) else {
+        fail("Could not initialize Ramshoot browser client session")
+    }
+    take opened
+}
+
+fn open_browser_shown(
+    mut session: client_core.SessionCore,
+    session_camera: client_core.ViewCamera,
+    mut revisions: List[u32],
+) -> client_core.ShownMatch {
+    let first = client_core.publish_client_view_core(mut session, session_camera, mut revisions)
+    client_core.new_shown_match(take first)
+}
+
+fn open_browser_encoder(resources: RenderResourceIds, video: VideoPasses) -> FrameEncoderState {
+    let mut encoder = new_frame_encoder(resources)
+    encoder.video = video
+    take encoder
+}
+
+fn open_browser_scene(tick_hz: u32) -> SceneBuffers {
+    let mut scene = new_scene_buffers()
+    scene.tick_hz = tick_hz
+    scene.timing = new_held_reload_timing(tick_hz)
+    take scene
+}
+
+fn seed_browser_pool(mut pool: ChunkPagePool, shown: client_core.ShownMatch) {
+    let meshed = pool_mesh_all_world_chunks(
+        mut pool,
+        shown.presented.replica.map.world,
+        shown.presented.replica.map.mats,
+        false,
+    )
+    if (int.widen(meshed) : u64) != voxel.world_chunk_count(shown.presented.replica.map.world) {
+        fail("Could not mesh initial Ramshoot map chunks")
+    }
+}
+
+fn sync_browser_view(
+    mut session: client_core.SessionCore,
+    session_camera: client_core.ViewCamera,
+    mut revisions: List[u32],
+    mut shown: client_core.ShownMatch,
+    now_ns: u64,
+    mut audio_events: List[client_core.AudioEvent],
+) {
+    client_core.session_core_render(mut session, now_ns)
+    let picture = client_core.publish_client_view_core(mut session, session_camera, mut revisions)
+    client_core.adopt_client_view(mut shown, take picture)
+    while let Some(ev) = client_core.audio_event_pop(mut shown.view.audio) {
+        list.push(mut audio_events, ev)
+    }
+}
+
+/// Opens a stateful, socket-free `BrowserClient` compute instance for one match admission.
+pub fn browser_client_open(config: BrowserClientConfig) -> BrowserClient {
+    let hz = config.admission.tick_hz
+    let hz_u64: u64 = int.widen(order.max(hz, 1u32))
+    let whole_ns = FRAME_STEP_NS_PER_SECOND / hz_u64
+    let step_rem = FRAME_STEP_NS_PER_SECOND % hz_u64
+    let session_camera = client_core.new_view_camera()
+    let mut session = open_browser_session(config.admission, config.now_ns)
+    let mut revisions = client_core.published_revisions_core(session)
+    let shown = open_browser_shown(mut session, session_camera, mut revisions)
+    BrowserClient(
+        session: take session,
+        revisions: take revisions,
+        session_camera: session_camera,
+        shown: take shown,
+        controls: client_core.new_controls(),
+        pending_cmd: client_core.neutral_control_command(),
+        last_cmd: client_core.neutral_control_command(),
+        locked: false,
+        pool: new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED),
+        encoder: open_browser_encoder(config.resources, config.video),
+        scene: open_browser_scene(hz),
+        hud: client_hud.new_hud_renderer(),
+        outbound_buf: list.with_capacity(1536u64),
+        tick_deadline_ns: config.now_ns + whole_ns,
+        prev_tick_ns: config.now_ns,
+        tick_whole_ns: whole_ns,
+        tick_step_rem: step_rem,
+        tick_rem: step_rem,
+        tick_hz_u64: hz_u64,
+        last_frame_ns: config.now_ns,
+        initial_pages_emitted: false,
+        last_eye_delta_m: 0.0f32,
+    )
+}
+
+/// Runs one complete client frame step: ingests local plaintext snapshots, steps fixed-rate client
+/// inputs and emits outbound local input/loadout packets, publishes and adopts the client view,
+/// drains audio events, composes the HUD, and encodes the `hgfx` binary draw command stream via
+/// the exact same `step_match_frame` path desktop `client_app/main.hirsel` calls.
+pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -> FrameStepOutput {
+    let mut outbound: List[Bytes] = list.with_capacity(8u64)
+    let mut page_uploads: List[PageUploadBytes] = list.new()
+    let mut audio_events: List[client_core.AudioEvent] = list.with_capacity(16u64)
+    let mut error_out: Option[String] = None
+    let mut snapshots_ingested = 0u64
+    let mut inputs_emitted = 0u64
+
+    if let Some(raw_settings) = step.settings_bytes {
+        if let Some(decoded) = client_core.decode_settings(raw_settings) {
+            cli.controls.settings = decoded
+        }
+    }
+    if step.locked != cli.locked {
+        client_core.reset_capture(mut cli.controls)
+        cli.locked = step.locked
+    }
+    cli.controls.optic_gain = client_core.live_optic(cli.shown, cli.controls.settings).gain
+    client_core.hold_look_cone(mut cli.controls.look, cli.shown.view.own.life_state)
+    cli.controls.captured = cli.locked
+    for kev in step.key_events {
+        client_core.capture_key(mut cli.controls, kev.key, kev.down, cli.locked)
+    }
+    for bev in step.button_events {
+        client_core.capture_button(
+            mut cli.controls,
+            bev.code,
+            bev.down,
+            cli.locked,
+            bev.host_time_ns,
+        )
+    }
+    if cli.locked && (step.pointer_dx_fp16 != 0i64 || step.pointer_dy_fp16 != 0i64) {
+        client_core.input_mouse(mut cli.controls, step.pointer_dx_fp16, step.pointer_dy_fp16)
+    }
+
+    for pkt in step.inbound_packets {
+        match client_core.ingest_session_core_view(
+            mut cli.session,
+            mut cli.session_camera,
+            pkt,
+            step.now_ns,
+        ) {
+            Ok(true) => {
+                snapshots_ingested += 1u64
+            },
+            Ok(false) => {},
+            Error(take msg) => {
+                if option.is_none(error_out) {
+                    error_out = Some(take msg)
+                }
+            },
+        }
+    }
+
+    if let Some(raw_loadout) = step.loadout_request_bytes {
+        match client_core.session_core_build_local_loadout_bytes(
+            mut cli.session,
+            raw_loadout,
+            mut cli.outbound_buf,
+        ) {
+            Ok(true) => list.push(mut outbound, clone(cli.outbound_buf)),
+            Ok(false) => {},
+            Error(take msg) => {
+                if option.is_none(error_out) {
+                    error_out = Some(take msg)
+                }
+            },
+        }
+    }
+    match client_core.session_core_poll_loadout_retry(mut cli.session, step.now_ns, 0u64) {
+        Ok((_, Some(counter))) => {
+            client_core.encode_local_packet(
+                11u8,
+                cli.session.conn_id,
+                int.truncate(counter),
+                cli.session.voip_tx_plain,
+                mut cli.outbound_buf,
+            )
+            list.push(mut outbound, clone(cli.outbound_buf))
+        },
+        Ok((_, None)) => {},
+        Error(take msg) => {
+            if option.is_none(error_out) {
+                error_out = Some(take msg)
+            }
+        },
+    }
+
+    let _ = client_core.track_seat_look(
+        mut cli.controls,
+        cli.shown.view.own,
+        cli.shown.view.iv,
+        step.now_ns,
+    )
+    let cur_cmd = client_core.control_command(cli.controls, cli.locked)
+    if client_core.take_control_command(mut cli.controls, mut cli.last_cmd, cur_cmd) {
+        if let Error(take msg) = client_core.merge_control_command(mut cli.pending_cmd, cur_cmd) {
+            if option.is_none(error_out) {
+                error_out = Some(take msg)
+            }
+        }
+    }
+
+    if step.now_ns > cli.tick_deadline_ns + client_core.SESSION_STALL_NS {
+        client_core.session_core_resume_after_stall(mut cli.session, step.now_ns)
+        cli.prev_tick_ns = step.now_ns
+        cli.tick_deadline_ns = step.now_ns + cli.tick_whole_ns
+    }
+
+    let mut ticks_run = 0u64
+    while step.now_ns >= cli.tick_deadline_ns && ticks_run < MAX_LOCAL_TICKS_PER_STEP {
+        client_core.session_core_render(mut cli.session, step.now_ns)
+        let (
+            cmd,
+            press,
+        ) = client_core.tick_command(
+            mut cli.pending_cmd,
+            cli.session.hud.vm,
+            cli.prev_tick_ns,
+            cli.tick_deadline_ns,
+            step.now_ns,
+        )
+        match client_core.session_core_build_local_input(
+            mut cli.session,
+            step.now_ns,
+            cmd,
+            press,
+            mut cli.outbound_buf,
+        ) {
+            Ok(_) => {
+                list.push(mut outbound, clone(cli.outbound_buf))
+                inputs_emitted += 1u64
+            },
+            Error(take msg) => {
+                if option.is_none(error_out) {
+                    error_out = Some(take msg)
+                }
+                break
+            },
+        }
+        cli.prev_tick_ns = cli.tick_deadline_ns
+        let interval_ns = client_core.session_core_next_tick_dt_ns(cli.session)
+        advance_browser_tick_deadline(mut cli, interval_ns)
+        ticks_run += 1u64
+    }
+
+    sync_browser_view(
+        mut cli.session,
+        cli.session_camera,
+        mut cli.revisions,
+        mut cli.shown,
+        step.now_ns,
+        mut audio_events,
+    )
+
+    let frame_interval_ns = step.now_ns - order.min(step.now_ns, cli.last_frame_ns)
+    cli.last_frame_ns = step.now_ns
+    let vw = order.max(step.viewport_w, 1u16)
+    let vh = order.max(step.viewport_h, 1u16)
+    let camera = match_camera(mut cli.shown, cli.controls, vw, vh, step.now_ns)
+    cli.shown.view.vm.eye = hud_eye_for_camera(camera)
+    cli.shown.view.vm.aim_mark = client_core.chase_aim_mark(cli.shown, cli.controls)
+    if let Error(
+        take msg,
+    ) = client_hud.compose_match_hud(
+        mut cli.hud,
+        cli.shown.view.vm,
+        cli.shown.presented.replica.map.layout,
+        cli.controls,
+        frame_interval_ns,
+        float.from_int(vw),
+        float.from_int(vh),
+    ) {
+        if option.is_none(error_out) {
+            error_out = Some(take msg)
+        }
+    }
+
+    if !cli.initial_pages_emitted {
+        seed_browser_pool(mut cli.pool, cli.shown)
+        collect_page_uploads(cli.pool, mut page_uploads)
+        cli.initial_pages_emitted = true
+    }
+
+    client_core.schedule_pending_chunks(mut cli.shown.presented)
+    let mut out_camera = camera
+    let mut eye_delta_m = 0.0f32
+    match step_match_frame(
+        mut cli.encoder,
+        mut cli.pool,
+        mut cli.scene,
+        mut cli.shown.presented.replica,
+        cli.shown.view.own,
+        cli.shown.view.vm,
+        cli.shown.view.iv,
+        cli.shown.view.client_id,
+        cli.shown.view.tick_hz,
+        cli.hud.ctx.draw_list,
+        cli.locked && !cli.controls.seat_look.chase,
+        camera,
+        vw,
+        vh,
+        scoped fn() -> bool {
+            false
+        },
+        scoped fn(
+            _pool: ChunkPagePool,
+            _cam: CameraParams,
+            _scene: SceneBuffers,
+            _scene_time: f32,
+        ) -> (u32, u32, u32) {
+            (0u32, 0u32, 0u32)
+        },
+    ) {
+        Ok(presented) => {
+            out_camera = presented.base_cam
+            eye_delta_m = presented.eye_delta_m
+            cli.last_eye_delta_m = presented.eye_delta_m
+        },
+        Error(take msg) => {
+            if option.is_none(error_out) {
+                error_out = Some(take msg)
+            }
+        },
+    }
+    collect_page_uploads(cli.pool, mut page_uploads)
+    let cosmetic_dirty = cli.pool.cosmetic_dirty
+    if cosmetic_dirty {
+        pool_clear_cosmetic_dirty(mut cli.pool)
+    }
+
+    let ui_dl = view cli.hud.ctx.draw_list
+    let summary = hud_summary_from(cli, ui_dl.vertex_count, ui_dl.command_count)
+    FrameStepOutput(
+        outbound_packets: take outbound,
+        cmd_bytes: clone(cli.encoder.cmd_buf),
+        camera_ubo_bytes: clone(cli.encoder.camera_ubo_bytes),
+        cull_ubo_bytes: clone(cli.encoder.cull_ubo_bytes),
+        frame_bytes: clone(cli.encoder.frame_bytes),
+        block_desc_bytes: clone(cli.encoder.block_desc_bytes),
+        sun_blocks_bytes: clone(cli.encoder.sun_blocks),
+        glass_bytes: clone(cli.encoder.glass_bytes),
+        rig_instance_bytes: clone(rig_instance_bytes(cli.scene.rig)),
+        rig_pose_bytes: clone(rig_pose_bytes(cli.scene.rig)),
+        decal_bytes: clone(cli.scene.decal_bytes),
+        ui_vertex_bytes: clone(ui_dl.vertices),
+        ui_index_bytes: clone(ui_dl.indices),
+        page_uploads: take page_uploads,
+        cosmetic_dirty: cosmetic_dirty,
+        audio_events: take audio_events,
+        hud_summary: summary,
+        camera: out_camera,
+        eye_delta_m: eye_delta_m,
+        snapshots_ingested: snapshots_ingested,
+        inputs_emitted: inputs_emitted,
+        error: take error_out,
+    )
+}
+
+/// Patches the 256-byte camera UBO with a late-latched orientation right before WebGPU submit.
+pub fn browser_client_latch_view(
+    mut cli: BrowserClient,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    pos: math3d.Vec3,
+) -> Bytes {
+    let eye = math3d.vec3.new(pos.x, pos.y + cli.last_eye_delta_m, pos.z)
+    latch_late_view(mut cli.encoder, yaw_rad, pitch_rad, eye)
+    clone(cli.encoder.camera_ubo_bytes)
+}

@@ -53,7 +53,95 @@ pub fn new_view_camera() -> ViewCamera noalloc {
     )
 }
 
-pub fn camera_checkpoint(session: ClientSession) -> CameraCheckpoint noalloc {
+/// Standing player eye height above the feet, in meters.
+pub fn player_eye_height_m() -> f32 noalloc {
+    server.PLAYER_EYE_HEIGHT_M
+}
+
+/// Whether the predicted soldier is currently vaulting or mantling on foot.
+pub fn soldier_is_vaulting(own: PredictedFrame) -> bool noalloc {
+    own.vehicle_id == 0u16 && server.soldier_vaulting(own.capsule)
+}
+
+/// Whether the command's primary fire button is held.
+pub fn fire_button_held(cmd: netcode.types.InputCmd) -> bool noalloc {
+    cmd.buttons & netcode.types.BTN_FIRE != 0u16
+}
+
+/// The player's presented optic projection and sensitivity gain for the current shown match.
+pub fn live_optic(shown: ShownMatch, settings: PlayerSettings) -> DesktopOptic noalloc {
+    let weapon = shown.view.own.weapon
+    // A soldier who is not alive holds no sight, whatever blend the last aimed tick left.
+    let blend = if shown.view.own.life_state == game_rules.LIFE_ALIVE {
+        weapon.ads_blend
+    } else {
+        0.0f32
+    }
+    desktop_optic(
+        weapon_row_active_id(weapon),
+        game_rules.row_active_optic(weapon),
+        blend,
+        settings.hip_fov_y_deg,
+        settings.ads_ratio,
+    )
+}
+
+/// The soldier's own view yaw and pitch before death-camera focus easing.
+pub fn own_view_aim(
+    frame: PredictedFrame,
+    hz: u32,
+    yaw_q16: u16,
+    pitch_q16: i16,
+) -> (f32, f32) noalloc {
+    if frame.life_state == game_rules.LIFE_DOWNED {
+        let (sway_yaw, sway_pitch) = downed_view_sway_rad(frame.tick, hz)
+        let yaw: f32 = float.from_int(yaw_q16)
+        let pitch: f32 = float.from_int(pitch_q16)
+        return (
+            yaw * (math3d.TAU / 65536.0f32) + sway_yaw,
+            pitch * (math3d.FRAC_PI_2 / 32768.0f32) + sway_pitch,
+        )
+    }
+    if frame.vehicle_id != 0u16 {
+        let yaw: f32 = float.from_int(yaw_q16)
+        let pitch: f32 = float.from_int(pitch_q16)
+        return (yaw * (math3d.TAU / 65536.0f32), pitch * (math3d.FRAC_PI_2 / 32768.0f32))
+    }
+    let aim = game_rules.aim_view(yaw_q16, pitch_q16, server.weapon_aim_state(frame.weapon))
+    (aim.yaw_rad, aim.pitch_rad)
+}
+
+/// The view's yaw and pitch: the player's look, turned toward the killer while the death camera
+/// holds on them (`death_focus`).
+pub fn view_aim(
+    frame: PredictedFrame,
+    hz: u32,
+    yaw_q16: u16,
+    pitch_q16: i16,
+    focus: Option[(u16, i16, f32)],
+) -> (f32, f32) noalloc {
+    let (yaw, pitch) = own_view_aim(frame, hz, yaw_q16, pitch_q16)
+    let Some((focus_yaw, focus_pitch, w)) = focus else {
+        return (yaw, pitch)
+    }
+    let fy: f32 = float.from_int(focus_yaw)
+    let fp: f32 = float.from_int(focus_pitch)
+    let to_yaw = fy * (math3d.TAU / 65536.0f32)
+    let to_pitch = fp * (math3d.FRAC_PI_2 / 32768.0f32)
+    let turn = to_yaw - yaw
+    let shortest = turn - math3d.TAU * float.round(turn / math3d.TAU)
+    (yaw + shortest * w, pitch + (to_pitch - pitch) * w)
+}
+
+/// A gunner watching from the chase camera sees the crosshair where their fire lands.
+pub fn chase_aim_mark(shown: ShownMatch, input: ControlState) -> Option[math3d.Vec3] noalloc {
+    if !input.seat_look.chase {
+        return None
+    }
+    gunner_aim_point(shown, input.seat_look)
+}
+
+pub fn camera_checkpoint_core(session: SessionCore) -> CameraCheckpoint noalloc {
     let p = view session.predictor
     let frame = view p.current
     let pos = frame.capsule.position
@@ -67,6 +155,10 @@ pub fn camera_checkpoint(session: ClientSession) -> CameraCheckpoint noalloc {
         reconciliations: p.stats.snaps,
         hard_resets: p.stats.hard_resets,
     )
+}
+
+pub fn camera_checkpoint(session: ClientSession) -> CameraCheckpoint noalloc {
+    camera_checkpoint_core(session.core)
 }
 
 pub fn camera_correction_at(camera: ViewCamera, now: u64) -> math3d.Vec3 noalloc {
@@ -121,6 +213,20 @@ pub fn camera_adopt(mut camera: ViewCamera, published: ViewCamera) noalloc {
         camera.correction = published.correction
         camera.correction_ns = published.correction_ns
     }
+}
+
+/// Ingests one local plaintext datagram into `session` and eases any prediction correction into
+/// the eye camera (socket-free counterpart to `poll_session_view`).
+pub fn ingest_session_core_view(
+    mut session: SessionCore,
+    mut camera: ViewCamera,
+    datagram: Bytes,
+    now_ns: u64,
+) -> Result[bool, String] {
+    let before = camera_checkpoint_core(session)
+    let handled = session_core_ingest_local_datagram(mut session, datagram, now_ns)?
+    camera_reconcile(mut camera, before, camera_checkpoint_core(session), now_ns)
+    Ok(handled)
 }
 
 /// Polls the session for up to `timeout_ns` and eases any prediction correction it makes into the
@@ -196,7 +302,7 @@ pub type ClientView: send {
 }
 
 /// One chunk revision per world slot, as last published.
-pub fn published_revisions(session: ClientSession) -> List[u32] {
+pub fn published_revisions_core(session: SessionCore) -> List[u32] {
     let mut revisions: List[u32] = list.with_capacity(list.len(session.replica.map.world.chunks))
     for chunk in session.replica.map.world.chunks {
         list.push(mut revisions, chunk.rev)
@@ -204,10 +310,14 @@ pub fn published_revisions(session: ClientSession) -> List[u32] {
     revisions
 }
 
+pub fn published_revisions(session: ClientSession) -> List[u32] {
+    published_revisions_core(session.core)
+}
+
 /// Publishes the session's view and hands its drained audio events, shot receipts, inbound
 /// voice frames and changed chunks to the presentation side.
-pub fn publish_client_view(
-    mut session: ClientSession,
+pub fn publish_client_view_core(
+    mut session: SessionCore,
     camera: ViewCamera,
     mut revisions: List[u32],
 ) -> ClientView {
@@ -251,6 +361,14 @@ pub fn publish_client_view(
         voip: voip,
         terrain: take terrain,
     )
+}
+
+pub fn publish_client_view(
+    mut session: ClientSession,
+    camera: ViewCamera,
+    mut revisions: List[u32],
+) -> ClientView {
+    publish_client_view_core(mut session.core, camera, mut revisions)
 }
 
 /// What the presentation side shows: the latest published view, the replica rebuilt from the

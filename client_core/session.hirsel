@@ -1,9 +1,7 @@
-// Ramshoot client session over real UDP (lane 14003a + 14001b full gameplay integration).
+// Native UDP + AEAD shell around the socket-free `SessionCore` (`session_core.hirsel`).
 // `PendingConnection` runs the SipHash cookie + Fleet JoinTicket handshake and receives the
 // authoritative `map_seed` from `server.ConnectResponse`; `finish_connection` derives the AEAD
-// session, constructs the exact matching `SWISS WORKS` (`A3`) `VoxelReplica`, and yields a
-// `ClientSession` supporting 0-snap unified capsule prediction, live vehicle/rubble replication,
-// full Ch 0/Ch 1/Ch 2 sync, and encrypted opaque Opus VoIP relay (`server.PKT_VOIP`).
+// session and constructs `SessionCore` wrapped with the desktop UDP socket and crypto handles.
 pub const CLIENT_UDP_SLOTS: u32 = 16u32
 
 pub const CLIENT_UDP_SLOT_BYTES: u32 = 1536u32
@@ -13,10 +11,6 @@ const CLIENT_UDP_KERNEL_BUFFER_BYTES: u32 = 32_768u32
 const HANDSHAKE_RETRY_NS: u64 = 200000000u64
 
 const HANDSHAKE_TIMEOUT_NS: u64 = 5000000000u64
-
-const LOADOUT_RETRY_NS: u64 = 150000000u64
-
-const LOADOUT_TIMEOUT_NS: u64 = 1500000000u64
 
 pub type ConnState = AwaitChallenge | AwaitConnect | Connected | Rejected(u8)
 
@@ -41,96 +35,19 @@ pub type PendingConnection {
     pkt: Bytes,
 }
 
-pub type SessionStats {
-    inputs_sent: u64,
-    snapshots: u64,
-    voip_sent: u64,
-    voip_received: u64,
-    non_snapshot_packets: u64,
-    open_failures: u64,
-    decode_failures: u64,
-    ch0_events: u64,
-    carves_applied: u64,
-    carved_voxels: u64,
-    highest_pkt_seq: u32,
-    lost_pkts: u64,
-    max_wire_bytes: u64,
-    bound_refusals: u64,
-    clock_hard_snaps: u64,
-    /// Hitches the session resumed from (`session_resume_after_stall`).
-    stall_resumes: u64,
-    last_snap_hdr: netcode.types.SnapshotHeader,
-}
-
-type PendingLoadout {
-    request: server.LoadoutRequest,
-    request_id: u16,
-    started_ns: Option[u64],
-    retry_ns: u64,
-}
-
 pub type ClientSession {
+    core: SessionCore,
     sock: UdpSocket,
     server_addr: Addr,
-    client_id: u16,
-    conn_id: u16,
-    map_seed: u64,
-    tick_hz: u32,
-    net: netcode.transport.NetClient,
     sealer: packet.Sealer,
     opener: packet.Opener,
-    predictor: MovementPredictor,
-    hull: HullPredictor,
-    replica: VoxelReplica,
-    clock_est: ServerClockEstimate,
-    iv: InterpView,
-    rig: VehicleRig,
-    lifetimes: BodyLifetimes,
-    terrain: TerrainHistory,
-    hud: HudModel,
-    voip: VoipHookState,
-    audio: AudioEventRing,
-    local_audio_motion: AudioMotion,
-    remote_audio_motion: Inline[AudioMotion, 254],
-    remote_reloading: Inline[bool, 254],
-    remote_vaulting: Inline[bool, 254],
-    // When the last repair sparks went out, so a held repair tool sparks a few times a second.
-    mend_spark_ns: u64,
-    deploy_seq: u8,
-    match_epoch: u64,
-    aim_baseline: server.AimBaseline,
-    fire_history: Inline[server.InputFire, 64],
-    fire_held: bool,
-    receipt_ack: u32,
-    shot_receipts_seen: u64,
-    shot_receipts: List[server.ShotReceipt],
-    predicted_shot_axis: Option[(u32, game_rules.AimSample)],
-    last_loadout_id: u16,
-    pending_loadout: Option[PendingLoadout],
-    loadout_result: Option[server.LoadoutResult],
-    connected_ns: u64,
-    last_snapshot_age_ms: u64,
-    next_carve_block: u16,
-    stats: SessionStats,
     tx_meta: List[UdpTx],
-    voip_tx_plain: Bytes,
     voip_tx_sealed: Bytes,
     loadout_tx: Bytes,
     rx_buf: Bytes,
     rx_pkts: List[UdpPacket],
     pkt: Bytes,
-    open_plain: Bytes,
     empty_extra: Bytes,
-}
-
-fn empty_snapshot_header() -> netcode.types.SnapshotHeader noalloc {
-    netcode.types.SnapshotHeader(
-        server_tick: 0u32,
-        input_queue_q4: 0i8,
-        input_starved_bits: 0u8,
-        duel_count: 0u8,
-        entity_count: 0u8,
-    )
 }
 
 fn send_datagram(
@@ -396,126 +313,47 @@ pub fn finish_connection(take pc: PendingConnection) -> Result[ClientSession, St
         pkt: take pkt,
         ..,
     ) = take pc
-    let tick_hz = response.tick_hz
-    if (tick_hz != 60u32 && tick_hz != 120u32) || response.life_sequence == 0u32 {
-        return Error("match admission returned an unsupported clock or invalid life")
-    }
+    let core = new_session_core(admission_from_connect_response(response), received_ns)?
     let fleet_control.LocalTraffic(sending: take tx, receiving: take rx, ..) = take traffic
     let (take c_sealer, take c_opener) = server.import_designated(take tx, take rx)?
-    let cfg = server.ramshoot_net_config(tick_hz)
-    let mut net = netcode.transport.new_net_client(cfg, response.client_id, response.conn_id)
-    net.client_tick = response.server_tick
-    let replica = new_voxel_replica(response.map_seed)
-    let hud = new_hud_model(
-        response.client_id,
-        response.team,
-        response.class_id,
-        tick_hz,
-        replica.map.layout,
-    )
     Ok(ClientSession(
+        core: take core,
         sock: take sock,
         server_addr: server_addr,
-        client_id: response.client_id,
-        conn_id: response.conn_id,
-        map_seed: response.map_seed,
-        tick_hz: tick_hz,
-        net: take net,
         sealer: take c_sealer,
         opener: take c_opener,
-        predictor: new_movement_predictor(tick_hz, response.class_id),
-        hull: new_hull_predictor(tick_hz),
-        replica: take replica,
-        clock_est: new_server_clock_estimate(tick_hz),
-        iv: new_interp_view(),
-        rig: new_vehicle_rig(),
-        lifetimes: new_body_lifetimes(),
-        terrain: new_terrain_history(),
-        hud: take hud,
-        voip: new_voip_hook_state(response.client_id),
-        audio: new_audio_event_ring(),
-        local_audio_motion: empty_audio_motion(),
-        remote_audio_motion: [empty_audio_motion(); 254],
-        remote_reloading: [false; 254],
-        remote_vaulting: [false; 254],
-        mend_spark_ns: 0u64,
-        deploy_seq: 0u8,
-        match_epoch: response.match_epoch,
-        aim_baseline: server.empty_aim_baseline(
-            response.life_sequence,
-            game_rules.class_spec(response.class_id).primary_weapon,
-        ),
-        fire_history: [server.empty_input_fire(); 64],
-        fire_held: false,
-        receipt_ack: 0u32,
-        shot_receipts_seen: 0u64,
-        shot_receipts: list.with_capacity(32u64),
-        predicted_shot_axis: None,
-        last_loadout_id: 0u16,
-        pending_loadout: None,
-        loadout_result: None,
-        connected_ns: received_ns,
-        last_snapshot_age_ms: 0u64,
-        next_carve_block: 1u16,
-        stats: SessionStats(
-            inputs_sent: 0u64,
-            snapshots: 0u64,
-            voip_sent: 0u64,
-            voip_received: 0u64,
-            non_snapshot_packets: 0u64,
-            open_failures: 0u64,
-            decode_failures: 0u64,
-            ch0_events: 0u64,
-            carves_applied: 0u64,
-            carved_voxels: 0u64,
-            highest_pkt_seq: 0u32,
-            lost_pkts: 0u64,
-            max_wire_bytes: 0u64,
-            bound_refusals: 0u64,
-            clock_hard_snaps: 0u64,
-            stall_resumes: 0u64,
-            last_snap_hdr: empty_snapshot_header(),
-        ),
         tx_meta: take tx_meta,
-        voip_tx_plain: list.with_capacity(256u64),
         voip_tx_sealed: list.with_capacity(256u64),
         loadout_tx: list.with_capacity(256u64),
         rx_buf: take rx_buf,
         rx_pkts: take rx_pkts,
         pkt: take pkt,
-        open_plain: list.with_capacity(server.SERVER_MAX_DATAGRAM_BYTES),
         empty_extra: list.with_capacity(0u64),
     ))
 }
 
 /// Clock-slewed interval in nanoseconds for the desktop client's next input tick.
 pub fn session_next_tick_dt_ns(s: ClientSession) -> u64 {
-    clock_tick_interval_ns(s.net.clock_ctrl)
+    session_core_next_tick_dt_ns(s.core)
 }
 
-fn clock_tick_interval_ns(ctrl: netcode.clock.ClockController) -> u64 noalloc {
-    let base: f64 = float.from_int(ctrl.tick_dt_ns)
-    let period: Result[u64, FloatError] = float.to_int(float.round(base / ctrl.relative_speed))
-    result.unwrap_or(period, ctrl.tick_dt_ns)
-}
-
-// Seals and sends any queued opaque encrypted Opus VoIP frames from `s.voip` over `server.PKT_VOIP`.
+// Seals and sends any queued opaque encrypted Opus VoIP frames from `s.core.voip` over `server.PKT_VOIP`.
 pub fn session_flush_voip(mut s: ClientSession) -> Result[u64, String] waits {
     let mut sent: u64 = 0u64
-    while let Some(vf) = voip_pop_outbound(mut s.voip) {
+    while let Some(vf) = voip_pop_outbound(mut s.core.voip) {
         let wp = server.VoipWirePacket(
             seq: vf.seq,
-            speaker_id: s.client_id,
+            speaker_id: s.core.client_id,
             squad: vf.squad,
             payload_len: vf.len,
             payload: vf.payload,
         )
-        let _ = server.encode_voip_wire(mut s.voip_tx_plain, wp)?
-        let counter = s.net.next_send_seq
-        s.net.next_send_seq += 1u64
+        let _ = server.encode_voip_wire(mut s.core.voip_tx_plain, wp)?
+        let counter = s.core.net.next_send_seq
+        s.core.net.next_send_seq += 1u64
         let hdr = netcode.types.PacketOuterHeader(
             pkt_type: server.PKT_VOIP,
-            conn_id: s.conn_id,
+            conn_id: s.core.conn_id,
             pkt_seq: int.truncate(counter),
         )
         let Ok(
@@ -525,48 +363,23 @@ pub fn session_flush_voip(mut s: ClientSession) -> Result[u64, String] waits {
             hdr,
             counter,
             server.SERVER_MAX_DATAGRAM_BYTES,
-            s.voip_tx_plain,
+            s.core.voip_tx_plain,
             s.empty_extra,
             mut s.voip_tx_sealed,
         ) else {
             return Error("seal_packet failed for PKT_VOIP")
         }
         send_datagram(mut s.sock, s.server_addr, s.voip_tx_sealed, mut s.tx_meta)?
-        s.stats.voip_sent += 1u64
+        s.core.stats.voip_sent += 1u64
         sent += 1u64
     }
     Ok(sent)
 }
 
-pub fn session_send_loadout(
-    mut s: ClientSession,
-    request: server.LoadoutRequest,
-) -> Result[(), String] waits {
-    let request_id = if s.last_loadout_id == int.U16_MAX {
-        1u16
-    } else {
-        s.last_loadout_id + 1u16
-    }
-    send_loadout_packet(mut s, request, request_id)?
-    s.last_loadout_id = request_id
-    s.loadout_result = None
-    s.pending_loadout = Some(PendingLoadout(request, request_id, started_ns: None, retry_ns: 0u64))
-    Ok(())
-}
-
-fn send_loadout_packet(
-    mut s: ClientSession,
-    request: server.LoadoutRequest,
-    request_id: u16,
-) -> Result[(), String] waits {
-    if !server.encode_loadout_request(mut s.voip_tx_plain, request, request_id) {
-        return Error("loadout request exceeds packet buffer")
-    }
-    let counter = s.net.next_send_seq
-    s.net.next_send_seq += 1u64
+fn seal_and_send_loadout(mut s: ClientSession, counter: u64) -> Result[(), String] waits {
     let hdr = netcode.types.PacketOuterHeader(
         pkt_type: server.PKT_LOADOUT_REQ,
-        conn_id: s.conn_id,
+        conn_id: s.core.conn_id,
         pkt_seq: int.truncate(counter),
     )
     let Ok(
@@ -576,7 +389,7 @@ fn send_loadout_packet(
         hdr,
         counter,
         server.SERVER_MAX_DATAGRAM_BYTES,
-        s.voip_tx_plain,
+        s.core.voip_tx_plain,
         s.empty_extra,
         mut s.loadout_tx,
     ) else {
@@ -585,133 +398,37 @@ fn send_loadout_packet(
     send_datagram(mut s.sock, s.server_addr, s.loadout_tx, mut s.tx_meta)
 }
 
+pub fn session_send_loadout(
+    mut s: ClientSession,
+    request: server.LoadoutRequest,
+) -> Result[(), String] waits {
+    let (_, counter) = session_core_prepare_loadout(mut s.core, request)?
+    seal_and_send_loadout(mut s, counter)
+}
+
 fn poll_loadout_retry(
     mut s: ClientSession,
     now: u64,
     timeout_ns: u64,
 ) -> Result[u64, String] waits {
-    let Some(pending) = s.pending_loadout else {
-        return Ok(timeout_ns)
+    let (wait, send_counter) = session_core_poll_loadout_retry(mut s.core, now, timeout_ns)?
+    if let Some(counter) = send_counter {
+        seal_and_send_loadout(mut s, counter)?
     }
-    if let Some(started) = pending.started_ns {
-        if now - started >= LOADOUT_TIMEOUT_NS {
-            s.pending_loadout = None
-            return Ok(timeout_ns)
-        }
-        let mut next_retry = pending.retry_ns
-        if now >= next_retry {
-            send_loadout_packet(mut s, pending.request, pending.request_id)?
-            next_retry = now + LOADOUT_RETRY_NS
-            s
-                .pending_loadout = Some(PendingLoadout(
-                request: pending.request,
-                request_id: pending.request_id,
-                started_ns: Some(started),
-                retry_ns: next_retry,
-            ))
-        }
-        Ok(order.min(timeout_ns, order.min(started + LOADOUT_TIMEOUT_NS, next_retry) - now))
-    } else {
-        s
-            .pending_loadout = Some(PendingLoadout(
-            request: pending.request,
-            request_id: pending.request_id,
-            started_ns: Some(now),
-            retry_ns: now + LOADOUT_RETRY_NS,
-        ))
-        Ok(order.min(timeout_ns, LOADOUT_RETRY_NS))
-    }
+    Ok(wait)
 }
 
 /// Milliseconds since the latest authenticated snapshot, or since admission before the first one.
 pub fn session_snapshot_age_ms(s: ClientSession, now_ns: u64) -> u64 noalloc {
-    let since = if s.clock_est.valid {
-        s.clock_est.newest_recv_ns
-    } else {
-        s.connected_ns
-    }
-    (order.max(now_ns, since) - since) / 1000000u64
-}
-
-/// A session ends, and the player rejoins, once the server has sent no snapshot or acknowledged no
-/// input for this long, at every match rate.
-pub const SESSION_TIMEOUT_MS: u64 = 5000u64
-
-/// Match time the server has left this session's input unacknowledged. Snapshots acknowledge input
-/// 0 until the server consumes the first command, so the count starts at the join tick at the
-/// earliest.
-pub fn unacked_input_ms(
-    client_tick: u32,
-    acked_tick: u32,
-    has_acked: bool,
-    joined_tick: u32,
-    tick_hz: u32,
-) -> u64 noalloc {
-    if !has_acked {
-        return 0u64
-    }
-    let ack = order.max(acked_tick, joined_tick)
-    let ticks: u64 = int.widen(client_tick - order.min(client_tick, ack))
-    ticks * 1000u64 / (int.widen(tick_hz) : u64)
+    session_core_snapshot_age_ms(s.core, now_ns)
 }
 
 pub fn session_unacked_input_ms(s: ClientSession, joined_tick: u32) -> u64 noalloc {
-    let ring = view s.net.input_ring
-    unacked_input_ms(
-        s.net.client_tick,
-        ring.last_acked_tick,
-        ring.has_acked,
-        joined_tick,
-        s.tick_hz,
-    )
-}
-
-/// The rejoin notice for a session past `SESSION_TIMEOUT_MS` in either direction.
-pub fn session_timeout_notice(snapshot_age_ms: u64, unacked_ms: u64) -> Option[String] {
-    let (label, age) = if snapshot_age_ms >= SESSION_TIMEOUT_MS {
-        ("SERVER TIMEOUT (", snapshot_age_ms)
-    } else if unacked_ms >= SESSION_TIMEOUT_MS {
-        ("INPUT NOT ACKNOWLEDGED (", unacked_ms)
-    } else {
-        return None
-    }
-    let mut notice = string.with_capacity(64u64)
-    string.push(mut notice, label)
-    string.push(mut notice, "\(age)")
-    string.push(mut notice, " MS). JOIN AGAIN.")
-    Some(take notice)
+    session_core_unacked_input_ms(s.core, joined_tick)
 }
 
 pub fn session_next_audio_event(mut s: ClientSession) -> Option[AudioEvent] noalloc {
-    audio_event_pop(mut s.audio)
-}
-
-fn step_session_input(
-    mut net: netcode.transport.NetClient,
-    mut predictor: MovementPredictor,
-    replica: VoxelReplica,
-    now_ns: u64,
-    raw_cmd: netcode.types.InputCmd,
-    off: u8,
-    frac: u8,
-) -> Result[(u32, netcode.types.InputCmd), String] {
-    let mut cmd = raw_cmd
-    let Ok(
-        (seq, _),
-    ) = netcode.transport.client_step_and_build_input(
-        mut net,
-        now_ns,
-        raw_cmd,
-        off,
-        frac,
-        scoped fn(merged: netcode.types.InputCmd) {
-            cmd = merged
-            let _ = predictor_step(mut predictor, replica.map.world, merged)
-        },
-    ) else {
-        return Error("client_step_and_build_input failed")
-    }
-    Ok((seq, cmd))
+    session_core_next_audio_event(mut s.core)
 }
 
 // One client tick: predicts locally, builds/seals/sends redundant input bundle, and flushes any
@@ -722,12 +439,12 @@ pub fn session_send_input(
     raw_cmd: netcode.types.InputCmd,
 ) -> Result[netcode.types.InputCmd, String] waits {
     let held = raw_cmd.buttons & netcode.types.BTN_FIRE != 0u16
-    let press = if held && !s.fire_held {
+    let press = if held && !s.core.fire_held {
         Some(server.command_fire_sample(raw_cmd, 255u8))
     } else {
         None
     }
-    s.fire_held = held
+    s.core.fire_held = held
     session_send_ordered_input(mut s, clk, raw_cmd, press)
 }
 
@@ -737,364 +454,18 @@ pub fn session_send_ordered_input(
     raw_cmd: netcode.types.InputCmd,
     press: Option[server.FireSample],
 ) -> Result[netcode.types.InputCmd, String] waits {
-    let mut input = raw_cmd
-    input.subtick_fire = 0u8
-    input.buttons &= ~server.BTN_FIRE_PRESS
-    if option.is_some(press) {
-        input.buttons |= server.BTN_FIRE_PRESS
-    }
     let now_ns = host.mono_ns(clk)
-    let (off, frac) = interp_report_offset(s.iv, int.wrapping_add(s.net.client_tick, 1u32))
-    let previous = s.predictor.current
-    let (
-        seq,
-        cmd,
-    ) = step_session_input(mut s.net, mut s.predictor, s.replica, now_ns, input, off, frac)?
-    if let Error(_) = bound bytes 0 {
-        hull_predict(mut s.hull, s.replica.map.world, cmd.tick, s.net.input_ring)
-        apply_driver_motion(mut s.predictor.current, s.hull)
-    } {
-        s.stats.bound_refusals += 1u64
-    }
-    let frame = s.predictor.current
-    let sample = match press {
-        Some(sample) => {
-            s.fire_history[
-                (int.widen(cmd.tick) : u64) & 63u64
-            ] = server.InputFire(tick: cmd.tick, sample: sample)
-            sample
-        },
-        None => server.command_fire_sample(cmd, 255u8),
-    }
-    let mut shot: Option[game_rules.AimSample] = None
-    if let Some(pre_kick) = frame.pre_kick_aim {
-        let seed = server.aim_life_seed(s.match_epoch, s.client_id, s.aim_baseline.life)
-        let aim = frame_aim_sample(
-            frame,
-            s.tick_hz,
-            seed,
-            int.wrapping_sub(cmd.tick, 1u32),
-            sample,
-            pre_kick,
-        )
-        s.predicted_shot_axis = Some((cmd.tick, aim))
-        shot = Some(aim)
-    }
-    if let Error(_) = bound bytes 0 {
-        audio_local_input(mut s, previous, frame, shot)
-    } {
-        s.stats.bound_refusals += 1u64
-    }
-    s.hud.local_yaw_q16 = cmd.yaw_q16
-    if s.predictor.seeded {
-        s.hud.vm.stance = server.character_stance_to_u8(frame.capsule.stance)
-    }
-    hud_apply_weapon(mut s.hud, frame.weapon)
-    hud_tick(mut s.hud)
-    if !server.seal_dated_input(
-        mut s.net,
-        mut s.sealer,
-        seq,
-        s.aim_baseline.life,
-        s.receipt_ack,
-        s.fire_history,
-    ) {
+    let (seq, cmd) = session_core_step_ordered_input(mut s.core, now_ns, raw_cmd, press)?
+    if !result.is_ok(netcode.transport.client_seal_input(mut s.core.net, mut s.sealer, seq)) {
         return Error("could not seal dated input")
     }
-    send_datagram(mut s.sock, s.server_addr, s.net.scratch.sealed, mut s.tx_meta)?
-    s.stats.inputs_sent += 1u64
-    if s.voip.out_count > 0u64 {
+    send_datagram(mut s.sock, s.server_addr, s.core.net.scratch.sealed, mut s.tx_meta)?
+    s.core.stats.inputs_sent += 1u64
+    if s.core.voip.out_count > 0u64 {
         let _ = session_flush_voip(mut s)?
     }
     Ok(cmd)
 }
-
-fn note_inbound_seq(mut s: ClientSession, pkt_seq: u32) noalloc {
-    if pkt_seq > s.stats.highest_pkt_seq {
-        if s.stats.highest_pkt_seq != 0u32 && pkt_seq > s.stats.highest_pkt_seq + 1u32 {
-            s.stats.lost_pkts += int.widen(pkt_seq - s.stats.highest_pkt_seq - 1u32)
-        }
-        s.stats.highest_pkt_seq = pkt_seq
-    }
-}
-
-fn apply_driver_motion(mut frame: PredictedFrame, hull: HullPredictor) noalloc {
-    if hull.vehicle_id != 0u16 && frame.vehicle_id == hull.vehicle_id && frame.seat_idx == 0u8 {
-        let state = hull_state(hull)
-        frame.capsule.position = state.pos
-        frame.capsule.velocity = state.lin_vel
-    }
-}
-
-fn reconcile_driver(
-    mut s: ClientSession,
-    own: netcode.types.OwnPlayerState,
-    world: server.SnapshotWorld,
-    state_tick: u32,
-) noalloc {
-    let Some(driver) = world.driver else {
-        hull_release(mut s.hull)
-        return
-    }
-    let base = server.SERVER_VEHICLE_ENTITY_BASE
-    if own.vehicle_id < base || own.seat_idx != 0u8 {
-        hull_release(mut s.hull)
-        return
-    }
-    let slot: u64 = int.widen(own.vehicle_id - base)
-    let id: u64 = int.widen(own.vehicle_id)
-    if slot >= MAX_REPLICATED_VEHICLES
-        || id >= list.len(s.net.remotes)
-        || !s.lifetimes.vehicles[slot].live
-        || s.net.remotes[id].count == 0u8 {
-        hull_release(mut s.hull)
-        return
-    }
-    let (
-        _,
-        kind,
-        _,
-        destroyed,
-    ) = server.unpack_vehicle_status(s.net.remotes[id].states[0u64].anim_stance_health)
-    if destroyed || kind > 2u8 {
-        hull_release(mut s.hull)
-        return
-    }
-    let generation = s.lifetimes.vehicles[slot].generation
-    let auth = hull_state_from_wire(
-        [own.veh_pos_x_mm, own.veh_pos_y_mm, own.veh_pos_z_mm],
-        [own.veh_vel_x_cms, own.veh_vel_y_cms, own.veh_vel_z_cms],
-        driver.rot_lo,
-        driver.rot_hi,
-        driver.ang_vel_mrads,
-    )
-    if s.hull.vehicle_id != own.vehicle_id || s.hull.generation != generation {
-        hull_seed(mut s.hull, own.vehicle_id, generation, kind, auth, state_tick)
-    } else {
-        hull_reconcile(mut s.hull, s.replica.map.world, state_tick, auth, s.net.input_ring)
-    }
-    if s.net.input_ring.has_latest {
-        hull_predict(
-            mut s.hull,
-            s.replica.map.world,
-            s.net.input_ring.latest_tick,
-            s.net.input_ring,
-        )
-    }
-    apply_driver_motion(mut s.predictor.current, s.hull)
-}
-
-fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[(), String] {
-    let Some(
-        (length, baseline, receipt),
-    ) = server.read_snapshot_aim(s.open_plain, s.match_epoch, s.client_id) else {
-        s.stats.decode_failures += 1u64
-        return Error("invalid dated snapshot")
-    }
-    let Some(world) = server.read_snapshot_world(s.open_plain) else {
-        s.stats.decode_failures += 1u64
-        return Error("invalid snapshot world section")
-    }
-    let Some(shots) = server.read_snapshot_shots(s.open_plain) else {
-        s.stats.decode_failures += 1u64
-        return Error("invalid snapshot remote shots section")
-    }
-    list.truncate(mut s.open_plain, length)
-    let prior_blocks = s.net.ch1_completed
-    let last_input_tick = s.net.client_tick
-    let prior_clock = s.net.clock_ctrl
-    let mut auth_own = netcode.types.empty_own_player_state()
-    let Ok(
-        (snap_hdr, action),
-    ) = netcode.transport.client_handle_snapshot_payload(
-        mut s.net,
-        pkt_seq,
-        now_ns,
-        s.open_plain,
-        scoped fn(own: netcode.types.OwnPlayerState, _ring: netcode.input.ClientInputRing) {
-            auth_own = own
-        },
-    ) else {
-        s.stats.decode_failures += 1u64
-        return Error("client_handle_snapshot_payload failed")
-    }
-    let (own_seat, own_optic) = server.unpack_own_seat(auth_own.seat_idx)
-    auth_own.seat_idx = own_seat
-    let newest = !s.clock_est.valid || snap_hdr.server_tick > s.clock_est.newest_tick
-    let life_changed = newest && baseline.life != s.aim_baseline.life
-    terrain_history_note_snapshot(mut s.terrain, snap_hdr.server_tick, world.terrain_revision)
-    if newest {
-        s.aim_baseline = baseline
-        body_lifetimes_observe(
-            mut s.lifetimes,
-            mut s.net.remotes,
-            snap_hdr.server_tick,
-            world.vehicle_live,
-            world.vehicle_generation,
-            world.rubble_live,
-        )
-        match action {
-            Slew => {},
-            _ => {
-                s.net.client_tick = order.max(last_input_tick, s.net.client_tick - 1u32)
-                s.stats.clock_hard_snaps += 1u64
-            },
-        }
-    } else {
-        s.net.clock_ctrl = prior_clock
-        s.net.client_tick = last_input_tick
-    }
-    if life_changed {
-        s.net.input_ring.present = [false; 64]
-        s.fire_history = [server.empty_input_fire(); 64]
-        s.receipt_ack = 0u32
-        list.clear(mut s.shot_receipts)
-        s.predicted_shot_axis = None
-    }
-    if let Some(shot) = receipt {
-        let identity = shot.launch.identity
-        if identity.life_sequence == s.aim_baseline.life
-            && identity.shot_sequence == s.receipt_ack + 1u32
-            && shot.launch.input_sequence <= auth_own.ack_input_tick
-            && list.push_within(mut s.shot_receipts, shot) {
-            s.receipt_ack = identity.shot_sequence
-            s.shot_receipts_seen += 1u64
-        }
-    }
-    clock_estimate_on_snapshot(mut s.clock_est, snap_hdr.server_tick, now_ns)
-    if s.net.ch1_completed > prior_blocks
-        && s.net.reassembler.active_block_id == s.next_carve_block {
-        let total: u64 = int.widen(s.net.reassembler.total_bytes)
-        let count = total / server.VOXEL_CARVE_WIRE_BYTES
-        if count == 0u64
-            || count > server.CH1_CARVES_PER_BLOCK
-            || total % server.VOXEL_CARVE_WIRE_BYTES != 0u64 {
-            return Error("invalid Ch 1 carve batch size")
-        }
-        for i in 0u64 .. count {
-            let Some(
-                cmd,
-            ) = server.decode_voxel_carve_cmd(
-                s.net.reassembler.buf,
-                s.net.reassembler.total_bytes,
-                i * server.VOXEL_CARVE_WIRE_BYTES,
-            ) else {
-                return Error("invalid Ch 1 carve")
-            }
-            terrain_history_stage(mut s.terrain, s.replica.map.world, cmd)
-            let removed = replica_apply_carve(mut s.replica, cmd)
-            terrain_history_commit(mut s.terrain, s.replica.map.world)
-            s.stats.carves_applied += 1u64
-            s.stats.carved_voxels += int.widen(removed)
-            if removed != 0u32 {
-                hull_notify_carve(mut s.hull, cmd)
-                if let Error(_) = bound bytes 0 {
-                    carve_audio_events(mut s.audio, s.replica, cmd, removed)
-                } {
-                    s.stats.bound_refusals += 1u64
-                }
-            }
-        }
-        s.next_carve_block = int.wrapping_add(s.next_carve_block, 1u16)
-    }
-    // Own-player reconciliation (allocation-free, strictly under `bound bytes 0`).
-    // When a command is missing, the server still advances. Replay from the state tick, while
-    // the transport retains the last consumed input acknowledgement.
-    let mut simulation_own = auth_own
-    simulation_own.ack_input_tick = snap_hdr.server_tick
-    if newest && (life_changed || auth_own.teleport_seq != s.deploy_seq) {
-        s.deploy_seq = auth_own.teleport_seq
-        s.pending_loadout = None
-        let (_, _, _, _, _, class_id, _, _) = server.unpack_own_stance_flags(auth_own.stance_flags)
-        weapon_predictor_deploy(
-            mut s.predictor.weapon,
-            class_id,
-            (auth_own.stance_flags & server.OWN_LOADOUT_DMR) != 0u16,
-            own_optic,
-        )
-        s.predictor.current.weapon = weapon_predictor_row(s.predictor.weapon)
-        predictor_seed(mut s.predictor, simulation_own, baseline, s.net.client_tick)
-        s.local_audio_motion = empty_audio_motion()
-        hull_release(mut s.hull)
-    }
-    if newest {
-        if let Error(_) = bound bytes 0 {
-            audio_remote_snapshot(mut s, snap_hdr.server_tick, shots)
-        } {
-            s.stats.bound_refusals += 1u64
-        }
-    }
-    if newest {
-        if let Error(
-            (),
-        ) = reconcile_bounded(
-            mut s.predictor,
-            s.replica.map.world,
-            simulation_own,
-            baseline,
-            s.net.client_tick,
-        ) {
-            s.stats.bound_refusals += 1u64
-        }
-        if let Error(_) = bound bytes 0 {
-            reconcile_driver(mut s, auth_own, world, snap_hdr.server_tick)
-        } {
-            s.stats.bound_refusals += 1u64
-        }
-    }
-    let prior_life = s.hud.vm.life_state
-    let prior_health = s.hud.vm.health
-    while let Some(ev) = netcode.transport.client_next_control_event(mut s.net) {
-        if ev.kind == server.CH0_EV_LOADOUT_RESULT {
-            let request_id: u16 = int.truncate(ev.param_a)
-            if ev.actor_id == s.client_id && request_id != 0u16 && request_id == s.last_loadout_id {
-                s.pending_loadout = None
-                s
-                    .loadout_result = Some(server.LoadoutResult(
-                    request_id,
-                    status: ev.flags,
-                    spawn_kind: int.truncate(ev.param_b),
-                    spawn_target_id: ev.target_id,
-                ))
-            }
-            continue
-        }
-        if let Error(_) = bound bytes 0 {
-            audio_control_event(mut s, ev)
-        } {
-            s.stats.bound_refusals += 1u64
-        }
-        hud_apply_control_event(mut s.hud, ev)
-        s.stats.ch0_events += 1u64
-    }
-    if newest {
-        hud_apply_own_state(mut s.hud, auth_own, snap_hdr.server_tick)
-        hud_apply_bandage_state(
-            mut s.hud,
-            world.bandages_left,
-            server.bandage_progress_from_q8(world.bandage_progress_q8),
-            world.bandage_ally_prompt,
-        )
-        hud_apply_support_state(mut s.hud, world.support)
-        hud_apply_vehicle_respawns(mut s.hud, world.vehicle_respawn_s)
-        s.iv.charges = world.support.charges
-        s.iv.charge_count = world.support.charge_count
-        s.stats.last_snap_hdr = snap_hdr
-    } else {
-        s.hud.vm.life_state = prior_life
-        s.hud.vm.health = prior_health
-    }
-    if s.predictor.seeded {
-        s.hud.vm.stance = server.character_stance_to_u8(s.predictor.current.capsule.stance)
-    }
-    hud_apply_weapon(mut s.hud, s.predictor.current.weapon)
-    s.stats.snapshots += 1u64
-    Ok(())
-}
-
-/// A session that misses its own deadline by this much was not running: the process stalled
-/// (a window drag, a suspended or loaded host, a long pause) and resumes rather than ending.
-pub const SESSION_STALL_NS: u64 = 500000000u64
 
 /// Resumes a session whose process stopped running: what the socket queued meanwhile is stale and
 /// is dropped as lost, the clock controller starts over from the fresh round trips of the next
@@ -1111,29 +482,7 @@ pub fn session_resume_after_stall(mut s: ClientSession, clk: Clock) waits {
     }
     list.clear(mut s.rx_buf)
     list.clear(mut s.rx_pkts)
-    let now = host.mono_ns(clk)
-    let snaps = s.net.clock_ctrl.hard_snap_count
-    s.net.clock_ctrl = netcode.clock.new_clock_controller(s.tick_hz)
-    s.net.clock_ctrl.hard_snap_count = snaps
-    // Acknowledgements of inputs sent before the stall would date round trips by the stall.
-    s.net.sent_seqs = [0u64; 64]
-    s.stats.highest_pkt_seq = 0u32
-    if s.clock_est.valid {
-        s.clock_est.newest_recv_ns = now
-    } else {
-        s.connected_ns = now
-    }
-    if let Some(pending) = s.pending_loadout {
-        s
-            .pending_loadout = Some(PendingLoadout(
-            request: pending.request,
-            request_id: pending.request_id,
-            started_ns: None,
-            retry_ns: now,
-        ))
-    }
-    s.last_snapshot_age_ms = 0u64
-    s.stats.stall_resumes += 1u64
+    session_core_resume_after_stall(mut s.core, host.mono_ns(clk))
 }
 
 // Drains inbound UDP datagrams (Ch 2 snapshots + relayed encrypted `PKT_VOIP` payloads).
@@ -1143,10 +492,10 @@ pub fn session_poll(
     timeout_ns: u64,
 ) -> Result[u64, String] waits {
     let now = host.mono_ns(clk)
-    s.last_snapshot_age_ms = session_snapshot_age_ms(s, now)
+    s.core.last_snapshot_age_ms = session_core_snapshot_age_ms(s.core, now)
     let wait = poll_loadout_retry(mut s, now, timeout_ns)?
     let Ok(got) = receive_datagrams(mut s.sock, mut s.rx_buf, mut s.rx_pkts, clk, wait) else {
-        s.last_snapshot_age_ms = session_snapshot_age_ms(s, host.mono_ns(clk))
+        s.core.last_snapshot_age_ms = session_core_snapshot_age_ms(s.core, host.mono_ns(clk))
         return Ok(0u64)
     }
     if host.mono_ns(clk) > now + wait + SESSION_STALL_NS {
@@ -1158,164 +507,39 @@ pub fn session_poll(
     for pi in 0u64 .. got {
         let UdpPacket(at: p_at, len: p_len, ..) = s.rx_pkts[pi]
         copy_packet(s.rx_buf, p_at, p_len, mut s.pkt)
-        if p_len > s.stats.max_wire_bytes {
-            s.stats.max_wire_bytes = p_len
+        if p_len > s.core.stats.max_wire_bytes {
+            s.core.stats.max_wire_bytes = p_len
         }
         let opened = netcode.wire.open_packet(
             s.opener,
-            mut s.net.replay,
+            mut s.core.net.replay,
             server.SERVER_MAX_DATAGRAM_BYTES,
             s.pkt,
             s.empty_extra,
-            mut s.open_plain,
+            mut s.core.open_plain,
         )
         let Ok((hdr, _)) = opened else {
-            s.stats.open_failures += 1u64
+            s.core.stats.open_failures += 1u64
             continue
         }
-        note_inbound_seq(mut s, hdr.pkt_seq)
-        if hdr.pkt_type == server.PKT_VOIP {
-            if let Ok(vp) = server.decode_voip_wire(s.open_plain) {
-                let vf = VoipFrame(
-                    seq: vp.seq,
-                    speaker_id: vp.speaker_id,
-                    squad: vp.squad,
-                    len: vp.payload_len,
-                    payload: vp.payload,
-                )
-                if voip_ingest_inbound(mut s.voip, vf, s.net.client_tick) {
-                    s.stats.voip_received += 1u64
-                }
-            }
-            continue
+        if session_core_ingest_opened(mut s.core, hdr.pkt_type, hdr.pkt_seq, host.mono_ns(clk))? {
+            handled += 1u64
         }
-        if hdr.pkt_type != netcode.types.PKT_SNAPSHOT {
-            s.stats.non_snapshot_packets += 1u64
-            continue
-        }
-        handle_snapshot(mut s, hdr.pkt_seq, host.mono_ns(clk))?
-        handled += 1u64
     }
-    s.last_snapshot_age_ms = session_snapshot_age_ms(s, host.mono_ns(clk))
+    s.core.last_snapshot_age_ms = session_core_snapshot_age_ms(s.core, host.mono_ns(clk))
     Ok(handled)
 }
 
-// Per render frame: rebuild P3 interpolation and refresh
-// minimap/contacts/squad/capture/vehicle HUD, VoIP talkers, and net telemetry.
-fn render_driver_hull(mut iv: InterpView, hull: HullPredictor) -> Option[u64] noalloc {
-    if hull.vehicle_id == 0u16 {
-        return None
-    }
-    let slot: u64 = int.widen(hull.vehicle_id - server.SERVER_VEHICLE_ENTITY_BASE)
-    if !iv.vehicles[slot].active {
-        return None
-    }
-    let pose = hull_state(hull)
-    iv.vehicles[slot].x = pose.pos.x
-    iv.vehicles[slot].y = pose.pos.y
-    iv.vehicles[slot].z = pose.pos.z
-    iv.vehicles[slot].rotation = pose.rot
-    iv.vehicles[slot].sample_tick = hull.tick
-    Some(slot)
-}
-
-// Sparks and a clank where a repair tool works on a hull, a few times a second: the local
-// soldier's while fire is held on a damaged friendly hull, and every remote whose snapshot says
-// its repair tool is working.
-fn session_mend_sparks(mut s: ClientSession, me: PredictedFrame, now_ns: u64) {
-    if now_ns < s.mend_spark_ns + MEND_SPARK_NS {
-        return
-    }
-    let mut any = false
-    let mend = s.hud.vm.mend
-    if mend.valid
-        && mend.hull_hp < mend.hull_max
-        && me.cmd.buttons & netcode.types.BTN_FIRE != 0u16
-        && me.weapon.switch_cooldown_ticks == 0u16 {
-        let (lx, ly, lz) = server.yaw_pitch_to_look(me.cmd.yaw_q16, me.cmd.pitch_q16)
-        audio_event_push(mut s.audio, EvRepair(mend.point, math3d.vec3.new(-lx, -ly, -lz)))
-        any = true
-    }
-    let ecount: u64 = int.widen(s.iv.count)
-    for ei in 0u64 .. ecount {
-        let e = s.iv.entities[ei]
-        if e.entity_id == s.client_id
-            || !e.fired
-            || e.weapon_id != game_rules.WPN_REPAIR_TOOL
-            || e.vehicle_id != 0u16 {
-            continue
-        }
-        let (lx, ly, lz) = server.yaw_pitch_to_look(e.yaw_q16, e.pitch_q16)
-        let dir = math3d.vec3.new(lx, ly, lz)
-        let eye = math3d.vec3.new(e.x, e.y + server.stance_eye_height_m(e.stance), e.z)
-        if let Some((_, point)) = mend_hull_on_ray(s.iv, e.team, eye, dir) {
-            audio_event_push(mut s.audio, EvRepair(point, math3d.vec3.scale(dir, -1.0f32)))
-            any = true
-        }
-    }
-    if any {
-        s.mend_spark_ns = now_ns
-    }
-}
-
-const MEND_SPARK_NS: u64 = 110000000u64
-
 pub fn session_render(mut s: ClientSession, clk: Clock) {
-    let now_ns = host.mono_ns(clk)
-    s.last_snapshot_age_ms = session_snapshot_age_ms(s, now_ns)
-    let est = clock_estimate_server_tick(s.clock_est, now_ns)
-    interp_render_all(mut s.iv, s.net.remotes, s.lifetimes, est, s.client_id)
-    let driven = render_driver_hull(mut s.iv, s.hull)
-    pose_view_vehicle_rigs(mut s.iv, mut s.rig, s.replica.map.world, s.terrain, driven)
-    let me = s.predictor.current
-    hud_set_minimap(mut s.hud, me.capsule.position.x, me.capsule.position.z, me.cmd.yaw_q16, s.iv)
-    hud_update_nearby_vehicle(mut s.hud, me.capsule.position, s.iv)
-    let (lx, ly, lz) = server.yaw_pitch_to_look(me.cmd.yaw_q16, me.cmd.pitch_q16)
-    let me_eye = math3d.vec3.new(
-        me.capsule.position.x,
-        me.capsule.position.y
-            + server.stance_eye_height_m(server.character_stance_to_u8(me.capsule.stance)),
-        me.capsule.position.z,
-    )
-    hud_update_mend_target(mut s.hud, me_eye, math3d.vec3.new(lx, ly, lz), s.iv)
-    session_mend_sparks(mut s, me, now_ns)
-    voip_expire_talkers(mut s.voip, s.net.client_tick)
-    hud_apply_talkers(mut s.hud, s.voip)
-    let ctrl = s.net.clock_ctrl
-    let rtt_ns: f64 = ctrl.rtt.srtt_ns
-    let jit_ns: f64 = netcode.clock.one_way_jitter_ns(ctrl.rtt)
-    let recv: f64 = float.from_int(s.stats.snapshots)
-    let lost: f64 = float.from_int(s.stats.lost_pkts)
-    let loss = if float.gt(recv + lost, 0.0) {
-        lost / (recv + lost) * 100.0
-    } else {
-        0.0
-    }
-    s
-        .hud
-        .vm
-        .net = NetTelemetry(
-        synced: ctrl.synced,
-        rtt_ms: float.narrow(rtt_ns / 1000000.0),
-        jitter_ms: float.narrow(jit_ns / 1000000.0),
-        loss_pct: float.narrow(loss),
-        clock_slew_pct: float.narrow((ctrl.relative_speed - 1.0) * 100.0),
-        target_depth_ticks: float.narrow(ctrl.target_depth_ticks),
-        duel_count: s.stats.last_snap_hdr.duel_count,
-        entity_count: s.iv.count,
-        reconcile_snaps: s.predictor.stats.snaps,
-        last_reconcile_error_m: s.predictor.stats.last_error_m,
-        reconcile_resets: s.predictor.stats.hard_resets,
-        snapshot_age_ms: s.last_snapshot_age_ms,
-    )
+    session_core_render(mut s.core, host.mono_ns(clk))
 }
 
 pub fn close_session(take session: ClientSession) waits {
     let mut s = take session
-    let counter = s.net.next_send_seq
+    let counter = s.core.net.next_send_seq
     let header = netcode.types.PacketOuterHeader(
         pkt_type: netcode.types.PKT_DISCONNECT,
-        conn_id: s.conn_id,
+        conn_id: s.core.conn_id,
         pkt_seq: int.truncate(counter),
     )
     if let Ok(

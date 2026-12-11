@@ -364,8 +364,6 @@ fn prepare_audio(
     (Some(take bridge), take notice)
 }
 
-// The view's yaw and pitch: the player's look, turned toward the killer while the death camera
-// holds on them (`client_core.death_focus`).
 fn view_aim(
     frame: client_core.PredictedFrame,
     hz: u32,
@@ -373,41 +371,7 @@ fn view_aim(
     pitch_q16: i16,
     focus: Option[(u16, i16, f32)],
 ) -> (f32, f32) noalloc {
-    let (yaw, pitch) = own_view_aim(frame, hz, yaw_q16, pitch_q16)
-    let Some((focus_yaw, focus_pitch, w)) = focus else {
-        return (yaw, pitch)
-    }
-    let fy: f32 = float.from_int(focus_yaw)
-    let fp: f32 = float.from_int(focus_pitch)
-    let to_yaw = fy * (math3d.TAU / 65536.0f32)
-    let to_pitch = fp * (math3d.FRAC_PI_2 / 32768.0f32)
-    let turn = to_yaw - yaw
-    let shortest = turn - math3d.TAU * float.round(turn / math3d.TAU)
-    (yaw + shortest * w, pitch + (to_pitch - pitch) * w)
-}
-
-fn own_view_aim(
-    frame: client_core.PredictedFrame,
-    hz: u32,
-    yaw_q16: u16,
-    pitch_q16: i16,
-) -> (f32, f32) noalloc {
-    if frame.life_state == game_rules.LIFE_DOWNED {
-        let (sway_yaw, sway_pitch) = client_core.downed_view_sway_rad(frame.tick, hz)
-        let yaw: f32 = float.from_int(yaw_q16)
-        let pitch: f32 = float.from_int(pitch_q16)
-        return (
-            yaw * (math3d.TAU / 65536.0f32) + sway_yaw,
-            pitch * (math3d.FRAC_PI_2 / 32768.0f32) + sway_pitch,
-        )
-    }
-    if frame.vehicle_id != 0u16 {
-        let yaw: f32 = float.from_int(yaw_q16)
-        let pitch: f32 = float.from_int(pitch_q16)
-        return (yaw * (math3d.TAU / 65536.0f32), pitch * (math3d.FRAC_PI_2 / 32768.0f32))
-    }
-    let aim = game_rules.aim_view(yaw_q16, pitch_q16, server.weapon_aim_state(frame.weapon))
-    (aim.yaw_rad, aim.pitch_rad)
+    client_core.view_aim(frame, hz, yaw_q16, pitch_q16, focus)
 }
 
 fn seed_pages(
@@ -429,25 +393,6 @@ fn seed_pages(
         },
         Error(_) => Error("initial meshing refused its allocation bound"),
     }
-}
-
-fn update_pages(
-    mut pool: client_render.ChunkPagePool,
-    mut replica: client_core.VoxelReplica,
-    clock: Clock,
-) -> Result[(), String] {
-    let update = bound bytes 0 {
-        let _ = client_render.pool_begin_frame(mut pool)
-        let until = host.mono_ns(clock) + 500000u64
-        let remeshed = client_render.pool_schedule_replica_dirty(mut pool, mut replica)
-        if remeshed != 0u32 && host.mono_ns(clock) < until {
-            let _ = client_render.pool_schedule_replica_dirty(mut pool, mut replica)
-        }
-    }
-    if let Error(_) = update {
-        return Error("dirty chunk meshing refused its allocation bound")
-    }
-    Ok(())
 }
 
 fn prepare_scene_map(
@@ -501,6 +446,55 @@ fn present_match(
     }
 }
 
+fn step_desktop_match_frame(
+    mut encoder: client_render.FrameEncoderState,
+    mut scene: client_render.SceneBuffers,
+    mut fx: Effects,
+    mut pool: client_render.ChunkPagePool,
+    mut replica: client_core.VoxelReplica,
+    prediction: client_core.PredictedFrame,
+    vm: client_core.HudViewModel,
+    iv: client_core.InterpView,
+    client_id: u16,
+    hz: u32,
+    draw: ui_im.DrawList,
+    locked: bool,
+    clk: Clock,
+    cam: client_render.CameraParams,
+    width: u16,
+    height: u16,
+) -> Result[client_render.MatchFrameStep, String] {
+    let until = host.mono_ns(clk) + 500000u64
+    client_render.step_match_frame(
+        mut encoder,
+        mut pool,
+        mut scene,
+        mut replica,
+        prediction,
+        vm,
+        iv,
+        client_id,
+        hz,
+        draw,
+        locked,
+        cam,
+        width,
+        height,
+        scoped fn() -> bool {
+            host.mono_ns(clk) < until
+        },
+        scoped fn(
+            p: client_render.ChunkPagePool,
+            encode_cam: client_render.CameraParams,
+            sb: client_render.SceneBuffers,
+            scene_time: f32,
+        ) -> (u32, u32, u32) {
+            fx_prepare(mut fx, p, encode_cam, sb, scene_time)
+            (fx.solid_count, fx.alpha_count, fx.light_count)
+        },
+    )
+}
+
 fn render_match_frame(
     mut gpu: Gpu,
     mut pool: client_render.ChunkPagePool,
@@ -517,75 +511,29 @@ fn render_match_frame(
     begin_ns: u64,
     late: scoped fn(mut gfx.Context) -> Result[Option[(f32, f32)], String] waits,
 ) -> Result[(), String] waits {
-    update_pages(mut pool, mut replica, clk)?
+    let step = step_desktop_match_frame(
+        mut gpu.encoder,
+        mut gpu.scene,
+        mut gpu.fx,
+        mut pool,
+        mut replica,
+        prediction,
+        vm,
+        iv,
+        client_id,
+        hz,
+        draw,
+        locked,
+        clk,
+        cam,
+        gpu.targets.width,
+        gpu.targets.height,
+    )?
+    gpu.eye_delta_m = step.eye_delta_m
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
-    let map = replica.map.layout
-    let mut body = client_core.empty_remote_render()
-    body.entity_id = client_id
-    body.x = prediction.capsule.position.x
-    body.y = prediction.capsule.position.y
-    body.z = prediction.capsule.position.z
-    body.yaw_q16 = prediction.cmd.yaw_q16
-    body.pitch_q16 = prediction.cmd.pitch_q16
-    body.health = vm.health
-    gpu
-        .scene
-        .speed_mps = math3d
-        .vec3
-        .length(math3d.vec3.new(
-        prediction.capsule.velocity.x,
-        0.0f32,
-        prediction.capsule.velocity.z,
-    ))
-    // Placing a breaching charge holds the hands down at the surface for the placing time.
-    let placing = prediction.weapon.active_slot == game_rules.SLOT_CHARGE
-        && prediction.weapon.fire_cooldown_ticks != 0u16
-    gpu
-        .scene
-        .equipment_action = if placing || prediction.cmd.buttons & netcode.types.BTN_FIRE != 0u16 {
-        1.0f32
-    } else {
-        0.0f32
-    }
-    body.life_state = prediction.life_state
-    body.stance = vm.stance
-    body.class_id = vm.class_id
-    body.team = vm.local_team
-    body.reloading = prediction.weapon.reload_ticks_remaining != 0u16
-    body.vaulting = prediction.vehicle_id == 0u16 && server.soldier_vaulting(prediction.capsule)
-    body.vehicle_id = prediction.vehicle_id
-    // On foot the seat carries the bail-out state, as it does for other soldiers.
-    body.seat_idx = if prediction.vehicle_id == 0u16 {
-        prediction.air.state
-    } else {
-        prediction.seat_idx
-    }
-    gpu.encoder.local_body = Some(body)
-    gpu.encoder.scene_time = float.narrow(iv.server_est_tick) / (float.from_int(hz) : f32)
-    gpu
-        .encoder
-        .draw_viewmodel = locked
-        && prediction.life_state == game_rules.LIFE_ALIVE
-        && (
-            prediction.vehicle_id == 0u16
-                || client_core.rider_armed(iv, prediction.vehicle_id, prediction.seat_idx)
-        )
-    gpu.encoder.grade = if prediction.life_state == game_rules.LIFE_DOWNED {
-        let down_tick: f64 = float.from_int(vm.downed_server_tick)
-        let since: f64 = (iv.server_est_tick - down_tick) / (float.from_int(hz) : f64)
-        client_render.downed_screen_grade(float.narrow(since), game_rules.DOWNED_DURATION_S)
-    } else {
-        client_render.no_screen_grade()
-    }
-    // Both GPU camera passes add the stance offset to the supplied base height.
-    let mut base_cam = cam
-    base_cam
-        .pos_m
-        .y -= client_core.presented_eye_height_m(body.life_state, body.stance) -
-        server.PLAYER_EYE_HEIGHT_M
-    gfx_result(gpu_encode(mut gpu, pool, base_cam, iv, prediction.weapon, map, draw))?
+    gfx_result(gpu_finish_encoded_frame(mut gpu, replica.map.layout, draw))?
     let (yaw, pitch) = option.unwrap_or(late(mut gpu.ctx)?, (cam.yaw_rad, cam.pitch_rad))
-    gfx_result(gpu_submit(mut gpu, clk, yaw, pitch, base_cam.pos_m, begin_ns))
+    gfx_result(gpu_submit(mut gpu, clk, yaw, pitch, step.base_cam.pos_m, begin_ns))
 }
 
 fn keep_frame_angles(mut _ctx: gfx.Context) -> Result[Option[(f32, f32)], String] {
@@ -713,20 +661,7 @@ fn live_optic(
     shown: client_core.ShownMatch,
     settings: client_core.PlayerSettings,
 ) -> client_core.DesktopOptic noalloc {
-    let weapon = shown.view.own.weapon
-    // A soldier who is not alive holds no sight, whatever blend the last aimed tick left.
-    let blend = if shown.view.own.life_state == game_rules.LIFE_ALIVE {
-        weapon.ads_blend
-    } else {
-        0.0f32
-    }
-    client_core.desktop_optic(
-        client_core.weapon_row_active_id(weapon),
-        game_rules.row_active_optic(weapon),
-        blend,
-        settings.hip_fov_y_deg,
-        settings.ads_ratio,
-    )
+    client_core.live_optic(shown, settings)
 }
 
 fn live_camera(
@@ -735,40 +670,7 @@ fn live_camera(
     gpu: Gpu,
     now: u64,
 ) -> client_render.CameraParams noalloc {
-    let (
-        yaw,
-        pitch,
-    ) = view_aim(
-        shown.view.own,
-        shown.view.tick_hz,
-        int.narrow(input.look.yaw),
-        int.narrow(input.look.pitch),
-        client_core.death_focus(shown.view.vm),
-    )
-    let head = client_core.camera_eye_at(
-        mut shown.camera,
-        shown.presented.replica.map.world,
-        shown.view.own,
-        shown.view.vm.stance,
-        now,
-    )
-    let (
-        eye,
-        seat_yaw,
-        seat_pitch,
-    ) = client_core.seat_view(mut shown, input.seat_look, head, yaw, pitch, now)
-    let w: f32 = float.from_int(gpu.targets.width)
-    let h: f32 = float.from_int(gpu.targets.height)
-    client_render.CameraParams(
-        pos_m: eye,
-        yaw_rad: seat_yaw,
-        pitch_rad: seat_pitch,
-        fov_y_deg: live_optic(shown, input.settings).fov_y_deg,
-        aspect: w / h,
-        z_near: 0.1f32,
-        z_far: 256.0f32,
-        cull_widen_rad: 0.20f32,
-    )
+    client_render.match_camera(mut shown, input, gpu.targets.width, gpu.targets.height, now)
 }
 
 // A gunner watching from the chase camera sees the crosshair where their fire lands.
@@ -776,22 +678,12 @@ fn chase_aim_mark(
     shown: client_core.ShownMatch,
     input: client_core.ControlState,
 ) -> Option[math3d.Vec3] noalloc {
-    if !input.seat_look.chase {
-        return None
-    }
-    client_core.gunner_aim_point(shown, input.seat_look)
+    client_core.chase_aim_mark(shown, input)
 }
 
 // The HUD projects its world markers through the same camera the frame is drawn from.
 fn hud_eye(camera: client_render.CameraParams) -> client_core.HudEye noalloc {
-    client_core.HudEye(
-        x: camera.pos_m.x,
-        y: camera.pos_m.y,
-        z: camera.pos_m.z,
-        yaw_rad: camera.yaw_rad,
-        pitch_rad: camera.pitch_rad,
-        fov_y_deg: camera.fov_y_deg,
-    )
+    client_render.hud_eye_for_camera(camera)
 }
 
 fn live_audio(
