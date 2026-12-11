@@ -2662,6 +2662,142 @@ fn exercise_map_edge_capsule(mut srv: MatchServer) -> Result[(), String] {
     Ok(())
 }
 
+// Proves the 8-shard `MovePlayers` path routes through `step_soldier_static` identically to the
+// single-unit `step_soldier` path across all 8 shards: map-edge clamping (`keep_inside_map`),
+// landing slowdown (`SOLDIER_LANDING_SPEED_SCALE`), and bit-for-bit capsule parity hold.
+@test
+fn law_sharded_movement_uses_step_soldier_static(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut cfg_single = default_test_server_cfg(14088u64, 0x14088a01u64, false)
+    cfg_single.shards = 1u64
+    let mut cfg_sharded = default_test_server_cfg(14088u64, 0x14088a01u64, false)
+    cfg_sharded.shards = DEFAULT_MATCH_SHARDS
+    let mut srv_single = result.unwrap(new_match_server(network, clk, tasks, cfg_single))
+    let mut srv_sharded = result.unwrap(new_match_server(network, clk, tasks, cfg_sharded))
+    let checked = exercise_sharded_capsule_parity(mut srv_single, mut srv_sharded)
+    close_match_server(take srv_single)
+    close_match_server(take srv_sharded)
+    checked
+}
+
+fn place_law_capsule(mut srv: MatchServer, pid: u64, ch: physics.character.Character) {
+    game_rules.set_player_position(mut srv.rules, pid, ch.position.x, ch.position.y, ch.position.z)
+    srv.peer_chars[pid] = ch
+    srv.peer_last_px[pid] = ch.position.x
+    srv.peer_last_py[pid] = ch.position.y
+    srv.peer_last_pz[pid] = ch.position.z
+    srv.peer_air[pid] = AIR_STATE_NONE
+}
+
+fn ground_state_tag(gs: physics.character.GroundState) -> u8 noalloc {
+    match gs {
+        OnGround => 0u8,
+        InAir => 1u8,
+        Vaulting => 2u8,
+        _ => 3u8,
+    }
+}
+
+fn exercise_sharded_capsule_parity(
+    mut srv_single: MatchServer,
+    mut srv_sharded: MatchServer,
+) -> Result[(), String] waits {
+    require(
+        list.len(srv_single.shards) == 0u64 && list.len(srv_sharded.shards) == DEFAULT_MATCH_SHARDS,
+        "expected unsharded vs 8-shard match servers",
+    )?
+    let _ = result.unwrap(fill_bots(mut srv_single, 8u16))
+    let _ = result.unwrap(fill_bots(mut srv_sharded, 8u16))
+    let base_slot = SERVER_MAX_PLAYERS - DEFAULT_MATCH_SHARDS
+    for pid in base_slot .. SERVER_MAX_PLAYERS {
+        require(
+            option.is_some(srv_single.bots[pid]) && option.is_some(srv_sharded.bots[pid]),
+            "fill_bots did not populate all 8 top slots",
+        )?
+    }
+    let half = conquest_map.VOXEL_SIZE_M
+    let extent_x = float.from_int(conquest_map.MAP_SIZE_X) * half
+    let ground_y = float.from_int(conquest_map.GROUND_TOP_Y) * half
+    // Plain open ground near the east edge, clear of walls and canal.
+    let gx = 252i32
+    let gz = 96i32
+    require(
+        !voxel.world_is_solid(srv_sharded.map.world, gx, conquest_map.GROUND_TOP_Y, gz)
+            && voxel.world_is_solid(
+                srv_sharded.map.world,
+                gx,
+                conquest_map.GROUND_TOP_Y - 1i32,
+                gz,
+            ),
+        "sharded capsule parity fixture has no open ground",
+    )?
+    // First bot slot: starts past +X map edge with outward velocity -> `keep_inside_map`.
+    let mut edge_ch = default_player_capsule(
+        math3d.vec3.new(extent_x + 6.0f32, ground_y, (float.from_int(gz) + 0.5f32) * half),
+        0.0f32,
+    )
+    edge_ch.velocity = math3d.vec3.new(4.0f32, 0.0f32, 0.0f32)
+    place_law_capsule(mut srv_single, base_slot, edge_ch)
+    place_law_capsule(mut srv_sharded, base_slot, edge_ch)
+    // Second bot slot: falls fast onto ground while moving inward -> `SOLDIER_LANDING_SPEED_SCALE`.
+    let mut land_ch = default_player_capsule(
+        math3d.vec3.new(
+            (float.from_int(gx) + 0.5f32) * half,
+            ground_y + 0.02f32,
+            (float.from_int(gz) + 0.5f32) * half,
+        ),
+        0.0f32,
+    )
+    land_ch.ground_state = physics.character.InAir
+    land_ch.velocity = math3d.vec3.new(-6.8f32, -3.0f32, 0.0f32)
+    place_law_capsule(mut srv_single, base_slot + 1u64, land_ch)
+    place_law_capsule(mut srv_sharded, base_slot + 1u64, land_ch)
+    let base_ns = srv_single.match_start_ns
+    let dt_ns = srv_single.tick_dt_ns
+    for step in 1u64 ..= 5u64 {
+        let now_ns = base_ns + step * dt_ns
+        let rep_single = server_step_tick_at(mut srv_single, now_ns)
+        let rep_sharded = server_step_tick_at(mut srv_sharded, now_ns)
+        require(
+            rep_single.bound_zero_ok && rep_sharded.bound_zero_ok,
+            "sharded capsule parity tick refused bound bytes 0",
+        )?
+        if step == 1u64 {
+            let s0 = srv_sharded.peer_chars[base_slot]
+            require(
+                float.le(s0.position.x, extent_x - s0.radius + 0.001f32)
+                    && float.eq(s0.velocity.x, 0.0f32),
+                "8-shard path bypassed keep_inside_map edge clamp",
+            )?
+            let s1 = srv_sharded.peer_chars[base_slot + 1u64]
+            require(
+                ground_state_tag(s1.ground_state) == 0u8
+                    && float.lt(float.abs(s1.velocity.x), 5.2f32),
+                "8-shard path bypassed step_soldier_static landing slowdown",
+            )?
+        }
+        for pid in base_slot .. SERVER_MAX_PLAYERS {
+            let a = srv_single.peer_chars[pid]
+            let b = srv_sharded.peer_chars[pid]
+            require(
+                float.to_bits32(a.position.x) == float.to_bits32(b.position.x)
+                    && float.to_bits32(a.position.y) == float.to_bits32(b.position.y)
+                    && float.to_bits32(a.position.z) == float.to_bits32(b.position.z)
+                    && float.to_bits32(a.velocity.x) == float.to_bits32(b.velocity.x)
+                    && float.to_bits32(a.velocity.y) == float.to_bits32(b.velocity.y)
+                    && float.to_bits32(a.velocity.z) == float.to_bits32(b.velocity.z)
+                    && ground_state_tag(a.ground_state) == ground_state_tag(b.ground_state)
+                    && character_stance_to_u8(a.stance) == character_stance_to_u8(b.stance),
+                "8-shard capsule diverged from single-unit step_soldier",
+            )?
+        }
+    }
+    Ok(())
+}
+
 // A full 64-bot, ten-minute match: bots fight, every flag changes hands, nobody stands still
 // outside a seat or a hold, the bot crews lift both helis and drive a jeep. One law per seed, so
 // each ten-minute match fits a test's time budget and runs beside the other. How many flags one
