@@ -5,21 +5,23 @@ Builds the two freestanding Wasm32 compute modules (`server` MatchCore and
 `client_render` BrowserClient) with `hirsel sdk ts --locked --target wasm32`,
 and bundles:
   - web_client/shaders/out/* (22 validated WGSL shaders + manifest.json)
-  - gfx@1.5.5 web/hgfx_webgpu.js + web/hgfx_cmd.wasm
-  - hirsel-sdk compute-worker/index.mjs -> compute-worker.mjs
+  - gfx@1.5.6 (94d81465) web/hgfx_webgpu.js + web/hgfx_cmd.wasm
+  - hirsel-sdk (76caaafd) compute-worker/index.mjs -> compute-worker.mjs
   - stencil_atlas.bin (1024x256 R8 SDF decal atlas from client_app/build_assets.py)
-  - thin browser shell JS/HTML (index.html, client_app.mjs, server_worker.mjs,
-    web_audio.mjs, input_map.mjs)
+  - thin browser shell JS/HTML (index.html, boot.mjs, client_app.mjs,
+    server_worker.mjs, web_audio.mjs, input_map.mjs)
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import os
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -27,18 +29,31 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 WEB_CLIENT = Path(__file__).resolve().parent
 DEFAULT_OUT = WEB_CLIENT / "dist"
-DEFAULT_HIRSEL = Path(os.environ.get("HIRSEL", "/workspace/code/ramshoot-toolchain/CURRENT/hirsel"))
 DEFAULT_CACHE = Path(os.environ.get("HIRSEL_CACHE_DIR", str(Path.home() / ".cache/hirsel/store")))
-DEFAULT_COMPUTE_WORKER = Path(
-    os.environ.get(
-        "HIRSEL_COMPUTE_WORKER",
-        "/workspace/code/hirsellang/crates/hirsel-sdk/compute-worker/index.mjs",
-    )
+DEFAULT_DOWNLOAD_CACHE = Path(
+    os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))
+) / "ramshoot" / "web_client"
+LOCAL_TOOLCHAIN_HIRSEL = Path("/workspace/code/ramshoot-toolchain/CURRENT/hirsel")
+LOCAL_COMPUTE_WORKER = Path("/workspace/code/hirsellang/crates/hirsel-sdk/compute-worker/index.mjs")
+
+GFX_VERSION = "1.5.6"
+GFX_PIN = "94d81465963170547d22922c33ca44614e765ad9"
+GFX_RAW_BASE = f"https://raw.githubusercontent.com/hirsel-lang/gfx/{GFX_PIN}/web"
+GFX_FILES = {
+    "hgfx_webgpu.js": "997ebf24ef2422b6e12bb36b3821c9d7b2929692f7b3db6ecdc88ded991ff9bd",
+    "hgfx_cmd.wasm": "ef53dcd38b7086689b4a6f54c321fe3bc7171d51a1b87510cf95f3252e7027b9",
+}
+
+HIRSEL_PIN = "76caaafd181eb474de3d6a130f0a825236a347ba"
+COMPUTE_WORKER_URL = (
+    f"https://raw.githubusercontent.com/hirsel-lang/hirsel/{HIRSEL_PIN}/"
+    "crates/hirsel-sdk/compute-worker/index.mjs"
 )
-GFX_PIN = "56249af8dc84564217d125ed30e33396409a2900"
+COMPUTE_WORKER_SHA256 = "5fe5f8cf59725474b7d98dcbd4883c3d9382db23e4444afba03c3ed3571643cd"
 
 SHELL_FILES = [
     "index.html",
+    "boot.mjs",
     "client_app.mjs",
     "server_worker.mjs",
     "web_audio.mjs",
@@ -66,25 +81,71 @@ CLIENT_ENTRIES = [
 ]
 
 
-def resolve_gfx_web(explicit: Path | None) -> Path:
-    candidates: list[Path] = []
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def fetch_pinned(url: str, dst: Path, expected_sha256: str) -> Path:
+    if dst.is_file() and sha256_file(dst) == expected_sha256:
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "ramshoot-web-client-build"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = resp.read()
+    got = hashlib.sha256(data).hexdigest()
+    if got != expected_sha256:
+        raise SystemExit(
+            f"error: sha256 mismatch for {url}: expected {expected_sha256}, got {got}"
+        )
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    tmp.write_bytes(data)
+    os.replace(tmp, dst)
+    return dst
+
+
+def resolve_hirsel(explicit: Path | None) -> Path:
     if explicit is not None:
-        candidates.append(explicit)
-    if env_gfx := os.environ.get("GFX_DIR"):
-        candidates.append(Path(env_gfx))
-    candidates.extend([
-        Path("/tmp/ref-gfx"),
-        Path("/tmp/hirsel-scout-6/gfx"),
-        Path("/workspace/code/gfx"),
-    ])
-    for root in candidates:
-        web = root / "web"
-        if (web / "hgfx_webgpu.js").is_file() and (web / "hgfx_cmd.wasm").is_file():
-            return web
-    raise SystemExit(
-        f"error: could not locate gfx@1.5.5 ({GFX_PIN}) web/hgfx_webgpu.js + web/hgfx_cmd.wasm; "
-        "pass --gfx <checkout> or set GFX_DIR"
-    )
+        return explicit
+    if env_hirsel := os.environ.get("HIRSEL"):
+        return Path(env_hirsel)
+    if which_hirsel := shutil.which("hirsel"):
+        return Path(which_hirsel)
+    return LOCAL_TOOLCHAIN_HIRSEL
+
+
+def resolve_gfx_web(explicit: Path | None, download_cache: Path) -> Path:
+    override = explicit
+    if override is None and (env_gfx := os.environ.get("GFX_DIR")):
+        override = Path(env_gfx)
+    if override is not None:
+        web = override / "web"
+        missing = [name for name in GFX_FILES if not (web / name).is_file()]
+        if missing:
+            raise SystemExit(
+                f"error: --gfx/GFX_DIR {override} missing web/{', web/'.join(missing)}"
+            )
+        return web
+
+    cache_dir = download_cache / f"gfx-{GFX_PIN[:12]}"
+    for name, expected_sha in GFX_FILES.items():
+        fetch_pinned(f"{GFX_RAW_BASE}/{name}", cache_dir / name, expected_sha)
+    return cache_dir
+
+
+def resolve_compute_worker(explicit: Path | None, download_cache: Path) -> Path:
+    override = explicit
+    if override is None and (env_cw := os.environ.get("HIRSEL_COMPUTE_WORKER")):
+        override = Path(env_cw)
+    if override is not None:
+        if not override.is_file():
+            raise SystemExit(f"error: compute-worker not found at {override}")
+        return override
+
+    if LOCAL_COMPUTE_WORKER.is_file() and sha256_file(LOCAL_COMPUTE_WORKER) == COMPUTE_WORKER_SHA256:
+        return LOCAL_COMPUTE_WORKER
+
+    cache_path = download_cache / f"hirsel-{HIRSEL_PIN[:12]}" / "compute-worker.mjs"
+    return fetch_pinned(COMPUTE_WORKER_URL, cache_path, COMPUTE_WORKER_SHA256)
 
 
 def generate_stencil_atlas(dst: Path) -> None:
@@ -150,26 +211,27 @@ for (const path of process.argv.slice(2)) {
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=DEFAULT_OUT, type=Path, help="Output bundle directory (default: web_client/dist)")
-    ap.add_argument("--hirsel", default=DEFAULT_HIRSEL, type=Path, help="Path to hirsel toolchain binary")
-    ap.add_argument("--gfx", default=None, type=Path, help="Path to hirsel-lang/gfx checkout (web/hgfx_webgpu.js)")
-    ap.add_argument("--compute-worker", default=DEFAULT_COMPUTE_WORKER, type=Path, help="Path to hirsel-sdk compute-worker/index.mjs")
+    ap.add_argument("--hirsel", default=None, type=Path, help="Path to hirsel toolchain binary (default: $HIRSEL, PATH, or local toolchain)")
+    ap.add_argument("--gfx", default=None, type=Path, help=f"Optional local hirsel-lang/gfx checkout (default: fetch pinned gfx@{GFX_VERSION} {GFX_PIN[:8]})")
+    ap.add_argument("--compute-worker", default=None, type=Path, help=f"Optional local hirsel-sdk compute-worker/index.mjs (default: fetch pinned {HIRSEL_PIN[:8]})")
+    ap.add_argument("--download-cache", default=DEFAULT_DOWNLOAD_CACHE, type=Path, help="Cache directory for pinned gfx/compute-worker fetches")
     ap.add_argument("--skip-wasm", action="store_true", help="Reuse existing server_sdk/client_sdk Wasm outputs in --out")
     args = ap.parse_args()
 
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    gfx_web = resolve_gfx_web(args.gfx)
-    if not args.compute_worker.is_file():
-        raise SystemExit(f"error: compute-worker not found at {args.compute_worker}")
+    gfx_web = resolve_gfx_web(args.gfx, args.download_cache)
+    compute_worker = resolve_compute_worker(args.compute_worker, args.download_cache)
 
     env = os.environ.copy()
     env.setdefault("HIRSEL_CACHE_DIR", str(DEFAULT_CACHE))
 
     if not args.skip_wasm:
-        if not args.hirsel.is_file():
-            raise SystemExit(f"error: hirsel binary not found at {args.hirsel}")
+        hirsel = resolve_hirsel(args.hirsel)
+        if not hirsel.is_file():
+            raise SystemExit(f"error: hirsel binary not found at {hirsel}")
         run_hirsel_sdk(
-            args.hirsel,
+            hirsel,
             "server",
             "ramshoot.ai/server@0/server/MatchCore",
             SERVER_ENTRIES,
@@ -177,7 +239,7 @@ def main() -> int:
             env,
         )
         run_hirsel_sdk(
-            args.hirsel,
+            hirsel,
             "client_render",
             "ramshoot.ai/client_render@0/client_render/BrowserClient",
             CLIENT_ENTRIES,
@@ -195,7 +257,7 @@ def main() -> int:
     # Copy gfx WebGPU host + decoder wasm, compute-worker, and thin shell sources.
     shutil.copy2(gfx_web / "hgfx_webgpu.js", out / "hgfx_webgpu.js")
     shutil.copy2(gfx_web / "hgfx_cmd.wasm", out / "hgfx_cmd.wasm")
-    shutil.copy2(args.compute_worker, out / "compute-worker.mjs")
+    shutil.copy2(compute_worker, out / "compute-worker.mjs")
     for name in SHELL_FILES:
         shutil.copy2(WEB_CLIENT / name, out / name)
 
@@ -203,7 +265,7 @@ def main() -> int:
     generate_stencil_atlas(out / "stencil_atlas.bin")
 
     verify_wasm_modules(out)
-    print(f"Built Ramshoot web_client bundle in {out}")
+    print(f"Built Ramshoot web_client bundle (gfx@{GFX_VERSION} {GFX_PIN[:8]}) in {out}")
     return 0
 
 

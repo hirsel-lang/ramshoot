@@ -72,17 +72,23 @@ def run_smoke(
     height: int,
     samples: int,
     shadow_px: int,
+    mount_prefix: str = "/",
 ) -> dict:
     dist_root = dist_dir.resolve()
-    if not (dist_root / "index.html").is_file():
-        raise SystemExit(f"error: missing {dist_root / 'index.html'} (run web_client/build.py first)")
+    prefix = "/" + mount_prefix.strip("/") + "/" if mount_prefix.strip("/") else "/"
+    entry_index = dist_root / prefix.lstrip("/") / "index.html" if prefix != "/" else dist_root / "index.html"
+    if not entry_index.is_file():
+        raise SystemExit(f"error: missing {entry_index} (run web_client/build.py / site/build.py first)")
     if not chrome.is_file() or not driver.is_file():
         raise SystemExit(f"error: Chrome for Testing / chromedriver not found at {chrome} / {driver}")
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             raw_path = self.path.split("?", 1)[0]
-            rel = "index.html" if raw_path == "/" else raw_path.lstrip("/")
+            if raw_path.endswith("/"):
+                rel = (raw_path + "index.html").lstrip("/")
+            else:
+                rel = raw_path.lstrip("/")
             p = (dist_root / rel).resolve()
             if not str(p).startswith(str(dist_root)) or not p.is_file():
                 self.send_error(404)
@@ -93,6 +99,17 @@ def run_smoke(
             self.send_header("Content-Type", ct)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+            self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            if p.suffix == ".html":
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; "
+                    "worker-src 'self'; img-src 'self' data:; connect-src 'self'; "
+                    "frame-ancestors 'none'; base-uri 'none'",
+                )
             self.end_headers()
             self.wfile.write(data)
 
@@ -141,7 +158,7 @@ def run_smoke(
         s = f"/session/{sess}"
         wd(base, "POST", s + "/timeouts", {"script": 120000})
         url = (
-            f"http://127.0.0.1:{hp}/?autostart=1&bots={bots}&width={width}&height={height}"
+            f"http://127.0.0.1:{hp}{prefix}?autostart=1&bots={bots}&width={width}&height={height}"
             f"&samples={samples}&shadow={shadow_px}"
         )
         wd(base, "POST", s + "/url", {"url": url})
@@ -275,7 +292,8 @@ const done = arguments[arguments.length - 1];
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dist", default=DEFAULT_DIST, type=Path, help="Built web_client/dist directory")
+    ap.add_argument("--dist", default=DEFAULT_DIST, type=Path, help="Built web_client/dist (or site/srv with --prefix /play/) directory")
+    ap.add_argument("--prefix", default="/", help="URL mount prefix under --dist (default: /, e.g. /play/ for target/site/srv)")
     ap.add_argument("--chrome", default=DEFAULT_CHROME, type=Path, help="Chrome for Testing binary")
     ap.add_argument("--driver", default=DEFAULT_DRIVER, type=Path, help="Matching chromedriver binary")
     ap.add_argument("--bots", default=8, type=int, help="Number of offline bots")
@@ -285,7 +303,7 @@ def main() -> int:
     ap.add_argument("--shadow", default=512, type=int, help="Sun shadow map size in px (default: 512 for SwiftShader speed)")
     args = ap.parse_args()
 
-    res = run_smoke(args.dist, args.chrome, args.driver, args.bots, args.width, args.height, args.samples, args.shadow)
+    res = run_smoke(args.dist, args.chrome, args.driver, args.bots, args.width, args.height, args.samples, args.shadow, args.prefix)
     failures: list[str] = []
 
     final = res["final"]
