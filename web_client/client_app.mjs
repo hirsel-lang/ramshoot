@@ -34,13 +34,6 @@ const STENCIL_ATLAS_HEIGHT = 256;
 const TYPE_ATLAS_WIDTH = 1024;
 const TYPE_ATLAS_HEIGHT = 436;
 
-const BROWSER_ASSET_MESH_VERTEX = 0;
-const BROWSER_ASSET_MESH_INDEX = 1;
-const BROWSER_ASSET_PALETTE = 2;
-const BROWSER_ASSET_FONT_ATLAS = 3;
-const BROWSER_ASSET_CLOUDS = 4;
-const BROWSER_ASSET_SIGN_MASKS = 5;
-
 function unwrap(outcome, label) {
   if (outcome.tag === 'Returned') return outcome.value;
   throw new Error(`${label} failed: ${JSON.stringify(outcome, (_, v) => typeof v === 'bigint' ? v.toString() : v)}`);
@@ -452,28 +445,18 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
         worker?.postMessage({ type: 'packet', data: copy }, [copy.buffer]);
       }
 
-      // Upload inline chunk pages + drain any remaining queued pages, occupancy, and roof tiles.
+      // Upload voxel chunk pages, occupancy, and roof tiles emitted in this compute frame.
       for (const u of out.page_uploads) {
         uploadNonEmpty(shared.quadPool, Number(u.dst_byte_offset), u.data, 'upload(quad_pool)');
         state.pageUploadsTotal++;
       }
-      if (out.cosmetic_dirty) {
-        while (true) {
-          const batch = unwrap(stepApi.browser_client_drain_uploads(524288n, LIMITS), 'browser_client_drain_uploads');
-          for (const u of batch.page_uploads) {
-            uploadNonEmpty(shared.quadPool, Number(u.dst_byte_offset), u.data, 'upload(quad_pool)');
-            state.pageUploadsTotal++;
-          }
-          for (const u of batch.occ_uploads) {
-            uploadNonEmpty(shared.occupancy, Number(u.dst_byte_offset), u.data, 'upload(occupancy)');
-            state.occUploadsTotal++;
-          }
-          for (const u of batch.roof_uploads) {
-            uploadNonEmpty(shared.roof, Number(u.dst_byte_offset), u.data, 'upload(roof)');
-            state.roofUploadsTotal++;
-          }
-          if (batch.remaining === 0n) break;
-        }
+      for (const u of out.occ_uploads) {
+        uploadNonEmpty(shared.occupancy, Number(u.dst_byte_offset), u.data, 'upload(occupancy)');
+        state.occUploadsTotal++;
+      }
+      for (const u of out.roof_uploads) {
+        uploadNonEmpty(shared.roof, Number(u.dst_byte_offset), u.data, 'upload(roof)');
+        state.roofUploadsTotal++;
       }
 
       // Upload per-frame uniforms, scene geometry instances, decals, and HUD draw lists.
@@ -663,21 +646,16 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
     );
 
     const viewApi = clientMachine.view.modules.client_render.entries;
-    const meshVertexBytes = unwrap(viewApi.browser_client_static_asset(BROWSER_ASSET_MESH_VERTEX, LIMITS), 'asset(mesh_vertex)');
-    const meshIndexBytes = unwrap(viewApi.browser_client_static_asset(BROWSER_ASSET_MESH_INDEX, LIMITS), 'asset(mesh_index)');
-    const paletteBytes = unwrap(viewApi.browser_client_static_asset(BROWSER_ASSET_PALETTE, LIMITS), 'asset(palette)');
-    const fontBytes = unwrap(viewApi.browser_client_static_asset(BROWSER_ASSET_FONT_ATLAS, LIMITS), 'asset(font)');
-    const cloudsBytes = unwrap(viewApi.browser_client_static_asset(BROWSER_ASSET_CLOUDS, LIMITS), 'asset(clouds)');
-    const signMasksBytes = unwrap(viewApi.browser_client_static_asset(BROWSER_ASSET_SIGN_MASKS, LIMITS), 'asset(sign_masks)');
+    const assets = unwrap(viewApi.browser_client_static_assets(LIMITS), 'browser_client_static_assets');
 
-    shared.meshVertex = mustHandle(ctx.createBuffer(Math.max(meshVertexBytes.length, 64), STORAGE_UPLOAD), ctx, 'mesh_vertex');
-    shared.meshIndex = mustHandle(ctx.createBuffer(Math.max(meshIndexBytes.length, 16), INDEX_UPLOAD), ctx, 'mesh_index');
-    uploadNonEmpty(shared.meshVertex, 0, meshVertexBytes, 'upload(mesh_vertex)');
-    uploadNonEmpty(shared.meshIndex, 0, meshIndexBytes, 'upload(mesh_index)');
-    uploadNonEmpty(shared.palette, 0, paletteBytes, 'upload(palette)');
-    checkOk(ctx.uploadTexture(shared.font, 0, 0, fontBytes), ctx, 'upload(font)');
-    uploadNonEmpty(shared.clouds, 0, cloudsBytes, 'upload(clouds)');
-    uploadNonEmpty(shared.signMasks, 0, signMasksBytes, 'upload(sign_masks)');
+    shared.meshVertex = mustHandle(ctx.createBuffer(Math.max(assets.mesh_vertex_bytes.length, 64), STORAGE_UPLOAD), ctx, 'mesh_vertex');
+    shared.meshIndex = mustHandle(ctx.createBuffer(Math.max(assets.mesh_index_bytes.length, 16), INDEX_UPLOAD), ctx, 'mesh_index');
+    uploadNonEmpty(shared.meshVertex, 0, assets.mesh_vertex_bytes, 'upload(mesh_vertex)');
+    uploadNonEmpty(shared.meshIndex, 0, assets.mesh_index_bytes, 'upload(mesh_index)');
+    uploadNonEmpty(shared.palette, 0, assets.palette_bytes, 'upload(palette)');
+    checkOk(ctx.uploadTexture(shared.font, 0, 0, assets.font_atlas_bytes), ctx, 'upload(font)');
+    uploadNonEmpty(shared.clouds, 0, assets.clouds_bytes, 'upload(clouds)');
+    uploadNonEmpty(shared.signMasks, 0, assets.sign_masks_bytes, 'upload(sign_masks)');
 
     const finalResIds = buildResourceIds(psos, shared, frame, targets);
     unwrap(

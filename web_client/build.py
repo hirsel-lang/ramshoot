@@ -6,7 +6,7 @@ Builds the two freestanding Wasm32 compute modules (`server` MatchCore and
 and bundles:
   - web_client/shaders/out/* (22 validated WGSL shaders + manifest.json)
   - gfx@1.5.6 (94d81465) web/hgfx_webgpu.js + web/hgfx_cmd.wasm
-  - hirsel-sdk (76caaafd) compute-worker/index.mjs -> compute-worker.mjs
+  - hirsel-sdk (b7ac3c66) compute-worker/index.mjs -> compute-worker.mjs
   - stencil_atlas.bin (1024x256 R8 SDF decal atlas from client_app/build_assets.py)
   - thin browser shell JS/HTML (index.html, boot.mjs, client_app.mjs,
     server_worker.mjs, web_audio.mjs, input_map.mjs)
@@ -44,7 +44,7 @@ GFX_FILES = {
     "hgfx_cmd.wasm": "ef53dcd38b7086689b4a6f54c321fe3bc7171d51a1b87510cf95f3252e7027b9",
 }
 
-HIRSEL_PIN = "76caaafd181eb474de3d6a130f0a825236a347ba"
+HIRSEL_PIN = "b7ac3c66b8c652beccd5bcb1ca5d5e69eecc0ca2"
 COMPUTE_WORKER_URL = (
     f"https://raw.githubusercontent.com/hirsel-lang/hirsel/{HIRSEL_PIN}/"
     "crates/hirsel-sdk/compute-worker/index.mjs"
@@ -75,8 +75,7 @@ CLIENT_ENTRIES = [
     "ramshoot.ai/client_render@0/client_render/browser_client_step_session",
     "ramshoot.ai/client_render@0/client_render/browser_client_step_frame",
     "ramshoot.ai/client_render@0/client_render/browser_client_latch_view",
-    "ramshoot.ai/client_render@0/client_render/browser_client_static_asset",
-    "ramshoot.ai/client_render@0/client_render/browser_client_drain_uploads",
+    "ramshoot.ai/client_render@0/client_render/browser_client_static_assets",
     "ramshoot.ai/client_render@0/client_render/browser_client_set_resources",
 ]
 

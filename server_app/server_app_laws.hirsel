@@ -1897,7 +1897,14 @@ fn law_room_connect(
     ) = host.udp_open(
         network,
         false,
-        UdpOptions(slots: 16u32, slot_bytes: 1536u32, recv_bytes: 32768u32, send_bytes: 32768u32),
+        UdpOptions(
+            slots: 16u32,
+            slot_bytes: 1536u32,
+            recv_bytes: 32768u32,
+            send_bytes: 32768u32,
+            busy_poll_us: 0u32,
+            stamps: None,
+        ),
     ) else {
         return Error("a law client could not open UDP")
     }
@@ -2181,7 +2188,14 @@ fn law_room_whose_match_cannot_open_names_why(
     ) = host.udp_bind(
         network,
         std.net.localhost(0u16),
-        UdpOptions(slots: 1u32, slot_bytes: 1536u32, recv_bytes: 0u32, send_bytes: 0u32),
+        UdpOptions(
+            slots: 1u32,
+            slot_bytes: 1536u32,
+            recv_bytes: 0u32,
+            send_bytes: 0u32,
+            busy_poll_us: 0u32,
+            stamps: None,
+        ),
     ) else {
         return Error("a law could not take a UDP port")
     }
@@ -2783,6 +2797,534 @@ fn law_live_browser_gateway_and_native_room_play(
     law_stop(take lobby)
     if reopen_spent.accepted || reopen_spent.reject_reason != server.REJECT_INVALID_TICKET {
         return Error("reopened browser session accepted a spent ticket")
+    }
+    Ok(())
+}
+
+type LawWtClient {
+    sock: UdpSocket,
+    q: quic.Endpoint,
+    wt: webtransport.Endpoint,
+    session: webtransport.SessionHandle,
+    raw: List[quic.Event],
+    events: List[webtransport.Event],
+}
+
+fn law_wt_url(wt_addr: Addr, path_and_query: String) -> String {
+    let mut url = string.from("https://")
+    string.push(mut url, format_addr_authority(wt_addr))
+    string.push(mut url, path_and_query)
+    take url
+}
+
+fn law_wt_open_client(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    wt_addr: Addr,
+    pins: List[quic.handshake.Pin],
+    take path_and_query: String,
+) -> Result[LawWtClient, String] waits {
+    let udp_opts = UdpOptions(
+        slots: 64u32,
+        slot_bytes: 2048u32,
+        recv_bytes: 262144u32,
+        send_bytes: 262144u32,
+        busy_poll_us: 0u32,
+        stamps: None,
+    )
+    let Ok((take sock, _)) = host.udp_bind(network, std.net.localhost(0u16), udp_opts) else {
+        return Error("could not bind loopback WebTransport client socket")
+    }
+    let policy = result.unwrap(std.http_origin.origin_policy(list.new(), false))
+    let q_cfg = wt_quic_config(rnd, 2u32)
+    let grant = webtransport.TransportGrant(connections: 2u32, memory_bytes: 16777216u64)
+    let Ok(
+        take wt_init,
+    ) = webtransport.endpoint(
+        webtransport.Admission(authorities: list.new()),
+        wt_limits(take policy, 2u32),
+        webtransport.default_settings(),
+        grant,
+    ) else {
+        return Error("could not create WebTransport client endpoint")
+    }
+    let mut wt = take wt_init
+    let Ok(take q_init) = quic.endpoint(rnd, take q_cfg, list.new()) else {
+        return Error("could not create QUIC client endpoint")
+    }
+    let mut q = take q_init
+    let url = law_wt_url(wt_addr, take path_and_query)
+    let Ok(
+        session,
+    ) = webtransport.connect(
+        mut wt,
+        mut q,
+        host.mono_ns(clk),
+        wt_addr,
+        take url,
+        clone(pins),
+        list.new(),
+    ) else {
+        return Error("webtransport.connect failed")
+    }
+    Ok(LawWtClient(
+        sock: take sock,
+        q: take q,
+        wt: take wt,
+        session: session,
+        raw: list.with_capacity(32u64),
+        events: list.with_capacity(32u64),
+    ))
+}
+
+fn law_wt_drive_once(mut cli: LawWtClient, clk: Clock, wait_ns: u64) -> Result[(), String] waits {
+    list.clear(mut cli.raw)
+    let now = host.mono_ns(clk)
+    let Ok(()) = quic.drive(mut cli.q, clk, mut cli.sock, mut cli.raw, now + wait_ns) else {
+        return Error("quic.drive failed on loopback WebTransport client")
+    }
+    let at = host.mono_ns(clk)
+    webtransport.receive(mut cli.wt, mut cli.q, at, cli.raw, mut cli.events)
+    let _ = webtransport.poll(mut cli.wt, mut cli.q, at, mut cli.events)
+    Ok(())
+}
+
+fn law_wt_wait_ready(mut cli: LawWtClient, clk: Clock) -> Result[(), String] waits {
+    let deadline = host.mono_ns(clk) + 5000000000u64
+    while host.mono_ns(clk) < deadline {
+        law_wt_drive_once(mut cli, clk, 5000000u64)?
+        let mut outcome: Option[Result[(), String]] = None
+        for ev in cli.events {
+            match ev {
+                Ready(s: s, ..) => {
+                    if s == cli.session {
+                        outcome = Some(Ok(()))
+                        break
+                    }
+                },
+                Refused(s: s, ..) => {
+                    if s == cli.session {
+                        outcome = Some(Error("WebTransport session was refused"))
+                        break
+                    }
+                },
+                Closed(s: s, ..) => {
+                    if s == cli.session {
+                        outcome = Some(Error("WebTransport session closed before ready"))
+                        break
+                    }
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut cli.events)
+        if let Some(take res) = take outcome {
+            return take res
+        }
+    }
+    Error("timed out waiting for WebTransport session ready")
+}
+
+fn law_wt_wait_refused_status(mut cli: LawWtClient, clk: Clock) -> Result[u16, String] waits {
+    let deadline = host.mono_ns(clk) + 5000000000u64
+    while host.mono_ns(clk) < deadline {
+        law_wt_drive_once(mut cli, clk, 5000000u64)?
+        let mut found: Option[u16] = None
+        for ev in cli.events {
+            if let Refused(s: s, reason: Status(code)) = ev {
+                if s == cli.session {
+                    found = Some(code)
+                    break
+                }
+            }
+        }
+        list.clear(mut cli.events)
+        if let Some(code) = found {
+            return Ok(code)
+        }
+    }
+    Error("timed out waiting for WebTransport refusal")
+}
+
+fn law_wt_exchange_datagram(
+    mut cli: LawWtClient,
+    clk: Clock,
+    payload: Bytes,
+) -> Result[Bytes, String] waits {
+    let prio = quic.Priority(urgency: 0u8, then_high: 0u8, order: 0u64, then: 0u64)
+    let framed = quic.framed_from(quic.payload_whole(shared.new(clone(payload))))
+    let Ok(
+        (),
+    ) = webtransport.send_datagram(
+        mut cli.wt,
+        mut cli.q,
+        cli.session,
+        take framed,
+        prio,
+        0u64,
+    ) else {
+        return Error("webtransport.send_datagram failed")
+    }
+    let deadline = host.mono_ns(clk) + 5000000000u64
+    while host.mono_ns(clk) < deadline {
+        law_wt_drive_once(mut cli, clk, 5000000u64)?
+        let mut got: Option[Bytes] = None
+        for ev in cli.events {
+            if let Datagram(s, slice) = ev {
+                if s == cli.session {
+                    got = Some(clone(quic.payload_bytes(slice)))
+                    break
+                }
+            }
+        }
+        list.clear(mut cli.events)
+        if let Some(take reply) = take got {
+            return Ok(take reply)
+        }
+    }
+    Error("timed out waiting for WebTransport reply datagram")
+}
+
+fn law_wt_challenge_cookie(
+    mut cli: LawWtClient,
+    clk: Clock,
+    nonce: u64,
+) -> Result[u64, String] waits {
+    let mut out: Bytes = list.with_capacity(1536u64)
+    let Ok(_) = netcode.wire.encode_challenge_request(mut out, nonce) else {
+        return Error("encode_challenge_request failed")
+    }
+    let reply = law_wt_exchange_datagram(mut cli, clk, out)?
+    let Ok((echoed, cookie)) = netcode.wire.decode_challenge_response(reply) else {
+        return Error("decode_challenge_response failed over WebTransport")
+    }
+    if echoed != nonce {
+        return Error("WebTransport challenge echoed wrong nonce")
+    }
+    Ok(cookie)
+}
+
+fn law_wt_room_connect(
+    mut cli: LawWtClient,
+    clk: Clock,
+    seat: LawRoomSeat,
+    nonce: u64,
+) -> Result[(server.ConnectResponse, u64, Bytes, Bytes), String] waits {
+    let cookie = law_wt_challenge_cookie(mut cli, clk, nonce)?
+    let mut req = server.ConnectRequest(
+        revision: server.MATCH_WIRE_REVISION,
+        client_nonce: nonce,
+        cookie: cookie,
+        desired_team: game_rules.TEAM_A_U8,
+        desired_class: game_rules.CLASS_ASSAULT,
+        ticket: clone(seat.ticket),
+        proof: [0u8; 32],
+    )
+    req.proof = server.connect_proof(seat.confirmation, req)
+    let mut out: Bytes = list.with_capacity(1536u64)
+    let _ = server.encode_connect_request(mut out, take req)?
+    let req_bytes = clone(out)
+    let resp_bytes = law_wt_exchange_datagram(mut cli, clk, out)?
+    let resp = server.verify_response(resp_bytes, seat.confirmation, seat.ticket.mac)?
+    Ok((resp, cookie, take req_bytes, take resp_bytes))
+}
+
+fn law_wt_close_client(mut cli: LawWtClient, clk: Clock) waits {
+    webtransport.close(mut cli.wt, mut cli.q, cli.session, 0u32, b"bye")
+    for _ in 0u64 .. 8u64 {
+        let _ = law_wt_drive_once(mut cli, clk, 5000000u64)
+        list.clear(mut cli.events)
+    }
+}
+
+// End-to-end loopback WebTransport listener -> GatewaySession -> MatchServer law:
+// Verifies --wt-bind CLI parsing, path/match_id routing & 404 refusal, bidirectional datagram
+// round-trip over real QUIC+H3+WebTransport sessions, distinct generation-scoped cookies across
+// concurrent sessions and close/reopen, cached same-generation retry, and clean close slot release.
+@test
+fn law_webtransport_gateway_loopback_roundtrip(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    // 1. CLI --wt-bind and query route validation.
+    if result.is_ok(parse_options(["--wt-bind", "not-an-addr"])) {
+        return Error("--wt-bind accepted malformed endpoint")
+    }
+    let parsed = result
+        .unwrap(parse_options([
+        "--bind",
+        "127.0.0.1:0",
+        "--wt-bind",
+        "127.0.0.1:4433",
+        "--wt-url",
+        "https://ramshoot.hirsel.ai:4433/wt",
+    ]))
+    if parsed.wt_bind != Some(std.net.localhost(4433u16)) {
+        return Error("--wt-bind did not parse into Options")
+    }
+    if parse_wt_match_id("/wt?match_id=42", "/wt") != Some(42u64)
+        || option.is_some(parse_wt_match_id("/other?match_id=42", "/wt"))
+        || option.is_some(parse_wt_match_id("/wt", "/wt"))
+        || option.is_some(parse_wt_match_id("/wt?match_id=abc", "/wt"))
+        || option.is_some(parse_wt_match_id("/wt?match_id=1&match_id=2", "/wt")) {
+        return Error("parse_wt_match_id failed route/query validation")
+    }
+
+    // 2. Start live lobby + primary match + 1 room port + real WebTransport gateway on loopback.
+    let key = b"live-wt-gateway-loopback-key"
+    let config = server.MatchServerConfig(
+        match_id: 1u64,
+        seed: 7u64,
+        zone: "ams",
+        tick_hz: 60u32,
+        shards: 1u64,
+        bind_addr: std.net.localhost(0u16),
+        udp_buffer_bytes: 262144u32,
+        cookie_k0: 21u64,
+        cookie_k1: 23u64,
+        ticket_key: clone(key),
+        enable_fow: false,
+        max_slots_per_source: 2u16,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+    let hosted = start_hosted_match(
+        network,
+        clk,
+        tasks,
+        take config,
+        server.SeatPolicy(humans: 30u16, fill: 30u16),
+        0u16,
+    )?
+    let mut opts = parsed
+    opts.room_ports = [0u16]
+    opts.udp_buffer_bytes = 262144u32
+    let initial = server.MatchStatus(
+        tick: 0u32,
+        humans: 0u16,
+        held: 0u16,
+        bots: 0u16,
+        carves: 0u64,
+        tickets_a: 0i32,
+        tickets_b: 0i32,
+    )
+    let seat_calls = channel.sender(hosted.seats)
+    let gw_calls = channel.sender(hosted.gateway)
+    let http = match start_status_http(
+        network,
+        clk,
+        rnd,
+        tasks,
+        err,
+        std.net.localhost(0u16),
+        opts,
+        "ramshoot.hirsel.ai:27015",
+        initial,
+        key,
+        take seat_calls,
+        take gw_calls,
+        hosted.gateway_addr,
+        LobbyPolicy(
+            trust_fly_client_ip: law_loopback_proxy,
+            squad_idle_ms: SQUAD_IDLE_MS,
+            room_grace_ms: 60000u64,
+            room_source_slots: 2u16,
+        ),
+    ) {
+        Ok(take h) => take h,
+        Error(take e) => {
+            stop_hosted_match(take hosted)
+            return Error(take e)
+        },
+    }
+    let lobby = LawLobby(
+        addr: http.addr,
+        epoch: hosted.epoch,
+        udp: hosted.udp,
+        http: take http,
+        hosted: take hosted,
+    )
+    let wt_cfg = WtGatewayConfig(
+        bind_addr: std.net.localhost(0u16),
+        udp_buffer_bytes: 262144u32,
+        wt_url: Some("https://ramshoot.hirsel.ai:4433/wt"),
+        public_endpoint: Some("ramshoot.hirsel.ai:27015"),
+        extra_origins: list.new(),
+        require_origin: false,
+        max_connections: 8u32,
+    )
+    let wt_gw = match start_wt_gateway(
+        network,
+        clk,
+        rnd,
+        tasks,
+        err,
+        take wt_cfg,
+        WtLobby(channel.sender(lobby.http.lobby_calls)),
+    ) {
+        Ok(take g) => take g,
+        Error(take e) => {
+            law_stop(take lobby)
+            return Error(take e)
+        },
+    }
+    if list.len(wt_gw.pins) != 2u64 {
+        stop_wt_gateway(take wt_gw)
+        law_stop(take lobby)
+        return Error("WebTransport gateway did not expose dual browser certificate pins")
+    }
+
+    // 3. Create a listed room and mint three browser-carrier seats (room_source_slots == 2).
+    let code = law_created_code(
+        law_create_room(
+            network,
+            clk,
+            lobby.addr,
+            "203.0.113.110",
+            "WT_Loopback",
+            true,
+            8u64,
+            0u64,
+        )?,
+    )?
+    let mut ready_room = false
+    for _ in 0u64 .. 200u64 {
+        let servers = law_proxy_op(
+            network,
+            clk,
+            lobby.addr,
+            "203.0.113.110",
+            "GET",
+            "/api/v1/servers",
+            "",
+        )?
+        if law_has(servers.body, law_room_field(code)) {
+            ready_room = true
+            break
+        }
+        law_pause(clk, 50u64)
+    }
+    if !ready_room {
+        stop_wt_gateway(take wt_gw)
+        law_stop(take lobby)
+        return Error("hosted room did not become ready for WebTransport law")
+    }
+    let b1 = law_room_seat_with_carrier(
+        network,
+        clk,
+        rnd,
+        lobby.addr,
+        "203.0.113.111",
+        Some(clone(code)),
+        "wt-a",
+        fleet_control.GRANT_WEBTRANSPORT,
+    )?
+    let b2 = law_room_seat_with_carrier(
+        network,
+        clk,
+        rnd,
+        lobby.addr,
+        "203.0.113.112",
+        Some(clone(code)),
+        "wt-b",
+        fleet_control.GRANT_WEBTRANSPORT,
+    )?
+    let b3 = law_room_seat_with_carrier(
+        network,
+        clk,
+        rnd,
+        lobby.addr,
+        "203.0.113.113",
+        Some(clone(code)),
+        "wt-c",
+        fleet_control.GRANT_WEBTRANSPORT,
+    )?
+    let room_match_id = b1.ticket.match_id
+
+    // 4. Unknown match_id over real WebTransport CONNECT must receive HTTP 404.
+    let mut bad_cli = law_wt_open_client(
+        network,
+        clk,
+        rnd,
+        wt_gw.addr,
+        wt_gw.pins,
+        "/wt?match_id=999999999",
+    )?
+    let bad_status = law_wt_wait_refused_status(mut bad_cli, clk)?
+    if bad_status != 404u16 {
+        stop_wt_gateway(take wt_gw)
+        law_stop(take lobby)
+        return Error("unknown match_id did not return HTTP 404 over WebTransport")
+    }
+
+    // 5. Open two live WebTransport sessions to the ready room and exchange MatchServer datagrams.
+    let mut room_path = string.from("/wt?match_id=")
+    string.push(mut room_path, "\(room_match_id)")
+    let mut wt1 = law_wt_open_client(network, clk, rnd, wt_gw.addr, wt_gw.pins, clone(room_path))?
+    let mut wt2 = law_wt_open_client(network, clk, rnd, wt_gw.addr, wt_gw.pins, clone(room_path))?
+    law_wt_wait_ready(mut wt1, clk)?
+    law_wt_wait_ready(mut wt2, clk)?
+
+    let (r1, c1, req1_bytes, resp1_bytes) = law_wt_room_connect(mut wt1, clk, clone(b1), 9101u64)?
+    let (r2, c2, _, _) = law_wt_room_connect(mut wt2, clk, b2, 9101u64)?
+    if !r1.accepted || !r2.accepted {
+        law_wt_close_client(mut wt1, clk)
+        law_wt_close_client(mut wt2, clk)
+        stop_wt_gateway(take wt_gw)
+        law_stop(take lobby)
+        return Error(
+            "WebTransport sessions were not admitted through GatewaySession -> MatchServer",
+        )
+    }
+    if c1 == c2 {
+        law_wt_close_client(mut wt1, clk)
+        law_wt_close_client(mut wt2, clk)
+        stop_wt_gateway(take wt_gw)
+        law_stop(take lobby)
+        return Error("two concurrent WebTransport sessions produced identical generation cookies")
+    }
+    // Same-generation retry on wt1 must return the exact cached acceptance datagram.
+    let retry1 = law_wt_exchange_datagram(mut wt1, clk, req1_bytes)?
+    if retry1 != resp1_bytes {
+        law_wt_close_client(mut wt1, clk)
+        law_wt_close_client(mut wt2, clk)
+        stop_wt_gateway(take wt_gw)
+        law_stop(take lobby)
+        return Error("same-generation WebTransport retry did not return exact cached acceptance")
+    }
+
+    // 6. Close wt1 cleanly (releasing its generation + source slot) and reopen a fresh WT session.
+    law_wt_close_client(mut wt1, clk)
+    law_pause(clk, 50u64)
+
+    let mut wt3 = law_wt_open_client(network, clk, rnd, wt_gw.addr, wt_gw.pins, take room_path)?
+    law_wt_wait_ready(mut wt3, clk)?
+    let (spent, c3, _, _) = law_wt_room_connect(mut wt3, clk, b1, 9101u64)?
+    if c3 == c1 || c3 == c2 {
+        law_wt_close_client(mut wt3, clk)
+        law_wt_close_client(mut wt2, clk)
+        stop_wt_gateway(take wt_gw)
+        law_stop(take lobby)
+        return Error("reopened WebTransport session did not advance generation cookie")
+    }
+    if spent.accepted || spent.reject_reason != server.REJECT_INVALID_TICKET {
+        law_wt_close_client(mut wt3, clk)
+        law_wt_close_client(mut wt2, clk)
+        stop_wt_gateway(take wt_gw)
+        law_stop(take lobby)
+        return Error("reopened WebTransport session accepted spent ticket")
+    }
+    // Admitting b3 from the same loopback source IP succeeds only because closing wt1 released slot 1.
+    let (r3, _, _, _) = law_wt_room_connect(mut wt3, clk, b3, 9102u64)?
+    law_wt_close_client(mut wt3, clk)
+    law_wt_close_client(mut wt2, clk)
+    stop_wt_gateway(take wt_gw)
+    law_stop(take lobby)
+    if !r3.accepted {
+        return Error("reopened WebTransport session could not admit fresh ticket after wt1 close")
     }
     Ok(())
 }

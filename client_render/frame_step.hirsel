@@ -250,29 +250,14 @@ pub type PageUploadBytes: codec {
     data: Bytes,
 }
 
-pub type BrowserUploadBatch: codec {
-    page_uploads: List[PageUploadBytes],
-    occ_uploads: List[PageUploadBytes],
-    roof_uploads: List[PageUploadBytes],
-    remaining: u64,
+pub type BrowserStaticAssets: codec {
+    mesh_vertex_bytes: Bytes,
+    mesh_index_bytes: Bytes,
+    palette_bytes: Bytes,
+    font_atlas_bytes: Bytes,
+    clouds_bytes: Bytes,
+    sign_masks_bytes: Bytes,
 }
-
-// Inline `FrameStepOutput.page_uploads` budget kept well below the 1 MiB compute wire limit so
-// initial 128-chunk meshing + HUD + command stream never trigger `WireLimit`. Overflow pages and
-// cosmetic occupancy/roof uploads drain via `browser_client_drain_uploads`.
-const FRAME_INLINE_PAGE_UPLOAD_BYTES: u64 = 131072u64
-
-pub const BROWSER_ASSET_MESH_VERTEX: u8 = 0u8
-
-pub const BROWSER_ASSET_MESH_INDEX: u8 = 1u8
-
-pub const BROWSER_ASSET_PALETTE: u8 = 2u8
-
-pub const BROWSER_ASSET_FONT_ATLAS: u8 = 3u8
-
-pub const BROWSER_ASSET_CLOUDS: u8 = 4u8
-
-pub const BROWSER_ASSET_SIGN_MASKS: u8 = 5u8
 
 pub fn cloud_random(mut state: u32) -> u32 noalloc {
     state = int.wrapping_add(int.wrapping_mul(state, 1664525u32), 1013904223u32)
@@ -377,7 +362,8 @@ pub type FrameStepOutput: codec {
     ui_vertex_bytes: Bytes,
     ui_index_bytes: Bytes,
     page_uploads: List[PageUploadBytes],
-    cosmetic_dirty: bool,
+    occ_uploads: List[PageUploadBytes],
+    roof_uploads: List[PageUploadBytes],
     audio_events: List[client_core.AudioEvent],
     hud_summary: FrameHudSummary,
     camera: CameraParams,
@@ -410,9 +396,6 @@ pub opaque type BrowserClient {
     last_frame_ns: u64,
     initial_pages_emitted: bool,
     has_initial_occupancy: bool,
-    pending_page_uploads: List[PageUploadBytes],
-    pending_occ_uploads: List[PageUploadBytes],
-    pending_roof_uploads: List[PageUploadBytes],
     last_eye_delta_m: f32,
 }
 
@@ -426,12 +409,7 @@ fn advance_browser_tick_deadline(mut cli: BrowserClient, interval_ns: u64) noall
     cli.tick_deadline_ns = cli.tick_deadline_ns - cli.tick_whole_ns + interval_ns
 }
 
-fn collect_page_uploads(
-    pool: ChunkPagePool,
-    mut inline_out: List[PageUploadBytes],
-    mut inline_bytes: u64,
-    mut overflow_out: List[PageUploadBytes],
-) {
+fn collect_page_uploads(pool: ChunkPagePool, mut out: List[PageUploadBytes]) {
     for i in 0u64 .. list.len(pool.upload_spans) {
         let span = pool.upload_spans[i]
         let byte_len = span.word_count * 4u64
@@ -439,29 +417,28 @@ fn collect_page_uploads(
         for w in 0u64 .. span.word_count {
             list.put_word_le(mut data, pool.upload_words[span.src_word_offset + w])
         }
-        let item = PageUploadBytes(dst_byte_offset: span.dst_byte_offset, data: take data)
-        if inline_bytes + byte_len <= FRAME_INLINE_PAGE_UPLOAD_BYTES {
-            list.push(mut inline_out, take item)
-            inline_bytes += byte_len
-        } else {
-            list.push(mut overflow_out, take item)
-        }
+        list.push(mut out, PageUploadBytes(dst_byte_offset: span.dst_byte_offset, data: take data))
     }
 }
 
-fn enqueue_cosmetic_uploads(mut cli: BrowserClient) {
+fn collect_cosmetic_uploads(
+    mut cli: BrowserClient,
+    mut occ_out: List[PageUploadBytes],
+    mut roof_out: List[PageUploadBytes],
+) {
     if !cli.has_initial_occupancy {
-        for c in 0u64 .. 128u64 {
-            let mut data: Bytes = list.with_capacity(4096u64)
-            for w in 0u64 .. 1024u64 {
-                list.put_word_le(mut data, cli.pool.occ_l0_words[c * 1024u64 + w])
-            }
-            list.push(
-                mut cli.pending_occ_uploads,
-                PageUploadBytes(dst_byte_offset: OCC_L0_BYTES + c * 4096u64, data: take data),
-            )
+        let mut full_occ: Bytes = list.with_capacity(OCC_L0_BYTES)
+        for w in 0u64 .. 128u64 * 1024u64 {
+            list.put_word_le(mut full_occ, cli.pool.occ_l0_words[w])
         }
+        list.push(mut occ_out, PageUploadBytes(dst_byte_offset: 0u64, data: clone(full_occ)))
+        list.push(mut occ_out, PageUploadBytes(dst_byte_offset: OCC_L0_BYTES, data: take full_occ))
+        list.push(
+            mut roof_out,
+            PageUploadBytes(dst_byte_offset: 0u64, data: clone(cli.pool.roof_heights)),
+        )
         cli.has_initial_occupancy = true
+        return
     }
     for c in 0u64 .. 128u64 {
         if cli.pool.dirty_occ_chunks[c] {
@@ -469,10 +446,7 @@ fn enqueue_cosmetic_uploads(mut cli: BrowserClient) {
             for w in 0u64 .. 1024u64 {
                 list.put_word_le(mut data, cli.pool.occ_l0_words[c * 1024u64 + w])
             }
-            list.push(
-                mut cli.pending_occ_uploads,
-                PageUploadBytes(dst_byte_offset: c * 4096u64, data: take data),
-            )
+            list.push(mut occ_out, PageUploadBytes(dst_byte_offset: c * 4096u64, data: take data))
         }
     }
     for tile in 0u64 .. 64u64 {
@@ -483,40 +457,10 @@ fn enqueue_cosmetic_uploads(mut cli: BrowserClient) {
                 for x in 0u64 .. 32u64 {
                     list.push(mut data, cli.pool.roof_heights[off + x])
                 }
-                list.push(
-                    mut cli.pending_roof_uploads,
-                    PageUploadBytes(dst_byte_offset: off, data: take data),
-                )
+                list.push(mut roof_out, PageUploadBytes(dst_byte_offset: off, data: take data))
             }
         }
     }
-}
-
-fn drain_upload_queue(
-    mut queue: List[PageUploadBytes],
-    mut out: List[PageUploadBytes],
-    budget_in: u64,
-) -> u64 {
-    let mut budget = budget_in
-    let n = list.len(queue)
-    let mut taken = 0u64
-    let mut kept: List[PageUploadBytes] = list.new()
-    for i in 0u64 .. n {
-        let len = list.len(queue[i].data)
-        if taken == i && (len <= budget || list.len(out) == 0u64) {
-            list.push(mut out, clone(queue[i]))
-            if len <= budget {
-                budget -= len
-            } else {
-                budget = 0u64
-            }
-            taken += 1u64
-        } else {
-            list.push(mut kept, clone(queue[i]))
-        }
-    }
-    queue = take kept
-    budget
 }
 
 fn hud_summary_from(
@@ -644,9 +588,6 @@ pub fn browser_client_open(config: BrowserClientConfig) -> BrowserClient {
         last_frame_ns: config.now_ns,
         initial_pages_emitted: false,
         has_initial_occupancy: false,
-        pending_page_uploads: list.new(),
-        pending_occ_uploads: list.new(),
-        pending_roof_uploads: list.new(),
         last_eye_delta_m: 0.0f32,
     )
 }
@@ -858,6 +799,8 @@ pub fn browser_client_step_session(
 /// the exact same `step_match_frame` path desktop `client_app/main.hirsel` calls.
 pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -> FrameStepOutput {
     let mut page_uploads: List[PageUploadBytes] = list.new()
+    let mut occ_uploads: List[PageUploadBytes] = list.new()
+    let mut roof_uploads: List[PageUploadBytes] = list.new()
     let SessionStepOutput(
         outbound_packets: take outbound_init,
         audio_events: take audio_init,
@@ -903,15 +846,9 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
         }
     }
 
-    let mut inline_page_bytes = 0u64
     if !cli.initial_pages_emitted {
         seed_browser_pool(mut cli.pool, cli.shown)
-        collect_page_uploads(
-            cli.pool,
-            mut page_uploads,
-            mut inline_page_bytes,
-            mut cli.pending_page_uploads,
-        )
+        collect_page_uploads(cli.pool, mut page_uploads)
         cli.initial_pages_emitted = true
     }
 
@@ -956,18 +893,9 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
             }
         },
     }
-    collect_page_uploads(
-        cli.pool,
-        mut page_uploads,
-        mut inline_page_bytes,
-        mut cli.pending_page_uploads,
-    )
-    let cosmetic_dirty = cli.pool.cosmetic_dirty
-        || list.len(cli.pending_page_uploads) != 0u64
-        || list.len(cli.pending_occ_uploads) != 0u64
-        || list.len(cli.pending_roof_uploads) != 0u64
+    collect_page_uploads(cli.pool, mut page_uploads)
     if cli.pool.cosmetic_dirty {
-        enqueue_cosmetic_uploads(mut cli)
+        collect_cosmetic_uploads(mut cli, mut occ_uploads, mut roof_uploads)
         pool_clear_cosmetic_dirty(mut cli.pool)
     }
 
@@ -988,7 +916,8 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
         ui_vertex_bytes: clone(ui_dl.vertices),
         ui_index_bytes: clone(ui_dl.indices),
         page_uploads: take page_uploads,
-        cosmetic_dirty: cosmetic_dirty,
+        occ_uploads: take occ_uploads,
+        roof_uploads: take roof_uploads,
         audio_events: take audio_events,
         hud_summary: summary,
         camera: out_camera,
@@ -1011,48 +940,21 @@ pub fn browser_client_latch_view(
     clone(cli.encoder.camera_ubo_bytes)
 }
 
-/// Returns one static GPU asset payload (`BROWSER_ASSET_*`) so each call stays well below the
-/// 1 MiB Wasm32 compute wire limit without duplicating rig, palette, font, or map tables in JS.
-pub fn browser_client_static_asset(cli: BrowserClient, kind: u8) -> Bytes {
-    if kind == BROWSER_ASSET_MESH_VERTEX {
-        clone(rig_vertex_bytes(cli.scene.catalog))
-    } else if kind == BROWSER_ASSET_MESH_INDEX {
-        clone(rig_index_bytes(cli.scene.catalog))
-    } else if kind == BROWSER_ASSET_PALETTE {
-        clone(cli.pool.material_lut.gpu_palette_bytes)
-    } else if kind == BROWSER_ASSET_FONT_ATLAS {
-        client_hud.type_atlas_r8()
-    } else if kind == BROWSER_ASSET_CLOUDS {
-        cloud_boxes(cli.shown.presented.replica.map.layout.seed)
-    } else if kind == BROWSER_ASSET_SIGN_MASKS {
-        let masks = sign_chunk_masks(cli.shown.presented.replica.map.layout)
-        let mut out: Bytes = list.with_capacity(list.len(masks) * 4u64)
-        for m in masks {
-            list.put_word_le(mut out, m)
-        }
-        take out
-    } else {
-        list.new()
+/// Returns all static GPU asset payloads in a single compute frame without duplicating rig,
+/// palette, font, cloud, or sign tables in JS.
+pub fn browser_client_static_assets(cli: BrowserClient) -> BrowserStaticAssets {
+    let masks = sign_chunk_masks(cli.shown.presented.replica.map.layout)
+    let mut sign_masks_bytes: Bytes = list.with_capacity(list.len(masks) * 4u64)
+    for m in masks {
+        list.put_word_le(mut sign_masks_bytes, m)
     }
-}
-
-/// Drains queued voxel chunk page, L0 occupancy, and roof-height uploads within `max_bytes`.
-pub fn browser_client_drain_uploads(mut cli: BrowserClient, max_bytes: u64) -> BrowserUploadBatch {
-    let mut pages: List[PageUploadBytes] = list.new()
-    let mut occ: List[PageUploadBytes] = list.new()
-    let mut roof: List[PageUploadBytes] = list.new()
-    let mut budget = order.max(max_bytes, 4096u64)
-    budget = drain_upload_queue(mut cli.pending_page_uploads, mut pages, budget)
-    budget = drain_upload_queue(mut cli.pending_occ_uploads, mut occ, budget)
-    let _ = drain_upload_queue(mut cli.pending_roof_uploads, mut roof, budget)
-    let remaining = list.len(cli.pending_page_uploads)
-        + list.len(cli.pending_occ_uploads)
-        + list.len(cli.pending_roof_uploads)
-    BrowserUploadBatch(
-        page_uploads: take pages,
-        occ_uploads: take occ,
-        roof_uploads: take roof,
-        remaining: remaining,
+    BrowserStaticAssets(
+        mesh_vertex_bytes: clone(rig_vertex_bytes(cli.scene.catalog)),
+        mesh_index_bytes: clone(rig_index_bytes(cli.scene.catalog)),
+        palette_bytes: clone(cli.pool.material_lut.gpu_palette_bytes),
+        font_atlas_bytes: client_hud.type_atlas_r8(),
+        clouds_bytes: cloud_boxes(cli.shown.presented.replica.map.layout.seed),
+        sign_masks_bytes: take sign_masks_bytes,
     )
 }
 

@@ -1,0 +1,734 @@
+// Real WebTransport-over-HTTP/3 gateway listener (`--wt-bind` / UDP 4433).
+// Terminates browser QUIC + HTTP/3 + WebTransport extended CONNECT sessions outside match ticks
+// and bridges session datagrams bidirectionally to per-session `GatewaySession` loopback forwarders
+// (`gateway.hirsel`). Closing or dropping a WebTransport session immediately revokes its exact
+// `(generation, forwarder)` association on the owning match.
+const WT_DRIVE_BATCH: u64 = 64u64
+
+const WT_MAX_MTU: u16 = 1350u16
+
+const WT_RX_SLOT_BYTES: u32 = 2048u32
+
+const WT_ACTIVE_POLL_NS: u64 = 1000000u64
+
+const WT_IDLE_POLL_NS: u64 = 20000000u64
+
+const WT_CERT_LIFETIME_SECS: i64 = 14i64 * 86400i64
+
+const WT_DEFAULT_MAX_CONNECTIONS: u32 = 64u32
+
+const WT_TASK_BUDGET_BYTES: u64 = 134217728u64
+
+pub type WtResolver: send = WtLobby(Sender[LobbyMessage]) | WtDirect(GatewayTarget)
+
+pub type WtGatewayConfig: send {
+    bind_addr: Addr,
+    udp_buffer_bytes: u32,
+    wt_url: Option[String],
+    public_endpoint: Option[String],
+    extra_origins: List[String],
+    require_origin: bool,
+    max_connections: u32,
+}
+
+pub type WtGateway {
+    addr: Addr,
+    pins: List[quic.handshake.Pin],
+    stop: Sender[()],
+    task: Task[()],
+}
+
+type WtOpened: send {
+    addr: Addr,
+    pins: List[quic.handshake.Pin],
+}
+
+type WtJob: send {
+    network: Net,
+    clock: Clock,
+    random: Random,
+    errors: Stderr,
+    config: WtGatewayConfig,
+    resolver: WtResolver,
+    stop: Receiver[()],
+    ready: Sender[Result[WtOpened, String]],
+}
+
+type WtBridge {
+    handle: webtransport.SessionHandle,
+    session: GatewaySession,
+}
+
+fn default_wt_gateway_config(opts: Options, bind_addr: Addr) -> WtGatewayConfig {
+    WtGatewayConfig(
+        bind_addr: bind_addr,
+        udp_buffer_bytes: opts.udp_buffer_bytes,
+        wt_url: clone(opts.wt_url),
+        public_endpoint: clone(opts.public_endpoint),
+        extra_origins: list.new(),
+        require_origin: false,
+        max_connections: WT_DEFAULT_MAX_CONNECTIONS,
+    )
+}
+
+fn format_addr_authority(addr: Addr) -> String {
+    let mut out = string.with_capacity(48u64)
+    match addr.ip {
+        V6(..) => {
+            string.push(mut out, "[")
+            net.push_ip(mut out, addr.ip)
+            string.push(mut out, "]:")
+        },
+        _ => {
+            net.push_ip(mut out, addr.ip)
+            string.push(mut out, ":")
+        },
+    }
+    string.push(mut out, "\(addr.port)")
+    take out
+}
+
+// Extracts `(host, authority, route, origin)` from an `https://` WebTransport base URL.
+fn split_wt_base_url(url: String) -> Option[(String, String, String, String)] {
+    let rest = string.strip_prefix(url, "https://")?
+    let (authority, path_with_query) = match string.find(rest, 0u64, "/") {
+        Some(
+            idx,
+        ) => (
+            string.from(string.slice(rest, 0u64, idx)),
+            string.from(string.slice(rest, idx, string.byte_len(rest))),
+        ),
+        None => (string.from(rest), string.from("/")),
+    }
+    if string.byte_len(authority) == 0u64 {
+        return None
+    }
+    let route = match string.find(path_with_query, 0u64, "?") {
+        Some(idx) => string.from(string.slice(path_with_query, 0u64, idx)),
+        None => take path_with_query,
+    }
+    let host = if string.starts_with(authority, "[") {
+        let end = string.find(authority, 0u64, "]")?
+        string.from(string.slice(authority, 1u64, end))
+    } else {
+        match string.find(authority, 0u64, ":") {
+            Some(idx) => string.from(string.slice(authority, 0u64, idx)),
+            None => clone(authority),
+        }
+    }
+    let mut origin = string.from("https://")
+    if string.starts_with(authority, "[") {
+        string.push(mut origin, "[")
+        string.push(mut origin, host)
+        string.push(mut origin, "]")
+    } else {
+        string.push(mut origin, host)
+    }
+    Some((take host, take authority, take route, take origin))
+}
+
+fn push_unique_string(mut items: List[String], take value: String) {
+    if string.is_empty(value) {
+        return
+    }
+    for existing in items {
+        if existing == value {
+            return
+        }
+    }
+    list.push(mut items, take value)
+}
+
+// Parses `/wt?match_id=<u64>` (matching `expected_route`), rejecting missing, malformed, or
+// duplicate `match_id` parameters.
+pub fn parse_wt_match_id(path: String, expected_route: String) -> Option[u64] {
+    let Some((route, query)) = std.string.split_once(path, "?") else {
+        return None
+    }
+    if route != expected_route {
+        return None
+    }
+    let mut found: Option[u64] = None
+    let mut cursor = 0u64
+    let qlen = string.byte_len(query)
+    while cursor <= qlen {
+        let next = match string.find(query, cursor, "&") {
+            Some(pos) => pos,
+            None => qlen,
+        }
+        let part = string.slice(query, cursor, next)
+        if let Some((k, v)) = std.string.split_once(string.from(part), "=") {
+            if k == "match_id" {
+                if option.is_some(found) {
+                    return None
+                }
+                let Ok(id) = (int.parse(v) : Result[u64, ParseError]) else {
+                    return None
+                }
+                found = Some(id)
+            }
+        }
+        if next == qlen {
+            break
+        }
+        cursor = next + 1u64
+    }
+    found
+}
+
+fn wt_quic_config(rnd: Random, max_connections: u32) -> quic.EndpointConfig {
+    let mut reset_key: Bytes = list.with_capacity(32u64)
+    let mut token_key: Bytes = list.with_capacity(32u64)
+    host.random(rnd, mut reset_key)
+    host.random(rnd, mut token_key)
+    quic.EndpointConfig(
+        member: 0u16,
+        members: 1u16,
+        cid: quic.cid_defaults(),
+        max_mtu: WT_MAX_MTU,
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
+        reset_key: result.unwrap(secret.seal(take reset_key, "mac")),
+        token_key: result.unwrap(secret.seal(take token_key, "kdf")),
+        limits: quic.EndpointLimits(
+            connections: max_connections,
+            unvalidated: max_connections,
+            datagram_bytes: 262144u32,
+        ),
+    )
+}
+
+fn wt_limits(
+    take policy: std.http_origin.OriginPolicy,
+    max_connections: u32,
+) -> webtransport.Limits {
+    let sessions: u16 = int.narrow(order.min((int.widen(max_connections) : u64), 1024u64))
+    webtransport.Limits(
+        origin: take policy,
+        sessions: sessions,
+        sessions_per_connection: 2u16,
+        pending_connects: 2u16,
+        streams_bidi: 1u64,
+        streams_uni: 1u64,
+        data: 65536u64,
+        buffered: 2u16,
+        buffered_datagrams: 4u16,
+        header_bytes: 4096u32,
+    )
+}
+
+fn find_bridge(bridges: List[WtBridge], handle: webtransport.SessionHandle) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(bridges) {
+        if bridges[i].handle == handle {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn close_bridge_at(mut bridges: List[WtBridge], idx: u64, clk: Clock) waits {
+    let mut gone = list.swap_remove(mut bridges, idx)
+    let _ = close_gateway_session(mut gone.session, clk, GATEWAY_WAIT_MS * 1000000u64)
+}
+
+fn resolve_wt_target(
+    resolver: WtResolver,
+    clk: Clock,
+    match_id: u64,
+    wait_ns: u64,
+) -> Result[GatewayTarget, fleet_control.SquadError] waits {
+    match view resolver {
+        WtLobby(lobby) => resolve_gateway_target(lobby, clk, match_id, wait_ns),
+        WtDirect(direct) => {
+            if direct.match_id == match_id {
+                Ok(GatewayTarget(
+                    match_id: direct.match_id,
+                    gateway_addr: direct.gateway_addr,
+                    requests: channel.sender(direct.requests),
+                ))
+            } else {
+                Error(NotFound)
+            }
+        },
+    }
+}
+
+fn mint_wt_identity(
+    wt: webtransport.Endpoint,
+    rnd: Random,
+    serial: u64,
+    cert_name: String,
+    now_secs: i64,
+) -> Result[webtransport.BrowserIdentity, String] {
+    let Some(not_before) = std.time.from_unix(now_secs - 60i64, 0u32) else {
+        return Error("could not compute WebTransport certificate not_before")
+    }
+    let Some(not_after) = std.time.from_unix(now_secs + WT_CERT_LIFETIME_SECS - 60i64, 0u32) else {
+        return Error("could not compute WebTransport certificate not_after")
+    }
+    match webtransport.browser_identity(wt, rnd, serial, cert_name, not_before, not_after) {
+        Ok(take ident) => Ok(take ident),
+        Error(_) => Error("could not mint WebTransport browser certificate identity"),
+    }
+}
+
+fn flush_quic_tx(
+    mut q: quic.Endpoint,
+    mut sock: UdpSocket,
+    clk: Clock,
+    mut tx_wire: Bytes,
+    mut tx_out: List[quic.Output],
+    mut udp_tx: List[UdpTx],
+    now: u64,
+) -> Option[u64] waits {
+    list.clear(mut tx_wire)
+    list.clear(mut tx_out)
+    list.clear(mut udp_tx)
+    let next_due = quic.poll(mut q, mut tx_wire, mut tx_out, now)
+    let mut wait = now
+    for o in tx_out {
+        if let Transmit(to: to, at: at, len: len, ecn: ecn, send_at: send_at) = o {
+            list.push(mut udp_tx, UdpTx(to: to, at: at, len: len, ecn: ecn, dscp: 0u8))
+            if wait == now && send_at > now {
+                wait = send_at
+            }
+        }
+    }
+    if list.len(udp_tx) > 0u64 {
+        if wait > now {
+            host.sleep_until(clk, wait)
+        }
+        match host.udp_send(mut sock, tx_wire, udp_tx, Never) {
+            Ok(k) => quic.committed(mut q, host.mono_ns(clk), k),
+            Error(_) => quic.committed(mut q, now, 0u64),
+        }
+    } else {
+        quic.committed(mut q, now, 0u64)
+    }
+    next_due
+}
+
+fn drive_wt_gateway(take job: WtJob) waits {
+    let WtJob(
+        network,
+        clock,
+        random,
+        errors,
+        config: take config,
+        resolver: take resolver,
+        stop: take stop,
+        ready: take ready,
+    ) = take job
+
+    let udp_opts = UdpOptions(
+        slots: int.narrow(WT_DRIVE_BATCH),
+        slot_bytes: WT_RX_SLOT_BYTES,
+        recv_bytes: config.udp_buffer_bytes,
+        send_bytes: config.udp_buffer_bytes,
+        busy_poll_us: 0u32,
+        stamps: None,
+    )
+    let (take init_sock, bound_addr) = match host.udp_bind(network, config.bind_addr, udp_opts) {
+        Ok((take s, a)) => (take s, a),
+        Error(cause) => {
+            let mut msg = string.from("could not bind the WebTransport UDP listener: ")
+            std.net.push_error(mut msg, cause, UdpBind, config.bind_addr)
+            let _ = channel.try_send(ready, Error(take msg))
+            return
+        },
+    }
+    let mut sock = take init_sock
+
+    let mut authorities: List[String] = list.with_capacity(4u64)
+    let mut origins: List[String] = list.with_capacity(4u64)
+    let mut expected_route = string.from("/wt")
+    let mut cert_name = string.new()
+    if let Some(url) = config.wt_url {
+        if let Some((host_name, auth, route, origin)) = split_wt_base_url(url) {
+            push_unique_string(mut authorities, take auth)
+            push_unique_string(mut origins, take origin)
+            if !string.is_empty(route) {
+                expected_route = take route
+            }
+            cert_name = take host_name
+        }
+    }
+    if let Some(pub_ep) = config.public_endpoint {
+        let ep_host = endpoint_host(pub_ep)
+        let mut pub_auth = clone(ep_host)
+        string.push(mut pub_auth, ":")
+        string.push(mut pub_auth, "\(bound_addr.port)")
+        push_unique_string(mut authorities, take pub_auth)
+        let mut pub_origin = string.from("https://")
+        string.push(mut pub_origin, ep_host)
+        push_unique_string(mut origins, take pub_origin)
+        if string.is_empty(cert_name) {
+            cert_name = clone(ep_host)
+        }
+    }
+    push_unique_string(mut authorities, format_addr_authority(bound_addr))
+    if bound_addr.ip == net.UNSPECIFIED_V4 {
+        push_unique_string(
+            mut authorities,
+            format_addr_authority(std.net.localhost(bound_addr.port)),
+        )
+    }
+    if string.is_empty(cert_name) {
+        if bound_addr.ip == net.UNSPECIFIED_V4 {
+            cert_name = string.from("127.0.0.1")
+        } else {
+            net.push_ip(mut cert_name, bound_addr.ip)
+        }
+    }
+    for extra in config.extra_origins {
+        push_unique_string(mut origins, clone(extra))
+    }
+
+    let Ok(take policy) = std.http_origin.origin_policy(take origins, config.require_origin) else {
+        let _ = channel.try_send(ready, Error("invalid WebTransport OriginPolicy configuration"))
+        return
+    }
+    let max_conns = order.max(config.max_connections, 1u32)
+    let q_cfg = wt_quic_config(random, max_conns)
+    let grant = webtransport.TransportGrant(
+        connections: max_conns,
+        memory_bytes: WT_TASK_BUDGET_BYTES,
+    )
+    let mut wt = match webtransport.endpoint(
+        webtransport.Admission(authorities: take authorities),
+        wt_limits(take policy, max_conns),
+        webtransport.default_settings(),
+        grant,
+    ) {
+        Ok(take ep) => take ep,
+        Error(_) => {
+            let _ = channel.try_send(ready, Error("could not initialize WebTransport endpoint"))
+            return
+        },
+    }
+
+    let now_secs: i64 = int.narrow(host.wall_ms(clock) / 1000u64)
+    let mut next_serial = 1u64
+    let current = match mint_wt_identity(wt, random, next_serial, clone(cert_name), now_secs) {
+        Ok(take id) => take id,
+        Error(take msg) => {
+            let _ = channel.try_send(ready, Error(take msg))
+            return
+        },
+    }
+    next_serial += 1u64
+    let next_id = match mint_wt_identity(wt, random, next_serial, clone(cert_name), now_secs) {
+        Ok(take id) => take id,
+        Error(take msg) => {
+            let _ = channel.try_send(ready, Error(take msg))
+            return
+        },
+    }
+    next_serial += 1u64
+    let Some(started) = std.time.from_unix(now_secs, 0u32) else {
+        let _ = channel.try_send(ready, Error("could not read wall clock for WebTransport server"))
+        return
+    }
+    let mut q = match webtransport.browser_server(
+        mut wt,
+        random,
+        started,
+        take q_cfg,
+        take current,
+        take next_id,
+    ) {
+        Ok(take ep) => take ep,
+        Error(_) => {
+            let _ = channel.try_send(ready, Error("could not start WebTransport QUIC server"))
+            return
+        },
+    }
+
+    let pins = webtransport.certificate_hashes(wt)
+    let _ = channel.try_send(ready, Ok(WtOpened(addr: bound_addr, pins: take pins)))
+    let _ = take ready
+
+    let mut tx_wire: Bytes = list.with_capacity(WT_DRIVE_BATCH * (int.widen(WT_MAX_MTU) : u64))
+    let mut tx_out: List[quic.Output] = list.with_capacity(WT_DRIVE_BATCH + 1u64)
+    let mut udp_tx: List[UdpTx] = list.with_capacity(WT_DRIVE_BATCH)
+    let mut rx_buf: Bytes = list.with_capacity(WT_DRIVE_BATCH * (int.widen(WT_RX_SLOT_BYTES) : u64))
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(WT_DRIVE_BATCH)
+    let mut raw: List[quic.Event] = list.with_capacity(64u64)
+    let mut events: List[webtransport.Event] = list.with_capacity(64u64)
+    let mut match_pkts: List[Bytes] = list.with_capacity(64u64)
+    // Hirsel gap: quic@1.3.2 does not expose public peer_addr(e, c); track peer IP from Connected events in receive_datagram.
+    let mut conn_peers: Map[quic.ConnectionHandle, Ip] = map.new()
+    let mut bridges: List[WtBridge] = list.new()
+    let dgram_prio = quic.Priority(urgency: 0u8, then_high: 0u8, order: 0u64, then: 0u64)
+    let wait_ns = GATEWAY_WAIT_MS * 1000000u64
+
+    loop {
+        if let Ok(()) = channel.try_receive(stop) {
+            break
+        }
+        // Rotate browser certificate identity cleanly before 13-day expiry if server stays up.
+        if let Some(rotate_at) = webtransport.certificate_rotation_at(wt) {
+            let secs: i64 = int.narrow(host.wall_ms(clock) / 1000u64)
+            if secs >= rotate_at {
+                if let Some(ts) = std.time.from_unix(secs, 0u32) {
+                    if let Ok(
+                        take fresh,
+                    ) = mint_wt_identity(wt, random, next_serial, clone(cert_name), secs) {
+                        next_serial += 1u64
+                        let _ = webtransport.rotate(mut wt, mut q, random, ts, take fresh)
+                    }
+                }
+            }
+        }
+
+        // 1. Drain match -> browser datagrams from all active private loopback gateway sockets.
+        let mut bi = 0u64
+        while bi < list.len(bridges) {
+            list.clear(mut match_pkts)
+            let got = gateway_try_recv_from_match(mut bridges[bi].session, mut match_pkts)
+            match got {
+                Ok(_) => {
+                    let handle = bridges[bi].handle
+                    let drained = replace(mut match_pkts, list.new())
+                    for take pkt in drained {
+                        let framed = quic.framed_from(quic.payload_whole(shared.new(take pkt)))
+                        let _ = webtransport.send_datagram(
+                            mut wt,
+                            mut q,
+                            handle,
+                            take framed,
+                            dgram_prio,
+                            0u64,
+                        )
+                    }
+                    bi += 1u64
+                },
+                Error(_) => {
+                    let handle = bridges[bi].handle
+                    webtransport.close(mut wt, mut q, handle, 0u32, b"")
+                    close_bridge_at(mut bridges, bi, clock)
+                },
+            }
+        }
+
+        // 2. Drive QUIC timers + outbound packets, then receive inbound QUIC UDP packets.
+        let now = host.mono_ns(clock)
+        list.clear(mut raw)
+        quic.timeout(mut q, mut raw, now)
+        let q_due = flush_quic_tx(mut q, mut sock, clock, mut tx_wire, mut tx_out, mut udp_tx, now)
+        let poll_span = if list.len(bridges) > 0u64 {
+            WT_ACTIVE_POLL_NS
+        } else {
+            WT_IDLE_POLL_NS
+        }
+        let mut wake = host.mono_ns(clock) + poll_span
+        if let Some(due) = q_due {
+            wake = order.min(wake, due)
+        }
+        let wt_due = webtransport.poll(mut wt, mut q, host.mono_ns(clock), mut events)
+        if let Some(due) = wt_due {
+            wake = order.min(wake, due)
+        }
+
+        list.clear(mut rx_buf)
+        list.clear(mut rx_pkts)
+        let rx_now = host.mono_ns(clock)
+        let _ = host.udp_recv(
+            mut sock,
+            mut rx_buf,
+            mut rx_pkts,
+            At(clock, order.max(wake, rx_now + 1u64)),
+        )
+        let at = host.mono_ns(clock)
+        for p in rx_pkts {
+            let UdpPacket(peer, at: start, len, truncated, ecn, ..) = p
+            if truncated {
+                quic.drop_truncated(mut q)
+            } else {
+                let before_ev = list.len(raw)
+                quic.receive_datagram(mut q, mut raw, at, peer, ecn, mut rx_buf, start, len)
+                for ei in before_ev .. list.len(raw) {
+                    match raw[ei] {
+                        Connected(c: c, ..) => {
+                            map.insert(mut conn_peers, c, net.unmap_v4(peer.ip))
+                        },
+                        Closed(c, ..) => {
+                            let _ = map.remove(mut conn_peers, c)
+                        },
+                        _ => (),
+                    }
+                }
+            }
+        }
+        // Also reap peer records for connections closed by quic.timeout.
+        for ev in raw {
+            if let Closed(c, ..) = ev {
+                let _ = map.remove(mut conn_peers, c)
+            }
+        }
+
+        // 3. Process WebTransport session lifecycle and browser -> match datagrams.
+        let wt_now = host.mono_ns(clock)
+        webtransport.receive(mut wt, mut q, wt_now, raw, mut events)
+        let _ = webtransport.poll(mut wt, mut q, wt_now, mut events)
+        for ev in events {
+            match ev {
+                Requested(s, req) => {
+                    let Some(target_match_id) = parse_wt_match_id(req.path, expected_route) else {
+                        let _ = webtransport.answer(mut wt, mut q, s, Refuse(status: 404u16))
+                        continue
+                    }
+                    let webtransport.SessionHandle(conn: c, ..) = s
+                    let Some(client_ip) = option.copied(map.get(conn_peers, c)) else {
+                        let _ = webtransport.answer(mut wt, mut q, s, Refuse(status: 503u16))
+                        continue
+                    }
+                    let target = match resolve_wt_target(
+                        resolver,
+                        clock,
+                        target_match_id,
+                        wait_ns,
+                    ) {
+                        Ok(take t) => take t,
+                        Error(NotFound) => {
+                            let _ = webtransport.answer(mut wt, mut q, s, Refuse(status: 404u16))
+                            continue
+                        },
+                        Error(_) => {
+                            let _ = webtransport.answer(mut wt, mut q, s, Refuse(status: 503u16))
+                            continue
+                        },
+                    }
+                    let mut sess = match open_gateway_session(
+                        network,
+                        clock,
+                        take target,
+                        client_ip,
+                        wait_ns,
+                    ) {
+                        Ok(take gs) => take gs,
+                        Error(_) => {
+                            let _ = webtransport.answer(mut wt, mut q, s, Refuse(status: 503u16))
+                            continue
+                        },
+                    }
+                    match webtransport.answer(
+                        mut wt,
+                        mut q,
+                        s,
+                        Accept(protocol: None, headers: list.new()),
+                    ) {
+                        Ok(()) => {
+                            list.push(mut bridges, WtBridge(handle: s, session: take sess))
+                        },
+                        Error(_) => {
+                            let _ = close_gateway_session(mut sess, clock, wait_ns)
+                        },
+                    }
+                },
+                Datagram(s, slice) => {
+                    if let Some(idx) = find_bridge(bridges, s) {
+                        let view_bytes = quic.payload_bytes(slice)
+                        let n = list.len(view_bytes)
+                        if n > 0u64 && n <= server.SERVER_MAX_DATAGRAM_BYTES {
+                            let payload = clone(view_bytes)
+                            let _ = gateway_forward_to_match(mut bridges[idx].session, payload)
+                        }
+                    }
+                },
+                Draining(s) => {
+                    webtransport.close(mut wt, mut q, s, 0u32, b"")
+                    if let Some(idx) = find_bridge(bridges, s) {
+                        close_bridge_at(mut bridges, idx, clock)
+                    }
+                },
+                Closed(s: s, ..) => {
+                    if let Some(idx) = find_bridge(bridges, s) {
+                        close_bridge_at(mut bridges, idx, clock)
+                    }
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut events)
+
+        // Flush any immediate responses (CONNECT 200 / Refusals / Close capsules) before next wait.
+        let _ = flush_quic_tx(
+            mut q,
+            mut sock,
+            clock,
+            mut tx_wire,
+            mut tx_out,
+            mut udp_tx,
+            host.mono_ns(clock),
+        )
+    }
+
+    // Clean teardown: close every active WebTransport session and revoke every GatewaySession.
+    while list.len(bridges) > 0u64 {
+        let mut gone = option.unwrap(list.pop(mut bridges))
+        webtransport.close(mut wt, mut q, gone.handle, 0u32, b"")
+        let _ = close_gateway_session(mut gone.session, clock, wait_ns)
+    }
+    let _ = flush_quic_tx(
+        mut q,
+        mut sock,
+        clock,
+        mut tx_wire,
+        mut tx_out,
+        mut udp_tx,
+        host.mono_ns(clock),
+    )
+    let _ = errors
+}
+
+pub fn start_wt_gateway(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    err: Stderr,
+    take config: WtGatewayConfig,
+    take resolver: WtResolver,
+) -> Result[WtGateway, String] waits {
+    let (take stop_tx, take stop_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (
+        take ready_tx,
+        take ready_rx,
+    ): (Sender[Result[WtOpened, String]], Receiver[Result[WtOpened, String]]) = channel.new(1u64)
+    let worker = task.spawn(
+        tasks,
+        bytes WT_TASK_BUDGET_BYTES,
+        WtJob(
+            network: network,
+            clock: clk,
+            random: rnd,
+            errors: err,
+            config: take config,
+            resolver: take resolver,
+            stop: take stop_rx,
+            ready: take ready_tx,
+        ),
+        drive_wt_gateway,
+    )
+    let opened = match channel.receive(ready_rx) {
+        Ok(Ok(take ok)) => take ok,
+        Ok(Error(take msg)) => {
+            let _ = std.task.cancel_join(take worker)
+            return Error(take msg)
+        },
+        Error(_) => {
+            let _ = std.task.cancel_join(take worker)
+            return Error("WebTransport gateway stopped before binding")
+        },
+    }
+    let WtOpened(addr: opened_addr, pins: take opened_pins) = take opened
+    Ok(WtGateway(addr: opened_addr, pins: take opened_pins, stop: take stop_tx, task: take worker))
+}
+
+pub fn stop_wt_gateway(take gw: WtGateway) waits {
+    let WtGateway(stop: take stop, task: take worker, ..) = take gw
+    let _ = channel.try_send(stop, ())
+    let _ = std.task.join(take worker)
+}
