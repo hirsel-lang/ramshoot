@@ -1,0 +1,327 @@
+// Surface-normal-aligned impact decals (bullet holes & blast scorch marks) with bounded
+// ring-buffer eviction and automatic pruning when supporting voxels are carved away.
+
+pub const IMPACT_DECAL_CAP: u64 = 128u64
+
+// Anti-z-fighting stand-off along the struck voxel face's outward normal (12 mm).
+pub const IMPACT_DECAL_OFFSET_M: f32 = 0.012f32
+
+pub const IMPACT_DECAL_BULLET_LIFE_S: f32 = 10.0f32
+
+pub const IMPACT_DECAL_SCORCH_LIFE_S: f32 = 20.0f32
+
+pub const IMPACT_DECAL_KIND_BULLET: u8 = 0u8
+
+pub const IMPACT_DECAL_KIND_SCORCH: u8 = 1u8
+
+pub type ImpactDecal: cross {
+    active: bool,
+    kind: u8,
+    center: math3d.Vec3,
+    normal: math3d.Vec3,
+    tangent_u: math3d.Vec3,
+    tangent_v: math3d.Vec3,
+    half_size: f32,
+    birth_s: f32,
+    life_s: f32,
+    color_rgba: u32,
+    seed: u32,
+    support_x: i32,
+    support_y: i32,
+    support_z: i32,
+    serial: u64,
+}
+
+pub type ImpactDecalRing {
+    slots: Inline[ImpactDecal, 128],
+    write_head: u64,
+    live_count: u32,
+    next_serial: u64,
+    evicted: u64,
+    pruned: u64,
+}
+
+pub fn empty_impact_decal() -> ImpactDecal noalloc {
+    let zero = math3d.vec3.zero()
+    ImpactDecal(
+        active: false,
+        kind: IMPACT_DECAL_KIND_BULLET,
+        center: zero,
+        normal: math3d.vec3.unit_y(),
+        tangent_u: math3d.vec3.unit_x(),
+        tangent_v: math3d.vec3.unit_z(),
+        half_size: 0.0f32,
+        birth_s: 0.0f32,
+        life_s: 0.0f32,
+        color_rgba: 0u32,
+        seed: 0u32,
+        support_x: 0i32,
+        support_y: 0i32,
+        support_z: 0i32,
+        serial: 0u64,
+    )
+}
+
+pub fn new_impact_decal_ring() -> ImpactDecalRing noalloc {
+    ImpactDecalRing(
+        slots: [empty_impact_decal(); 128],
+        write_head: 0u64,
+        live_count: 0u32,
+        next_serial: 1u64,
+        evicted: 0u64,
+        pruned: 0u64,
+    )
+}
+
+/// Builds a right-handed orthonormal tangent frame `(n, u, v)` flush to `normal`, rotated in-plane
+/// by `angle_rad`, so `dot(u, n) == 0`, `dot(v, n) == 0`, `dot(u, v) == 0`, and `cross(u, v) == n`.
+pub fn impact_decal_tangent_frame(
+    normal: math3d.Vec3,
+    angle_rad: f32,
+) -> (math3d.Vec3, math3d.Vec3, math3d.Vec3) noalloc {
+    let n = option.unwrap_or(math3d.vec3.try_normalize(normal), math3d.vec3.unit_y())
+    let ref_up = if float.gt(float.abs(n.y), 0.99f32) {
+        math3d.vec3.unit_x()
+    } else {
+        math3d.vec3.unit_y()
+    }
+    let u0 = option.unwrap_or(
+        math3d.vec3.try_normalize(math3d.vec3.cross(ref_up, n)),
+        math3d.vec3.unit_x(),
+    )
+    let v0 = math3d.vec3.cross(n, u0)
+    let (s, c) = std.float.sin_cos_f32(angle_rad)
+    let u = math3d.vec3.add(math3d.vec3.scale(u0, c), math3d.vec3.scale(v0, s))
+    let v = math3d.vec3.sub(math3d.vec3.scale(v0, c), math3d.vec3.scale(u0, s))
+    (n, u, v)
+}
+
+/// Returns the integer voxel coordinate `(vx, vy, vz)` immediately behind `face_pos` along `-normal`.
+pub fn impact_decal_support_voxel(
+    face_pos: math3d.Vec3,
+    normal: math3d.Vec3,
+) -> (i32, i32, i32) noalloc {
+    let n = option.unwrap_or(math3d.vec3.try_normalize(normal), math3d.vec3.unit_y())
+    let interior = math3d.vec3.sub(
+        face_pos,
+        math3d.vec3.scale(n, conquest_map.VOXEL_SIZE_M * 0.25f32),
+    )
+    (
+        conquest_map.meters_to_voxel_floor(interior.x),
+        conquest_map.meters_to_voxel_floor(interior.y),
+        conquest_map.meters_to_voxel_floor(interior.z),
+    )
+}
+
+/// Pushes a surface-normal-aligned impact decal into the bounded ring buffer.
+/// Reuses an inactive slot if available; otherwise evicts the oldest active decal in FIFO order.
+pub fn impact_decal_push(
+    mut ring: ImpactDecalRing,
+    kind: u8,
+    face_pos: math3d.Vec3,
+    normal: math3d.Vec3,
+    half_size: f32,
+    birth_s: f32,
+    life_s: f32,
+    color_rgba: u32,
+    seed: u32,
+) -> bool noalloc {
+    if float.le(half_size, 0.0f32)
+        || float.le(life_s, 0.0f32)
+        || float.lt(math3d.vec3.length_squared(normal), 1.0e-6f32) {
+        return false
+    }
+    let angle: f32 = (float.from_int(seed & 255u32) : f32) * (2.0f32 * math3d.PI / 256.0f32)
+    let (n, u, v) = impact_decal_tangent_frame(normal, angle)
+    let center = math3d.vec3.add(face_pos, math3d.vec3.scale(n, IMPACT_DECAL_OFFSET_M))
+    let (sx, sy, sz) = impact_decal_support_voxel(face_pos, n)
+
+    let mut chosen: Option[u64] = None
+    for step in 0u64 .. IMPACT_DECAL_CAP {
+        let idx = (ring.write_head + step) % IMPACT_DECAL_CAP
+        if !ring.slots[idx].active {
+            chosen = Some(idx)
+            break
+        }
+    }
+    let slot = match chosen {
+        Some(idx) => {
+            ring.live_count += 1u32
+            idx
+        },
+        None => {
+            let mut oldest_idx = 0u64
+            let mut oldest_serial = ring.slots[0u64].serial
+            for i in 1u64 .. IMPACT_DECAL_CAP {
+                if ring.slots[i].serial < oldest_serial {
+                    oldest_serial = ring.slots[i].serial
+                    oldest_idx = i
+                }
+            }
+            ring.evicted += 1u64
+            oldest_idx
+        },
+    }
+    let serial = ring.next_serial
+    ring.next_serial += 1u64
+    ring.slots[
+        slot
+    ] = ImpactDecal(
+        active: true,
+        kind: kind,
+        center: center,
+        normal: n,
+        tangent_u: u,
+        tangent_v: v,
+        half_size: half_size,
+        birth_s: birth_s,
+        life_s: life_s,
+        color_rgba: color_rgba,
+        seed: seed,
+        support_x: sx,
+        support_y: sy,
+        support_z: sz,
+        serial: serial,
+    )
+    ring.write_head = (slot + 1u64) % IMPACT_DECAL_CAP
+    true
+}
+
+/// Probes the 6 cardinal directions around an explosion `origin` and places blast scorch decals
+/// flush on the nearest exposed voxel faces within `blast_radius_m + 0.75 m`.
+pub fn impact_decal_spawn_blast_scorches(
+    mut ring: ImpactDecalRing,
+    origin: math3d.Vec3,
+    blast_radius_m: f32,
+    blast_scale: f32,
+    birth_s: f32,
+    seed: u32,
+    solid: scoped[view] fn(i32, i32, i32) -> bool noalloc,
+) -> u32 noalloc {
+    let reach = std.float.clamp(blast_radius_m + 0.75f32, 1.5f32, 3.5f32)
+    let dirs: Inline[
+        (i32, i32, i32),
+        6,
+    ] = [
+        (0i32, -1i32, 0i32),
+        (0i32, 1i32, 0i32),
+        (1i32, 0i32, 0i32),
+        (-1i32, 0i32, 0i32),
+        (0i32, 0i32, 1i32),
+        (0i32, 0i32, -1i32),
+    ]
+    let mut placed = 0u32
+    for d_idx in 0u64 .. 6u64 {
+        let (dx, dy, dz) = dirs[d_idx]
+        let fdx: f32 = float.from_int(dx)
+        let fdy: f32 = float.from_int(dy)
+        let fdz: f32 = float.from_int(dz)
+        let mut step = 1u32
+        while step <= 14u32 {
+            let dist = (float.from_int(step) : f32) * 0.25f32
+            if float.gt(dist, reach) {
+                break
+            }
+            let px = origin.x + fdx * dist
+            let py = origin.y + fdy * dist
+            let pz = origin.z + fdz * dist
+            let vx = conquest_map.meters_to_voxel_floor(px)
+            let vy = conquest_map.meters_to_voxel_floor(py)
+            let vz = conquest_map.meters_to_voxel_floor(pz)
+            if solid(vx, vy, vz) {
+                // Only scorch an exposed face (neighbor in outward normal direction is air).
+                if !solid(vx - dx, vy - dy, vz - dz) {
+                    let fx = if dx > 0i32 {
+                        (float.from_int(vx) : f32) * conquest_map.VOXEL_SIZE_M
+                    } else if dx < 0i32 {
+                        (float.from_int(vx + 1i32) : f32) * conquest_map.VOXEL_SIZE_M
+                    } else {
+                        origin.x
+                    }
+                    let fy = if dy > 0i32 {
+                        (float.from_int(vy) : f32) * conquest_map.VOXEL_SIZE_M
+                    } else if dy < 0i32 {
+                        (float.from_int(vy + 1i32) : f32) * conquest_map.VOXEL_SIZE_M
+                    } else {
+                        origin.y
+                    }
+                    let fz = if dz > 0i32 {
+                        (float.from_int(vz) : f32) * conquest_map.VOXEL_SIZE_M
+                    } else if dz < 0i32 {
+                        (float.from_int(vz + 1i32) : f32) * conquest_map.VOXEL_SIZE_M
+                    } else {
+                        origin.z
+                    }
+                    let face_pos = math3d.vec3.new(fx, fy, fz)
+                    let normal = math3d.vec3.new(-fdx, -fdy, -fdz)
+                    let atten = 1.0f32 - 0.35f32 * std.float.clamp(dist / reach, 0.0f32, 1.0f32)
+                    let half_size = 0.55f32 * blast_scale * atten
+                    let d_seed = int.wrapping_add(
+                        seed,
+                        int.wrapping_mul((int.truncate(d_idx + 1u64) : u32), 2654435761u32),
+                    )
+                    if impact_decal_push(
+                        mut ring,
+                        IMPACT_DECAL_KIND_SCORCH,
+                        face_pos,
+                        normal,
+                        half_size,
+                        birth_s,
+                        IMPACT_DECAL_SCORCH_LIFE_S,
+                        0xd8121416u32,
+                        d_seed,
+                    ) {
+                        placed += 1u32
+                    }
+                }
+                break
+            }
+            step += 1u32
+        }
+    }
+    placed
+}
+
+/// Retires expired decals and prunes any decal whose supporting voxel was carved/destroyed.
+pub fn impact_decal_prune_with(
+    mut ring: ImpactDecalRing,
+    now_s: f32,
+    solid: scoped[view] fn(i32, i32, i32) -> bool noalloc,
+) -> u32 noalloc {
+    let mut removed = 0u32
+    let mut live = 0u32
+    for i in 0u64 .. IMPACT_DECAL_CAP {
+        let d = ring.slots[i]
+        if !d.active {
+            continue
+        }
+        let expired = float.ge(now_s, d.birth_s + d.life_s)
+        let carved = !expired && !solid(d.support_x, d.support_y, d.support_z)
+        if expired || carved {
+            ring.slots[i].active = false
+            removed += 1u32
+            if carved {
+                ring.pruned += 1u64
+            }
+        } else {
+            live += 1u32
+        }
+    }
+    ring.live_count = live
+    removed
+}
+
+/// Retires expired decals and prunes any decal whose supporting voxel is no longer solid in `pool`.
+pub fn impact_decal_prune(
+    mut ring: ImpactDecalRing,
+    pool: ChunkPagePool,
+    now_s: f32,
+) -> u32 noalloc {
+    impact_decal_prune_with(
+        mut ring,
+        now_s,
+        scoped fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
+            pool_l0_is_solid(pool, vx, vy, vz)
+        },
+    )
+}

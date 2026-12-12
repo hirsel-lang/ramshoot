@@ -30,7 +30,7 @@ FxVertex vs_fx(uint vertex : SV_VertexID, uint inst : SV_VulkanInstanceID) {
     float3 center = birth.xyz + t * (velocity.xyz + .5*t*accel.xyz);
     float2 uv = float2(vertex==1 || vertex==2 ? 1 : 0, vertex>=2 ? 1 : 0)*2-1;
     float3 right = cam.cam_right.xyz, up = cam.cam_up.xyz;
-    float roll = float(tags.z & 255) * .02454 + t * (solid ? 15 : .6);
+    float roll = float(tags.z & 255) * .02454 + ((kind == 9 || kind == 12) ? 0.0 : t * (solid ? 15 : .6));
     float3 pos;
     if (solid) {
         if (kind == 5) {
@@ -62,15 +62,16 @@ FxVertex vs_fx(uint vertex : SV_VertexID, uint inst : SV_VulkanInstanceID) {
             b = float3(-sin(spin),0,cos(spin));
         }
         pos = center + (a*uv.x + b*uv.y)*size;
-    } else if (kind == 6) {
+    } else if (kind == 6 || kind == 9 || kind == 12) {
         pos = birth.xyz + (uv.x*velocity.xyz+uv.y*accel.xyz)*size;
     } else if (kind <= 1) {
-        float3 axis = normalize(velocity.xyz+float3(0,0,.00001));
+        float3 inst_vel = kind == 1 ? (velocity.xyz + accel.xyz * t) : velocity.xyz;
+        float3 axis = normalize(inst_vel+float3(0,0,.00001));
         float3 across = cross(cam.cam_forward.xyz,axis);
         across = dot(across,across) < .0001 ? right : normalize(across);
         if (kind==0 && tags.z==1) across = cross(axis,across);
         if (kind==0) pos = birth.xyz + axis*(uv.y+1)*size*2.7 + across*uv.x*size*(.6-.42*uv.y);
-        else pos = center - axis*(uv.y+1)*min(1.0,length(velocity.xyz)*t*.5) + across*uv.x*size;
+        else pos = center - axis*(uv.y+1)*min(1.0,length(inst_vel)*t*.5) + across*uv.x*size;
     } else {
         float2 spun = float2(uv.x*cos(roll)-uv.y*sin(roll),uv.x*sin(roll)+uv.y*cos(roll));
         pos = center + (right*spun.x + up*spun.y)*size;
@@ -90,9 +91,15 @@ float4 fs_fx(FxVertex i) : SV_Target0 {
     float3 rgb=i.color.rgb;
     if(i.kind==6) {
         alpha *= (1-smoothstep(.94,1,radius))*(.16+.5*radius+.25*cos(4*atan2(i.uv.y,i.uv.x)+i.roll));
-    } else if (i.kind==0 || i.kind==1) {
+    } else if (i.kind==0) {
         alpha *= (1-smoothstep(.55,1,abs(i.uv.x)))*(1-i.age);
         rgb = lerp(float3(1,.95,.71),rgb,saturate(abs(i.uv.x)+i.age));
+    } else if (i.kind==1) {
+        // Ballistic tracer streak: hot leading core tapering smoothly into a warm tail.
+        float tail = smoothstep(1.0, -.35, i.uv.y);
+        float core = 1-smoothstep(.45,1,abs(i.uv.x));
+        alpha *= core * tail * (1-i.age);
+        rgb = lerp(float3(1,.96,.78),rgb,saturate(abs(i.uv.x)*.7 + (i.uv.y+1)*.45 + i.age*.5));
     } else if (i.kind==8) {
         float3 n = normalize(cross(ddx(i.pos),ddy(i.pos)));
         float3 v = normalize(cam.cam_eye.xyz-i.pos);
@@ -103,9 +110,23 @@ float4 fs_fx(FxVertex i) : SV_Target0 {
         rgb = rgb*(.45+.35*abs(dot(n,l))) + f.sun_color_and_intensity.rgb*glint*1.6;
         alpha = saturate(alpha + glint*alpha*1.5);
     } else if (i.kind==9) {
-        // Bullet mark: a dark pit with a soft rim, held, then faded over its last quarter.
-        alpha *= (1-smoothstep(.35,1,radius))*saturate((1-i.age)*4);
-        rgb *= .6+.4*smoothstep(.2,.9,radius);
+        // Surface-aligned bullet hole: chipped rim around a dark pit, faded over its last quarter.
+        float ang = atan2(i.uv.y, i.uv.x);
+        float chip = .09 * cos(5.0 * ang + i.roll) + .06 * cos(3.0 * ang - i.roll * 1.7);
+        float r = radius + chip;
+        float fade = saturate((1.0 - i.age) * 4.0);
+        float pit = 1.0 - smoothstep(.24, .46, r);
+        float rim = (1.0 - smoothstep(.42, .94, r)) * .55;
+        alpha *= saturate(pit + rim) * fade;
+        rgb = lerp(rgb * 1.35, rgb * .35, pit);
+    } else if (i.kind==12) {
+        // Surface-aligned blast scorch: charred core with radial soot streaks, faded over its last quarter.
+        float ang = atan2(i.uv.y, i.uv.x);
+        float streak = .13 * cos(7.0 * ang + i.roll) + .08 * cos(11.0 * ang - i.roll * 1.4);
+        float r = radius + streak * smoothstep(.2, .9, radius);
+        float fade = saturate((1.0 - i.age) * 4.0);
+        alpha *= (1.0 - smoothstep(.18, .98, r)) * fade;
+        rgb *= .45 + .55 * smoothstep(.15, .85, r);
     } else if (i.kind==3 || i.kind==4) {
         float edge = radius + .08*cos(6*atan2(i.uv.y,i.uv.x)+i.roll);
         alpha *= (1-smoothstep(.62,1,edge))*(1-i.age);
