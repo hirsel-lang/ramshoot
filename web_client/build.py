@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build the Ramshoot browser offline-vs-bots bundle into web_client/dist/.
+"""Build the Ramshoot browser online and offline bundle into web_client/dist/.
 
 Builds the two freestanding Wasm32 compute modules (`server` MatchCore and
 `client_render` BrowserClient) with `hirsel sdk ts --locked --target wasm32`,
 and bundles:
   - web_client/shaders/out/* (22 validated WGSL shaders + manifest.json)
   - gfx@1.5.6 (94d81465) web/hgfx_webgpu.js + web/hgfx_cmd.wasm
-  - hirsel-sdk (b7ac3c66) compute-worker/index.mjs -> compute-worker.mjs
+  - pinned hirsel-sdk compute-worker/index.mjs -> compute-worker.mjs
   - stencil_atlas.bin (1024x256 R8 SDF decal atlas from client_app/build_assets.py)
   - thin browser shell JS/HTML (index.html, boot.mjs, client_app.mjs,
     server_worker.mjs, web_audio.mjs, input_map.mjs)
@@ -44,7 +44,7 @@ GFX_FILES = {
     "hgfx_cmd.wasm": "ef53dcd38b7086689b4a6f54c321fe3bc7171d51a1b87510cf95f3252e7027b9",
 }
 
-HIRSEL_PIN = "b7ac3c66b8c652beccd5bcb1ca5d5e69eecc0ca2"
+HIRSEL_PIN = "af81c543b5b9b326768008e0c9eee06061c1795b"
 COMPUTE_WORKER_URL = (
     f"https://raw.githubusercontent.com/hirsel-lang/hirsel/{HIRSEL_PIN}/"
     "crates/hirsel-sdk/compute-worker/index.mjs"
@@ -55,6 +55,7 @@ SHELL_FILES = [
     "index.html",
     "boot.mjs",
     "client_app.mjs",
+    "online_match.mjs",
     "server_worker.mjs",
     "web_audio.mjs",
     "input_map.mjs",
@@ -72,6 +73,12 @@ SERVER_ENTRIES = [
 
 CLIENT_ENTRIES = [
     "ramshoot.ai/client_render@0/client_render/browser_client_open",
+    "ramshoot.ai/client_render@0/client_render/browser_client_open_online",
+    "ramshoot.ai/client_render@0/client_render/browser_client_admit_online",
+    "ramshoot.ai/client_render@0/client_render/browser_client_release_packets",
+    "ramshoot.ai/client_render@0/client_render/browser_ticket_context",
+    "ramshoot.ai/client_render@0/client_render/browser_challenge",
+    "ramshoot.ai/client_render@0/client_render/browser_connect_request",
     "ramshoot.ai/client_render@0/client_render/browser_client_step_session",
     "ramshoot.ai/client_render@0/client_render/browser_client_step_frame",
     "ramshoot.ai/client_render@0/client_render/browser_client_latch_view",
@@ -185,7 +192,7 @@ def verify_wasm_modules(out_dir: Path) -> None:
         return
     script = """
 import { readFileSync } from 'node:fs';
-for (const path of process.argv.slice(2)) {
+for (const path of process.argv.slice(1)) {
   const bytes = readFileSync(path);
   const mod = new WebAssembly.Module(bytes);
   const imports = WebAssembly.Module.imports(mod);
@@ -193,6 +200,14 @@ for (const path of process.argv.slice(2)) {
   const sec = WebAssembly.Module.customSections(mod, 'hirsel.compute.v2');
   if (sec.length !== 1) throw new Error(`${path} missing hirsel.compute.v2 section`);
   const { descriptor } = JSON.parse(new TextDecoder().decode(sec[0]));
+  if (path.endsWith('/client_sdk/compute.wasm')) {
+    const opens = descriptor.entries.filter(entry => entry.role === 'open');
+    const online = opens.find(entry => entry.definition.endsWith('/browser_client_open_online'));
+    const offline = opens.find(entry => entry.definition.endsWith('/browser_client_open'));
+    if (!online?.packetGrants || !offline || offline.packetGrants || !descriptor.privateMemory) {
+      throw new Error(`${path} missing the reserved online or ordinary offline open`);
+    }
+  }
   console.log(`verified ${path}: ${bytes.length} B, 0 imports, ${descriptor.entries.length} entries, ${descriptor.memoryPages} pages, stack=${descriptor.stackBytes} B`);
 }
 """

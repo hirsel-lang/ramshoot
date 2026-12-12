@@ -93,6 +93,61 @@ fn copy_packet(src: Bytes, at: u64, len: u64, mut out: Bytes) {
     }
 }
 
+pub fn admission_challenge(client_nonce: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(netcode.types.CHALLENGE_PAD_BYTES)
+    let _ = result.unwrap(netcode.wire.encode_challenge_request(mut out, client_nonce))
+    take out
+}
+
+pub fn admission_cookie(packet: Bytes, client_nonce: u64) -> Option[u64] {
+    let Ok((echo, cookie)) = netcode.wire.decode_challenge_response(packet) else {
+        return None
+    }
+    if echo == client_nonce {
+        Some(cookie)
+    } else {
+        None
+    }
+}
+
+pub fn encode_admission_connect(
+    mut out: Bytes,
+    ticket: fleet_control.JoinTicket,
+    confirmation: Bytes,
+    client_nonce: u64,
+    cookie: u64,
+    desired_team: u8,
+    desired_class: u8,
+) -> Result[u64, String] {
+    let mut req = server.ConnectRequest(
+        revision: server.MATCH_WIRE_REVISION,
+        client_nonce: client_nonce,
+        cookie: cookie,
+        desired_team: desired_team,
+        desired_class: desired_class,
+        ticket: clone(ticket),
+        proof: [0u8; 32],
+    )
+    req.proof = server.connect_proof(confirmation, req)
+    server.encode_connect_request(mut out, take req)
+}
+
+pub fn admission_response(
+    packet: Bytes,
+    ticket: fleet_control.JoinTicket,
+    confirmation: Bytes,
+    client_nonce: u64,
+) -> Option[server.ConnectResponse] {
+    let Ok(resp) = server.verify_response(packet, confirmation, ticket.mac) else {
+        return None
+    }
+    if resp.client_nonce != client_nonce
+        || (resp.accepted && resp.match_epoch != ticket.context.epoch) {
+        return None
+    }
+    Some(resp)
+}
+
 pub fn begin_deploy_connection(
     network: Net,
     server_addr: Addr,
@@ -240,24 +295,19 @@ pub fn pending_poll(
                 if ptype != netcode.types.PKT_CHALLENGE_RESP {
                     continue
                 }
-                let Ok((echo_nonce, cookie)) = netcode.wire.decode_challenge_response(pc.pkt) else {
-                    continue
-                }
-                if echo_nonce != pc.client_nonce {
+                let Some(cookie) = admission_cookie(pc.pkt, pc.client_nonce) else {
                     continue
                 }
                 pc.cookie = cookie
-                let mut req = server.ConnectRequest(
-                    revision: server.MATCH_WIRE_REVISION,
-                    client_nonce: pc.client_nonce,
-                    cookie: cookie,
-                    desired_team: pc.desired_team,
-                    desired_class: pc.desired_class,
-                    ticket: clone(pc.ticket),
-                    proof: [0u8; 32],
-                )
-                req.proof = server.connect_proof(pc.traffic.confirmation, req)
-                let _ = server.encode_connect_request(mut pc.tx_buf, take req)?
+                let _ = encode_admission_connect(
+                    mut pc.tx_buf,
+                    pc.ticket,
+                    pc.traffic.confirmation,
+                    pc.client_nonce,
+                    cookie,
+                    pc.desired_team,
+                    pc.desired_class,
+                )?
                 send_datagram(mut pc.sock, pc.server_addr, pc.tx_buf, mut pc.tx_meta)?
                 pc.retry_ns = host.mono_ns(clk) + HANDSHAKE_RETRY_NS
                 pc.state = AwaitConnect
@@ -266,13 +316,14 @@ pub fn pending_poll(
                 if ptype != netcode.types.PKT_CONNECT_RESP {
                     continue
                 }
-                let Ok(
+                let Some(
                     resp,
-                ) = server.verify_response(pc.pkt, pc.traffic.confirmation, pc.ticket.mac) else {
-                    continue
-                }
-                if resp.client_nonce != pc.client_nonce
-                    || (resp.accepted && resp.match_epoch != pc.ticket.context.epoch) {
+                ) = admission_response(
+                    pc.pkt,
+                    pc.ticket,
+                    pc.traffic.confirmation,
+                    pc.client_nonce,
+                ) else {
                     continue
                 }
                 pc.response = resp
@@ -379,24 +430,7 @@ pub fn session_flush_voip(mut s: ClientSession) -> Result[u64, String] waits {
 }
 
 fn seal_and_send_loadout(mut s: ClientSession, counter: u64) -> Result[(), String] waits {
-    let hdr = netcode.types.PacketOuterHeader(
-        pkt_type: server.PKT_LOADOUT_REQ,
-        conn_id: s.core.conn_id,
-        pkt_seq: int.truncate(counter),
-    )
-    let Ok(
-        _,
-    ) = netcode.wire.seal_packet(
-        mut s.sealer,
-        hdr,
-        counter,
-        server.SERVER_MAX_DATAGRAM_BYTES,
-        s.core.voip_tx_plain,
-        s.empty_extra,
-        mut s.loadout_tx,
-    ) else {
-        return Error("seal_packet failed for PKT_LOADOUT_REQ")
-    }
+    session_core_seal_loadout(s.core, mut s.sealer, counter, mut s.loadout_tx)?
     send_datagram(mut s.sock, s.server_addr, s.loadout_tx, mut s.tx_meta)
 }
 
@@ -457,10 +491,7 @@ pub fn session_send_ordered_input(
     press: Option[server.FireSample],
 ) -> Result[netcode.types.InputCmd, String] waits {
     let now_ns = host.mono_ns(clk)
-    let (seq, cmd) = session_core_step_ordered_input(mut s.core, now_ns, raw_cmd, press)?
-    if !result.is_ok(netcode.transport.client_seal_input(mut s.core.net, mut s.sealer, seq)) {
-        return Error("could not seal dated input")
-    }
+    let cmd = session_core_build_sealed_input(mut s.core, mut s.sealer, now_ns, raw_cmd, press)?
     send_datagram(mut s.sock, s.server_addr, s.core.net.scratch.sealed, mut s.tx_meta)?
     s.core.stats.inputs_sent += 1u64
     if s.core.voip.out_count > 0u64 {
@@ -509,22 +540,10 @@ pub fn session_poll(
     for pi in 0u64 .. got {
         let UdpPacket(at: p_at, len: p_len, ..) = s.rx_pkts[pi]
         copy_packet(s.rx_buf, p_at, p_len, mut s.pkt)
-        if p_len > s.core.stats.max_wire_bytes {
-            s.core.stats.max_wire_bytes = p_len
-        }
-        let opened = netcode.wire.open_packet(
-            s.opener,
-            mut s.core.net.replay,
-            server.SERVER_MAX_DATAGRAM_BYTES,
-            s.pkt,
-            s.empty_extra,
-            mut s.core.open_plain,
-        )
-        let Ok((hdr, _)) = opened else {
-            s.core.stats.open_failures += 1u64
+        let Some((kind, seq)) = session_core_open_sealed(mut s.core, s.opener, s.pkt) else {
             continue
         }
-        if session_core_ingest_opened(mut s.core, hdr.pkt_type, hdr.pkt_seq, host.mono_ns(clk))? {
+        if session_core_ingest_opened(mut s.core, kind, seq, host.mono_ns(clk))? {
             handled += 1u64
         }
     }

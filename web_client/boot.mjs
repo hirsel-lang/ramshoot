@@ -4,6 +4,8 @@ const params = new URLSearchParams(location.search);
 const canvas = document.getElementById('viewport');
 const overlay = document.getElementById('overlay');
 const playBtn = document.getElementById('play-btn');
+const onlineBtn = document.getElementById('online-btn');
+const leaveBtn = document.getElementById('leave-btn');
 const statusEl = document.getElementById('status');
 
 const explicitW = Number(params.get('width'));
@@ -20,6 +22,7 @@ if (explicitW > 0 && explicitH > 0) {
 }
 
 const pageErrors = [];
+let bootEpoch = 0;
 window.addEventListener('error', (e) => pageErrors.push(String(e.message || e.error || e)));
 window.addEventListener('unhandledrejection', (e) => pageErrors.push(String(e.reason?.stack || e.reason || e)));
 
@@ -29,6 +32,7 @@ const app = createRamshootBrowserApp({
     statusEl.textContent = text;
     statusEl.classList.toggle('err', !!isErr);
   },
+  onEnd: showMenu,
 });
 
 const opts = {
@@ -38,18 +42,36 @@ const opts = {
   shadowPx: params.has('shadow') ? Number(params.get('shadow')) : 2048,
 };
 
-async function boot() {
+function showMenu() {
+  bootEpoch++;
+  playBtn.disabled = false;
+  onlineBtn.disabled = false;
+  leaveBtn.hidden = true;
+  overlay.classList.remove('hidden');
+}
+
+async function boot(mode = 'offline', options = {}) {
+  const epoch = ++bootEpoch;
   playBtn.disabled = true;
-  try {
-    await app.start(opts);
-    overlay.classList.add('hidden');
-  } catch (err) {
-    playBtn.disabled = false;
-    throw err;
-  }
+  onlineBtn.disabled = true;
+  leaveBtn.hidden = false;
+  const admission = await app.start({ ...opts, ...options, mode });
+  if (epoch === bootEpoch) overlay.classList.add('hidden');
+  return admission;
+}
+
+async function leave() {
+  bootEpoch++;
+  await app.stop();
+  showMenu();
+  statusEl.textContent = 'Ready';
+  statusEl.classList.remove('err');
 }
 
 playBtn.addEventListener('click', () => { boot().catch(() => {}); });
+onlineBtn.addEventListener('click', () => { boot('online').catch(() => {}); });
+leaveBtn.addEventListener('click', () => { leave().catch(() => {}); });
+window.addEventListener('pagehide', () => { app.stop().catch(() => {}); });
 
 window.__ramshoot = {
   app,
@@ -62,7 +84,7 @@ window.__ramshoot = {
   injectKey: (k, d) => app.injectKey(k, d),
   injectButton: (b, d) => app.injectButton(b, d),
   injectLook: (dx, dy) => app.injectLook(dx, dy),
-  stop: () => app.stop(),
+  stop: leave,
 };
 window.__ramshootReady = true;
 

@@ -5,6 +5,7 @@ import * as hgfx from './hgfx_webgpu.js';
 import { load as loadClientSdk } from './client_sdk/index.js';
 import { domCodeToEvdev, domButtonToBindCode, BIND_MOUSE } from './input_map.mjs';
 import { createWebAudio } from './web_audio.mjs';
+import { openOnlineMatch } from './online_match.mjs';
 
 const LIMITS = Object.freeze({ bytes: 240_000_000n, steps: 20_000_000_000n });
 const STORAGE_UPLOAD = hgfx.USAGE_STORAGE | hgfx.USAGE_HOST_RING;
@@ -179,11 +180,12 @@ function buildResourceIds(psos, shared, frame, targets) {
   };
 }
 
-export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
+export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = () => {} }) {
   const audio = createWebAudio();
   const errors = [];
   let ctx = null;
   let worker = null;
+  let online = null;
   let clientMachine = null;
   let psos = null;
   let shared = null;
@@ -194,7 +196,12 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
 
   let running = false;
   let rafId = 0;
+  let activeFrame;
   let sessionTimer = 0;
+  let attempt;
+  let stopping;
+  let nextGeneration = 0;
+  let lastSnapshotAt = 0;
   let syntheticLock = null;
   let inboundPackets = [];
   let pendingKeys = [];
@@ -208,7 +215,7 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
   let workerStatsReqId = 0;
   const workerStatsPending = new Map();
 
-  let state = {
+  const initialState = () => ({
     framesRendered: 0,
     snapshotsIngested: 0,
     inputsEmitted: 0,
@@ -222,12 +229,19 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
     lastFrameMs: 0,
     frameTotalMs: 0,
     admission: null,
-  };
+  });
+  let state = initialState();
 
   function recordError(err) {
     const msg = String(err && err.stack || err);
     errors.push(msg);
-    onStatus(`Error: ${msg}`, true);
+    onStatus(err.message || String(err), true);
+  }
+
+  function failMatch(err) {
+    if (!attempt || attempt.controller.signal.aborted) return;
+    recordError(err);
+    stop().then(onEnd);
   }
 
   function isLocked() {
@@ -348,9 +362,23 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
     const dy = pendingDyFp16;
     pendingDxFp16 = 0n;
     pendingDyFp16 = 0n;
-    const inbound = inboundPackets;
+    const inbound = online ? online.receive() : inboundPackets;
     inboundPackets = [];
     return { keys, buttons, dx, dy, inbound };
+  }
+
+  function acceptSessionOutput(out) {
+    for (const pkt of out.outbound_packets) {
+      if (online) {
+        online.send(pkt);
+      } else {
+        const copy = new Uint8Array(pkt);
+        worker?.postMessage({ type: 'packet', data: copy }, [copy.buffer]);
+      }
+    }
+    if (out.snapshots_ingested > 0n) lastSnapshotAt = performance.now();
+    state.snapshotsIngested += Number(out.snapshots_ingested);
+    state.inputsEmitted += Number(out.inputs_emitted);
   }
 
   function stepSessionOnly() {
@@ -377,19 +405,16 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
       if (out.error.tag === 'Some') {
         throw new Error(`BrowserClient session error: ${out.error.value}`);
       }
-      for (const pkt of out.outbound_packets) {
-        const copy = new Uint8Array(pkt);
-        worker?.postMessage({ type: 'packet', data: copy }, [copy.buffer]);
+      acceptSessionOutput(out);
+      if (online && performance.now() - lastSnapshotAt > 5000) {
+        throw new Error('The match stopped sending snapshots. Choose Online Play to rejoin.');
       }
-      state.snapshotsIngested += Number(out.snapshots_ingested);
-      state.inputsEmitted += Number(out.inputs_emitted);
       if (out.audio_events.length > 0) {
         state.audioEventsTotal += out.audio_events.length;
         audio.playEvents(out.audio_events, state.lastCamera);
       }
     } catch (err) {
-      recordError(err);
-      running = false;
+      failMatch(err);
     }
   }
 
@@ -401,13 +426,16 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
       let beginRc = ctx.tryFrameBegin(timing);
       if (beginRc === hgfx.STATUS_RECREATE) {
         beginRc = await ctx.frameBegin(timing);
+        if (!running) return;
       }
       if (beginRc === hgfx.STATUS_RESIZED) {
         await rebuildTargetsForResize();
+        if (!running) return;
         beginRc = await ctx.frameBegin(timing);
+        if (!running) return;
       }
       if (beginRc === hgfx.STATUS_OCCLUDED || beginRc === hgfx.STATUS_BUSY) {
-        if (running) rafId = requestAnimationFrame(tickFrame);
+        if (running) scheduleFrame();
         return;
       }
       checkOk(beginRc, ctx, 'frameBegin');
@@ -440,10 +468,7 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
       }
 
       // Forward outbound client input/loadout packets to the MatchCore worker.
-      for (const pkt of out.outbound_packets) {
-        const copy = new Uint8Array(pkt);
-        worker?.postMessage({ type: 'packet', data: copy }, [copy.buffer]);
-      }
+      acceptSessionOutput(out);
 
       // Upload voxel chunk pages, occupancy, and roof tiles emitted in this compute frame.
       for (const u of out.page_uploads) {
@@ -483,8 +508,6 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
       }
 
       state.framesRendered++;
-      state.snapshotsIngested += Number(out.snapshots_ingested);
-      state.inputsEmitted += Number(out.inputs_emitted);
       state.lastCamera = out.camera;
       state.lastHud = {
         ...out.hud_summary,
@@ -513,8 +536,7 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
         }
       }
     } catch (err) {
-      recordError(err);
-      running = false;
+      failMatch(err);
       if (pendingCapture) {
         pendingCapture.reject(err);
         pendingCapture = null;
@@ -522,55 +544,77 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
       return;
     }
 
-    if (running) rafId = requestAnimationFrame(tickFrame);
+    if (running) scheduleFrame();
   }
 
-  async function start({ bots = 8, tickHz = 60, seed = '0x52414d53484f4f54', playerName = 'BrowserPilot', samples = 4, shadowPx = 2048 } = {}) {
-    if (running) return state.admission;
+  function scheduleFrame() {
+    rafId = requestAnimationFrame(() => { activeFrame = tickFrame(); });
+  }
+
+  function start(options = {}) {
+    if (stopping) return stopping.then(() => start(options));
+    if (attempt) return attempt.ready;
+    const current = { controller: new AbortController(), generation: ++nextGeneration };
+    attempt = current;
+    current.ready = startMatch(options, current.controller.signal).catch(error => {
+      failMatch(error);
+      throw error;
+    });
+    return current.ready;
+  }
+
+  function startOffline(signal, init) {
+    worker = new Worker(new URL('./server_worker.mjs', import.meta.url), { type: 'module' });
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      worker.onmessage = ({ data: msg }) => {
+        if (signal.aborted) return;
+        if (msg.type === 'ready') {
+          signal.removeEventListener('abort', abort);
+          resolve(msg.admission);
+        } else if (msg.type === 'packets') {
+          inboundPackets.push(...msg.packets);
+        } else if (msg.type === 'stats') {
+          workerStatsPending.get(msg.id)?.resolve(msg);
+          workerStatsPending.delete(msg.id);
+        } else if (msg.type === 'error') {
+          const error = new Error(`ServerWorker: ${msg.message}`);
+          if (running) failMatch(error);
+          else reject(error);
+        }
+      };
+      worker.onerror = event => {
+        const error = new Error(`ServerWorker crashed: ${event.message}`);
+        if (running) failMatch(error);
+        else reject(error);
+      };
+      worker.postMessage({ type: 'init', ...init, desiredTeam: 0, desiredClass: 0 });
+    });
+  }
+
+  async function startMatch({
+    mode = 'offline', bots = 8, tickHz = 60, seed = '0x52414d53484f4f54',
+    playerName = 'BrowserPilot', samples = 4, shadowPx = 2048, certificateHashes,
+  }, signal) {
+    state = initialState();
+    errors.length = 0;
     onStatus('Initializing WebGPU & Wasm32 modules...');
     video = { samples, shadow_px: shadowPx, scale_pct: 100, brightness: 1.0 };
 
-    // 1. Start MatchCore server worker, load client SDK, shaders, stencil atlas, and WebGPU in parallel.
-    worker = new Worker(new URL('./server_worker.mjs', import.meta.url), { type: 'module' });
-    const workerReady = new Promise((resolve, reject) => {
-      worker.onmessage = (event) => {
-        const msg = event.data;
-        if (msg.type === 'ready') {
-          resolve(msg);
-        } else if (msg.type === 'packets') {
-          for (const pkt of msg.packets) inboundPackets.push(pkt);
-        } else if (msg.type === 'stats') {
-          const p = workerStatsPending.get(msg.id);
-          if (p) {
-            workerStatsPending.delete(msg.id);
-            p.resolve(msg);
-          }
-        } else if (msg.type === 'error') {
-          const err = new Error(`ServerWorker: ${msg.message}`);
-          recordError(err);
-          reject(err);
-        }
-      };
-      worker.onerror = (e) => {
-        const err = new Error(`ServerWorker crashed: ${e.message}`);
-        recordError(err);
-        reject(err);
-      };
-    });
-    worker.postMessage({ type: 'init', bots, tickHz, seed, playerName, desiredTeam: 0, desiredClass: 0 });
-
-    const [readyMsg, clientBinding, shaderLib, stencilBuf, hgfxCtx] = await Promise.all([
-      workerReady,
-      loadClientSdk(await fetch('./client_sdk/compute.wasm')),
+    const [localAdmission, clientBinding, shaderLib, stencilBuf] = await Promise.all([
+      mode === 'offline' ? startOffline(signal, { bots, tickHz, seed, playerName }) : null,
+      fetch('./client_sdk/compute.wasm', { signal }).then(response => loadClientSdk(response)),
       fetchShaderLibrary(),
       fetch('./stencil_atlas.bin').then(r => {
         if (!r.ok) throw new Error(`Failed to fetch stencil_atlas.bin (${r.status})`);
         return r.arrayBuffer();
       }),
-      hgfx.create({ canvas, flags: hgfx.FLAG_VALIDATION }),
     ]);
 
-    ctx = hgfxCtx;
+    signal.throwIfAborted();
+    ctx = await hgfx.create({ canvas, flags: hgfx.FLAG_VALIDATION });
+    signal.throwIfAborted();
     checkOk(await ctx.loadShaderLibrary(shaderLib), ctx, 'loadShaderLibrary');
     psos = await createAllPipelines(ctx, colorFmt, video.samples);
     targets = createTargets(ctx, ctx.width, ctx.height, colorFmt, video.samples);
@@ -620,30 +664,38 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
     checkOk(ctx.uploadTexture(shared.decalAtlas, 0, 0, new Uint8Array(stencilBuf)), ctx, 'upload(decal_atlas)');
     checkOk(ctx.uploadTexture(shared.solid, 0, 0, new Uint8Array([255, 255, 255, 255])), ctx, 'upload(solid)');
 
-    const admission = {
-      match_epoch: BigInt(readyMsg.admission.match_epoch),
-      tick_hz: readyMsg.admission.tick_hz,
-      life_sequence: readyMsg.admission.life_sequence,
-      client_id: readyMsg.admission.client_id,
-      conn_id: readyMsg.admission.conn_id,
-      server_tick: readyMsg.admission.server_tick,
-      map_seed: BigInt(readyMsg.admission.map_seed),
-      team: readyMsg.admission.team,
-      class_id: readyMsg.admission.class_id,
-    };
-    state.admission = readyMsg.admission;
-
     // Temporary dummy IDs for meshVertex/meshIndex until we fetch their exact byte lengths.
     shared.meshVertex = { id: 1 };
     shared.meshIndex = { id: 1 };
     const initResIds = buildResourceIds(psos, shared, frame, targets);
-    clientMachine = unwrap(
-      clientBinding.open.modules.client_render.entries.browser_client_open(
-        { admission, resources: initResIds, video, now_ns: msToNs(performance.now()) },
-        LIMITS,
-      ),
-      'browser_client_open',
-    );
+    if (mode === 'online') {
+      onStatus('Connecting to the online match…');
+      online = await openOnlineMatch({
+        binding: clientBinding, resources: initResIds, video, limits: LIMITS,
+        parentSignal: signal, playerName, certificateHashes,
+        nowNs: () => msToNs(performance.now()), onLost: failMatch,
+      });
+      signal.throwIfAborted();
+      clientMachine = online.machine;
+      state.admission = {
+        ...online.admission,
+        match_epoch: String(online.admission.match_epoch),
+        map_seed: String(online.admission.map_seed),
+      };
+    } else {
+      const admission = {
+        ...localAdmission,
+        match_epoch: BigInt(localAdmission.match_epoch),
+        map_seed: BigInt(localAdmission.map_seed),
+      };
+      clientMachine = unwrap(
+        clientBinding.open.modules.client_render.entries.browser_client_open(
+          { admission, resources: initResIds, video, now_ns: msToNs(performance.now()) }, LIMITS,
+        ),
+        'browser_client_open',
+      );
+      state.admission = localAdmission;
+    }
 
     const viewApi = clientMachine.view.modules.client_render.entries;
     const assets = unwrap(viewApi.browser_client_static_assets(LIMITS), 'browser_client_static_assets');
@@ -664,11 +716,13 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
     );
 
     detachDom = attachDomListeners();
+    lastSnapshotAt = performance.now();
     running = true;
-    onStatus(`Match live (${bots} bots @ ${tickHz} Hz) — click canvas to aim`);
-    sessionTimer = setInterval(stepSessionOnly, Math.max(8, Math.floor(1000 / tickHz)));
-    rafId = requestAnimationFrame(tickFrame);
-    return readyMsg.admission;
+    const hz = state.admission.tick_hz;
+    onStatus(`${online ? 'Online match' : `Practice with ${bots} bots`} at ${hz} Hz. Click to aim.`);
+    sessionTimer = setInterval(stepSessionOnly, Math.max(8, Math.floor(1000 / hz)));
+    scheduleFrame();
+    return state.admission;
   }
 
   async function workerStats() {
@@ -687,21 +741,48 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
     });
   }
 
-  async function stop() {
+  function stop() {
+    if (stopping) return stopping;
+    if (!attempt) return Promise.resolve();
     running = false;
+    online?.close();
+    attempt.controller.abort();
     if (sessionTimer) clearInterval(sessionTimer);
     sessionTimer = 0;
     if (rafId) cancelAnimationFrame(rafId);
     rafId = 0;
     detachDom?.();
     detachDom = null;
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
+    stopping = finishStop(attempt).finally(() => { stopping = undefined; });
+    return stopping;
+  }
+
+  async function finishStop(ended) {
+    await ended.ready.catch(() => {});
+    await activeFrame;
+    activeFrame = undefined;
     audio.close();
+    pendingCapture?.reject(new Error('Match closed'));
+    pendingCapture = null;
+    inboundPackets = [];
+    pendingKeys = [];
+    pendingButtons = [];
+    pendingDxFp16 = 0n;
+    pendingDyFp16 = 0n;
+    prevButtonsMask = 0;
+    syntheticLock = null;
     if (worker) {
       worker.postMessage({ type: 'close' });
       worker.terminate();
       worker = null;
     }
-    if (clientMachine && !clientMachine.retired) {
+    for (const { resolve } of workerStatsPending.values()) resolve(null);
+    workerStatsPending.clear();
+    if (online) {
+      online.close();
+      online = null;
+    } else if (clientMachine && !clientMachine.retired) {
       clientMachine.close();
     }
     clientMachine = null;
@@ -709,6 +790,7 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
       ctx.destroy();
       ctx = null;
     }
+    attempt = undefined;
   }
 
   return {
@@ -753,6 +835,8 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {} }) {
         lastCamera: state.lastCamera,
         lastHud: state.lastHud,
         admission: state.admission,
+        generation: attempt?.generation ?? null,
+        transport: online ? { ...online.stats } : null,
         canvasSize: [canvas.width, canvas.height],
         validationErrors: ctx ? [...ctx.validationErrors] : [],
         errors: [...errors],

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Chrome WebGPU offline-vs-bots E2E smoke test for Ramshoot web_client/dist/.
+"""Headless Chrome WebGPU smoke for Ramshoot web_client/dist/.
 
 Uses Chrome for Testing at ~/.local/share/hirsel-browser/current/{chrome,chromedriver}
 (never --no-sandbox — AppArmor profile hirsel-browser-chrome).
@@ -11,6 +11,9 @@ Verifies:
   4. Synthetic movement (KeyW), look (pointer dx), and fire (mouse button 0) inputs advance
      player position, camera yaw, and weapon fire/ammo/audio state.
   5. Zero uncaught page errors, zero console errors, and zero WebGPU validation errors.
+
+With --online-server, uses a native server_app binary and Chrome WebTransport.
+Verifies authenticated input acknowledgements, close during grant import, and rejoin.
 """
 
 from __future__ import annotations
@@ -19,12 +22,16 @@ import argparse
 import http.server
 import json
 import math
+import os
+import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+import urllib.error
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -45,8 +52,8 @@ MIME_TYPES = {
 }
 
 
-def free_port() -> int:
-    with socket.socket() as s:
+def free_port(sock_type: int = socket.SOCK_STREAM) -> int:
+    with socket.socket(type=sock_type) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
@@ -63,6 +70,41 @@ def wd(base: str, method: str, path: str, body=None, timeout: int = 120):
         return json.load(r)["value"]
 
 
+def start_online_server(binary: Path, http_port: int, wt_port: int, page_port: int, bots: int):
+    with tempfile.TemporaryFile(mode="w+b") as output:
+        proc = subprocess.Popen(
+            [
+                str(binary.resolve()), "--bind", "127.0.0.1:0",
+                "--http-bind", f"127.0.0.1:{http_port}",
+                "--wt-bind", f"127.0.0.1:{wt_port}",
+                "--wt-url", f"https://127.0.0.1:{wt_port}/wt",
+                "--wt-origin", f"http://127.0.0.1:{page_port}",
+                "--match-id", "9007199254740993",
+                "--tick-hz", "60", "--shards", "1", "--bots", str(bots),
+            ],
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            for _ in range(300):
+                if proc.poll() is not None:
+                    break
+                log = os.pread(output.fileno(), 16384, 0)
+                pins = re.findall(rb" wt_cert_sha256=([0-9a-f]{64})", log)
+                if len(pins) == 2:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/readyz", timeout=5) as ready:
+                        if ready.status == 200:
+                            return proc, [pin.decode("ascii") for pin in pins]
+                time.sleep(0.1)
+            log = os.pread(output.fileno(), 16384, 0).decode(errors="replace")
+            raise RuntimeError(f"server_app did not start WebTransport: {log}")
+        except BaseException:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=15)
+            raise
+
+
 def run_smoke(
     dist_dir: Path,
     chrome: Path,
@@ -73,6 +115,7 @@ def run_smoke(
     samples: int,
     shadow_px: int,
     mount_prefix: str = "/",
+    online_server: Path | None = None,
 ) -> dict:
     dist_root = dist_dir.resolve()
     prefix = "/" + mount_prefix.strip("/") + "/" if mount_prefix.strip("/") else "/"
@@ -81,10 +124,41 @@ def run_smoke(
         raise SystemExit(f"error: missing {entry_index} (run web_client/build.py / site/build.py first)")
     if not chrome.is_file() or not driver.is_file():
         raise SystemExit(f"error: Chrome for Testing / chromedriver not found at {chrome} / {driver}")
+    lobby_port = free_port() if online_server else None
+    wt_port = free_port(socket.SOCK_DGRAM) if online_server else None
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        def proxy_lobby(self, body=None):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{lobby_port}{self.path}",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method=self.command,
+            )
+            try:
+                response = urllib.request.urlopen(req, timeout=5)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                data = response.read()
+                self.send_response(response.code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        def do_POST(self):
+            if not online_server or self.path != "/api/v1/tickets":
+                self.send_error(404)
+                return
+            self.proxy_lobby(self.rfile.read(int(self.headers["Content-Length"])))
+
         def do_GET(self):
             raw_path = self.path.split("?", 1)[0]
+            if online_server and raw_path == "/api/v1/servers":
+                self.proxy_lobby()
+                return
             if raw_path.endswith("/"):
                 rel = (raw_path + "index.html").lstrip("/")
             else:
@@ -104,10 +178,11 @@ def run_smoke(
             self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             if p.suffix == ".html":
+                connect = f"'self' https://127.0.0.1:{wt_port}" if online_server else "'self'"
                 self.send_header(
                     "Content-Security-Policy",
                     "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; "
-                    "worker-src 'self'; img-src 'self' data:; connect-src 'self'; "
+                    f"worker-src 'self'; img-src 'self' data:; connect-src {connect}; "
                     "frame-ancestors 'none'; base-uri 'none'",
                 )
             self.end_headers()
@@ -116,8 +191,8 @@ def run_smoke(
         def log_message(self, *args):
             pass
 
-    hp = free_port()
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", hp), Handler)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    hp = srv.server_port
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     wp = free_port()
     proc = subprocess.Popen(
@@ -127,7 +202,11 @@ def run_smoke(
     )
     base = f"http://127.0.0.1:{wp}"
     sess = None
+    native = None
+    pins = None
     try:
+        if online_server:
+            native, pins = start_online_server(online_server, lobby_port, wt_port, hp, bots)
         for _ in range(100):
             try:
                 wd(base, "GET", "/status", timeout=2)
@@ -157,8 +236,9 @@ def run_smoke(
         sess = wd(base, "POST", "/session", caps)["sessionId"]
         s = f"/session/{sess}"
         wd(base, "POST", s + "/timeouts", {"script": 120000})
+        autostart = 0 if online_server else 1
         url = (
-            f"http://127.0.0.1:{hp}{prefix}?autostart=1&bots={bots}&width={width}&height={height}"
+            f"http://127.0.0.1:{hp}{prefix}?autostart={autostart}&bots={bots}&width={width}&height={height}"
             f"&samples={samples}&shadow={shadow_px}"
         )
         wd(base, "POST", s + "/url", {"url": url})
@@ -170,9 +250,13 @@ def run_smoke(
 
         smoke_js = """
 const done = arguments[arguments.length - 1];
+const pins = arguments[0];
 (async () => {
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const api = window.__ramshoot;
+  const online = pins && {
+    certificateHashes: pins.map(hex => ({ algorithm: 'sha-256', value: Uint8Array.fromHex(hex) })),
+  };
 
   async function waitFor(pred, timeoutMs, label) {
     const end = performance.now() + timeoutMs;
@@ -186,6 +270,8 @@ const done = arguments[arguments.length - 1];
     }
     throw new Error(`Timeout waiting for ${label}: ${JSON.stringify(api.stats())}`);
   }
+
+  if (online) await api.boot('online', online);
 
   // 1. Wait for live match boot, >= 4 rendered frames, and >= 3 ingested snapshots.
   const baseline = await waitFor(
@@ -253,6 +339,71 @@ const done = arguments[arguments.length - 1];
 
   const finalStats = api.stats();
   const wStats = await api.workerStats();
+  let rejoin = null;
+  if (online) {
+    async function waitForHumans(want) {
+      const end = performance.now() + 5000;
+      while (performance.now() < end) {
+        const { servers } = await fetch('/api/v1/servers', { cache: 'no-store' }).then(r => r.json());
+        if (servers[0].humans === want) return;
+        await sleep(50);
+      }
+      throw new Error(`Native lobby never reported ${want} human players`);
+    }
+
+    await waitForHumans(1);
+    await api.stop();
+    await waitForHumans(0);
+
+    // Let Web Crypto finish decryption after the carrier that requested it has closed.
+    const decrypt = SubtleCrypto.prototype.decrypt;
+    let resume;
+    let entered;
+    let finished;
+    const release = new Promise(resolve => { resume = resolve; });
+    const decrypting = new Promise(resolve => { entered = resolve; });
+    const late = new Promise(resolve => { finished = resolve; });
+    SubtleCrypto.prototype.decrypt = async function (...args) {
+      const value = await decrypt.apply(this, args);
+      entered();
+      await release;
+      finished();
+      return value;
+    };
+    const stale = api.boot('online', online).then(() => false, () => true);
+    try {
+      await Promise.race([
+        decrypting,
+        stale.then(() => { throw new Error('Second join ended before traffic unwrap'); }),
+      ]);
+      await api.stop();
+      if (!await stale) throw new Error('Closed generation published a match');
+      SubtleCrypto.prototype.decrypt = decrypt;
+      await api.boot('online', online);
+    } finally {
+      SubtleCrypto.prototype.decrypt = decrypt;
+      resume();
+    }
+    await late;
+    const liveAgain = await waitFor(
+      st => st.framesRendered >= 4 && st.snapshotsIngested >= 3 && st.lastHud?.acked_input_tick > 0,
+      60000,
+      'authenticated rejoin',
+    );
+    // The match reuses the connection ID of a vacated player slot.
+    if (liveAgain.generation <= finalStats.generation
+        || liveAgain.admission.server_tick <= finalStats.admission.server_tick
+        || liveAgain.admission.match_epoch !== finalStats.admission.match_epoch) {
+      throw new Error('Rejoin did not receive a fresh admission from the same match');
+    }
+    if (liveAgain.validationErrors.length) {
+      throw new Error(`WebGPU validation errors after rejoin: ${liveAgain.validationErrors.join(', ')}`);
+    }
+    await waitForHumans(1);
+    await api.stop();
+    await waitForHumans(0);
+    rejoin = { generation: liveAgain.generation, admittedTick: liveAgain.admission.server_tick };
+  }
 
   done({
     baseline: {
@@ -265,11 +416,12 @@ const done = arguments[arguments.length - 1];
     },
     final: finalStats,
     worker: wStats,
+    rejoin,
     pixels: pixelStats,
   });
 })().catch(e => done({ error: String(e && e.stack || e) }));
 """
-        res = wd(base, "POST", s + "/execute/async", {"script": smoke_js, "args": []}, timeout=120)
+        res = wd(base, "POST", s + "/execute/async", {"script": smoke_js, "args": [pins]}, timeout=120)
         try:
             logs = wd(base, "POST", s + "/se/log", {"type": "browser"}, timeout=15)
         except Exception:
@@ -284,6 +436,10 @@ const done = arguments[arguments.length - 1];
         proc.terminate()
         proc.wait(timeout=15)
         srv.shutdown()
+        srv.server_close()
+        if native is not None:
+            native.terminate()
+            native.wait(timeout=15)
 
     if "error" in res:
         raise SystemExit(f"FAIL: browser smoke threw: {res['error']}")
@@ -301,9 +457,10 @@ def main() -> int:
     ap.add_argument("--height", default=360, type=int, help="Canvas height in pixels")
     ap.add_argument("--samples", default=4, type=int, choices=[1, 4], help="MSAA sample count (default: 4)")
     ap.add_argument("--shadow", default=512, type=int, help="Sun shadow map size in px (default: 512 for SwiftShader speed)")
+    ap.add_argument("--online-server", type=Path, help="Run the real browser gateway smoke using this server_app binary")
     args = ap.parse_args()
 
-    res = run_smoke(args.dist, args.chrome, args.driver, args.bots, args.width, args.height, args.samples, args.shadow, args.prefix)
+    res = run_smoke(args.dist, args.chrome, args.driver, args.bots, args.width, args.height, args.samples, args.shadow, args.prefix, args.online_server)
     failures: list[str] = []
 
     final = res["final"]
@@ -324,13 +481,19 @@ def main() -> int:
     if final.get("validationErrors"):
         failures.append(f"WebGPU validation errors: {final['validationErrors']}")
 
-    # Server worker tick + snapshot progression.
-    if wm.get("ticks", 0) < 10:
-        failures.append(f"server worker ticks too low: {wm}")
-    if wm.get("snapshotsSent", 0) < 3:
-        failures.append(f"server worker snapshotsSent too low: {wm}")
-    if ws.get("bots", 0) != args.bots or ws.get("humans", 0) != 1:
-        failures.append(f"unexpected MatchCore status: {ws}")
+    if args.online_server:
+        if final["lastHud"]["acked_input_tick"] <= base["hud"]["acked_input_tick"]:
+            failures.append("Native server did not acknowledge a newer sealed input")
+        transport = final.get("transport") or {}
+        if transport.get("sent", 0) < 3 or transport.get("received", 0) < 3 or not res["rejoin"]:
+            failures.append(f"Online datagrams or rejoin missing: {transport}, {res['rejoin']}")
+    else:
+        if wm.get("ticks", 0) < 10:
+            failures.append(f"server worker ticks too low: {wm}")
+        if wm.get("snapshotsSent", 0) < 3:
+            failures.append(f"server worker snapshotsSent too low: {wm}")
+        if ws.get("bots", 0) != args.bots or ws.get("humans", 0) != 1:
+            failures.append(f"unexpected MatchCore status: {ws}")
 
     # Client snapshot ingestion + frame rendering.
     if final.get("framesRendered", 0) < 12:
@@ -373,9 +536,20 @@ def main() -> int:
             sys.stderr.write(f"FAIL: {f}\n")
         return 1
 
+    if args.online_server:
+        mode = "online WebTransport"
+        detail = (
+            f"acked_input={final['lastHud']['acked_input_tick']} "
+            f"datagrams={transport['sent']} sent/{transport['received']} received "
+            f"generation={final['generation']}->{res['rejoin']['generation']}"
+        )
+    else:
+        mode = "offline-vs-bots"
+        detail = (
+            f"server_ticks={wm['ticks']} (avg={wm['avgTickMs']:.2f}ms max={wm['tickMaxMs']:.2f}ms bots={ws['bots']})"
+        )
     print(
-        f"PASS browser offline-vs-bots smoke: "
-        f"server_ticks={wm['ticks']} (avg={wm['avgTickMs']:.2f}ms max={wm['tickMaxMs']:.2f}ms bots={ws['bots']}) | "
+        f"PASS browser {mode} smoke: {detail} | "
         f"frames={final['framesRendered']} (avg={final['avgFrameMs']:.1f}ms) snaps={final['snapshotsIngested']} "
         f"uploads=(pages:{final['pageUploadsTotal']} occ:{final['occUploadsTotal']} roof:{final['roofUploadsTotal']}) | "
         f"pixels={px['width']}x{px['height']} nonBlack={px['nonBlackRatio']*100:.1f}% buckets={px['distinctBuckets']} "

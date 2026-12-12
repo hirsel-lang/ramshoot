@@ -342,6 +342,7 @@ pub type FrameHudSummary: codec + cross {
     active_slot: u8,
     weapon_id: u8,
     client_tick: u32,
+    acked_input_tick: u32,
     snapshots: u64,
     ui_vertices: u32,
     ui_commands: u32,
@@ -373,7 +374,18 @@ pub type FrameStepOutput: codec {
     error: Option[String],
 }
 
+type BrowserPackets {
+    send: packet.Sealer,
+    receive: packet.Opener,
+}
+
 pub opaque type BrowserClient {
+    match_state: Option[BrowserMatch],
+    pending: Option[BrowserPackets],
+}
+
+type BrowserMatch {
+    packets: Option[BrowserPackets],
     session: client_core.SessionCore,
     revisions: List[u32],
     session_camera: client_core.ViewCamera,
@@ -399,7 +411,7 @@ pub opaque type BrowserClient {
     last_eye_delta_m: f32,
 }
 
-fn advance_browser_tick_deadline(mut cli: BrowserClient, interval_ns: u64) noalloc {
+fn advance_browser_tick_deadline(mut cli: BrowserMatch, interval_ns: u64) noalloc {
     cli.tick_deadline_ns += cli.tick_whole_ns
     cli.tick_rem += cli.tick_step_rem
     if cli.tick_rem >= cli.tick_hz_u64 {
@@ -422,7 +434,7 @@ fn collect_page_uploads(pool: ChunkPagePool, mut out: List[PageUploadBytes]) {
 }
 
 fn collect_cosmetic_uploads(
-    mut cli: BrowserClient,
+    mut cli: BrowserMatch,
     mut occ_out: List[PageUploadBytes],
     mut roof_out: List[PageUploadBytes],
 ) {
@@ -464,7 +476,7 @@ fn collect_cosmetic_uploads(
 }
 
 fn hud_summary_from(
-    cli: BrowserClient,
+    cli: BrowserMatch,
     ui_vertices: u32,
     ui_commands: u32,
 ) -> FrameHudSummary noalloc {
@@ -489,6 +501,7 @@ fn hud_summary_from(
         active_slot: vm.active_slot,
         weapon_id: vm.weapon_id,
         client_tick: cli.session.net.client_tick,
+        acked_input_tick: cli.session.net.input_ring.last_acked_tick,
         snapshots: cli.session.stats.snapshots,
         ui_vertices: ui_vertices,
         ui_commands: ui_commands,
@@ -555,8 +568,112 @@ fn sync_browser_view(
     }
 }
 
-/// Opens a stateful, socket-free `BrowserClient` compute instance for one match admission.
+/// Opens the socket-free practice client for a local MatchCore admission.
 pub fn browser_client_open(config: BrowserClientConfig) -> BrowserClient {
+    BrowserClient(match_state: Some(open_browser_match(config, None)), pending: None)
+}
+
+fn import_browser_traffic(take key: Secret) -> Result[schedule.Schedule, String] {
+    // Hirsel gap: Wasm32 traps in Netcode's key importer and in let-else imports.
+    // Match the literal profile and returned grant as in Hirsel's packet SDK fixture.
+    match schedule.import_traffic(Tls13(Aes128GcmSha256), take key) {
+        Ok(take made) => Ok(take made),
+        Error((_, take returned)) => {
+            drop(take returned)
+            Error("Could not import packet traffic")
+        },
+    }
+}
+
+/// Imports both directional keys into a seat reserved by the host for one carrier generation.
+pub fn browser_client_open_online(
+    take send: Secret,
+    take receive: Secret,
+) -> Result[BrowserClient, String] {
+    let mut tx = import_browser_traffic(take send)?
+    let sealer = schedule.sealer(mut tx, Application, 0u64, 0u64)
+        ?=> |_| "Could not open packet sealer"
+    let rx = import_browser_traffic(take receive)?
+    let opener = schedule.opener(rx, Application) ?=> |_| "Could not open packet opener"
+    Ok(BrowserClient(
+        match_state: None,
+        pending: Some(BrowserPackets(send: take sealer, receive: take opener)),
+    ))
+}
+
+pub fn browser_ticket_context(ticket: fleet_control.JoinTicket) -> Bytes {
+    fleet_control.ticket_context(ticket)
+}
+
+pub fn browser_challenge(nonce: u64) -> Bytes {
+    client_core.admission_challenge(nonce)
+}
+
+pub fn browser_connect_request(
+    ticket: fleet_control.JoinTicket,
+    confirmation: Bytes,
+    nonce: u64,
+    challenge_reply: Bytes,
+) -> Result[Option[Bytes], String] {
+    let Some(cookie) = client_core.admission_cookie(challenge_reply, nonce) else {
+        return Ok(None)
+    }
+    let mut out: Bytes = list.new()
+    let _ = client_core.encode_admission_connect(
+        mut out,
+        ticket,
+        confirmation,
+        nonce,
+        cookie,
+        game_rules.TEAM_NONE_U8,
+        game_rules.CLASS_ASSAULT,
+    )?
+    Ok(Some(take out))
+}
+
+pub fn browser_client_admit_online(
+    mut cli: BrowserClient,
+    ticket: fleet_control.JoinTicket,
+    confirmation: Bytes,
+    nonce: u64,
+    reply: Bytes,
+    resources: RenderResourceIds,
+    video: VideoPasses,
+    now_ns: u64,
+) -> Result[Option[client_core.SessionAdmission], String] {
+    if option.is_none(cli.pending) {
+        return Error("BrowserClient is not awaiting online admission")
+    }
+    let Some(response) = client_core.admission_response(reply, ticket, confirmation, nonce) else {
+        return Ok(None)
+    }
+    if !response.accepted {
+        return Error("Match refused admission (reason \(response.reject_reason))")
+    }
+    let admission = client_core.admission_from_connect_response(response)
+    let packets = replace(mut cli.pending, None)
+    cli
+        .match_state = Some(open_browser_match(
+        BrowserClientConfig(
+            admission: admission,
+            resources: resources,
+            video: video,
+            now_ns: now_ns,
+        ),
+        take packets,
+    ))
+    Ok(Some(admission))
+}
+
+pub fn browser_client_release_packets(mut cli: BrowserClient) {
+    cli.pending = None
+    cli.match_state = None
+}
+
+fn open_browser_match(
+    config: BrowserClientConfig,
+    take packets: Option[BrowserPackets],
+) -> BrowserMatch {
     let hz = config.admission.tick_hz
     let hz_u64: u64 = int.widen(order.max(hz, 1u32))
     let whole_ns = FRAME_STEP_NS_PER_SECOND / hz_u64
@@ -565,7 +682,8 @@ pub fn browser_client_open(config: BrowserClientConfig) -> BrowserClient {
     let mut session = open_browser_session(config.admission, config.now_ns)
     let mut revisions = client_core.published_revisions_core(session)
     let shown = open_browser_shown(mut session, session_camera, mut revisions)
-    BrowserClient(
+    BrowserMatch(
+        packets: take packets,
         session: take session,
         revisions: take revisions,
         session_camera: session_camera,
@@ -592,8 +710,46 @@ pub fn browser_client_open(config: BrowserClientConfig) -> BrowserClient {
     )
 }
 
+fn browser_ingest(mut cli: BrowserMatch, datagram: Bytes, now_ns: u64) -> Result[bool, String] {
+    if let Some(keys) = cli.packets {
+        client_core.ingest_sealed_session_core_view(
+            mut cli.session,
+            mut cli.session_camera,
+            keys.receive,
+            datagram,
+            now_ns,
+        )
+    } else {
+        client_core.ingest_session_core_view(
+            mut cli.session,
+            mut cli.session_camera,
+            datagram,
+            now_ns,
+        )
+    }
+}
+
+fn browser_emit_loadout(
+    mut cli: BrowserMatch,
+    counter: u64,
+    mut outbound: List[Bytes],
+) -> Result[(), String] {
+    if let Some(mut keys) = cli.packets {
+        client_core.session_core_seal_loadout(
+            cli.session,
+            mut keys.send,
+            counter,
+            mut cli.outbound_buf,
+        )?
+    } else {
+        client_core.session_core_encode_local_loadout(cli.session, counter, mut cli.outbound_buf)
+    }
+    list.push(mut outbound, clone(cli.outbound_buf))
+    Ok(())
+}
+
 fn run_browser_session_step(
-    mut cli: BrowserClient,
+    mut cli: BrowserMatch,
     now_ns: u64,
     locked: bool,
     settings_bytes: Option[Bytes],
@@ -646,12 +802,7 @@ fn run_browser_session_step(
     }
 
     for pkt in inbound_packets {
-        match client_core.ingest_session_core_view(
-            mut cli.session,
-            mut cli.session_camera,
-            pkt,
-            now_ns,
-        ) {
+        match browser_ingest(mut cli, pkt, now_ns) {
             Ok(true) => {
                 snapshots_ingested += 1u64
             },
@@ -665,30 +816,26 @@ fn run_browser_session_step(
     }
 
     if let Some(raw_loadout) = loadout_request_bytes {
-        match client_core.session_core_build_local_loadout_bytes(
+        let sent = match client_core.session_core_prepare_loadout_bytes(
             mut cli.session,
             raw_loadout,
-            mut cli.outbound_buf,
         ) {
-            Ok(true) => list.push(mut outbound, clone(cli.outbound_buf)),
-            Ok(false) => {},
-            Error(take msg) => {
-                if option.is_none(error_out) {
-                    error_out = Some(take msg)
-                }
-            },
+            Ok(counter) => browser_emit_loadout(mut cli, counter, mut outbound),
+            Error(take msg) => Error(take msg),
+        }
+        if let Error(take msg) = take sent {
+            if option.is_none(error_out) {
+                error_out = Some(take msg)
+            }
         }
     }
     match client_core.session_core_poll_loadout_retry(mut cli.session, now_ns, 0u64) {
         Ok((_, Some(counter))) => {
-            client_core.encode_local_packet(
-                11u8,
-                cli.session.conn_id,
-                int.truncate(counter),
-                cli.session.voip_tx_plain,
-                mut cli.outbound_buf,
-            )
-            list.push(mut outbound, clone(cli.outbound_buf))
+            if let Error(take msg) = browser_emit_loadout(mut cli, counter, mut outbound) {
+                if option.is_none(error_out) {
+                    error_out = Some(take msg)
+                }
+            }
         },
         Ok((_, None)) => {},
         Error(take msg) => {
@@ -732,15 +879,38 @@ fn run_browser_session_step(
             cli.tick_deadline_ns,
             now_ns,
         )
-        match client_core.session_core_build_local_input(
-            mut cli.session,
-            now_ns,
-            cmd,
-            press,
-            mut cli.outbound_buf,
-        ) {
+        let sent = if let Some(mut keys) = cli.packets {
+            match client_core.session_core_build_sealed_input(
+                mut cli.session,
+                mut keys.send,
+                now_ns,
+                cmd,
+                press,
+            ) {
+                Ok(_) => {
+                    cli.session.stats.inputs_sent += 1u64
+                    list.push(mut outbound, clone(cli.session.net.scratch.sealed))
+                    Ok(())
+                },
+                Error(take msg) => Error(take msg),
+            }
+        } else {
+            match client_core.session_core_build_local_input(
+                mut cli.session,
+                now_ns,
+                cmd,
+                press,
+                mut cli.outbound_buf,
+            ) {
+                Ok(_) => {
+                    list.push(mut outbound, clone(cli.outbound_buf))
+                    Ok(())
+                },
+                Error(take msg) => Error(take msg),
+            }
+        }
+        match take sent {
             Ok(_) => {
-                list.push(mut outbound, clone(cli.outbound_buf))
                 inputs_emitted += 1u64
             },
             Error(take msg) => {
@@ -779,25 +949,40 @@ pub fn browser_client_step_session(
     mut cli: BrowserClient,
     step: SessionStepInput,
 ) -> SessionStepOutput {
-    run_browser_session_step(
-        mut cli,
-        step.now_ns,
-        step.locked,
-        step.settings_bytes,
-        step.key_events,
-        step.button_events,
-        step.pointer_dx_fp16,
-        step.pointer_dy_fp16,
-        step.inbound_packets,
-        step.loadout_request_bytes,
-    )
+    match cli.match_state {
+        Some(
+            mut active,
+        ) => run_browser_session_step(
+            mut active,
+            step.now_ns,
+            step.locked,
+            step.settings_bytes,
+            step.key_events,
+            step.button_events,
+            step.pointer_dx_fp16,
+            step.pointer_dy_fp16,
+            step.inbound_packets,
+            step.loadout_request_bytes,
+        ),
+        None => fail("BrowserClient has no match admission"),
+    }
 }
 
-/// Runs one complete client frame step: ingests local plaintext snapshots, steps fixed-rate client
-/// inputs and emits outbound local input/loadout packets, publishes and adopts the client view,
+/// Runs one complete client frame step: ingests snapshots, steps fixed-rate client inputs,
+/// emits input/loadout packets, publishes and adopts the client view,
 /// drains audio events, composes the HUD, and encodes the `hgfx` binary draw command stream via
 /// the exact same `step_match_frame` path desktop `client_app/main.hirsel` calls.
-pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -> FrameStepOutput {
+pub fn browser_client_step_frame(
+    mut client: BrowserClient,
+    step: FrameStepInput,
+) -> FrameStepOutput {
+    match client.match_state {
+        Some(mut cli) => step_browser_match_frame(mut cli, step),
+        None => fail("BrowserClient has no match admission"),
+    }
+}
+
+fn step_browser_match_frame(mut cli: BrowserMatch, step: FrameStepInput) -> FrameStepOutput {
     let mut page_uploads: List[PageUploadBytes] = list.new()
     let mut occ_uploads: List[PageUploadBytes] = list.new()
     let mut roof_uploads: List[PageUploadBytes] = list.new()
@@ -930,19 +1115,27 @@ pub fn browser_client_step_frame(mut cli: BrowserClient, step: FrameStepInput) -
 
 /// Patches the 256-byte camera UBO with a late-latched orientation right before WebGPU submit.
 pub fn browser_client_latch_view(
-    mut cli: BrowserClient,
+    mut client: BrowserClient,
     yaw_rad: f32,
     pitch_rad: f32,
     pos: math3d.Vec3,
 ) -> Bytes {
-    let eye = math3d.vec3.new(pos.x, pos.y + cli.last_eye_delta_m, pos.z)
-    latch_late_view(mut cli.encoder, yaw_rad, pitch_rad, eye)
-    clone(cli.encoder.camera_ubo_bytes)
+    match client.match_state {
+        Some(mut cli) => {
+            let eye = math3d.vec3.new(pos.x, pos.y + cli.last_eye_delta_m, pos.z)
+            latch_late_view(mut cli.encoder, yaw_rad, pitch_rad, eye)
+            clone(cli.encoder.camera_ubo_bytes)
+        },
+        None => fail("BrowserClient has no match admission"),
+    }
 }
 
 /// Returns all static GPU asset payloads in a single compute frame without duplicating rig,
 /// palette, font, cloud, or sign tables in JS.
-pub fn browser_client_static_assets(cli: BrowserClient) -> BrowserStaticAssets {
+pub fn browser_client_static_assets(client: BrowserClient) -> BrowserStaticAssets {
+    let Some(cli) = view client.match_state else {
+        fail("BrowserClient has no match admission")
+    }
     let masks = sign_chunk_masks(cli.shown.presented.replica.map.layout)
     let mut sign_masks_bytes: Bytes = list.with_capacity(list.len(masks) * 4u64)
     for m in masks {
@@ -960,11 +1153,16 @@ pub fn browser_client_static_assets(cli: BrowserClient) -> BrowserStaticAssets {
 
 /// Updates the active WebGPU resource IDs and video pass parameters after a canvas resize.
 pub fn browser_client_set_resources(
-    mut cli: BrowserClient,
+    mut client: BrowserClient,
     resources: RenderResourceIds,
     video: VideoPasses,
 ) -> bool {
-    cli.encoder.res = resources
-    cli.encoder.video = video
-    true
+    match client.match_state {
+        Some(mut cli) => {
+            cli.encoder.res = resources
+            cli.encoder.video = video
+            true
+        },
+        None => fail("BrowserClient has no match admission"),
+    }
 }
