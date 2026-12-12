@@ -44,7 +44,7 @@ GFX_FILES = {
     "hgfx_cmd.wasm": "ef53dcd38b7086689b4a6f54c321fe3bc7171d51a1b87510cf95f3252e7027b9",
 }
 
-HIRSEL_PIN = "af81c543b5b9b326768008e0c9eee06061c1795b"
+HIRSEL_PIN = "19b2b163ce151f8ee016996a9c7e10975ac8b31d"
 COMPUTE_WORKER_URL = (
     f"https://raw.githubusercontent.com/hirsel-lang/hirsel/{HIRSEL_PIN}/"
     "crates/hirsel-sdk/compute-worker/index.mjs"
