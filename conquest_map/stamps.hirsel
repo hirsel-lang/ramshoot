@@ -1,0 +1,325 @@
+// Fixed-size proposals shared by construction, settlement and the server arbiter.
+pub const STAMP_LIMIT: u64 = 12u64
+
+pub const ADDITION_LIMIT: u64 = 4096u64
+
+pub const TERRAIN_JOURNAL_CAPACITY: u64 = CHIP_CELLS + 2u64 * ADDITION_LIMIT
+
+pub type StampKind: key + send + cross = Build | Settle
+
+pub type StampCell: key + send + cross {
+    x: i32,
+    y: i32,
+    z: i32,
+    material: u8,
+}
+
+pub type Stamp: cross {
+    kind: StampKind,
+    count: u64,
+    cells: Inline[StampCell, 12],
+}
+
+pub type StampOutcome: cross {
+    added_count: u64,
+    removed_count: u64,
+    commands: Inline[voxel.VoxelCarveCmd, 12],
+}
+
+pub fn empty_stamp(kind: StampKind) -> Stamp noalloc {
+    Stamp(
+        kind: kind,
+        count: 0u64,
+        cells: [StampCell(x: 0i32, y: 0i32, z: 0i32, material: voxel.MAT_AIR); 12],
+    )
+}
+
+// A supported column's lower cells precede its upper ones. Equal-height
+// cells have the same order irrespective of planner or rubble slot order.
+fn stamp_before(a: StampCell, b: StampCell) -> bool noalloc {
+    a.y < b.y || (a.y == b.y && (a.z < b.z || (a.z == b.z && a.x < b.x)))
+}
+
+fn ordered_stamp(s: Stamp) -> Stamp noalloc {
+    let mut sorted = s
+    for i in 1u64 .. s.count {
+        let c = s.cells[i]
+        let mut j = i
+        while j > 0u64 && stamp_before(c, sorted.cells[j - 1u64]) {
+            sorted.cells[j] = sorted.cells[j - 1u64]
+            j -= 1u64
+        }
+        sorted.cells[j] = c
+    }
+    sorted
+}
+
+// The opaque solver allocates one node per component. Count the same bits
+// at creation/rebuild, then track the changes to notified bricks. Detachments
+// can only lower this bound. Each level bucket is as large as the node pool.
+fn chunk_nodes(c: voxel.Chunk) -> u64 noalloc {
+    let mut n = 0u64
+    let mut scratch: Inline[u64, 32] = [0u64; 32]
+    for z in 0u64 .. 8u64 {
+        let mut row = c.occ_l1[z]
+        while row != 0u64 {
+            let bit: u64 = int.widen(int.trailing_zeros(row))
+            row = row & (row - 1u64)
+            n += voxel.extract_brick_components(
+                voxel.chunk_brick_bits(c, bit & 7u64, bit >> 3u64, z),
+                mut scratch,
+            )
+        }
+    }
+    n
+}
+
+fn world_nodes(w: voxel.World) -> u64 noalloc {
+    let mut n = 0u64
+    for i in 0u64 .. voxel.world_chunk_count(w) {
+        n += chunk_nodes(w.chunks[i])
+    }
+    n
+}
+
+fn box_nodes(w: voxel.World, b: CellBox) -> u64 noalloc {
+    let mut n = 0u64
+    let mut scratch: Inline[u64, 32] = [0u64; 32]
+    for y in b.y0 / 4i32 .. (b.y1 + 3i32) / 4i32 {
+        for z in b.z0 / 4i32 .. (b.z1 + 3i32) / 4i32 {
+            for x in b.x0 / 4i32 .. (b.x1 + 3i32) / 4i32 {
+                let cc = voxel.ChunkCoord(x: x / 8i32, y: y / 8i32, z: z / 8i32)
+                if let Some(slot) = voxel.world_chunk_slot(w, cc) {
+                    let bits = voxel.chunk_brick_bits(
+                        w.chunks[slot],
+                        int.narrow(x % 8i32),
+                        int.narrow(y % 8i32),
+                        int.narrow(z % 8i32),
+                    )
+                    n += voxel.extract_brick_components(bits, mut scratch)
+                }
+            }
+        }
+    }
+    n
+}
+
+fn stamp_material(kind: StampKind, mat: u8) -> bool noalloc {
+    match kind {
+        Settle => mat == MAT_CONCRETE,
+        Build => mat == MAT_WOOD || mat == MAT_SANDBAG || mat == MAT_COBALT_WALKWAY,
+    }
+}
+
+// voxel 1.3.4 collapse.hirsel:653-684,690-747 only invalidates old children
+// and sets the new node's level. :870-893,922-929 never relax a shorter
+// route into an unrelated brick. Until that is fixed, admit grounded low
+// stacks or isolated columns in the first brick above ground. Every new
+// upper component then has a direct level-zero witness, and no new edge
+// can lower an existing upper component's level. No elevated spans.
+fn supported_stamp_cell(w: voxel.World, s: Stamp, i: u64) -> bool noalloc {
+    let c = s.cells[i]
+    if c.y > 11i32 {
+        return false
+    }
+    if c.y >= GROUND_ANCHOR_Y && voxel.world_is_solid(w, c.x, c.y + 1i32, c.z) {
+        return false
+    }
+    if c.y > GROUND_ANCHOR_Y {
+        if voxel.world_is_solid(w, c.x - 1i32, c.y, c.z)
+            || voxel.world_is_solid(w, c.x + 1i32, c.y, c.z)
+            || voxel.world_is_solid(w, c.x, c.y, c.z - 1i32)
+            || voxel.world_is_solid(w, c.x, c.y, c.z + 1i32) {
+            return false
+        }
+    }
+    let bottom = if c.y <= GROUND_ANCHOR_Y {
+        0i32
+    } else {
+        GROUND_ANCHOR_Y
+    }
+    for y in bottom .. c.y {
+        if voxel.world_is_solid(w, c.x, y, c.z) {
+            if y > GROUND_ANCHOR_Y {
+                return false
+            }
+            continue
+        }
+        let mut found = false
+        for j in 0u64 .. i {
+            let base = s.cells[j]
+            if base.x == c.x && base.y == y && base.z == c.z {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+fn stamp_valid(w: voxel.World, d: DestructionState, s: Stamp) -> bool noalloc {
+    for i in 0u64 .. s.count {
+        let c = s.cells[i]
+        if c.x < 0i32
+            || c.y < 1i32
+            || c.z < 0i32
+            || c.x >= MAP_SIZE_X
+            || c.y >= MAP_SIZE_Y
+            || c.z >= MAP_SIZE_Z
+            || !stamp_material(s.kind, c.material)
+            || d.solver_mats.is_grounded[int.widen(c.material)]
+            || (i > 0u64 && !stamp_before(s.cells[i - 1u64], c)) {
+            return false
+        }
+        let Some(slot) = voxel.world_chunk_slot(w, voxel.voxel_to_chunk(c.x, c.y, c.z)) else {
+            return false
+        }
+        if w.chunks[slot].homogeneous_mat != voxel.HOMO_MIXED
+            || voxel.world_material(w, c.x, c.y, c.z) != voxel.MAT_AIR
+            || !supported_stamp_cell(w, s, i) {
+            return false
+        }
+    }
+    true
+}
+
+// No state is touched before every cell and both external reservations pass.
+// The caller records commands[0..added_count] immediately in journal order.
+pub fn apply_additive_stamp(
+    mut w: voxel.World,
+    mut d: DestructionState,
+    stamp: Stamp,
+    quota: u64,
+    journal_free: u64,
+) -> StampOutcome {
+    let mut out = StampOutcome(
+        added_count: 0u64,
+        removed_count: 0u64,
+        commands: [no_edit_cmd(); 12],
+    )
+    let n = stamp.count
+    if n == 0u64
+        || n > STAMP_LIMIT
+        || n > quota
+        || n > journal_free
+        || !d.support_converged
+        || d.collapse_occurrence_exhausted
+        || voxel.collapse_edit_status(d.solver) != voxel.EditsAllowed
+        || d.node_bound + n > d.solver_nodes
+        || d.total_added_voxels + n > ADDITION_LIMIT {
+        return out
+    }
+    let s = ordered_stamp(stamp)
+    if !stamp_valid(w, d, s) {
+        return out
+    }
+    let mut b = CellBox(
+        x0: MAP_SIZE_X,
+        y0: MAP_SIZE_Y,
+        z0: MAP_SIZE_Z,
+        x1: 0i32,
+        y1: 0i32,
+        z1: 0i32,
+    )
+    for i in 0u64 .. n {
+        let c = s.cells[i]
+        let cmd = voxel.make_voxel_set_cmd(
+            int.truncate(c.x),
+            int.truncate(c.y),
+            int.truncate(c.z),
+            c.material,
+            d.next_seq,
+        )
+        assert(apply_map_carve(mut w, cmd) == 1u32)
+        d.next_seq = int.wrapping_add(d.next_seq, 1u16)
+        out.commands[i] = cmd
+        if c.y <= GROUND_ANCHOR_Y {
+            assert(list.push_within(mut d.low_additions, c))
+        }
+        b.x0 = order.min(b.x0, c.x)
+        b.y0 = order.min(b.y0, c.y)
+        b.z0 = order.min(b.z0, c.z)
+        b.x1 = order.max(b.x1, c.x + 1i32)
+        b.y1 = order.max(b.y1, c.y + 1i32)
+        b.z1 = order.max(b.z1, c.z + 1i32)
+    }
+    // Final occupancy only. One new voxel creates at most one new component.
+    for i in 0u64 .. n {
+        let c = s.cells[i]
+        let cc = voxel.voxel_to_chunk(c.x, c.y, c.z)
+        let mut first_chunk = true
+        let mut first_brick = true
+        for j in 0u64 .. i {
+            let p = s.cells[j]
+            if voxel.voxel_to_chunk(p.x, p.y, p.z) == cc {
+                first_chunk = false
+            }
+            if p.x / 4i32 == c.x / 4i32 && p.y / 4i32 == c.y / 4i32 && p.z / 4i32 == c.z / 4i32 {
+                first_brick = false
+            }
+        }
+        if first_chunk {
+            let slot = option.unwrap(voxel.world_chunk_slot(w, cc))
+            let _ = voxel.update_chunk_air_vis(mut w.chunks[slot], mut d.air_scratch)
+            let _ = mark_chunk_dirty(mut d, cc)
+        }
+        if first_brick {
+            let _ = voxel.collapse_notify_brick_carved(
+                mut d.solver,
+                w,
+                cc,
+                int.narrow((c.x / 4i32) % 8i32),
+                int.narrow((c.y / 4i32) % 8i32),
+                int.narrow((c.z / 4i32) % 8i32),
+                d.solver_mats,
+            )
+        }
+    }
+    d.total_edits += n
+    d.total_added_voxels += n
+    d.node_bound += n
+    d.support_converged = false
+    terrain_changed(w, mut d, b)
+    out.added_count = n
+    out
+}
+
+// A2 treats every cell at y <= 7 as ground. A missing cell anywhere below
+// a placed low cell therefore needs a separate, journalled removal.
+fn recheck_low_additions(mut w: voxel.World, mut d: DestructionState, mats: voxel.MaterialTable) {
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(d.low_additions) {
+        let c = d.low_additions[i]
+        if !voxel.world_is_solid(w, c.x, c.y, c.z) {
+            continue
+        }
+        let mut supported = true
+        for y in 0i32 .. c.y {
+            if !voxel.world_is_solid(w, c.x, y, c.z) {
+                supported = false
+            }
+        }
+        if supported {
+            d.low_additions[kept] = c
+            kept += 1u64
+        } else {
+            let cmd = voxel.make_voxel_set_cmd(
+                int.truncate(c.x),
+                int.truncate(c.y),
+                int.truncate(c.z),
+                voxel.MAT_AIR,
+                d.next_seq,
+            )
+            let edit = apply_terrain_edit(mut w, mut d, mats, cmd)
+            assert(edit.voxels_removed == 1u32)
+            d.next_seq = int.wrapping_add(d.next_seq, 1u16)
+            assert(list.push_within(mut d.low_clears, cmd))
+        }
+    }
+    while list.len(d.low_additions) > kept {
+        let _ = list.pop(mut d.low_additions)
+    }
+    d.check_low_support = false
+}

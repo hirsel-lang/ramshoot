@@ -15,7 +15,7 @@ fn collapse_spawn_capacity(max_nodes: u64) -> u64 noalloc {
 // One maintenance pass can detach every node. Its partial clears use up to eight byte masks per
 // node, even when the pass was reached through a small work budget.
 fn collapse_carve_list(max_nodes: u64) -> List[voxel.VoxelCarveCmd] {
-    list.with_capacity(max_nodes * 8u64)
+    list.with_capacity(max_nodes * 8u64 + ADDITION_LIMIT)
 }
 
 // A detached node occupies at most one 4×4×4 brick. The solver emits a command for every cleared
@@ -78,6 +78,12 @@ pub type DestructionState: send {
     // The table the solver was built with; a rebuild reuses it.
     solver_mats: voxel.MaterialTable,
     solver_nodes: u64,
+    node_bound: u64,
+    // Only a completed pass proves that no detached work remains.
+    support_converged: bool,
+    low_additions: List[StampCell],
+    check_low_support: bool,
+    low_clears: List[voxel.VoxelCarveCmd],
     // Increments on every rebuild. A cluster's identity is (epoch, occurrence).
     occurrence_epoch: u32,
     collapse_occurrence_exhausted: bool,
@@ -97,6 +103,7 @@ pub type DestructionState: send {
     next_seq: u16,
     // Every admitted direct edit (explosion, shell or chip), counted once.
     total_edits: u64,
+    total_added_voxels: u64,
     total_carved_voxels: u64,
     total_collapsed_voxels: u64,
     total_collapse_clusters: u64,
@@ -133,6 +140,11 @@ pub fn new_destruction_state_with_nodes(
         solver: solver,
         solver_mats: clone(mats),
         solver_nodes: max_nodes,
+        node_bound: world_nodes(w),
+        support_converged: false,
+        low_additions: list.with_capacity(ADDITION_LIMIT),
+        check_low_support: false,
+        low_clears: list.with_capacity(ADDITION_LIMIT),
         occurrence_epoch: 0u32,
         collapse_occurrence_exhausted: false,
         last_collapse_occurrence: 0u64,
@@ -150,6 +162,7 @@ pub fn new_destruction_state_with_nodes(
         chip_counts: take chip_counts,
         next_seq: 1u16,
         total_edits: 0u64,
+        total_added_voxels: 0u64,
         total_carved_voxels: 0u64,
         total_collapsed_voxels: 0u64,
         total_collapse_clusters: 0u64,
@@ -469,7 +482,22 @@ pub fn apply_terrain_edit(
     mats: voxel.MaterialTable,
     cmd: voxel.VoxelCarveCmd,
 ) -> TerrainEditOutcome {
+    // Replica replay uses apply_map_carve. Authority must reserve every air-to-solid
+    // transition through the arbiter. Preserve explicit floor material replacements.
+    let fill = cmd.op == voxel.CMD_VOXEL_SET && cmd.param != voxel.MAT_AIR
     let refused = d.collapse_occurrence_exhausted
+        || (
+            fill
+                && (
+                    cmd.y != 0i16
+                        || !voxel.world_is_solid(
+                            w,
+                            int.widen(cmd.x),
+                            int.widen(cmd.y),
+                            int.widen(cmd.z),
+                        )
+                )
+        )
     let deferred = !refused && voxel.collapse_edit_status(d.solver) == voxel.Finalizing
     if refused || deferred {
         return TerrainEditOutcome(
@@ -482,10 +510,24 @@ pub fn apply_terrain_edit(
         )
     }
     let b = direct_edit_bounds(cmd)
-    let removed = apply_map_carve(mut w, cmd)
-    d.total_edits += 1u64
-    if removed == 0u32 || b.x0 >= b.x1 || b.y0 >= b.y1 || b.z0 >= b.z1 {
+    if b.x0 >= b.x1 || b.y0 >= b.y1 || b.z0 >= b.z1 {
         return no_edit(cmd)
+    }
+    let before = box_nodes(w, b)
+    let changed = apply_map_carve(mut w, cmd)
+    d.total_edits += 1u64
+    if changed == 0u32 {
+        return no_edit(cmd)
+    }
+    let removed = if fill {
+        0u32
+    } else {
+        changed
+    }
+    d.node_bound = d.node_bound - before + box_nodes(w, b)
+    d.support_converged = false
+    if b.y0 <= GROUND_ANCHOR_Y && removed > 0u32 {
+        d.check_low_support = true
     }
     let dirty_added = mark_box_chunks_dirty_and_refresh_air(mut w, mut d, b)
     voxel.collapse_notify_box_carved(mut d.solver, w, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1, mats)
@@ -551,7 +593,7 @@ pub fn chip_cell(
 }
 
 // Half-open bounds of a collapse brick clear (op 2 or op 5).
-fn brick_clear_bounds(cmd: voxel.VoxelCarveCmd) -> CellBox noalloc {
+pub fn brick_clear_bounds(cmd: voxel.VoxelCarveCmd) -> CellBox noalloc {
     let idx: u64 = if cmd.op == voxel.CMD_BRICK_CLEAR {
         int.widen((int.widen(cmd.param) : u16) | ((cmd.flags & 1u16) << 8u16))
     } else {
@@ -586,6 +628,7 @@ fn rebuild_exhausted_solver(w: voxel.World, mut d: DestructionState) {
         d.solver_mats,
     )
     d.solver_nodes = nodes
+    d.node_bound = world_nodes(w)
     d.occurrence_epoch += 1u32
     d.last_collapse_occurrence = 0u64
     d.collapse_occurrence_exhausted = false
@@ -609,6 +652,13 @@ pub fn step_destruction(
     list.clear(mut d.collapse_spawns)
     if voxel.collapse_edit_status(d.solver) == voxel.EditsAllowed {
         d.collapse_rubble_spawned = 0u32
+    }
+    list.clear(mut d.low_clears)
+    if d.check_low_support
+        && !d.collapse_occurrence_exhausted
+        && voxel.collapse_edit_status(d.solver) == voxel.EditsAllowed {
+        let mats = d.solver_mats
+        recheck_low_additions(mut w, mut d, mats)
     }
     let mut rebuilds = 0u32
     loop {
@@ -635,6 +685,7 @@ fn finish_destruction_step(
     mut d: DestructionState,
     res: voxel.CollapseTickResult,
 ) -> voxel.CollapseTickResult {
+    d.support_converged = res.converged
     d.collapse_occurrence_exhausted = res.occurrence_exhausted
     let n_carves = list.len(d.out_carves)
     let mut previous_chunk: Option[voxel.ChunkCoord] = None
@@ -659,6 +710,11 @@ fn finish_destruction_step(
                 let _ = mark_chunk_dirty(mut d, cc)
             }
         }
+    }
+    // Low clears ran before A2, which can never detach a low brick. Replay
+    // them as explicit SETs, disjoint from all of the solver's brick clears.
+    for cmd in d.low_clears {
+        assert(list.push_within(mut d.out_carves, cmd))
     }
     drain_collapse_spawns(mut d)
     assert(list.len(d.collapse_spawns) == (int.widen(res.debris_clusters) : u64))

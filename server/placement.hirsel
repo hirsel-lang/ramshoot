@@ -1,0 +1,300 @@
+// One arbiter per round. S calls once after collapse and records the result
+// before retiring any converting cubes. No player intent survives the call.
+pub const PLACEMENT_SOURCE_LIMIT: u64 = conquest_map.ADDITION_LIMIT / 2u64
+
+pub type PlacementArbiter: cross {
+    builds_left: u64,
+    settles_left: u64,
+    next: conquest_map.StampKind,
+    last_commit: Option[u32],
+    // Integer cell-ticks at the match rate. Each tick adds eight units.
+    credit: u64,
+}
+
+pub type PlacementStatus: key + cross = NoCandidate | Busy | Blocked | Quota | Accepted
+
+pub type PlacementResult: cross {
+    build: PlacementStatus,
+    settle: PlacementStatus,
+}
+
+pub type SettlementCandidate: cross {
+    stamp: conquest_map.Stamp,
+    // One slot and lifetime per cell, in proposal order. M1 retains these
+    // references on Busy and must rebuild the candidate on the next tick.
+    slots: Inline[u32, 4],
+    generations: Inline[u16, 4],
+}
+
+pub fn new_placement_arbiter() -> PlacementArbiter noalloc {
+    PlacementArbiter(
+        builds_left: PLACEMENT_SOURCE_LIMIT,
+        settles_left: PLACEMENT_SOURCE_LIMIT,
+        next: conquest_map.Build,
+        last_commit: None,
+        credit: 0u64,
+    )
+}
+
+fn placement_credit(a: PlacementArbiter, tick: u32, hz: u32) -> u64 noalloc {
+    let cap = conquest_map.STAMP_LIMIT * (int.widen(hz) : u64)
+    let Some(last) = a.last_commit else {
+        return cap
+    }
+    let elapsed: u64 = int.widen(int.wrapping_sub(tick, last))
+    order.min(cap, a.credit + 8u64 * elapsed)
+}
+
+fn placement_cell(c: conquest_map.StampCell) -> math3d.Aabb noalloc {
+    let lo = conquest_map.voxel_to_meters(c.x, c.y, c.z)
+    math3d.Aabb(min: lo, max: math3d.vec3.add(lo, math3d.vec3.splat(conquest_map.VOXEL_SIZE_M)))
+}
+
+// Reserve the oriented spawn envelope and six metres of forward egress.
+// Test the voxel's entire projection in pad space, including rotated pads.
+fn blocks_egress(b: math3d.Aabb, origin: math3d.Vec3, yaw: f32, half: math3d.Vec3) -> bool noalloc {
+    let q = vehicles.yaw_to_rotation(yaw)
+    let local = physics.math.q_inv_rotate(q, math3d.vec3.sub(physics.math.aabb_center(b), origin))
+    let projected = physics.math.q_inv_rotate(q, math3d.vec3.new(0.25f32, 0.0f32, 0.25f32))
+    let margin = physics.math.max_f32(float.abs(projected.x), float.abs(projected.z))
+    float.le(float.abs(local.x), half.x + margin + 1.0f32)
+        && float.le(float.abs(local.y), half.y + 1.25f32)
+        && float.ge(local.z, -half.z - margin - 1.0f32)
+        && float.le(local.z, half.z + margin + 6.0f32)
+}
+
+pub fn placement_reserved(
+    layout: conquest_map.ConquestMapLayout,
+    c: conquest_map.StampCell,
+) -> bool noalloc {
+    let b = placement_cell(c)
+    for i in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
+        let a = layout.team_a_spawns[i]
+        let t = layout.team_b_spawns[i]
+        let half = math3d.vec3.new(0.35f32, 1.8f32, 0.35f32)
+        if blocks_egress(b, a.pos, a.yaw_rad, half) || blocks_egress(b, t.pos, t.yaw_rad, half) {
+            return true
+        }
+    }
+    for i in 0u64 .. conquest_map.VEHICLE_PAD_COUNT {
+        let pad = layout.vehicle_pads[i]
+        let h = vehicles.kind_half_extents_m(pad.kind)
+        let centre = math3d.vec3.add(
+            pad.pos,
+            math3d.vec3.new(0.0f32, vehicles.kind_rest_height_m(pad.kind) + 0.05f32, 0.0f32),
+        )
+        if blocks_egress(b, centre, pad.yaw_rad, h) {
+            return true
+        }
+    }
+    false
+}
+
+fn soldier_corridor(srv: MatchServer, i: u64) -> math3d.Aabb noalloc {
+    let ch = srv.peer_chars[i]
+    let feet = math3d.vec3.new(
+        srv.rules.combatants.px[i],
+        srv.rules.combatants.py[i],
+        srv.rules.combatants.pz[i],
+    )
+    let dt = srv.rules.dt
+    let next = physics.math.v3_mul_add(feet, dt, ch.velocity)
+    let mut lo = physics.math.v3_min(feet, next)
+    let mut hi = physics.math.v3_max(feet, next)
+    if soldier_vaulting(ch) {
+        // The entire committed rise and traverse fit inside these endpoints.
+        lo = physics.math.v3_min(lo, physics.math.v3_min(ch.vault_start, ch.vault_end))
+        hi = physics.math.v3_max(hi, physics.math.v3_max(ch.vault_start, ch.vault_end))
+    }
+    let radius = physics.math.max_f32(physics.character.CHAR_RADIUS, ch.radius)
+        + SOLDIER_CONFIG.sprint_speed * dt
+    math3d.Aabb(
+        min: math3d.vec3.sub(lo, math3d.vec3.new(radius, SOLDIER_CONFIG.step_up, radius)),
+        max: math3d.vec3.add(
+            hi,
+            math3d.vec3.new(
+                radius,
+                physics.character.CHAR_STAND_HEIGHT + SOLDIER_CONFIG.step_up,
+                radius,
+            ),
+        ),
+    )
+}
+
+fn overlaps_battlefield(srv: MatchServer, b: math3d.Aabb, converting: u64) -> bool noalloc {
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if player_present(srv, i)
+            && srv.rules.combatants.life_state[i] != game_rules.LIFE_DEAD
+            && physics.math.aabb_overlaps(b, soldier_corridor(srv, i)) {
+            return true
+        }
+    }
+    let expanded = physics.math.aabb_inflate(b, 0.05f32)
+    for vi in 0u32 .. srv.battlefield.slot_count {
+        let v = srv.battlefield.slots[vi]
+        if v.active
+            && physics.math.aabb_overlaps(
+                expanded,
+                srv.battlefield.world.bodies.metas.aabb[v.body.index],
+            ) {
+            return true
+        }
+    }
+    for ri in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
+        if !srv.battlefield.rubble.live[ri] || (converting & (1u64 << int.widen(ri))) != 0u64 {
+            continue
+        }
+        let id = srv.battlefield.rubble.bodies[ri]
+        if physics.math.aabb_overlaps(expanded, srv.battlefield.world.bodies.metas.aabb[id.index]) {
+            return true
+        }
+    }
+    false
+}
+
+// Only the matching live, sleeping lifetime covering that precise proposed
+// cell can be ignored. A player build never receives an ignore mask.
+fn converting_cubes(bf: vehicles.Battlefield, c: SettlementCandidate) -> Option[u64] noalloc {
+    if c.stamp.kind != conquest_map.Settle || c.stamp.count == 0u64 || c.stamp.count > 4u64 {
+        return None
+    }
+    let mut mask = 0u64
+    for i in 0u64 .. c.stamp.count {
+        let slot = c.slots[i]
+        if slot >= vehicles.MAX_RUBBLE_CUBES
+            || !bf.rubble.live[slot]
+            || bf.rubble.generation[slot] != c.generations[i] {
+            return None
+        }
+        let bit = 1u64 << (int.widen(slot) : u64)
+        let body = bf.rubble.bodies[slot]
+        if (mask & bit) != 0u64 || !physics.body.is_sleeping(bf.world.bodies, body.index) {
+            return None
+        }
+        let centre = physics.math.aabb_center(placement_cell(c.stamp.cells[i]))
+        let distance = physics
+            .math
+            .v3_abs(math3d.vec3.sub(vehicles.rubble_position_m(bf, slot), centre))
+        if float.gt(distance.y, 0.10f32)
+            || float.ge(distance.x, 0.25f32)
+            || float.ge(distance.z, 0.25f32) {
+            return None
+        }
+        mask = mask | bit
+    }
+    Some(mask)
+}
+
+fn commit_placement(
+    mut srv: MatchServer,
+    mut a: PlacementArbiter,
+    s: conquest_map.Stamp,
+    mask: u64,
+) -> PlacementStatus {
+    if s.count == 0u64 || s.count > conquest_map.STAMP_LIMIT {
+        return Blocked
+    }
+    let build = s.kind == conquest_map.Build
+    let remaining = if build {
+        a.builds_left
+    } else {
+        a.settles_left
+    }
+    if s.count > remaining {
+        return Quota
+    }
+    if a.last_commit == Some(srv.server_tick)
+        || list.len(srv.deferred_explosions) != 0u64
+        || !srv.destruction.support_converged
+        || srv.destruction.collapse_occurrence_exhausted
+        || voxel.collapse_edit_status(srv.destruction.solver) != voxel.EditsAllowed {
+        return Busy
+    }
+    let available = placement_credit(a, srv.server_tick, srv.tick_hz)
+    let cost = s.count * (int.widen(srv.tick_hz) : u64)
+    let capacity = list.capacity(srv.carve_journal)
+    if cost > available || capacity < conquest_map.TERRAIN_JOURNAL_CAPACITY {
+        return Busy
+    }
+    for i in 0u64 .. s.count {
+        let c = s.cells[i]
+        if placement_reserved(srv.map.layout, c)
+            || overlaps_battlefield(srv, placement_cell(c), mask) {
+            return Blocked
+        }
+    }
+    let free = capacity - list.len(srv.carve_journal)
+    let out = conquest_map.apply_additive_stamp(
+        mut srv.map.world,
+        mut srv.destruction,
+        s,
+        remaining,
+        free,
+    )
+    if out.added_count == 0u64 {
+        return Blocked
+    }
+    assert(out.added_count == s.count && out.removed_count == 0u64)
+    for i in 0u64 .. out.added_count {
+        record_carve(mut srv, out.commands[i])
+    }
+    a.last_commit = Some(srv.server_tick)
+    a.credit = available - cost
+    if build {
+        a.builds_left -= s.count
+        a.next = conquest_map.Settle
+    } else {
+        a.settles_left -= s.count
+        a.next = conquest_map.Build
+    }
+    Accepted
+}
+
+pub fn arbitrate_placement(
+    mut srv: MatchServer,
+    mut a: PlacementArbiter,
+    build: Option[conquest_map.Stamp],
+    settle: Option[SettlementCandidate],
+) -> PlacementResult {
+    let mut result = PlacementResult(
+        build: if option.is_some(build) {
+            Busy
+        } else {
+            NoCandidate
+        },
+        settle: if option.is_some(settle) {
+            Busy
+        } else {
+            NoCandidate
+        },
+    )
+    let first_build = a.next == conquest_map.Build
+    for pass in 0u64 .. 2u64 {
+        if (pass == 0u64) == first_build {
+            let Some(s) = build else {
+                continue
+            }
+            result.build = if s.kind == conquest_map.Build {
+                commit_placement(mut srv, mut a, s, 0u64)
+            } else {
+                Blocked
+            }
+            if result.build == Accepted {
+                break
+            }
+        } else {
+            let Some(c) = settle else {
+                continue
+            }
+            let Some(mask) = converting_cubes(srv.battlefield, c) else {
+                result.settle = Blocked
+                continue
+            }
+            result.settle = commit_placement(mut srv, mut a, c.stamp, mask)
+            if result.settle == Accepted {
+                break
+            }
+        }
+    }
+    result
+}

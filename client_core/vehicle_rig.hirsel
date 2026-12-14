@@ -295,10 +295,8 @@ pub fn pose_view_vehicle_rigs(
 // ---------------------------------------------------------------- terrain history
 // Terrain revision `r` is the map after the first `r` Ch 1 carve commands in journal order: the
 // count `session.stats.carves_applied` keeps and the snapshot world section's `terrain_revision`
-// reports. A body sampled at revision `r` while the client has applied more commands stands on
-// cells those later commands removed; the history keeps each removed cell with the revision that
-// removed it, so the rig can query the union of today's grid and the cells removed after `r`.
-// Commands the client has not applied yet cannot be undone and are not modelled.
+// reports. Store the material immediately before each change, including air. A wheel at
+// revision r sees the before-image of the first later write, or the current material.
 pub const TERRAIN_HISTORY_CELLS: u64 = 4096u64
 
 pub const TERRAIN_HISTORY_SNAPSHOTS: u64 = 64u64
@@ -306,17 +304,17 @@ pub const TERRAIN_HISTORY_SNAPSHOTS: u64 = 64u64
 pub type TerrainHistory {
     // Commands applied so far: the client's current revision.
     revision: u32,
-    // Oldest revision whose removed cells are all still held.
+    // Oldest revision with a complete chain of changes.
     complete_from: u32,
     cell_x: Inline[i32, 4096],
     cell_y: Inline[i32, 4096],
     cell_z: Inline[i32, 4096],
     cell_mat: Inline[u8, 4096],
-    // The revision whose command removed the cell; the cell is solid at revisions below it.
+    // The revision that replaced cell_mat.
     cell_rev: Inline[u32, 4096],
     cell_head: u64,
     cell_count: u64,
-    // Staged solid cells inside the next command's bounds, before it is applied.
+    // Staged cells inside the next command's bounds, before it is applied.
     stage_x: Inline[i32, 4096],
     stage_y: Inline[i32, 4096],
     stage_z: Inline[i32, 4096],
@@ -351,7 +349,7 @@ pub fn new_terrain_history() -> TerrainHistory noalloc {
     )
 }
 
-// Records the solid cells `cmd` may remove; call before applying it to `grid`.
+// Records cells `cmd` may change; call before applying it to `grid`.
 pub fn terrain_history_stage(
     mut h: TerrainHistory,
     grid: voxel.World,
@@ -365,7 +363,7 @@ pub fn terrain_history_stage(
     for x in x0 ..= x1 {
         for y in y0 ..= y1 {
             for z in z0 ..= z1 {
-                if !voxel.world_is_solid(grid, x, y, z) {
+                if cmd.op != voxel.CMD_VOXEL_SET && !voxel.world_is_solid(grid, x, y, z) {
                     continue
                 }
                 if h.stage_count == TERRAIN_HISTORY_CELLS {
@@ -383,15 +381,14 @@ pub fn terrain_history_stage(
     }
 }
 
-// Keeps the staged cells `grid` no longer holds as removed by the command just applied, which
-// advances the revision by one.
+// Keep only actual transitions. Even a no-op command advances the journal revision.
 pub fn terrain_history_commit(mut h: TerrainHistory, grid: voxel.World) noalloc {
     h.revision += 1u32
     if h.stage_overflow {
         h.complete_from = h.revision
     }
     for i in 0u64 .. h.stage_count {
-        if voxel.world_is_solid(grid, h.stage_x[i], h.stage_y[i], h.stage_z[i]) {
+        if voxel.world_material(grid, h.stage_x[i], h.stage_y[i], h.stage_z[i]) == h.stage_mat[i] {
             continue
         }
         let at = h.cell_head
@@ -449,82 +446,31 @@ pub fn terrain_revision_at(h: TerrainHistory, tick: u32) -> Option[u32] noalloc 
     None
 }
 
-fn removed_after(h: TerrainHistory, revision: u32, i: u64) -> bool noalloc {
-    h.cell_rev[i] > revision
-}
-
-fn history_cell(h: TerrainHistory, revision: u32, x: i32, y: i32, z: i32) -> Option[u64] noalloc {
-    for i in 0u64 .. h.cell_count {
-        if removed_after(h, revision, i)
-            && h.cell_x[i] == x
-            && h.cell_y[i] == y
-            && h.cell_z[i] == z {
-            return Some(i)
-        }
-    }
-    None
-}
-
-// First entry of `r` (unit `dir`) into restored cell `i` within `max_dist`: (t, normal).
-fn ray_cell_entry(
+// Walk the ring backwards, stopping at the requested revision. The last matching
+// before-image seen in this walk is the earliest write strictly after revision.
+pub fn terrain_material_at(
+    grid: voxel.World,
     h: TerrainHistory,
-    i: u64,
-    r: math3d.Ray,
-    dir: math3d.Vec3,
-    max_dist: f32,
-) -> Option[(f32, math3d.Vec3)] noalloc {
-    let vs = conquest_map.VOXEL_SIZE_M
-    let lo: Inline[
-        f32,
-        3,
-    ] = [
-        float.from_int(h.cell_x[i]) * vs,
-        float.from_int(h.cell_y[i]) * vs,
-        float.from_int(h.cell_z[i]) * vs,
-    ]
-    let o: Inline[f32, 3] = [r.origin.x, r.origin.y, r.origin.z]
-    let d: Inline[f32, 3] = [dir.x, dir.y, dir.z]
-    let mut t_near = 0.0f32
-    let mut t_far = max_dist
-    let mut axis = 3u64
-    for a in 0u64 .. 3u64 {
-        if float.lt(float.abs(d[a]), 1.0e-8f32) {
-            if float.lt(o[a], lo[a]) || !float.lt(o[a], lo[a] + vs) {
-                return None
-            }
-            continue
+    revision: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u8 noalloc {
+    let mut mat = voxel.world_material(grid, x, y, z)
+    for offset in 0u64 .. h.cell_count {
+        let i = (h.cell_head + TERRAIN_HISTORY_CELLS - 1u64 - offset) % TERRAIN_HISTORY_CELLS
+        if h.cell_rev[i] <= revision {
+            break
         }
-        let t0 = (lo[a] - o[a]) / d[a]
-        let t1 = (lo[a] + vs - o[a]) / d[a]
-        let (ta, tb) = if float.lt(t0, t1) {
-            (t0, t1)
-        } else {
-            (t1, t0)
+        if h.cell_x[i] == x && h.cell_y[i] == y && h.cell_z[i] == z {
+            mat = h.cell_mat[i]
         }
-        if float.gt(ta, t_near) {
-            t_near = ta
-            axis = a
-        }
-        t_far = physics.math.min_f32(t_far, tb)
     }
-    if float.gt(t_near, t_far) {
-        return None
-    }
-    let n = if axis == 3u64 {
-        math3d.vec3.scale(dir, -1.0f32)
-    } else {
-        let mut c: Inline[f32, 3] = [0.0f32; 3]
-        c[axis] = if float.gt(d[axis], 0.0f32) {
-            -1.0f32
-        } else {
-            1.0f32
-        }
-        math3d.Vec3(x: c[0], y: c[1], z: c[2])
-    }
-    Some((t_near, n))
+    mat
 }
 
-// The grid ray hit, or the nearer entry into a cell removed after `revision`.
+// Match physics.voxel_collide.raycast_voxels, including the inside normal,
+// X/Y/Z tie order and inclusive distance limit. Current mips cannot skip old air.
 fn raycast_at(
     grid: voxel.World,
     h: TerrainHistory,
@@ -532,75 +478,98 @@ fn raycast_at(
     r: math3d.Ray,
     max_dist: f32,
 ) -> physics.shape.StaticRayHit noalloc {
-    let base = physics.voxel_collide.raycast_voxels(grid, conquest_map.VOXEL_SIZE_M, r, max_dist)
-    let dir = math3d.vec3.normalize(r.dir)
-    let mut best = base
-    let mut best_t = if base.hit {
-        base.fraction * max_dist
-    } else {
-        max_dist
+    let dir = physics.math.v3_normalize(r.dir)
+    if float.le(max_dist, 0.0f32) || float.le(physics.math.v3_len_sq(dir), 1.0e-8f32) {
+        return physics.shape.STATIC_RAY_MISS
     }
-    for i in 0u64 .. h.cell_count {
-        if !removed_after(h, revision, i) {
+    let origin: Inline[f32, 3] = [r.origin.x, r.origin.y, r.origin.z]
+    let d: Inline[f32, 3] = [dir.x, dir.y, dir.z]
+    let mut cell: Inline[i32, 3] = [0i32; 3]
+    let mut step: Inline[i32, 3] = [1i32; 3]
+    let mut next: Inline[f32, 3] = [physics.math.FLT_MAX; 3]
+    let mut delta: Inline[f32, 3] = [physics.math.FLT_MAX; 3]
+    for a in 0u64 .. 3u64 {
+        cell[a] = conquest_map.meters_to_voxel_floor(origin[a])
+        if float.le(float.abs(d[a]), 1.0e-8f32) {
             continue
         }
-        let Some((t, n)) = ray_cell_entry(h, i, r, dir, max_dist) else {
-            continue
+        if float.lt(d[a], 0.0f32) {
+            step[a] = -1i32
         }
-        if float.lt(t, best_t) || (!best.hit && !float.gt(t, best_t)) {
-            best_t = t
-            best = physics.shape.StaticRayHit(
+        let edge = if step[a] > 0i32 {
+            cell[a] + 1i32
+        } else {
+            cell[a]
+        }
+        next[a] = ((float.from_int(edge) : f32) * conquest_map.VOXEL_SIZE_M - origin[a]) / d[a]
+        delta[a] = conquest_map.VOXEL_SIZE_M / float.abs(d[a])
+    }
+    let mut t = 0.0f32
+    let mut normal = math3d.vec3.scale(dir, -1.0f32)
+    for _i in 0u64 ..= 2048u64 {
+        let mat = terrain_material_at(grid, h, revision, cell[0], cell[1], cell[2])
+        if mat != voxel.MAT_AIR {
+            return physics.shape.StaticRayHit(
                 hit: true,
                 fraction: t / max_dist,
-                point: math3d.vec3.add(r.origin, math3d.vec3.scale(dir, t)),
-                normal: n,
-                material_id: h.cell_mat[i],
-                vx: h.cell_x[i],
-                vy: h.cell_y[i],
-                vz: h.cell_z[i],
+                point: physics.math.v3_mul_add(r.origin, t, dir),
+                normal: normal,
+                material_id: mat,
+                vx: cell[0],
+                vy: cell[1],
+                vz: cell[2],
             )
         }
+        let a = if float.le(next[0], next[1]) && float.le(next[0], next[2]) {
+            0u64
+        } else if float.le(next[1], next[2]) {
+            1u64
+        } else {
+            2u64
+        }
+        t = next[a]
+        if float.gt(t, max_dist) {
+            break
+        }
+        cell[a] += step[a]
+        next[a] += delta[a]
+        let mut n: Inline[f32, 3] = [0.0f32; 3]
+        n[a] = -(float.from_int(step[a]) : f32)
+        normal = math3d.vec3.new(n[0], n[1], n[2])
     }
-    best
+    physics.shape.STATIC_RAY_MISS
 }
 
-fn box_has_restored(h: TerrainHistory, revision: u32, b: math3d.Aabb) -> bool noalloc {
-    let vs = conquest_map.VOXEL_SIZE_M
-    for i in 0u64 .. h.cell_count {
-        if !removed_after(h, revision, i) {
-            continue
-        }
-        let x: f32 = float.from_int(h.cell_x[i]) * vs
-        let y: f32 = float.from_int(h.cell_y[i]) * vs
-        let z: f32 = float.from_int(h.cell_z[i]) * vs
-        if !float.gt(b.min.x, x + vs)
-            && !float.lt(b.max.x, x)
-            && !float.gt(b.min.y, y + vs)
-            && !float.lt(b.max.y, y)
-            && !float.gt(b.min.z, z + vs)
-            && !float.lt(b.max.z, z) {
-            return true
+fn history_box_solid(
+    grid: voxel.World,
+    h: TerrainHistory,
+    revision: u32,
+    b: math3d.Aabb,
+) -> bool noalloc {
+    for y in conquest_map.meters_to_voxel_floor(b.min.y)
+        ..= conquest_map.meters_to_voxel_floor(b.max.y) {
+        for z in conquest_map.meters_to_voxel_floor(b.min.z)
+            ..= conquest_map.meters_to_voxel_floor(b.max.z) {
+            for x in conquest_map.meters_to_voxel_floor(b.min.x)
+                ..= conquest_map.meters_to_voxel_floor(b.max.x) {
+                if terrain_material_at(grid, h, revision, x, y, z) != voxel.MAT_AIR {
+                    return true
+                }
+            }
         }
     }
     false
 }
 
-// Runs `f` against the terrain as it stood at `revision`: today's grid plus every held cell a
-// later command removed. Shape collision reads today's grid only (the wheel rule never calls it).
+// The pose caller rejects incomplete history. Shape collision reads today's grid
+// only (the wheel rule never calls it).
 pub fn with_terrain_at[R](
     grid: voxel.World,
     h: TerrainHistory,
     revision: u32,
     f: scoped fn(physics.shape.StaticWorld) -> R noalloc,
 ) -> R noalloc {
-    let mut pending = false
-    for i in 0u64 .. h.cell_count {
-        if removed_after(h, revision, i) {
-            pending = true
-            break
-        }
-    }
-    if !pending {
+    if revision >= h.revision || revision < h.complete_from || h.cell_count == 0u64 {
         return physics.voxel_collide.with_static_world(grid, conquest_map.VOXEL_SIZE_M, f)
     }
     physics.voxel_collide.with_static_world(
@@ -610,16 +579,10 @@ pub fn with_terrain_at[R](
             f(physics.shape.StaticWorld(
                 voxel_size_m: conquest_map.VOXEL_SIZE_M,
                 is_solid: fn(x: i32, y: i32, z: i32) -> bool noalloc {
-                    if voxel.world_is_solid(grid, x, y, z) {
-                        return true
-                    }
-                    option.is_some(history_cell(h, revision, x, y, z))
+                    terrain_material_at(grid, h, revision, x, y, z) != voxel.MAT_AIR
                 },
                 material_at: fn(x: i32, y: i32, z: i32) -> u8 noalloc {
-                    match history_cell(h, revision, x, y, z) {
-                        Some(i) => h.cell_mat[i],
-                        None => voxel.world_material(grid, x, y, z),
-                    }
+                    terrain_material_at(grid, h, revision, x, y, z)
                 },
                 raycast: fn(r: math3d.Ray, max_dist: f32) -> physics.shape.StaticRayHit noalloc {
                     raycast_at(grid, h, revision, r, max_dist)
@@ -633,7 +596,7 @@ pub fn with_terrain_at[R](
                     today.collide_shape(k, xf, c, mut out)
                 },
                 box_has_solid: fn(b: math3d.Aabb) -> bool noalloc {
-                    today.box_has_solid(b) || box_has_restored(h, revision, b)
+                    history_box_solid(grid, h, revision, b)
                 },
             ))
         },

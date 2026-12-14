@@ -1,0 +1,266 @@
+fn placement_fixture() -> MatchServer {
+    let Ok(take srv) = new_match_core(default_test_server_cfg(14127u64, 19u64, false), 0u64) else {
+        fail("placement core")
+    }
+    let mut test = take srv
+    let mut w = voxel.world_new()
+    for x in 2i32 .. 14i32 {
+        for z in [2i32, 12i32] {
+            assert(voxel.world_set_voxel(mut w, x, 7i32, z, conquest_map.MAT_GROUND))
+        }
+    }
+    test.destruction = conquest_map.new_destruction_state_with_nodes(w, test.map.mats, 8192u64)
+    test.map.world = take w
+    test.carve_journal = list.with_capacity(conquest_map.TERRAIN_JOURNAL_CAPACITY)
+    placement_drain(mut test)
+    take test
+}
+
+fn placement_drain(mut srv: MatchServer) {
+    let r = conquest_map.step_destruction(
+        mut srv.map.world,
+        mut srv.destruction,
+        conquest_map.DEFAULT_COLLAPSE_STEP_BUDGET,
+    )
+    assert(
+        r.converged
+            && srv.destruction.occurrence_epoch == 0u32
+            && list.len(srv.destruction.out_carves) == 0u64,
+    )
+}
+
+fn placement_row(kind: conquest_map.StampKind, n: u64) -> conquest_map.Stamp noalloc {
+    let mut s = conquest_map.empty_stamp(kind)
+    s.count = n
+    for i in 0u64 .. n {
+        s.cells[
+            i
+        ] = conquest_map.StampCell(
+            x: 2i32 + int.narrow(i),
+            y: 8i32,
+            z: if kind == conquest_map.Build {
+                2i32
+            } else {
+                12i32
+            },
+            material: if kind == conquest_map.Build {
+                conquest_map.MAT_WOOD
+            } else {
+                conquest_map.MAT_CONCRETE
+            },
+        )
+    }
+    s
+}
+
+fn placement_cluster(mut bf: vehicles.Battlefield) -> SettlementCandidate noalloc {
+    let s = placement_row(conquest_map.Settle, 4u64)
+    for i in 0u32 .. 4u32 {
+        let id = bf.rubble.bodies[i]
+        physics.enable_body(mut bf.world, id)
+        physics.body.set_transform(
+            mut bf.world.bodies,
+            id,
+            physics.math.aabb_center(placement_cell(s.cells[i])),
+            physics.math.QUAT_IDENTITY,
+        )
+        physics.sleep_body(mut bf.world, id)
+        bf.rubble.live[i] = true
+        bf.rubble.generation[i] = 17u16
+    }
+    bf.rubble.live_count = 4u32
+    SettlementCandidate(stamp: s, slots: [0u32, 1u32, 2u32, 3u32], generations: [17u16; 4])
+}
+
+@test
+fn law_placement_overlap_and_reservations() -> Result[(), String] {
+    let mut srv = placement_fixture()
+    let mut a = new_placement_arbiter()
+    let build = placement_row(conquest_map.Build, 12u64)
+    let proof = bound bytes 0 {
+        for i in 0u64 .. 4u64 {
+            for p in [srv.map.layout.team_a_spawns[i], srv.map.layout.team_b_spawns[i]] {
+                let c = conquest_map.StampCell(
+                    x: conquest_map.meters_to_voxel_floor(p.pos.x),
+                    y: 8i32,
+                    z: conquest_map.meters_to_voxel_floor(p.pos.z),
+                    material: conquest_map.MAT_WOOD,
+                )
+                assert(placement_reserved(srv.map.layout, c))
+            }
+        }
+        for i in 0u64 .. 6u64 {
+            let pad = srv.map.layout.vehicle_pads[i]
+            let mut c = conquest_map.StampCell(
+                x: conquest_map.meters_to_voxel_floor(pad.pos.x),
+                y: 8i32,
+                z: conquest_map.meters_to_voxel_floor(pad.pos.z),
+                material: conquest_map.MAT_WOOD,
+            )
+            assert(placement_reserved(srv.map.layout, c))
+            c.z += if i < 3u64 {
+                10i32
+            } else {
+                -10i32
+            }
+            assert(placement_reserved(srv.map.layout, c))
+        }
+        let target = physics.math.aabb_center(placement_cell(build.cells[11]))
+        srv.peers[0].active = true
+        srv.rules.combatants.px[0] = target.x
+        srv.rules.combatants.py[0] = target.y
+        srv.rules.combatants.pz[0] = target.z
+        for state in [game_rules.LIFE_ALIVE, game_rules.LIFE_DOWNED] {
+            srv.rules.combatants.life_state[0] = state
+            assert(arbitrate_placement(mut srv, mut a, Some(build), None).build == Blocked)
+        }
+        srv.rules.combatants.life_state[0] = game_rules.LIFE_ALIVE
+        srv.rules.combatants.px[0] += 2.0f32
+        srv.peer_chars[0].velocity.x = -120.0f32
+        assert(arbitrate_placement(mut srv, mut a, Some(build), None).build == Blocked)
+        srv.peer_chars[0].velocity.x = 0.0f32
+        srv.peer_chars[0].ground_state = Vaulting
+        srv.peer_chars[0]
+            .vault_start = math3d.vec3.add(target, math3d.vec3.new(2.0f32, 0.0f32, 0.0f32))
+        srv.peer_chars[0].vault_end = target
+        assert(arbitrate_placement(mut srv, mut a, Some(build), None).build == Blocked)
+        srv.peers[0].active = false
+        let body = srv.battlefield.slots[0].body
+        physics.body.set_transform(
+            mut srv.battlefield.world.bodies,
+            body,
+            target,
+            physics.math.QUAT_IDENTITY,
+        )
+        for wreck in [false, true] {
+            srv.battlefield.slots[0].destroyed = wreck
+            assert(arbitrate_placement(mut srv, mut a, Some(build), None).build == Blocked)
+        }
+        srv.battlefield.slots[0].active = false
+        let mut cluster = placement_cluster(mut srv.battlefield)
+        assert(overlaps_battlefield(srv, placement_cell(cluster.stamp.cells[3]), 0u64))
+        cluster.generations[3] = 16u16
+        assert(arbitrate_placement(mut srv, mut a, None, Some(cluster)).settle == Blocked)
+        assert(list.push_within(
+            mut srv.deferred_explosions,
+            DeferredExplosion(
+                cmd: voxel.make_sphere_carve_cmd(0i16, 0i16, 0i16, 1u8, 0u16),
+                impact: NoImpactRubble,
+            ),
+        ))
+        assert(arbitrate_placement(mut srv, mut a, Some(build), None).build == Busy)
+        list.len(srv.carve_journal) == 0u64
+            && a.last_commit == None
+            && a.builds_left == PLACEMENT_SOURCE_LIMIT
+            && srv.destruction.next_seq == 1u16
+            && srv.battlefield.rubble.live_count == 4u32
+    }
+    require(
+        result.unwrap_or(proof, false),
+        "blocked placement mutated state or missed a protected volume",
+    )
+}
+
+fn placement_clear(mut srv: MatchServer, s: conquest_map.Stamp) {
+    for i in 0u64 .. s.count {
+        let c = s.cells[i]
+        let cmd = voxel.make_voxel_set_cmd(
+            int.truncate(c.x),
+            int.truncate(c.y),
+            int.truncate(c.z),
+            voxel.MAT_AIR,
+            0u16,
+        )
+        let r = conquest_map.apply_terrain_edit(
+            mut srv.map.world,
+            mut srv.destruction,
+            srv.map.mats,
+            cmd,
+        )
+        assert(r.voxels_removed == 1u32)
+        record_carve(mut srv, cmd)
+    }
+    placement_drain(mut srv)
+}
+
+@test
+fn law_placement_pacing_round_robin_and_lifetime_journal() -> Result[(), String] {
+    let mut srv = placement_fixture()
+    let mut a = new_placement_arbiter()
+    let build = placement_row(conquest_map.Build, 4u64)
+    let settle = placement_cluster(mut srv.battlefield)
+    let proof = bound bytes 0 {
+        for round in 0u64 .. 512u64 {
+            let first = arbitrate_placement(mut srv, mut a, Some(build), Some(settle))
+            assert(first.build == Accepted && first.settle == Busy)
+            placement_clear(mut srv, build)
+            assert(arbitrate_placement(mut srv, mut a, Some(build), Some(settle)).settle == Busy)
+            srv.server_tick += 1u32
+            let second = arbitrate_placement(mut srv, mut a, Some(build), Some(settle))
+            assert(second.build == Busy && second.settle == Accepted)
+            placement_clear(mut srv, settle.stamp)
+            if round == 0u64 {
+                assert(placement_credit(a, 1u32, 60u32) == 248u64)
+                assert(placement_credit(a, 30u32, 60u32) == 480u64)
+                assert(placement_credit(a, 60u32, 60u32) == 720u64)
+                srv.server_tick += 1u32
+                assert(
+                    arbitrate_placement(
+                        mut srv,
+                        mut a,
+                        Some(placement_row(conquest_map.Build, 12u64)),
+                        None,
+                    )
+                        .build
+                        == Busy,
+                )
+            }
+            srv.server_tick += 120u32
+        }
+        assert(a.builds_left == 0u64 && a.settles_left == 0u64)
+        let seq = srv.destruction.next_seq
+        let excess = arbitrate_placement(
+            mut srv,
+            mut a,
+            Some(placement_row(conquest_map.Build, 1u64)),
+            Some(settle),
+        )
+        assert(excess.build == Quota && excess.settle == Quota && seq == srv.destruction.next_seq)
+        assert(list.len(srv.carve_journal) == 2u64 * conquest_map.ADDITION_LIMIT)
+        for z in [2i32, 12i32] {
+            let mut floor = placement_row(conquest_map.Build, 12u64)
+            for i in 0u64 .. 12u64 {
+                floor.cells[i].y = 7i32
+                floor.cells[i].z = z
+            }
+            placement_clear(mut srv, floor)
+        }
+        list.len(srv.carve_journal) == 8216u64
+            && srv.map.world.chunks[0].occ_l2 == 0u8
+            && srv.destruction.total_added_voxels == 4096u64
+            && srv.destruction.total_carved_voxels == 4120u64
+    }
+    require(result.unwrap_or(proof, false), "placement journal exceeded V+2A or lost a debit")
+}
+
+@test
+fn law_placement_brick_clear_nav_bounds() -> Result[(), String] {
+    let mut nav = new_bot_nav()
+    let proof = bound bytes 0 {
+        for cmd in [
+            voxel.make_brick_clear_cmd(3i16, 0i16, 5i16, 325u16, 1u16),
+            voxel.make_brick_mask_clear_cmd(3i16, 0i16, 5i16, 325u16, 7u8, 1u8, 2u16),
+        ] {
+            nav.dirty_x0 = 1i64
+            nav.dirty_x1 = 0i64
+            nav_mark_edit(mut nav, cmd)
+            assert(
+                nav.dirty_x0 == 56i64
+                    && nav.dirty_x1 == 61i64
+                    && nav.dirty_z0 == 88i64
+                    && nav.dirty_z1 == 93i64,
+            )
+        }
+    }
+    require(result.is_ok(proof), "brick clears dirtied the chunk coordinates")
+}
