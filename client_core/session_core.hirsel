@@ -112,6 +112,8 @@ pub type SessionCore {
     last_loadout_id: u16,
     pending_loadout: Option[PendingLoadout],
     loadout_result: Option[server.LoadoutResult],
+    // When the last single squad ping went out, for the double tap; 0 after a double.
+    last_ping_ns: u64,
     connected_ns: u64,
     last_snapshot_age_ms: u64,
     next_carve_block: u16,
@@ -225,6 +227,7 @@ pub fn new_session_core(
         last_loadout_id: 0u16,
         pending_loadout: None,
         loadout_result: None,
+        last_ping_ns: 0u64,
         connected_ns: connected_ns,
         last_snapshot_age_ms: 0u64,
         next_carve_block: 1u16,
@@ -542,9 +545,85 @@ pub fn session_core_prepare_loadout_bytes(mut s: SessionCore, raw: Bytes) -> Res
     Ok(counter)
 }
 
-pub fn session_core_encode_local_loadout(s: SessionCore, counter: u64, mut out: Bytes) {
+/// Encodes the squad ping a tick's `presses` make into `s.voip_tx_plain` and returns its packet
+/// counter: where the look ray along `aim` lands and what it hits. Two presses in one tick, or a
+/// press within `server.MARK_DOUBLE_TAP_NS` of the last, ask for a danger mark. None while not
+/// alive in a squad, or when the ray reaches only sky.
+pub fn session_core_prepare_mark(
+    mut s: SessionCore,
+    presses: u8,
+    aim: netcode.types.InputCmd,
+    now_ns: u64,
+) -> Result[Option[u64], String] {
+    if presses == 0u8
+        || s.hud.vm.life_state != game_rules.LIFE_ALIVE
+        || s.hud.vm.local_squad == game_rules.UNASSIGNED_SQUAD {
+        return Ok(None)
+    }
+    let me = s.predictor.current
+    let (lx, ly, lz) = server.yaw_pitch_to_look(aim.yaw_q16, aim.pitch_q16)
+    let eye = math3d.vec3.new(
+        me.capsule.position.x,
+        me.capsule.position.y
+            + server.stance_eye_height_m(server.character_stance_to_u8(me.capsule.stance)),
+        me.capsule.position.z,
+    )
+    let Some(
+        (point, target),
+    ) = squad_ping_target(
+        s.replica.map.world,
+        s.iv,
+        s.client_id,
+        eye,
+        math3d.vec3.new(lx, ly, lz),
+    ) else {
+        return Ok(None)
+    }
+    let double = presses >= 2u8
+        || (s.last_ping_ns != 0u64 && now_ns < s.last_ping_ns + server.MARK_DOUBLE_TAP_NS)
+    s.last_ping_ns = if double {
+        0u64
+    } else {
+        now_ns
+    }
+    let request = server.SquadMarkRequest(
+        x: point.x,
+        y: point.y,
+        z: point.z,
+        target: target,
+        flags: if double {
+            server.MARK_REQ_DOUBLE
+        } else {
+            0u8
+        },
+    )
+    if !server.encode_squad_mark_request(mut s.voip_tx_plain, request) {
+        return Error("squad mark exceeds packet buffer")
+    }
+    let counter = s.net.next_send_seq
+    s.net.next_send_seq += 1u64
+    Ok(Some(counter))
+}
+
+/// The auxiliary packets a session encodes into `s.voip_tx_plain` before it seals them.
+pub type AuxPacket = AuxLoadout | AuxSquadMark
+
+fn aux_packet_type(kind: AuxPacket) -> u8 noalloc {
+    match kind {
+        AuxLoadout => server.PKT_LOADOUT_REQ,
+        AuxSquadMark => server.PKT_SQUAD_MARK,
+    }
+}
+
+/// Frames the auxiliary packet in `s.voip_tx_plain` for the plaintext local wire.
+pub fn session_core_encode_local_aux(
+    s: SessionCore,
+    kind: AuxPacket,
+    counter: u64,
+    mut out: Bytes,
+) {
     encode_local_packet(
-        server.PKT_LOADOUT_REQ,
+        aux_packet_type(kind),
         s.conn_id,
         int.truncate(counter),
         s.voip_tx_plain,
@@ -552,14 +631,16 @@ pub fn session_core_encode_local_loadout(s: SessionCore, counter: u64, mut out: 
     )
 }
 
-pub fn session_core_seal_loadout(
+/// Seals the auxiliary packet in `s.voip_tx_plain`.
+pub fn session_core_seal_aux(
     s: SessionCore,
     mut sealer: packet.Sealer,
+    kind: AuxPacket,
     counter: u64,
     mut out: Bytes,
 ) -> Result[(), String] {
     let header = netcode.types.PacketOuterHeader(
-        pkt_type: server.PKT_LOADOUT_REQ,
+        pkt_type: aux_packet_type(kind),
         conn_id: s.conn_id,
         pkt_seq: int.truncate(counter),
     )
@@ -573,7 +654,7 @@ pub fn session_core_seal_loadout(
         mut out,
     ) {
         Ok(_) => Ok(()),
-        Error(_) => Error("seal_packet failed for PKT_LOADOUT_REQ"),
+        Error(_) => Error("seal_packet failed for an auxiliary packet"),
     }
 }
 

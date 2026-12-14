@@ -12557,3 +12557,131 @@ fn check_passenger_weapon_switch(mut srv: MatchServer) -> Result[(), String] {
         "seat switch via low nibble must move passenger to seat 3 while keeping sidearm active",
     )
 }
+
+// The server reads a ping: the leader's inside a flag's capture radius orders the squad onto it,
+// and the squad sync carries that order; a squadmate's on the same spot is only a waypoint; one
+// on an enemy is danger only once fog of war shows that enemy to the sender, and a double tap is
+// danger anywhere; a ping inside the rate limit or past range is dropped. Every member gets it.
+@test
+fn law_squad_pings_order_mark_and_respect_fog(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let cfg = default_test_server_cfg(14120u64, 0x14120a01u64, true)
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = observe_squad_pings(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+fn observe_squad_pings(mut srv: MatchServer) -> Result[(), String] {
+    place_admitted_player(mut srv, 0u64, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    place_admitted_player(mut srv, 1u64, game_rules.TEAM_A_U8, game_rules.CLASS_MEDIC, None)
+    place_admitted_player(mut srv, 2u64, game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, None)
+    let sid: u64 = int.widen(srv.rules.combatants.squad_id[0u64])
+    require(
+        sid < game_rules.MAX_SQUADS
+            && srv.rules.combatants.squad_id[1u64] == srv.rules.combatants.squad_id[0u64],
+        "two soldiers placed on one team must share the first open squad",
+    )?
+    let lead: u64 = int.widen(srv.rules.squads.squads[sid].leader_id)
+    let mate: u64 = 1u64 - lead
+    let foe: u64 = 2u64
+    let mut fi = 0u64
+    while srv.rules.conquest.points[fi].active == 0u8 {
+        fi += 1u64
+    }
+    let flag = srv.rules.conquest.points[fi]
+    for pid in 0u64 .. 3u64 {
+        srv.peers[pid].active = true
+        srv.rules.combatants.life_state[pid] = game_rules.LIFE_ALIVE
+    }
+    game_rules.set_player_position(mut srv.rules, lead, flag.px + 1.0f32, flag.py, flag.pz)
+    game_rules.set_player_position(mut srv.rules, mate, flag.px - 1.0f32, flag.py, flag.pz)
+    let foe_x = flag.px + flag.radius + 40.0f32
+    game_rules.set_player_position(mut srv.rules, foe, foe_x, flag.py, flag.pz)
+    netcode.fow.vis_set(mut srv.fow_engine.matrix, int.truncate(lead), int.truncate(foe), false)
+    let second = 1000000000u64
+    let none = MARK_TARGET_NONE
+    let at_flag = (flag.px, flag.py, flag.pz)
+    require(
+        squad_ping(mut srv, mate, at_flag, none, 0u8, second) == Some(SQUAD_MARK_WAYPOINT)
+            && srv.rules.squads.squads[sid].order_active == 0u8,
+        "a squadmate's ping on a flag must be a waypoint, not an order",
+    )?
+    require(
+        squad_ping(mut srv, lead, at_flag, none, 0u8, 2u64 * second) == Some(SQUAD_MARK_ORDER)
+            && srv.rules.squads.squads[sid].order_active == 1u8
+            && srv.rules.squads.squads[sid].order_flag_id == flag.id
+            && squad_sync_event(srv, sid, 0u16).target_id
+                == (int.truncate(sid) : u16) | ((int.widen(flag.id) : u16) + 1u16) << 8u16,
+        "the leader's ping inside a flag's radius must order the squad onto it",
+    )?
+    let at_foe = (foe_x, flag.py + 1.0f32, flag.pz)
+    let foe_id: u16 = int.truncate(foe)
+    require(
+        squad_ping(mut srv, lead, at_foe, foe_id, 0u8, 3u64 * second) == Some(SQUAD_MARK_WAYPOINT),
+        "a ping on an enemy the sender's fog of war hides must not mark danger",
+    )?
+    netcode.fow.vis_set(mut srv.fow_engine.matrix, int.truncate(lead), foe_id, true)
+    require(
+        squad_ping(mut srv, lead, at_foe, foe_id, 0u8, 4u64 * second) == Some(SQUAD_MARK_DANGER),
+        "a ping on a visible enemy must mark danger",
+    )?
+    require(
+        option
+            .is_none(squad_ping(
+            mut srv,
+            lead,
+            at_foe,
+            foe_id,
+            0u8,
+            4u64 * second + MARK_MIN_INTERVAL_NS / 2u64,
+        )),
+        "a ping inside the rate limit must be dropped",
+    )?
+    let far = (flag.px + MARK_MAX_RANGE_M + 10.0f32, flag.py, flag.pz)
+    require(
+        option.is_none(squad_ping(mut srv, lead, far, none, 0u8, 5u64 * second)),
+        "a ping past range must be dropped",
+    )?
+    require(
+        squad_ping(mut srv, mate, at_flag, none, MARK_REQ_DOUBLE, 6u64 * second)
+            == Some(SQUAD_MARK_DANGER),
+        "a double tap must mark danger wherever it lands",
+    )
+}
+
+// Sends one ping from `pid` and returns the mark kind both squad members received (None when
+// neither got one); a mark reaching only one of them fails the law.
+fn squad_ping(
+    mut srv: MatchServer,
+    pid: u64,
+    at: (f32, f32, f32),
+    target: u16,
+    flags: u8,
+    now_ns: u64,
+) -> Option[u8] {
+    for p in 0u64 .. 3u64 {
+        srv.peers[p].ch0_count = 0u8
+    }
+    let (x, y, z) = at
+    assert(encode_squad_mark_request(
+        mut srv.open_plain,
+        SquadMarkRequest(x: x, y: y, z: z, target: target, flags: flags),
+    ))
+    handle_squad_mark(mut srv, pid, now_ns)
+    let mut kinds: Inline[Option[u8], 3] = [None; 3]
+    for p in 0u64 .. 3u64 {
+        for i in 0u64 .. int.widen(srv.peers[p].ch0_count) {
+            let ev = srv.peers[p].ch0_queue[i]
+            if ev.kind == CH0_EV_SQUAD_MARK && (int.widen(ev.actor_id) : u64) == pid {
+                kinds[p] = Some(ev.flags)
+            }
+        }
+    }
+    assert(option.is_none(kinds[2]))
+    assert(kinds[0] == kinds[1])
+    kinds[0]
+}

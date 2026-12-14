@@ -48,8 +48,11 @@ pub const MINIMAP_AMMO_BOX: u8 = 3u8
 /// An own-team vehicle pad rebuilding its hull; `id` is the whole seconds left.
 pub const MINIMAP_VEHICLE_RESPAWN: u8 = 4u8
 
-/// World markers the HUD projects into view: friendly ammo boxes, and for a medic the downed
-/// teammates, brighter when they call for one.
+/// A squadmate's ping; `id` is its `MARK_*` kind.
+pub const MINIMAP_SQUAD_MARK: u8 = 5u8
+
+/// World markers the HUD projects into view: the squad's pings, friendly ammo boxes, and for a
+/// medic the downed teammates, brighter when they call for one.
 pub const WORLD_MARKS: u64 = 12u64
 
 pub const MARK_AMMO_BOX: u8 = 0u8
@@ -57,6 +60,43 @@ pub const MARK_AMMO_BOX: u8 = 0u8
 pub const MARK_DOWNED: u8 = 1u8
 
 pub const MARK_MEDIC_CALL: u8 = 2u8
+
+/// Squad pings from `server.CH0_EV_SQUAD_MARK`: go here, enemy here, and the leader's flag order.
+pub const MARK_WAYPOINT: u8 = 3u8
+
+pub const MARK_DANGER: u8 = 4u8
+
+pub const MARK_ORDER: u8 = 5u8
+
+/// One squadmate's latest ping holds a slot; a squad has at most five members.
+pub const SQUAD_MARKS: u64 = 5u64
+
+/// How long a waypoint (and the flag order's ping) and a danger mark stay up.
+pub const WAYPOINT_MARK_S: u32 = 6u32
+
+pub const DANGER_MARK_S: u32 = 5u32
+
+pub type SquadMarkHud {
+    valid: bool,
+    from_id: u16,
+    kind: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+    ttl_ticks: u32,
+}
+
+fn empty_squad_mark() -> SquadMarkHud noalloc {
+    SquadMarkHud(
+        valid: false,
+        from_id: game_rules.INVALID_PLAYER_ID,
+        kind: MARK_WAYPOINT,
+        x: 0.0f32,
+        y: 0.0f32,
+        z: 0.0f32,
+        ttl_ticks: 0u32,
+    )
+}
 
 pub type WorldMark {
     kind: u8,
@@ -690,6 +730,8 @@ pub type SquadSpawnHud {
     beacon_y: f32,
     beacon_z: f32,
     cooldown_s: f32,
+    // The flag the leader ordered the squad onto, or `game_rules.NO_FLAG_ORDER`.
+    order_flag: u8,
 }
 
 // A squadmate's in-world name tag, drawn through the HUD eye like the world marks.
@@ -963,6 +1005,7 @@ pub type HudModel {
     life_states: Inline[u8, 254],
     seen: Inline[bool, 254],
     squad_syncs: Inline[SquadSpawnHud, 64],
+    squad_marks: Inline[SquadMarkHud, 5],
     damage_cursor: u64,
     events_applied: u64,
     // Each vehicle slot's pad (slot i is built on pad i) and the seconds until it rebuilds the
@@ -1012,6 +1055,7 @@ pub fn empty_squad_spawn_hud() -> SquadSpawnHud noalloc {
         beacon_y: 0.0f32,
         beacon_z: 0.0f32,
         cooldown_s: 0.0f32,
+        order_flag: game_rules.NO_FLAG_ORDER,
     )
 }
 
@@ -1282,6 +1326,7 @@ pub fn new_hud_model(
         life_states: [game_rules.LIFE_ALIVE; 254],
         seen: [false; 254],
         squad_syncs: [empty_squad_spawn_hud(); 64],
+        squad_marks: [empty_squad_mark(); 5],
         damage_cursor: 0u64,
         events_applied: 0u64,
         pad_x: pad_x,
@@ -1653,6 +1698,52 @@ fn hit_marker_duration(tick_hz: u32) -> u16 noalloc {
     int.narrow(order.min(65535u64, order.max(1u64, ticks)))
 }
 
+// A squadmate's ping replaces their previous one; a new pinger takes a free slot, else the one
+// closest to expiry.
+fn hud_apply_squad_mark(mut h: HudModel, ev: netcode.types.ControlEvent) noalloc {
+    let kind = if ev.flags == server.SQUAD_MARK_DANGER {
+        MARK_DANGER
+    } else if ev.flags == server.SQUAD_MARK_ORDER {
+        MARK_ORDER
+    } else {
+        MARK_WAYPOINT
+    }
+    let mut slot = 0u64
+    let mut soonest = int.U32_MAX
+    for i in 0u64 .. SQUAD_MARKS {
+        let m = h.squad_marks[i]
+        if m.valid && m.from_id == ev.actor_id {
+            slot = i
+            break
+        }
+        let left = if m.valid {
+            m.ttl_ticks
+        } else {
+            0u32
+        }
+        if left < soonest {
+            soonest = left
+            slot = i
+        }
+    }
+    let secs = if kind == MARK_DANGER {
+        DANGER_MARK_S
+    } else {
+        WAYPOINT_MARK_S
+    }
+    h.squad_marks[
+        slot
+    ] = SquadMarkHud(
+        valid: true,
+        from_id: ev.actor_id,
+        kind: kind,
+        x: decimetres_m(ev.param_a),
+        y: decimetres_m(ev.param_b),
+        z: decimetres_m(ev.param_a >> 16u32),
+        ttl_ticks: secs * order.max(h.tick_hz, 1u32),
+    )
+}
+
 // Applies one Ch 0 control event directly into `HudModel.vm` (kills/downs/revives, per-hit damage
 // + directional bearing, live Conquest tickets/flag progress/contested state, and 254p roster).
 pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) noalloc {
@@ -1866,8 +1957,13 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
         }
         return
     }
+    if ev.kind == server.CH0_EV_SQUAD_MARK {
+        hud_apply_squad_mark(mut h, ev)
+        return
+    }
     if ev.kind == server.CH0_EV_SQUAD_SYNC {
-        let sid: u64 = int.widen(ev.target_id)
+        let sid: u64 = int.widen(ev.target_id & 255u16)
+        let ordered = ev.target_id >> 8u16
         if sid < SQUAD_SYNC_SLOTS {
             let cd_tenths: f32 = float.from_int(ev.param_b >> 16u32)
             h.squad_syncs[
@@ -1886,6 +1982,11 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
                     cd_tenths / 10.0f32
                 } else {
                     0.0f32
+                },
+                order_flag: if ordered == 0u16 {
+                    game_rules.NO_FLAG_ORDER
+                } else {
+                    int.truncate(ordered - 1u16)
                 },
             )
             refresh_squad_spawn(mut h)
@@ -1927,6 +2028,15 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
 // death camera's hold).
 pub fn hud_tick(mut h: HudModel) noalloc {
     let hz: f32 = float.from_int(h.tick_hz)
+    for i in 0u64 .. SQUAD_MARKS {
+        if h.squad_marks[i].valid {
+            if h.squad_marks[i].ttl_ticks <= 1u32 {
+                h.squad_marks[i] = empty_squad_mark()
+            } else {
+                h.squad_marks[i].ttl_ticks -= 1u32
+            }
+        }
+    }
     let mut shown: u8 = 0u8
     for i in 0u64 .. KILLFEED_ROWS {
         if !h.vm.killfeed[i].valid {
@@ -2022,8 +2132,30 @@ pub fn hud_set_minimap(
     h.vm.capture_progress = cap_prog
     h.vm.capture_team = cap_team
     h.vm.contested = cap_contested
-    // Friendly ammo boxes: minimap squares and world markers.
+    // Squad pings first, so ammo boxes and downed teammates never crowd them out.
     let mut marks: u64 = 0u64
+    for i in 0u64 .. SQUAD_MARKS {
+        let m = h.squad_marks[i]
+        if !m.valid {
+            continue
+        }
+        h.vm.marks[marks] = WorldMark(kind: m.kind, x: m.x, y: m.y, z: m.z)
+        marks += 1u64
+        if n < MINIMAP_MAX_MARKERS {
+            h.vm.minimap[
+                n
+            ] = MinimapMarker(
+                kind: MINIMAP_SQUAD_MARK,
+                id: int.widen(m.kind),
+                team: h.local_team,
+                x: m.x,
+                z: m.z,
+                yaw_q16: 0u16,
+            )
+            n += 1u64
+        }
+    }
+    // Friendly ammo boxes: minimap squares and world markers.
     for b in 0u64 .. int.widen(h.vm.box_count) {
         let bx = h.vm.boxes[b]
         if n < MINIMAP_MAX_MARKERS {
@@ -2276,6 +2408,117 @@ pub fn hud_update_friendly_dots(
         k += 1u64
     }
     h.vm.friendly_dot_count = int.truncate(k)
+}
+
+/// Where a squad ping along `dir` from `eye` lands, and what it names: the nearest of the world's
+/// voxels, a standing hull (within its bounding sphere) or another soldier (within 0.5 m of the
+/// line from their feet to their head), out to `server.MARK_MAX_RANGE_M`. The target is the
+/// soldier's id, `server.MARK_TARGET_VEHICLE` or'ed with the hull's slot, or
+/// `server.MARK_TARGET_NONE`; None when the ray reaches nothing (sky).
+pub fn squad_ping_target(
+    world: voxel.World,
+    iv: InterpView,
+    local_id: u16,
+    eye: math3d.Vec3,
+    dir: math3d.Vec3,
+) -> Option[(math3d.Vec3, u16)] noalloc {
+    let range = server.MARK_MAX_RANGE_M
+    let hit = physics.voxel_collide.raycast_voxels(
+        world,
+        conquest_map.VOXEL_SIZE_M,
+        math3d.Ray(origin: eye, dir: dir),
+        range,
+    )
+    let mut best_t = if hit.hit {
+        hit.fraction * range
+    } else {
+        range
+    }
+    let mut found = hit.hit
+    let mut target = server.MARK_TARGET_NONE
+    for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
+        let v = iv.vehicles[vi]
+        if !v.active || v.destroyed {
+            continue
+        }
+        let radius = if v.kind == 2u8 {
+            5.5f32
+        } else {
+            3.5f32
+        }
+        if let Some(
+            t,
+        ) = ray_sphere_entry(eye, dir, math3d.vec3.new(v.x, v.y + 1.0f32, v.z), radius) {
+            if float.lt(t, best_t) {
+                best_t = t
+                found = true
+                target = server.MARK_TARGET_VEHICLE | int.widen(v.slot)
+            }
+        }
+    }
+    let count: u64 = int.widen(iv.count)
+    for i in 0u64 .. count {
+        let e = iv.entities[i]
+        if e.entity_id == local_id || e.life_state == game_rules.LIFE_DEAD || e.vehicle_id != 0u16 {
+            continue
+        }
+        let height = if e.life_state == game_rules.LIFE_DOWNED {
+            0.5f32
+        } else {
+            server.stance_eye_height_m(e.stance) + 0.2f32
+        }
+        // The ray's closest approach to the soldier's vertical axis, then whether that stretch of
+        // the ray passes within the body's height.
+        let ox = e.x - eye.x
+        let oz = e.z - eye.z
+        let flat2 = dir.x * dir.x + dir.z * dir.z
+        let t = if float.gt(flat2, 0.000001f32) {
+            (ox * dir.x + oz * dir.z) / flat2
+        } else {
+            0.0f32
+        }
+        if !float.gt(t, 0.0f32) || !float.lt(t, best_t) {
+            continue
+        }
+        let px = eye.x + dir.x * t - e.x
+        let pz = eye.z + dir.z * t - e.z
+        let py = eye.y + dir.y * t - e.y
+        if float.gt(px * px + pz * pz, 0.25f32) || float.lt(py, -0.1f32) || float.gt(py, height) {
+            continue
+        }
+        best_t = t
+        found = true
+        target = e.entity_id
+    }
+    if !found {
+        return None
+    }
+    Some((math3d.vec3.add(eye, math3d.vec3.scale(dir, best_t)), target))
+}
+
+// Distance along unit `dir` from `origin` to where it enters the sphere, or None when it misses
+// or the sphere lies behind.
+fn ray_sphere_entry(
+    origin: math3d.Vec3,
+    dir: math3d.Vec3,
+    centre: math3d.Vec3,
+    radius: f32,
+) -> Option[f32] noalloc {
+    let oc = math3d.vec3.sub(centre, origin)
+    let along = math3d.vec3.dot(oc, dir)
+    let miss2 = math3d.vec3.length_squared(oc) - along * along
+    let r2 = radius * radius
+    if float.gt(miss2, r2) {
+        return None
+    }
+    let t = along - float.sqrt(r2 - miss2)
+    if float.gt(t, 0.0f32) {
+        Some(t)
+    } else if float.gt(along + float.sqrt(r2 - miss2), 0.0f32) {
+        Some(0.0f32)
+    } else {
+        None
+    }
 }
 
 fn vehicle_kind_from_u8(kind: u8) -> conquest_map.VehicleKind noalloc {

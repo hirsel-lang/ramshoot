@@ -254,6 +254,8 @@ pub type MatchServer {
     repair_acc: Inline[i32, 8],
     // True after a bandage completes while BTN_BANDAGE is still held, preventing back-to-back spend.
     peer_bandage_hold_used: Inline[bool, 254],
+    // When each peer's last accepted squad ping landed (0 before the first).
+    peer_mark_ns: Inline[u64, 254],
     // The vehicle slots (one bit each) whose hull touched this soldier last tick. A strike lands
     // once, on the tick a hull first touches him.
     peer_hull_contact: Inline[u8, 254],
@@ -652,6 +654,7 @@ fn build_match(
         peer_air: [AIR_STATE_NONE; 254],
         repair_acc: [0i32; 8],
         peer_bandage_hold_used: [false; 254],
+        peer_mark_ns: [0u64; 254],
         peer_hull_contact: [0u8; 254],
         peer_veh_id: [0u16; 254],
         peer_seat_idx: [0u8; 254],
@@ -1148,6 +1151,7 @@ fn place_admitted_player(
     srv.rules.combatants.bandages_left[slot] = cs.starting_bandages
     srv.rules.combatants.bandage_progress[slot] = 0.0f32
     srv.peer_bandage_hold_used[slot] = false
+    srv.peer_mark_ns[slot] = 0u64
     srv.rules.combatants.bleed_tick_accum[slot] = 0u16
     srv.rules.combatants.kills[slot] = 0u32
     srv.rules.combatants.deaths[slot] = 0u32
@@ -2075,6 +2079,106 @@ fn handle_loadout(mut srv: MatchServer, slot: u64) {
     )
 }
 
+// A live squad member's ping, at most one per `MARK_MIN_INTERVAL_NS` and within
+// `MARK_MAX_RANGE_M` of them. The leader's ping inside a flag's capture radius orders the squad
+// onto that flag; a double tap, or a ping on a hull not their team's or on an enemy they can see,
+// marks danger; any other ping is a waypoint. Every member of the squad gets the mark.
+fn handle_squad_mark(mut srv: MatchServer, slot: u64, now_ns: u64) {
+    let Some(req) = decode_squad_mark_request(srv.open_plain) else {
+        return
+    }
+    if srv.rules.combatants.life_state[slot] != game_rules.LIFE_ALIVE
+        || (
+            srv.peer_mark_ns[slot] != 0u64 && now_ns < srv.peer_mark_ns[slot] + MARK_MIN_INTERVAL_NS
+        ) {
+        return
+    }
+    let sid: u64 = int.widen(srv.rules.combatants.squad_id[slot])
+    if sid >= game_rules.MAX_SQUADS || srv.rules.squads.squads[sid].member_count == 0u8 {
+        return
+    }
+    let dx = req.x - srv.rules.combatants.px[slot]
+    let dy = req.y - srv.rules.combatants.py[slot]
+    let dz = req.z - srv.rules.combatants.pz[slot]
+    if !float.le(dx * dx + dy * dy + dz * dz, MARK_MAX_RANGE_M * MARK_MAX_RANGE_M) {
+        return
+    }
+    srv.peer_mark_ns[slot] = now_ns
+    let double = req.flags & MARK_REQ_DOUBLE != 0u8
+    let mut kind = if double || mark_target_is_threat(srv, slot, req.target) {
+        SQUAD_MARK_DANGER
+    } else {
+        SQUAD_MARK_WAYPOINT
+    }
+    let mut x = req.x
+    let mut y = req.y
+    let mut z = req.z
+    let mut flag_id: u16 = 0u16
+    let leader: u64 = int.widen(srv.rules.squads.squads[sid].leader_id)
+    if kind == SQUAD_MARK_WAYPOINT && leader == slot {
+        let count = srv.rules.conquest.point_count
+        for fi in 0u64 .. int.widen(count) {
+            let p = srv.rules.conquest.points[fi]
+            let (fx, fz) = (req.x - p.px, req.z - p.pz)
+            if p.active == 0u8 || !float.le(fx * fx + fz * fz, p.radius * p.radius) {
+                continue
+            }
+            if game_rules.squad_set_order(
+                mut srv.rules.squads,
+                int.truncate(sid),
+                int.truncate(slot),
+                p.id,
+                count,
+            ) {
+                kind = SQUAD_MARK_ORDER
+                flag_id = int.widen(p.id)
+                x = p.px
+                y = p.py
+                z = p.pz
+            }
+            break
+        }
+    }
+    let seq = next_aux_ch0_seq(mut srv)
+    let ev = netcode.types.ControlEvent(
+        seq: seq,
+        kind: CH0_EV_SQUAD_MARK,
+        flags: kind,
+        actor_id: int.truncate(slot),
+        target_id: flag_id,
+        param_a: decimetres_u16(x) | (decimetres_u16(z) << 16u32),
+        param_b: decimetres_u16(y),
+    )
+    let members = srv.rules.squads.squads[sid]
+    for k in 0u64 .. int.widen(members.member_count) {
+        let _ = queue_ch0_to_peer(mut srv, int.widen(members.members[k]), ev, 1u8)
+    }
+}
+
+// The ping's target is a standing hull not on the sender's team, or a live enemy the sender's
+// fog of war shows them.
+fn mark_target_is_threat(srv: MatchServer, slot: u64, target: u16) -> bool noalloc {
+    if target == MARK_TARGET_NONE {
+        return false
+    }
+    let team = srv.rules.combatants.team[slot]
+    if target & MARK_TARGET_VEHICLE != 0u16 {
+        let vi: u64 = int.widen(target & ~MARK_TARGET_VEHICLE)
+        if vi >= int.widen(srv.battlefield.slot_count) {
+            return false
+        }
+        let v = srv.battlefield.slots[vi]
+        return v.active && !v.destroyed && v.team != team
+    }
+    let pid: u64 = int.widen(target)
+    pid < SERVER_MAX_PLAYERS
+        && pid != slot
+        && player_present(srv, pid)
+        && srv.rules.combatants.life_state[pid] != game_rules.LIFE_DEAD
+        && srv.rules.combatants.team[pid] != team
+        && (!srv.use_fow || netcode.fow.vis_get(srv.fow_engine.matrix, int.truncate(slot), target))
+}
+
 fn handle_sealed_client_packet(mut srv: MatchServer, ingress: IngressSource, now_ns: u64) waits {
     let peer = ingress.peer
     let Ok(hdr) = netcode.wire.read_outer_header(srv.rx_pkt_scratch) else {
@@ -2120,6 +2224,8 @@ fn handle_sealed_client_packet(mut srv: MatchServer, ingress: IngressSource, now
                 relay_voip_packet(mut srv, slot, now_ns)
             } else if ohdr.pkt_type == PKT_LOADOUT_REQ {
                 handle_loadout(mut srv, slot)
+            } else if ohdr.pkt_type == PKT_SQUAD_MARK {
+                handle_squad_mark(mut srv, slot, now_ns)
             }
         },
         Error(e) => {
@@ -2295,7 +2401,8 @@ fn ingest_staged(
     } else if pkt_type == netcode.types.PKT_INPUT
         || pkt_type == netcode.types.PKT_DISCONNECT
         || pkt_type == PKT_VOIP
-        || pkt_type == PKT_LOADOUT_REQ {
+        || pkt_type == PKT_LOADOUT_REQ
+        || pkt_type == PKT_SQUAD_MARK {
         handle_sealed_client_packet(mut srv, ingress, recv_ns)
     }
     replace(mut srv.ingress_reply, NoReply)
@@ -2357,6 +2464,8 @@ fn handle_plain_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) {
         ingest_peer_input(mut srv, slot, peer, now_ns, hdr)
     } else if hdr.pkt_type == PKT_LOADOUT_REQ {
         handle_loadout(mut srv, slot)
+    } else if hdr.pkt_type == PKT_SQUAD_MARK {
+        handle_squad_mark(mut srv, slot, now_ns)
     }
 }
 
@@ -2378,7 +2487,8 @@ pub fn ingest_plain_datagram(
         handle_ping(mut srv, peer)
     } else if pkt_type == netcode.types.PKT_INPUT
         || pkt_type == netcode.types.PKT_DISCONNECT
-        || pkt_type == PKT_LOADOUT_REQ {
+        || pkt_type == PKT_LOADOUT_REQ
+        || pkt_type == PKT_SQUAD_MARK {
         handle_plain_client_packet(mut srv, peer, recv_ns)
     }
     replace(mut srv.ingress_reply, NoReply)
@@ -2869,6 +2979,11 @@ pub fn squad_sync_event(
         && lid < SERVER_MAX_PLAYERS
         && player_present(srv, lid)
         && srv.rules.combatants.life_state[lid] == game_rules.LIFE_ALIVE
+    let ordered: u16 = if sq.order_active != 0u8 && sq.order_flag_id != game_rules.NO_FLAG_ORDER {
+        int.widen(sq.order_flag_id) + 1u16
+    } else {
+        0u16
+    }
     let mut flags: u8 = sq.team & 3u8
     if sq.beacon_hp > 0i32 {
         flags = flags | SQUAD_SYNC_BEACON
@@ -2897,7 +3012,7 @@ pub fn squad_sync_event(
         kind: CH0_EV_SQUAD_SYNC,
         flags: flags,
         actor_id: sq.leader_id,
-        target_id: int.truncate(sid),
+        target_id: int.truncate(sid) | (ordered << 8u16),
         param_a: decimetres_u16(sq.beacon_x) | (decimetres_u16(sq.beacon_z) << 16u32),
         param_b: decimetres_u16(sq.beacon_y) | (cd << 16u32),
     )
@@ -2911,7 +3026,11 @@ fn squad_sync_signature(ev: netcode.types.ControlEvent) -> u64 noalloc {
     } else {
         0u64
     }
-    pos ^ ((int.widen(ev.flags) : u64) << 48u64) ^ ((int.widen(ev.actor_id) : u64) << 56u64) ^ 1u64
+    pos
+        ^ ((int.widen(ev.flags) : u64) << 48u64)
+        ^ ((int.widen(ev.actor_id) : u64) << 56u64)
+        ^ ((int.widen(ev.target_id >> 8u16) : u64) << 40u64)
+        ^ 1u64
 }
 
 // Changed squads go out at once (two per tick at most); one more rides the rotation.
