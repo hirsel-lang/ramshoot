@@ -1,0 +1,395 @@
+// Local presentation history only. Allocate both stores at session creation and keep
+// them out of View publications. Only the sampled endpoint crosses to the renderer.
+pub const REPLAY_ENDPOINTS: u64 = 181u64
+
+pub const REPLAY_SLOTS: u64 = 326u64
+
+const _: () = assert(
+    REPLAY_SLOTS == MAX_REMOTE_ENTITIES + MAX_REPLICATED_VEHICLES + MAX_REPLICATED_RUBBLE,
+)
+
+pub type ReplayPose {
+    x_mm: i32,
+    y_mm: i32,
+    z_mm: i32,
+    // Camera and soldier angles use low word yaw_q16, high word signed pitch_q16.
+    orientation: u32,
+}
+
+pub type ReplayHeader {
+    epoch: u64,
+    life: u32,
+    local_id: u16,
+    camera: Option[ReplayPose],
+    // Presentation time and newest accepted snapshot time in the match tick domain.
+    sample_tick: u32,
+    server_tick: u32,
+    terrain_rev: u32,
+    plumes_ver: u32,
+}
+
+pub type ReplayTarget {
+    entity_id: u16,
+    generation: u16,
+}
+
+// 24 bytes per slot. Soldiers use the camera angle format, bodies the two
+// server.pack_driver_rotation words. Only present slots may be read.
+pub type ReplayEndpoint {
+    header: ReplayHeader,
+    present: Inline[u64, 6],
+    count: u16,
+    // Subset still continuously visible through the next endpoint, including
+    // newest snapshots in this same bucket that did not become endpoints.
+    continuous: Inline[u64, 6],
+    x_mm: Inline[i32, 326],
+    y_mm: Inline[i32, 326],
+    z_mm: Inline[i32, 326],
+    orientation: Inline[u32, 326],
+    appearance: Inline[u16, 326],
+    generation: Inline[u16, 326],
+    seat_event: Inline[u16, 326],
+    entity_id: Inline[u16, 326],
+}
+
+pub fn empty_replay_endpoint(header: ReplayHeader) -> ReplayEndpoint noalloc {
+    ReplayEndpoint(
+        header: header,
+        present: [0u64; 6],
+        count: 0u16,
+        continuous: [0u64; 6],
+        x_mm: [0i32; 326],
+        y_mm: [0i32; 326],
+        z_mm: [0i32; 326],
+        orientation: [0u32; 326],
+        appearance: [0u16; 326],
+        generation: [0u16; 326],
+        seat_event: [0u16; 326],
+        entity_id: [0u16; 326],
+    )
+}
+
+pub fn replay_present(frame: ReplayEndpoint, slot: u64) -> bool noalloc {
+    slot < REPLAY_SLOTS && frame.present[slot / 64u64] & (1u64 << (slot % 64u64)) != 0u64
+}
+
+// Populate a fresh endpoint from the filtered presentation, omitting hidden or
+// retired bodies. Use stable slots, not the dense InterpView index. Advance the
+// generation on disconnect, slot reuse or a new BodyWindow, even off camera.
+pub fn replay_set_pose(
+    mut frame: ReplayEndpoint,
+    slot: u64,
+    identity: ReplayTarget,
+    pose: ReplayPose,
+    appearance: u16,
+    seat_event: u16,
+) noalloc {
+    if slot >= REPLAY_SLOTS {
+        return
+    }
+    if !replay_present(frame, slot) {
+        frame.count += 1u16
+        frame.present[slot / 64u64] = frame.present[slot / 64u64] | (1u64 << (slot % 64u64))
+    }
+    frame.x_mm[slot] = pose.x_mm
+    frame.y_mm[slot] = pose.y_mm
+    frame.z_mm[slot] = pose.z_mm
+    frame.orientation[slot] = pose.orientation
+    frame.appearance[slot] = appearance
+    frame.generation[slot] = identity.generation
+    frame.seat_event[slot] = seat_event
+    frame.entity_id[slot] = identity.entity_id
+}
+
+pub type Replay {
+    tick_hz: u32,
+    live: List[ReplayEndpoint],
+    next: u64,
+    count: u64,
+    newest_server: u32,
+    newest_sample: u32,
+    frozen: List[ReplayEndpoint],
+    frozen_count: u64,
+    death_tick: u32,
+    killer: Option[ReplayTarget],
+}
+
+fn replay_store() -> List[ReplayEndpoint] {
+    let mut store: List[ReplayEndpoint] = list.with_capacity(REPLAY_ENDPOINTS)
+    let header = ReplayHeader(
+        epoch: 0u64,
+        life: 0u32,
+        local_id: 0u16,
+        camera: None,
+        sample_tick: 0u32,
+        server_tick: 0u32,
+        terrain_rev: 0u32,
+        plumes_ver: 0u32,
+    )
+    list.fill(mut store, REPLAY_ENDPOINTS, empty_replay_endpoint(header))
+    take store
+}
+
+pub fn new_replay(tick_hz: u32) -> Replay {
+    Replay(
+        tick_hz: tick_hz,
+        live: replay_store(),
+        next: 0u64,
+        count: 0u64,
+        newest_server: 0u32,
+        newest_sample: 0u32,
+        frozen: replay_store(),
+        frozen_count: 0u64,
+        death_tick: 0u32,
+        killer: None,
+    )
+}
+
+// Input, deploy, revive, round end and disconnect all call this immediately.
+// No access to live simulation, ACKs, score or the death-based spawn deadline.
+pub fn replay_cancel(mut r: Replay) noalloc {
+    r.frozen_count = 0u64
+    r.death_tick = 0u32
+    r.killer = None
+}
+
+fn replay_continue(mut prior: ReplayEndpoint, frame: ReplayEndpoint) noalloc {
+    for word in 0u64 .. 6u64 {
+        prior.continuous[word] = prior.continuous[word] & frame.present[word]
+    }
+    for i in 0u64 .. REPLAY_SLOTS {
+        let word = i / 64u64
+        let bit = 1u64 << (i % 64u64)
+        if prior.continuous[word] & bit != 0u64
+            && (
+                prior.entity_id[i] != frame.entity_id[i]
+                    || prior.generation[i] != frame.generation[i]
+            ) {
+            prior.continuous[word] = prior.continuous[word] ^ bit
+        }
+    }
+}
+
+// Call only with the session's current epoch after interpolation. The first
+// newest snapshot in each 30 Hz bucket wins. Never backfill missed buckets.
+pub fn replay_record_sample(mut r: Replay, frame: ReplayEndpoint) -> bool noalloc {
+    if r.tick_hz != 60u32 && r.tick_hz != 120u32 {
+        return false
+    }
+    let h = frame.header
+    let stride = r.tick_hz / 30u32
+    let mut store = true
+    if r.count > 0u64 {
+        let last = (r.next + REPLAY_ENDPOINTS - 1u64) % REPLAY_ENDPOINTS
+        let prev = r.live[last].header
+        if prev.epoch == h.epoch
+            && (h.server_tick <= r.newest_server || h.sample_tick < r.newest_sample) {
+            return false
+        }
+        if prev.epoch != h.epoch || prev.life != h.life || prev.local_id != h.local_id {
+            replay_cancel(mut r)
+            r.count = 0u64
+            r.next = 0u64
+        } else {
+            replay_continue(mut r.live[last], frame)
+            store = h.sample_tick / stride != prev.sample_tick / stride
+        }
+    }
+    r.newest_server = h.server_tick
+    r.newest_sample = h.sample_tick
+    if !store {
+        return false
+    }
+    // Dropped buckets shorten history rather than stretching the six-second window.
+    while r.count > 0u64 {
+        let oldest = (r.next + REPLAY_ENDPOINTS - r.count) % REPLAY_ENDPOINTS
+        if h.sample_tick - r.live[oldest].header.sample_tick <= 6u32 * r.tick_hz {
+            break
+        }
+        r.count -= 1u64
+    }
+    r.live[r.next] = frame
+    r.live[r.next].continuous = frame.present
+    r.next = (r.next + 1u64) % REPLAY_ENDPOINTS
+    r.count = order.min(r.count + 1u64, REPLAY_ENDPOINTS)
+    true
+}
+
+// Copy once on the final death edge, in chronological order. Ignore late
+// arrivals from after the event. Without terrain rewind only keep the suffix
+// on the final recorded revision. Missing history never extends the clip.
+pub fn replay_freeze_for_death(
+    mut r: Replay,
+    life_state: u8,
+    death_tick: u32,
+    killer: Option[ReplayTarget],
+) -> bool noalloc {
+    replay_cancel(mut r)
+    if life_state != game_rules.LIFE_DEAD {
+        return false
+    }
+    let oldest = (r.next + REPLAY_ENDPOINTS - r.count) % REPLAY_ENDPOINTS
+    let mut start = 0u64
+    let mut end = 0u64
+    let mut revision = 0u32
+    for offset in 0u64 .. r.count {
+        let h = r.live[(oldest + offset) % REPLAY_ENDPOINTS].header
+        if h.sample_tick > death_tick || h.server_tick > death_tick {
+            break
+        }
+        if death_tick - h.sample_tick > 6u32 * r.tick_hz {
+            continue
+        }
+        if end == 0u64 || h.terrain_rev != revision {
+            start = offset
+            revision = h.terrain_rev
+        }
+        end = offset + 1u64
+    }
+    if end < start + 2u64 {
+        return false
+    }
+    let last = r.live[(oldest + end - 1u64) % REPLAY_ENDPOINTS].header
+    if death_tick - last.sample_tick > r.tick_hz / 10u32
+        || death_tick - last.server_tick > r.tick_hz / 10u32 {
+        return false
+    }
+    for i in start .. end {
+        r.frozen[i - start] = r.live[(oldest + i) % REPLAY_ENDPOINTS]
+    }
+    r.frozen_count = end - start
+    r.death_tick = death_tick
+    r.killer = killer
+    true
+}
+
+// Follow carries the visible soldier slot, never a claimed first-person camera.
+// The card mode leaves the existing HUD in control.
+pub type ReplayMode = ReconstructedFollow(u64) | VictimView | DeathCard
+
+fn replay_lerp(a: i32, b: i32, elapsed: u32, span: u32) -> i32 noalloc {
+    let lo: i64 = int.widen(a)
+    let hi: i64 = int.widen(b)
+    let t: i64 = int.widen(elapsed)
+    let dt: i64 = int.widen(span)
+    int.narrow(lo + (hi - lo) * t / dt)
+}
+
+fn replay_angles(a: u32, b: u32, elapsed: u32, span: u32) -> u32 noalloc {
+    let yaw: u16 = int.truncate(a)
+    let delta: i16 = int.truncate(int.wrapping_sub(b, a))
+    let step = replay_lerp(0i32, int.widen(delta), elapsed, span)
+    let new_yaw: u16 = int.wrapping_add(yaw, int.truncate(step))
+    let p0: i16 = int.truncate(a >> 16u32)
+    let p1: i16 = int.truncate(b >> 16u32)
+    let pitch: u32 = int.truncate(replay_lerp(int.widen(p0), int.widen(p1), elapsed, span))
+    (pitch << 16u32) | int.widen(new_yaw)
+}
+
+fn replay_rotation(a: u32, b: u32, elapsed: u32, span: u32) -> u32 noalloc {
+    let q0 = server.unpack_driver_rotation(int.truncate(a), int.truncate(a >> 16u32))
+    let q1 = server.unpack_driver_rotation(int.truncate(b), int.truncate(b >> 16u32))
+    let t: f32 = float.from_int(elapsed)
+    let dt: f32 = float.from_int(span)
+    let (lo, hi) = server.pack_driver_rotation(math3d.quat.nlerp(q0, q1, t / dt))
+    (int.widen(hi) << 16u32) | int.widen(lo)
+}
+
+fn replay_between(
+    a: ReplayEndpoint,
+    b: ReplayEndpoint,
+    tick: u32,
+    mut out: ReplayEndpoint,
+) noalloc {
+    let t = tick - a.header.sample_tick
+    let dt = b.header.sample_tick - a.header.sample_tick
+    let mut h = a.header
+    h.sample_tick = tick
+    h.camera = match (a.header.camera, b.header.camera) {
+        (
+            Some(c),
+            Some(d),
+        ) => Some(ReplayPose(
+            x_mm: replay_lerp(c.x_mm, d.x_mm, t, dt),
+            y_mm: replay_lerp(c.y_mm, d.y_mm, t, dt),
+            z_mm: replay_lerp(c.z_mm, d.z_mm, t, dt),
+            orientation: replay_angles(c.orientation, d.orientation, t, dt),
+        )),
+        _ => None,
+    }
+    out = empty_replay_endpoint(h)
+    for i in 0u64 .. REPLAY_SLOTS {
+        if a.continuous[i / 64u64] & (1u64 << (i % 64u64)) == 0u64 {
+            continue
+        }
+        let orientation = if i < MAX_REMOTE_ENTITIES {
+            replay_angles(a.orientation[i], b.orientation[i], t, dt)
+        } else {
+            replay_rotation(a.orientation[i], b.orientation[i], t, dt)
+        }
+        replay_set_pose(
+            mut out,
+            i,
+            ReplayTarget(entity_id: a.entity_id[i], generation: a.generation[i]),
+            ReplayPose(
+                x_mm: replay_lerp(a.x_mm[i], b.x_mm[i], t, dt),
+                y_mm: replay_lerp(a.y_mm[i], b.y_mm[i], t, dt),
+                z_mm: replay_lerp(a.z_mm[i], b.z_mm[i], t, dt),
+                orientation: orientation,
+            ),
+            a.appearance[i],
+            a.seat_event[i],
+        )
+    }
+}
+
+fn replay_view(frame: ReplayEndpoint, killer: Option[ReplayTarget]) -> ReplayMode noalloc {
+    if let Some(target) = killer {
+        if target.entity_id != frame.header.local_id
+            && target.entity_id < server.SERVER_VEHICLE_ENTITY_BASE {
+            for i in 0u64 .. MAX_REMOTE_ENTITIES {
+                if replay_present(frame, i)
+                    && frame.entity_id[i] == target.entity_id
+                    && frame.generation[i] == target.generation {
+                    return ReconstructedFollow(i)
+                }
+            }
+        }
+    }
+    if let Some(_) = frame.header.camera {
+        return VictimView
+    }
+    DeathCard
+}
+
+// Absolute sample tick. Exact endpoints require no interpolation. Neither clock
+// can bridge a gap over 100 ms. Never use a post-death sample or extrapolate.
+pub fn replay_sample_playback(r: Replay, tick: u32, mut out: ReplayEndpoint) -> ReplayMode noalloc {
+    let mut blank = out.header
+    blank.camera = None
+    out = empty_replay_endpoint(blank)
+    if r.frozen_count == 0u64 || tick > r.death_tick {
+        return DeathCard
+    }
+    for i in 0u64 .. r.frozen_count {
+        let h = r.frozen[i].header
+        if h.sample_tick < tick {
+            continue
+        }
+        if h.sample_tick == tick {
+            out = r.frozen[i]
+        } else {
+            if i == 0u64 {
+                return DeathCard
+            }
+            let prev = r.frozen[i - 1u64].header
+            if h.sample_tick - prev.sample_tick > r.tick_hz / 10u32
+                || h.server_tick - prev.server_tick > r.tick_hz / 10u32 {
+                return DeathCard
+            }
+            replay_between(r.frozen[i - 1u64], r.frozen[i], tick, mut out)
+        }
+        return replay_view(out, r.killer)
+    }
+    DeathCard
+}

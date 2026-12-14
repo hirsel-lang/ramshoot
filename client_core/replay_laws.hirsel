@@ -1,0 +1,430 @@
+fn replay_law_pose(x: i32) -> ReplayPose noalloc {
+    ReplayPose(x_mm: x, y_mm: -x, z_mm: x + 1i32, orientation: 0u32)
+}
+
+fn replay_law_target() -> ReplayTarget noalloc {
+    ReplayTarget(entity_id: 7u16, generation: 3u16)
+}
+
+fn replay_law_frame(tick: u32) -> ReplayEndpoint noalloc {
+    empty_replay_endpoint(ReplayHeader(
+        epoch: 5u64,
+        life: 3u32,
+        local_id: 6u16,
+        camera: Some(replay_law_pose(int.narrow(tick))),
+        sample_tick: tick,
+        server_tick: tick,
+        terrain_rev: 11u32,
+        plumes_ver: 17u32,
+    ))
+}
+
+fn replay_law_follow(mode: ReplayMode) -> bool noalloc {
+    match mode {
+        ReconstructedFollow(slot) => slot == 7u64,
+        _ => false,
+    }
+}
+
+fn replay_law_victim(mode: ReplayMode) -> bool noalloc {
+    match mode {
+        VictimView => true,
+        _ => false,
+    }
+}
+
+fn replay_law_card(mode: ReplayMode) -> bool noalloc {
+    match mode {
+        DeathCard => true,
+        _ => false,
+    }
+}
+
+@test
+fn law_replay_six_seconds_wrap_freeze_and_cancel() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut r = new_replay(hz)
+        let mut out = replay_law_frame(0u32)
+        let stride = hz / 30u32
+        let death = 14u32 * hz
+        let target = replay_law_target()
+        let captured = bound bytes 0 {
+            let mut cadence = true
+            for tick in 0u32 .. death + 1u32 {
+                let mut frame = replay_law_frame(tick)
+                replay_set_pose(
+                    mut frame,
+                    7u64,
+                    target,
+                    replay_law_pose(int.narrow(tick)),
+                    23u16,
+                    51u16,
+                )
+                let stored = replay_record_sample(mut r, frame)
+                if stored != (tick % stride == 0u32) || replay_record_sample(mut r, frame) {
+                    cadence = false
+                }
+            }
+            cadence
+        }
+        let Ok(cadence) = captured else {
+            return Error("replay capture allocated")
+        }
+        require(cadence && r.count == 181u64, "replay bucket cadence or capacity")?
+        let first = death - 6u32 * hz
+        for n in 0u64 .. 181u64 {
+            let h = r.live[(r.next + n) % 181u64].header
+            require(
+                h.sample_tick == first + (int.narrow(n) : u32) * stride
+                    && h.server_tick == h.sample_tick,
+                "replay wrap lost a tick or overwrote the oldest endpoint",
+            )?
+        }
+        let frozen = bound bytes 0 {
+            replay_freeze_for_death(mut r, game_rules.LIFE_DEAD, death, Some(target))
+        }
+        let Ok(active) = frozen else {
+            return Error("replay freeze allocated")
+        }
+        require(
+            active
+                && r.frozen_count == 181u64
+                && r.frozen[0u64].header.sample_tick == first
+                && r.frozen[180u64].header.sample_tick == death,
+            "replay clip is not six seconds",
+        )?
+        // Overwrite every live slot before sampling either end of the frozen clip.
+        for n in 1u32 .. 182u32 {
+            require(
+                replay_record_sample(mut r, replay_law_frame(death + n * stride)),
+                "live ring stalled",
+            )?
+        }
+        for tick in [first, first + 1u32, death - 1u32, death] {
+            let sampled = bound bytes 0 {
+                replay_sample_playback(r, tick, mut out)
+            }
+            let Ok(mode) = sampled else {
+                return Error("replay playback allocated")
+            }
+            require(
+                replay_law_follow(mode)
+                    && out.count == 1u16
+                    && replay_present(out, 7u64)
+                    && out.x_mm[7u64] == int.narrow(tick)
+                    && out.y_mm[7u64] == -(int.narrow(tick) : i32)
+                    && out.appearance[7u64] == 23u16
+                    && out.seat_event[7u64] == 51u16
+                    && out.header.plumes_ver == 17u32
+                    && out.header.terrain_rev == 11u32,
+                "frozen playback changed with live ingestion",
+            )?
+        }
+        let next = r.next
+        let newest = r.newest_server
+        replay_cancel(mut r)
+        replay_cancel(mut r)
+        require(
+            replay_law_card(replay_sample_playback(r, death, mut out))
+                && out.count == 0u16
+                && !replay_present(out, 7u64)
+                && r.frozen_count == 0u64
+                && r.death_tick == 0u32,
+            "skip left playback visible",
+        )?
+        require(
+            r.next == next && r.newest_server == newest && r.count == 181u64,
+            "skip disturbed capture cursors",
+        )?
+        for n in 0u64 .. 181u64 {
+            let h = r.live[(next + n) % 181u64].header
+            require(
+                h.sample_tick == death + ((int.narrow(n) : u32) + 1u32) * stride
+                    && h.server_tick == h.sample_tick,
+                "skip changed live history",
+            )?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_replay_hidden_disconnected_and_reused_slots() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut r = new_replay(hz)
+        let mut out = replay_law_frame(0u32)
+        let target = replay_law_target()
+        let stride = hz / 30u32
+        for scenario in 0u32 .. 7u32 {
+            let start = scenario * hz
+            let mut a = replay_law_frame(start)
+            let mut b = replay_law_frame(start + stride)
+            // Hidden throughout, visible only at the start / end, different
+            // generation, different ID, or a disconnect inside a single bucket.
+            if scenario != 0u32 && scenario != 2u32 {
+                replay_set_pose(mut a, 7u64, target, replay_law_pose(100i32), 0u16, 0u16)
+            }
+            if scenario >= 2u32 {
+                let mut other = target
+                if scenario == 3u32 {
+                    other.generation += 1u16
+                }
+                if scenario == 4u32 {
+                    other.entity_id += 1u16
+                }
+                replay_set_pose(mut b, 7u64, other, replay_law_pose(900i32), 0u16, 0u16)
+            }
+            require(replay_record_sample(mut r, a), "missing initial replay endpoint")?
+            if scenario == 5u32 || scenario == 6u32 {
+                let mut middle = replay_law_frame(start + 1u32)
+                if scenario == 6u32 {
+                    let mut other = target
+                    other.generation += 1u16
+                    replay_set_pose(mut middle, 7u64, other, replay_law_pose(300i32), 0u16, 0u16)
+                }
+                require(!replay_record_sample(mut r, middle), "extra endpoint in bucket")?
+            }
+            require(replay_record_sample(mut r, b), "missing final replay endpoint")?
+            require(
+                replay_freeze_for_death(mut r, game_rules.LIFE_DEAD, start + stride, Some(target)),
+                "failed to freeze victim clip",
+            )?
+            let mode = replay_sample_playback(r, start + stride / 2u32, mut out)
+            require(
+                replay_law_victim(mode)
+                    && out.count == 0u16
+                    && !replay_present(out, 7u64)
+                    && out.x_mm[7u64] == 0i32,
+                "synthesized a hidden or discontinuous killer",
+            )?
+            let Some(camera) = out.header.camera else {
+                return Error("missing recorded victim view")
+            }
+            require(
+                camera.x_mm == int.narrow(start + stride / 2u32),
+                "victim camera interpolation",
+            )?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_replay_gap_cutoff_on_both_clocks() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let limit = hz / 10u32
+        let mut out = replay_law_frame(0u32)
+        for scenario in 0u32 .. 3u32 {
+            let mut r = new_replay(hz)
+            let mut a = replay_law_frame(2u32)
+            let mut b = replay_law_frame(2u32 + limit)
+            if scenario == 1u32 {
+                a.header.sample_tick -= 1u32
+            }
+            if scenario == 2u32 {
+                a.header.server_tick -= 1u32
+            }
+            let target = replay_law_target()
+            replay_set_pose(mut a, 7u64, target, replay_law_pose(0i32), 0u16, 0u16)
+            replay_set_pose(mut b, 7u64, target, replay_law_pose(600i32), 0u16, 0u16)
+            require(
+                replay_record_sample(mut r, a)
+                    && replay_record_sample(mut r, b)
+                    && replay_freeze_for_death(
+                        mut r,
+                        game_rules.LIFE_DEAD,
+                        2u32 + limit,
+                        Some(target),
+                    ),
+                "replay gap fixture did not freeze",
+            )?
+            let mode = replay_sample_playback(r, 2u32 + limit / 2u32, mut out)
+            if scenario == 0u32 {
+                require(
+                    replay_law_follow(mode) && out.x_mm[7u64] == 300i32,
+                    "exactly 100ms should still interpolate",
+                )?
+            } else {
+                require(
+                    replay_law_card(mode) && out.count == 0u16 && !replay_present(out, 7u64),
+                    "bridged a gap longer than 100ms",
+                )?
+            }
+            require(
+                replay_law_follow(replay_sample_playback(r, 2u32 + limit, mut out))
+                    && out.x_mm[7u64] == 600i32,
+                "gap hid an exact endpoint",
+            )?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_replay_death_cutoff_epoch_and_snapshot_order() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut r = new_replay(hz)
+        let mut out = replay_law_frame(0u32)
+        let step = hz / 30u32
+        let death = 4u32 * step
+        let mut a = replay_law_frame(0u32)
+        a.header.terrain_rev = 10u32
+        require(replay_record_sample(mut r, a), "first endpoint refused")?
+        for n in 1u32 .. 6u32 {
+            let mut f = replay_law_frame(n * step)
+            f.header.camera = None
+            f.header.server_tick -= 1u32
+            require(replay_record_sample(mut r, f), "newer snapshot refused")?
+        }
+        let mut stale = replay_law_frame(6u32 * step)
+        stale.header.server_tick = death
+        require(
+            !replay_record_sample(mut r, stale) && r.count == 6u64,
+            "accepted reordered server tick",
+        )?
+        stale.header.server_tick = 6u32 * step
+        stale.header.sample_tick = death
+        require(
+            !replay_record_sample(mut r, stale) && r.count == 6u64,
+            "accepted reordered presentation tick",
+        )?
+        require(
+            !replay_freeze_for_death(mut r, game_rules.LIFE_DOWNED, death, None)
+                && !replay_freeze_for_death(mut r, game_rules.LIFE_DEAD, 2u32 * hz, None),
+            "froze on down or stale history",
+        )?
+        require(
+            replay_freeze_for_death(mut r, game_rules.LIFE_DEAD, death, None)
+                && r.frozen_count == 4u64
+                && r.frozen[0u64].header.sample_tick == step
+                && r.frozen[3u64].header.server_tick == death - 1u32,
+            "death cutoff lost original tick, mixed terrain or included future data",
+        )?
+        for tick in [0u32, step, step + 1u32, death, death + step] {
+            require(
+                replay_law_card(replay_sample_playback(r, tick, mut out)) && out.count == 0u16,
+                "missing victim view or out-of-clip sample must retain card",
+            )?
+        }
+        let mut next = replay_law_frame(0u32)
+        next.header.epoch += 1u64
+        require(
+            replay_record_sample(mut r, next)
+                && r.count == 1u64
+                && r.frozen_count == 0u64
+                && r.newest_server == 0u32
+                && r.live[0u64].header.epoch == next.header.epoch,
+            "new epoch did not invalidate both histories",
+        )?
+        next.header.sample_tick = step
+        next.header.server_tick = step
+        next.header.life += 1u32
+        require(
+            replay_record_sample(mut r, next)
+                && r.count == 1u64
+                && !replay_freeze_for_death(mut r, game_rules.LIFE_DEAD, step, None),
+            "new life reused prior history",
+        )?
+    }
+    Ok(())
+}
+
+@test
+fn law_replay_full_endpoint_zero_bytes_and_packed_angles() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut r = new_replay(hz)
+        let mut out = replay_law_frame(0u32)
+        let step = hz / 30u32
+        let bounded = bound bytes 0 {
+            let mut a = replay_law_frame(0u32)
+            let mut b = replay_law_frame(step)
+            for i in 0u64 .. REPLAY_SLOTS {
+                let identity = ReplayTarget(entity_id: int.narrow(i), generation: 3u16)
+                let mut from = replay_law_pose(-100i32)
+                let mut to = replay_law_pose(100i32)
+                if i < MAX_REMOTE_ENTITIES {
+                    from.orientation = 0xfff0_fff0u32
+                    to.orientation = 0x0010_0010u32
+                } else {
+                    // Packed identity quaternion.
+                    from.orientation = 0xc000_0000u32
+                    to.orientation = from.orientation
+                }
+                replay_set_pose(mut a, i, identity, from, 4u16, 1u16)
+                replay_set_pose(mut b, i, identity, to, 5u16, 2u16)
+            }
+            let _ = replay_record_sample(mut r, a)
+            let _ = replay_record_sample(mut r, b)
+            let _ = replay_freeze_for_death(
+                mut r,
+                game_rules.LIFE_DEAD,
+                step,
+                Some(replay_law_target()),
+            )
+            replay_sample_playback(r, step / 2u32, mut out)
+        }
+        let Ok(mode) = bounded else {
+            return Error("full replay hot path allocated")
+        }
+        require(replay_law_follow(mode) && out.count == 326u16, "full replay lost slots")?
+        for i in 0u64 .. REPLAY_SLOTS {
+            let angle = if i < MAX_REMOTE_ENTITIES {
+                0u32
+            } else {
+                0xc000_0000u32
+            }
+            require(
+                replay_present(out, i)
+                    && out.entity_id[i] == int.narrow(i)
+                    && out.x_mm[i] == 0i32
+                    && out.orientation[i] == angle
+                    && out.appearance[i] == 4u16
+                    && out.seat_event[i] == 1u16,
+                "bad pose, yaw wrap, body rotation or premature discrete event",
+            )?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_replay_sparse_history_and_unobserved_death_tick() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut r = new_replay(hz)
+        let mut out = replay_law_frame(0u32)
+        let stride = hz / 30u32
+        let last = 6u32 * hz + stride
+        let target = replay_law_target()
+        for tick in [0u32, last - stride, last, last + stride] {
+            let mut frame = replay_law_frame(tick)
+            replay_set_pose(mut frame, 7u64, target, replay_law_pose(88i32), 0u16, 0u16)
+            require(replay_record_sample(mut r, frame), "sparse endpoint refused")?
+        }
+        let mut successor = target
+        successor.generation += 1u16
+        require(
+            r.count == 3u64
+                && replay_freeze_for_death(
+                    mut r,
+                    game_rules.LIFE_DEAD,
+                    last + 1u32,
+                    Some(successor),
+                )
+                && r.frozen_count == 2u64
+                && r.death_tick == last + 1u32,
+            "sparse clip retained stale or post-death data",
+        )?
+        require(
+            replay_law_victim(replay_sample_playback(r, last, mut out))
+                && replay_present(out, 7u64),
+            "followed an earlier occupant of the killer slot",
+        )?
+        require(
+            replay_law_card(replay_sample_playback(r, last + 1u32, mut out))
+                && out.count == 0u16
+                && out.x_mm[7u64] == 0i32,
+            "extrapolated into the unrecorded death tick",
+        )?
+    }
+    Ok(())
+}
