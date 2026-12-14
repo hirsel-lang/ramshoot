@@ -579,10 +579,10 @@ fn law_254_distant_shooters_and_spatial_pump_allocate_zero() -> Result[(), Strin
     }
     let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
     let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
-    // Sound crosses 343 m in one second: the far report of a shot that far away starts 48000
-    // frames after its flash, within one 60 Hz tick (800 frames).
+    // Sound crosses 343 m in one second: the far report of a rocket that far away starts 48000
+    // frames after its launch, within one 60 Hz tick (800 frames).
     let far = law_cue(
-        Gunshot(AssaultRifle),
+        Gunshot(RocketLauncher),
         math3d.vec3.new(343.0f32, 90.0f32, 0.0f32),
         false,
         1.0f32,
@@ -618,6 +618,26 @@ fn law_254_distant_shooters_and_spatial_pump_allocate_zero() -> Result[(), Strin
             return Error("a distant shooter must deposit without a voice or allocation")
         }
     }
+    // 255 shots inside report range leave at most `FAR_REPORT_QUEUE` reports, every pair of
+    // onsets at least `FAR_REPORT_GAP` apart (they once stacked 32 deep into one 64 Hz wall).
+    let mut onsets: List[u64] = list.with_capacity(DELAYED_CUES)
+    for v in eng.dsp.delayed.voices {
+        if let FarReport(_) = v.cue {
+            if v.active {
+                for other in onsets {
+                    let gap = order.max(other, v.starts_at) - order.min(other, v.starts_at)
+                    require(gap >= FAR_REPORT_GAP, "two far reports start within 180 ms")?
+                }
+                let _ = list.push(mut onsets, v.starts_at)
+            }
+        }
+    }
+    require(
+        list.len(onsets) >= 1u64 && list.len(onsets) <= FAR_REPORT_QUEUE,
+        "a distant front must sound a few spaced reports, never a stack",
+    )?
+    let mut left_energy: f64 = 0.0
+    let mut right_energy: f64 = 0.0
     for _ in 0u64 .. 4u64 {
         let Ok(Ok(0u64)) = (
             bound bytes 0 {
@@ -627,6 +647,8 @@ fn law_254_distant_shooters_and_spatial_pump_allocate_zero() -> Result[(), Strin
             return Error("the distant bed must render without a voice or allocation")
         }
         require(float.le(law_peak(out), MASTER_CEILING), "master peak exceeds -1 dBFS")?
+        left_energy += law_channel_rms(out, 0u64) * law_channel_rms(out, 0u64)
+        right_energy += law_channel_rms(out, 1u64) * law_channel_rms(out, 1u64)
     }
     require(
         eng.dsp.distant_events == 255u64
@@ -634,9 +656,9 @@ fn law_254_distant_shooters_and_spatial_pump_allocate_zero() -> Result[(), Strin
             && eng.dsp.rejected_voices == 0u64,
         "far cues must bypass the voice pools, their reports holding at most half the queue",
     )?
-    let right = law_channel_rms(out, 1u64)
+    let right = std.float.sqrt(right_energy / 4.0)
     require(
-        float.gt(right, 0.006) && float.gt(right, 3.0 * law_channel_rms(out, 0u64)),
+        float.gt(right, 0.006) && float.gt(right, 3.0 * std.float.sqrt(left_energy / 4.0)),
         "distant right-hand gunfire must be audible and directional",
     )?
     let rifle = law_cue(
@@ -1654,13 +1676,13 @@ fn law_idle_field_holds_no_ringing_tone_and_releases_voices() -> Result[(), Stri
     let mut sources: List[VehicleAudioSource] = list.with_capacity(3u64)
     let _ = list.push(
         mut sources,
-        law_vehicle(1u64, HelicopterEngine, 30.0f32, -60.0f32, 0.0f32, 110.0f32),
+        law_vehicle(1u64, HelicopterEngine, 24.0f32, -30.0f32, 0.0f32, 110.0f32),
     )
     let _ = list.push(
         mut sources,
-        law_vehicle(2u64, TankEngine, -40.0f32, -30.0f32, 0.8f32, 0.0f32),
+        law_vehicle(2u64, TankEngine, -20.0f32, -15.0f32, 0.8f32, 0.0f32),
     )
-    let _ = list.push(mut sources, law_vehicle(3u64, JeepEngine, 50.0f32, 40.0f32, 0.0f32, 0.0f32))
+    let _ = list.push(mut sources, law_vehicle(3u64, JeepEngine, 25.0f32, 20.0f32, 0.0f32, 0.0f32))
     let weapons: Inline[
         WeaponSound,
         4,
@@ -1892,6 +1914,7 @@ fn cue_category(cue: SfxCue) -> CueCategory noalloc {
         GlassBreak(_) => CatImpact,
         Footstep(_) => CatFoley,
         Landing => CatFoley,
+        RepairTick => CatFoley,
         EnginePulse => CatVehicle,
         Reload(_, _) => CatFoley,
         Chime(_) => CatInterface,
@@ -2111,7 +2134,7 @@ fn law_every_cue_meets_its_category_loudness_and_band() -> Result[(), String] {
     }
     let extremes: Inline[
         SfxCue,
-        17,
+        18,
     ] = [
         Collapse(1u64),
         Collapse(900u64),
@@ -2129,6 +2152,7 @@ fn law_every_cue_meets_its_category_loudness_and_band() -> Result[(), String] {
         Ricochet,
         DryFire,
         Landing,
+        RepairTick,
         EnginePulse,
     ]
     for cue in extremes {
@@ -2649,4 +2673,305 @@ fn law_own_gun_indoor_reverb_tail_exceeds_open_air() -> Result[(), String] {
             && indoor_tail_blocks > outdoor_tail_blocks + 6u64,
         "indoor own-gunshot must produce a measurably richer and longer reverb tail than open air",
     )
+}
+
+fn law_open_mixer(listener: math3d.Vec3) -> Result[AudioEngine, String] {
+    let Ok(take opened) = create_audio_engine() else {
+        return Error("open a null engine")
+    }
+    let mut eng = take opened
+    let Ok(
+        _,
+    ) = engine_update_listener(
+        mut eng,
+        voxel.world_new(),
+        listener,
+        math3d.vec3.new(0.0f32, 0.0f32, -1.0f32),
+        math3d.vec3.zero(),
+    ) else {
+        return Error("place the listener")
+    }
+    Ok(take eng)
+}
+
+fn law_block_energy(pcm: Bytes) -> f64 {
+    let mut energy: f64 = 0.0
+    for i in 0u64 .. AUDIO_BLOCK_FRAMES * 2u64 {
+        let s = float.widen(read_f32_le(pcm, i))
+        energy += s * s
+    }
+    energy
+}
+
+/// A driving jeep `distance_m` off on the listener's right, mixed for 40 blocks: the master's
+/// energy over the last 20 and the crossfade lane its slot ended on.
+fn law_jeep_at(distance_m: f32) -> Result[(f64, u64, bool), String] {
+    let mut eng = law_open_mixer(math3d.vec3.new(0.0f32, 90.0f32, 0.0f32))?
+    let world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let mut sources: List[VehicleAudioSource] = list.with_capacity(1u64)
+    let mut jeep = law_vehicle(1u64, JeepEngine, distance_m, 0.0f32, 0.0f32, 0.0f32)
+    jeep.velocity_mps = math3d.vec3.new(0.0f32, 0.0f32, 14.0f32)
+    let _ = list.push(mut sources, jeep)
+    let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut energy: f64 = 0.0
+    for block in 0u64 .. 40u64 {
+        let Ok(_) = engine_update_vehicles(mut eng, world, mats, sources) else {
+            return Error("update the jeep")
+        }
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("mix the jeep")
+        }
+        if block >= 20u64 {
+            energy += law_block_energy(out)
+        }
+    }
+    let voice = eng.dsp.vehicle_voices[0]
+    Ok((energy, voice.front, voice.active))
+}
+
+/// Engine rolloff: the first engine a slot takes plays on its crossfade lane (`32 + slot`), and
+/// that lane follows the inverse-distance law past five meters (half the amplitude at twice the
+/// distance; the HDR window once held a lone engine at full level from 8 m to 85 m), drops below
+/// a twentieth of its 8 m level by 40 m and is silent past 45 m.
+@test
+fn law_crossfade_lane_rolls_off_and_far_engines_fall_silent() -> Result[(), String] {
+    let (near, lane, _) = law_jeep_at(8.0f32)?
+    require(lane == 1u64, "a new engine must take its slot's crossfade lane")?
+    require(float.gt(near, 1.0e-6), "a jeep at 8 m must be audible")?
+    let (double, _, _) = law_jeep_at(16.0f32)?
+    let ratio = std.float.sqrt(double / near)
+    if float.gt(std.float.abs(ratio - 0.5), 0.05) {
+        let mut detail = "a jeep at 16 m plays at this fraction of its 8 m amplitude: "
+        std.float.push_f64(mut detail, ratio)
+        return Error(take detail)
+    }
+    let (edge, _, _) = law_jeep_at(40.0f32)?
+    require(
+        float.lt(std.float.sqrt(edge / near), 0.05),
+        "a jeep at 40 m must sit under a twentieth of its 8 m level",
+    )?
+    let (far, _, active) = law_jeep_at(46.0f32)?
+    require(!active && float.eq(far, 0.0), "a jeep past 45 m must be silent")
+}
+
+/// Battlefield loops under menus: an engine 10 m off and a battle 200 m off play in a match; the
+/// pause menu leaves them under a quarter of that level, and the deploy map and the lobby take
+/// them 60 dB down with the far-battle bus exactly silent (both kept droning under every menu).
+@test
+fn law_battlefield_loops_duck_under_pause_and_stop_on_deploy_and_menu() -> Result[(), String] {
+    let here = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
+    let mut eng = law_open_mixer(here)?
+    let world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let mut sources: List[VehicleAudioSource] = list.with_capacity(1u64)
+    let mut jeep = law_vehicle(1u64, JeepEngine, 10.0f32, 0.0f32, 0.0f32, 0.0f32)
+    jeep.velocity_mps = math3d.vec3.new(0.0f32, 0.0f32, 10.0f32)
+    let _ = list.push(mut sources, jeep)
+    let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let modes: Inline[AudioMode, 3] = [MatchMusic, PausedMusic, DeployMusic]
+    let mut levels: Inline[f64, 3] = [0.0; 3]
+    for m in 0u64 .. 3u64 {
+        mixer_set_scene(mut eng.dsp, scene_duck(modes[m]))
+        for block in 0u64 .. 60u64 {
+            for k in 0u64 .. 3u64 {
+                let x: f32 = float.from_int(k * 7u64)
+                let shot = law_cue(
+                    Gunshot(AssaultRifle),
+                    math3d.vec3.new(200.0f32 + x, 90.0f32, -30.0f32),
+                    false,
+                    1.0f32,
+                )
+                let _ = engine_queue_cue(mut eng, world, mats, shot)
+            }
+            let Ok(_) = engine_update_vehicles(mut eng, world, mats, sources) else {
+                return Error("update the engine")
+            }
+            let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+                return Error("mix the battlefield")
+            }
+            if block >= 20u64 {
+                levels[m] = levels[m] + law_block_energy(out)
+            }
+        }
+    }
+    require(float.gt(levels[0], 1.0e-4), "the engine and far battle must play in a match")?
+    let paused = std.float.sqrt(levels[1] / levels[0])
+    if float.le(paused, 0.0) || float.gt(paused, 0.25) {
+        let mut detail = "the pause menu leaves the loops at this fraction of their match level: "
+        std.float.push_f64(mut detail, paused)
+        return Error(take detail)
+    }
+    require(
+        float.lt(std.float.sqrt(levels[2] / levels[0]), 0.001)
+            && float.eq(law_peak(eng.dsp.bus_distant), 0.0),
+        "the deploy map must silence the engine and the far battle",
+    )?
+    let mut state = new_game_audio()
+    mixer_set_scene(mut eng.dsp, full_scene())
+    let mut tail: f64 = 0.0
+    for block in 0u64 .. 40u64 {
+        let shot = law_cue(
+            Gunshot(AssaultRifle),
+            math3d.vec3.new(200.0f32, 90.0f32, -30.0f32),
+            false,
+            1.0f32,
+        )
+        let _ = engine_queue_cue(mut eng, world, mats, shot)
+        observe_menu_audio(mut state, mut eng, LobbyMusic)
+        render_menu_audio(mut state, mut eng, 100u8, 100u8, mut out)?
+        if block >= 20u64 {
+            tail += law_block_energy(out)
+        }
+    }
+    require(
+        float.lt(std.float.sqrt(tail / levels[0]), 0.001)
+            && float.eq(law_peak(eng.dsp.bus_distant), 0.0),
+        "the lobby must silence every battlefield loop",
+    )
+}
+
+/// Distant battle bed: with no combat it writes exact silence (no hiss floor, no 48/54 Hz hum);
+/// during a steady far firefight most of each second is quiet between sparse cracks instead of
+/// a static wash; and within eight seconds of the last shot it is exactly silent again (the old
+/// bed hissed on for as long as its decaying rate stayed above zero).
+@test
+fn law_distant_bed_is_silent_without_combat_and_sparse_during_it() -> Result[(), String] {
+    let here = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
+    let mut eng = law_open_mixer(here)?
+    let world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    for _ in 0u64 .. 50u64 {
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("mix the quiet field")
+        }
+        require(
+            float.eq(law_peak(eng.dsp.bus_distant), 0.0) && float.eq(law_peak(out), 0.0),
+            "a field with no combat must be exactly silent",
+        )?
+    }
+    let frames = 50u64 * AUDIO_BLOCK_FRAMES
+    let mut window = alloc_zero_bytes(frames * 4u64)
+    for block in 0u64 .. 100u64 {
+        for k in 0u64 .. 6u64 {
+            let x: f32 = float.from_int(k * 5u64)
+            let shot = law_cue(
+                Gunshot(AssaultRifle),
+                math3d.vec3.new(-30.0f32 + x, 90.0f32, -190.0f32),
+                false,
+                1.0f32,
+            )
+            let _ = engine_queue_cue(mut eng, world, mats, shot)
+        }
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("mix the far firefight")
+        }
+        require(eng.dsp.delayed.count == 0u64, "a rifle 190 m off must not queue a far report")?
+        if block >= 50u64 {
+            let base = (block - 50u64) * AUDIO_BLOCK_FRAMES
+            for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+                write_f32_le(mut window, base + i, read_f32_le(eng.dsp.bus_distant, i * 2u64))
+            }
+        }
+    }
+    let mut peak: f64 = 0.0
+    for i in 0u64 .. frames {
+        peak = std.float.max(peak, std.float.abs(float.widen(read_f32_le(window, i))))
+    }
+    require(float.gt(peak, 0.001), "a far firefight must be heard")?
+    let mut quiet = 0u64
+    for i in 0u64 .. frames {
+        if float.lt(std.float.abs(float.widen(read_f32_le(window, i))), 0.01 * peak) {
+            quiet += 1u64
+        }
+    }
+    require(
+        quiet * 2u64 >= frames,
+        "a far firefight must be sparse cracks with quiet between, not a static bed",
+    )?
+    for block in 0u64 .. 400u64 {
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("mix the field after the firefight")
+        }
+        if block >= 380u64 {
+            require(
+                float.eq(law_peak(eng.dsp.bus_distant), 0.0),
+                "eight seconds after the last far shot the bed must be exactly silent",
+            )?
+        }
+    }
+    Ok(())
+}
+
+/// Footstep pool: with a building collapsing and windows breaking around the listener (four
+/// collapses and four panes inside 20 m), three enemy steps 3-8 m off still each take a voice
+/// (they once shared the four-voice ambience pool with debris and glass and were dropped), and a
+/// step 30 m off takes none.
+@test
+fn law_nearby_footsteps_survive_collapse_and_glass_bursts() -> Result[(), String] {
+    let here = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
+    let mut eng = law_open_mixer(here)?
+    let world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    for k in 0u64 .. 4u64 {
+        let x: f32 = float.from_int(k * 3u64)
+        let _ = engine_queue_cue(
+            mut eng,
+            world,
+            mats,
+            law_cue(Collapse(900u64), math3d.vec3.new(8.0f32 + x, 90.0f32, 4.0f32), false, 1.0f32),
+        )
+        let _ = engine_queue_cue(
+            mut eng,
+            world,
+            mats,
+            law_cue(GlassBreak(40u64), math3d.vec3.new(-6.0f32, 91.0f32, x), false, 1.0f32),
+        )
+    }
+    for _ in 0u64 .. 3u64 {
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("mix the collapse")
+        }
+    }
+    let steps: Inline[f32, 4] = [3.0f32, 5.0f32, 8.0f32, 30.0f32]
+    for d in steps {
+        let _ = engine_queue_cue(
+            mut eng,
+            world,
+            mats,
+            law_cue(Footstep(SurfaceConcrete), math3d.vec3.new(0.0f32, 90.0f32, d), false, 1.0f32),
+        )
+    }
+    let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+        return Error("mix the steps")
+    }
+    let mut near = 0u64
+    let mut far = 0u64
+    let mut debris = 0u64
+    for v in eng.dsp.sfx_voices {
+        if v.active {
+            match v.cue {
+                Footstep(_) => {
+                    if float.lt(v.distance, 10.0) {
+                        near += 1u64
+                    } else {
+                        far += 1u64
+                    }
+                },
+                Collapse(_) | GlassBreak(_) => {
+                    debris += 1u64
+                },
+                _ => {},
+            }
+        }
+    }
+    require(debris >= 3u64, "the collapse and glass must still be sounding")?
+    require(near == 3u64, "every enemy step inside 8 m must take a voice beside the debris")?
+    require(far == 0u64, "a step 30 m off must not take a voice")
 }

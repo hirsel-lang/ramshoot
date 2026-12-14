@@ -12,14 +12,23 @@ type DistantBattleBed: cross {
     heavy_l: f64,
     heavy_r: f64,
     density: f64,
-    noise_low: Inline[f64, 2],
-    noise_high: Inline[f64, 2],
-    rumble: Inline[f64, 2],
-    pop: Inline[f64, 2],
+    crack_low: f64,
+    crack_high: f64,
+    boom_low: f64,
+    boom_body: f64,
+    crack: f64,
+    boom: f64,
+    crack_clock: f64,
+    boom_clock: f64,
     last: Inline[f64, 4],
-    phase: Inline[f64, 2],
     rng: u64,
 }
+
+// Below this event rate (shots per second, blasts weighted 2.5x) with every crack and boom rung
+// out, the bed writes exact silence.
+const DISTANT_IDLE_RATE: f64 = 0.05
+
+const DISTANT_RINGING: f64 = 0.0001
 
 fn new_distant_bed() -> DistantBattleBed noalloc {
     DistantBattleBed(
@@ -29,12 +38,15 @@ fn new_distant_bed() -> DistantBattleBed noalloc {
         heavy_l: 0.0,
         heavy_r: 0.0,
         density: 0.0,
-        noise_low: [0.0; 2],
-        noise_high: [0.0; 2],
-        rumble: [0.0; 2],
-        pop: [0.0; 2],
+        crack_low: 0.0,
+        crack_high: 0.0,
+        boom_low: 0.0,
+        boom_body: 0.0,
+        crack: 0.0,
+        boom: 0.0,
+        crack_clock: 1.0,
+        boom_clock: 1.0,
         last: [0.0; 4],
-        phase: [0.0; 2],
         rng: 0x14008c5f7u64,
     )
 }
@@ -98,6 +110,20 @@ fn distant_render(mut bed: DistantBattleBed, env: ReverbEnvironment, mut stereo:
     }
     let energy = rifle + 2.5 * heavy
     bed.density = energy
+    // Silence between battles is clean: no hiss floor, no hum. The first crack of a new battle
+    // fires at once.
+    if float.lt(energy, DISTANT_IDLE_RATE)
+        && float.lt(bed.crack, DISTANT_RINGING)
+        && float.lt(bed.boom, DISTANT_RINGING) {
+        clear_pcm_bytes(mut stereo)
+        let rng = bed.rng
+        let sectors = bed.sectors
+        bed = new_distant_bed()
+        bed.rng = rng
+        bed.sectors = sectors
+        bed.density = energy
+        return
+    }
     let gain = std.float.clamp(std.float.log1p(energy) / 6.0, 0.0, 1.0)
         * (0.35 + 0.65 * float.widen(env.outdoor_openness))
     let blend = gain / std.float.max(energy, 0.0001)
@@ -110,36 +136,40 @@ fn distant_render(mut bed: DistantBattleBed, env: ReverbEnvironment, mut stereo:
         blend * bed.heavy_l * 2.5,
         blend * bed.heavy_r * 2.5,
     ]
-    let tilt = std.float.clamp(1.0 - energy / 40.0, 0.20, 1.0)
-    let rifle_high = pole(250.0 + 2150.0 * tilt)
-    let rifle_low = pole(260.0)
-    let artillery = pole(140.0)
-    let pop_chance = std.float.clamp(rifle * 0.45, 0.0, 60.0) / 48000.0
+    // Distance leaves a rifle a dull crack under 650 Hz and a blast a low thump; a busy front is
+    // a sparse run of them (at most eight cracks and two thumps a second), not a static bed.
+    let crack_high = pole(650.0)
+    let crack_low = pole(180.0)
+    let boom_pole = pole(120.0)
+    let crack_step = std.float.min(rifle * 0.45, 8.0) / 48000.0
+    let boom_step = std.float.min(heavy * 0.45, 2.0) / 48000.0
     for frame in 0u64 .. AUDIO_BLOCK_FRAMES {
         let u: f64 = float.from_int(frame)
+        bed.crack_clock += crack_step
+        if float.ge(bed.crack_clock, 1.0) {
+            bed.crack_clock = -0.2 * (next_noise(mut bed.rng) + 1.0)
+            bed.crack = 1.0
+        }
+        bed.boom_clock += boom_step
+        if float.ge(bed.boom_clock, 1.0) {
+            bed.boom_clock = -0.2 * (next_noise(mut bed.rng) + 1.0)
+            bed.boom = 1.0
+        }
+        bed.crack *= 0.9975
+        bed.boom *= 0.99985
+        let noise = next_noise(mut bed.rng)
+        let crack = (
+            lowpass(mut bed.crack_high, noise, crack_high) -
+                lowpass(mut bed.crack_low, noise, crack_low)
+        )
+            * bed.crack
+        let low = lowpass(mut bed.boom_low, noise, boom_pole)
+        let boom = lowpass(mut bed.boom_body, low, boom_pole) * bed.boom
         for channel in 0u64 .. 2u64 {
-            let noise = next_noise(mut bed.rng)
-            let band = lowpass(mut bed.noise_high[channel], noise, rifle_high) -
-                lowpass(mut bed.noise_low[channel], noise, rifle_low)
-            if float.lt((next_noise(mut bed.rng) + 1.0) * 0.5, pop_chance) {
-                bed.pop[channel] = 1.0
-            }
-            bed.pop[channel] *= 0.9948
-            let bottom = lowpass(mut bed.rumble[channel], noise, artillery)
-            let f: f64 = if channel == 0u64 {
-                48.0
-            } else {
-                54.0
-            }
-            bed.phase[channel] += f / 48000.0
-            if float.ge(bed.phase[channel], 1.0) {
-                bed.phase[channel] -= 1.0
-            }
             let r = bed.last[channel] + (target[channel] - bed.last[channel]) * u / 960.0
             let h = bed.last[channel + 2u64]
                 + (target[channel + 2u64] - bed.last[channel + 2u64]) * u / 960.0
-            let sample = r * band * (0.24 + 0.53 * bed.pop[channel])
-                + h * (0.62 * bottom + 0.035 * sine(1.0, bed.phase[channel]))
+            let sample = 2.4 * r * crack + 9.0 * h * boom
             write_f32_le(mut stereo, frame * 2u64 + channel, float.narrow(sample))
         }
     }

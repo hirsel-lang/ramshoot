@@ -39,10 +39,17 @@ const DELAYED_CUES: u64 = 64u64
 /// reached 20 before the cap (16 of them gunshots).
 pub const VOICE_CAP: u64 = 16u64
 
-/// The four effect groups the Settings sliders set. Weapons: gunshots and their far reports,
-/// reloads, dry fire, near misses, bullet impacts, ricochets, blasts and the distant battle bed. Vehicles: engine loops and pulses. Ambience: footsteps,
-/// landings, collapses and breaking glass. Interface: combat and objective chimes.
-pub type MixCategory: key + send + cross = MixWeapons | MixVehicles | MixAmbience | MixInterface
+/// The effect groups. Weapons: gunshots and their far reports, reloads, dry fire, near misses,
+/// bullet impacts, ricochets, blasts and the distant battle bed. Vehicles: engine loops and pulses.
+/// Footsteps: steps and landings, in their own voice pool so a collapse never silences a nearby
+/// step. Ambience: collapses, breaking glass and repair tools. Interface: combat and objective
+/// chimes. Footsteps follow the Ambience slider.
+pub type MixCategory: key + send + cross =
+    MixWeapons
+    | MixVehicles
+    | MixFootsteps
+    | MixAmbience
+    | MixInterface
 
 /// Linear gain per category, from the Settings sliders.
 pub type MixLevels: codec + send + cross {
@@ -56,6 +63,31 @@ pub fn full_mix_levels() -> MixLevels noalloc {
     MixLevels(weapons: 1.0f32, vehicles: 1.0f32, ambience: 1.0f32, interface: 1.0f32)
 }
 
+/// Linear gain on the battlefield loops, the vehicle engines and the distant battle bed, for the
+/// screen in front of the player: full in play, low under the pause menu, off elsewhere.
+pub type SceneDuck: codec + send + cross {
+    vehicles: f32,
+    distant: f32,
+}
+
+pub fn full_scene() -> SceneDuck noalloc {
+    SceneDuck(vehicles: 1.0f32, distant: 1.0f32)
+}
+
+/// Sets the loop gains the mixer glides to over the next few blocks.
+pub fn mixer_set_scene(mut dsp: AudioMixer, scene: SceneDuck) noalloc {
+    dsp.scene_target = scene
+}
+
+fn glide(from: f32, to: f32) -> f32 noalloc {
+    let next = from + (to - from) * 0.3f32
+    if float.lt(float.abs(next - to), 0.002f32) {
+        to
+    } else {
+        next
+    }
+}
+
 pub fn mix_category(cue: SfxCue) -> MixCategory noalloc {
     match cue {
         Gunshot(_)
@@ -67,7 +99,8 @@ pub fn mix_category(cue: SfxCue) -> MixCategory noalloc {
             | Ricochet
             | Explosion(_) => MixWeapons,
         EnginePulse => MixVehicles,
-        Footstep(_) | Landing | Collapse(_) | GlassBreak(_) => MixAmbience,
+        Footstep(_) | Landing => MixFootsteps,
+        Collapse(_) | GlassBreak(_) | RepairTick => MixAmbience,
         Chime(_) => MixInterface,
     }
 }
@@ -76,7 +109,7 @@ pub fn mix_level(levels: MixLevels, category: MixCategory) -> f32 noalloc {
     match category {
         MixWeapons => levels.weapons,
         MixVehicles => levels.vehicles,
-        MixAmbience => levels.ambience,
+        MixFootsteps | MixAmbience => levels.ambience,
         MixInterface => levels.interface,
     }
 }
@@ -86,6 +119,7 @@ pub fn category_voice_cap(category: MixCategory) -> u64 noalloc {
     match category {
         MixWeapons => 10u64,
         MixVehicles => 4u64,
+        MixFootsteps => 6u64,
         MixAmbience => 4u64,
         MixInterface => 3u64,
     }
@@ -126,6 +160,8 @@ pub type AudioMixer {
     hdr: HdrMixer,
     bank: Bytes,
     levels: MixLevels,
+    scene: SceneDuck,
+    scene_target: SceneDuck,
     mono_scratch: Bytes,
     bus_dry: Bytes,
     bus_spatial: Bytes,
@@ -222,6 +258,8 @@ pub fn create_audio_mixer() -> Result[AudioMixer, miniaudio.Error] {
         hdr: new_hdr(),
         bank: sfx_bank(),
         levels: full_mix_levels(),
+        scene: full_scene(),
+        scene_target: full_scene(),
         mono_scratch: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64),
         bus_dry: alloc_zero_bytes(STEREO_BLOCK_BYTES),
         bus_spatial: alloc_zero_bytes(STEREO_BLOCK_BYTES),
@@ -527,10 +565,45 @@ pub fn sound_delay_frames(distance_m: f64) -> u64 noalloc {
     result.unwrap_or(frames, 0u64)
 }
 
-// Shots beyond the bed's 55 m but inside this range also sound their own delayed report.
+// Heavy weapons beyond the bed's 55 m but inside this range also sound their own delayed
+// report; rifles only inside `FAR_REPORT_RIFLE_M`.
 const FAR_REPORT_RANGE_M: f64 = 400.0
 
-pub const FAR_REPORT_QUEUE: u64 = 32u64
+const FAR_REPORT_RIFLE_M: f64 = 160.0
+
+/// Most far reports waiting or sounding at once.
+pub const FAR_REPORT_QUEUE: u64 = 4u64
+
+/// Least time between the onsets of two far reports (180 ms): a busy front is a run of distinct
+/// booms, never a stacked low-frequency wall.
+pub const FAR_REPORT_GAP: u64 = 8640u64
+
+// Whether a report starting at `onset` keeps its distance from every other report, waiting or
+// sounding, and leaves room under `FAR_REPORT_QUEUE`.
+fn far_report_fits(eng: AudioMixer, onset: u64) -> bool noalloc {
+    let mut reports = 0u64
+    for v in eng.delayed.voices {
+        if let FarReport(_) = v.cue {
+            if v.active {
+                reports += 1u64
+                if order.max(v.starts_at, onset) - order.min(v.starts_at, onset) < FAR_REPORT_GAP {
+                    return false
+                }
+            }
+        }
+    }
+    for v in eng.sfx_voices {
+        if let FarReport(_) = v.cue {
+            if v.active {
+                reports += 1u64
+                if order.max(v.starts_at, onset) - order.min(v.starts_at, onset) < FAR_REPORT_GAP {
+                    return false
+                }
+            }
+        }
+    }
+    reports < FAR_REPORT_QUEUE
+}
 
 // The voice for `event` at `distance`, starting once its source sounds (`lead_s`) and the sound
 // has reached the listener. A dry or near (12 m) cue travels no time.
@@ -544,8 +617,15 @@ fn cue_voice(
 ) -> SfxVoice {
     let (base, bias) = cue_spl(event.cue)
     let spl = source_spl(base, distance, occ.transmission, event.gain)
+    // A step close enough to give away a soldier outranks the debris and glass around it.
+    let step: f64 = if is_step(event.cue) && !event.local && float.le(distance, 12.0) {
+        24.0
+    } else {
+        0.0
+    }
     let score = spl
         + bias
+        + step
         + (
             if event.enemy_aimed {
                 14.0
@@ -619,10 +699,15 @@ pub fn mixer_queue_cue(
         if combat {
             distant_deposit(mut eng.distant, relative, eng.listener_dir, distance, heavy)
             eng.distant_events += 1u64
-            // The bed carries the roar of the battle; a shot inside report range also lands as
-            // its own boom once sound has crossed the distance. Reports never take more than
-            // half the delay queue, so near cues always find room.
-            if float.le(distance, FAR_REPORT_RANGE_M) && eng.delayed.count < FAR_REPORT_QUEUE {
+            // The bed carries the roar of the battle; a heavy weapon, or a rifle inside
+            // `FAR_REPORT_RIFLE_M`, also lands as its own boom once sound has crossed the
+            // distance, spaced from every other report.
+            let reach = if heavy {
+                FAR_REPORT_RANGE_M
+            } else {
+                FAR_REPORT_RIFLE_M
+            }
+            if float.le(distance, reach) {
                 let report = SfxEvent(
                     cue: FarReport(heavy),
                     pos_m: event.pos_m,
@@ -633,7 +718,9 @@ pub fn mixer_queue_cue(
                     lead_s: event.lead_s,
                 )
                 let voice = cue_voice(mut eng, report, relative, distance, false, clear_path())
-                let _ = queue_voice(mut eng.delayed, voice)
+                if far_report_fits(eng, voice.starts_at) {
+                    let _ = queue_voice(mut eng.delayed, voice)
+                }
             }
         }
         return Ok(clear_path())
@@ -842,13 +929,10 @@ fn mix_effects(mut eng: AudioMixer) -> Result[u64, miniaudio.Error] {
             }
         }
     }
-    for i in 0u64 .. 4u64 {
-        let v = eng.vehicle_voices[i]
-        if v.active {
-            top = std.float.max(top, v.spl)
-        }
-    }
     hdr_window(mut eng.hdr, top)
+    let bed = eng.scene.distant
+    eng.scene.vehicles = glide(eng.scene.vehicles, eng.scene_target.vehicles)
+    eng.scene.distant = glide(eng.scene.distant, eng.scene_target.distant)
     let mut mixed = 0u64
     for slot in 0u64 .. SFX_VOICE_SLOTS {
         let v = eng.sfx_voices[slot]
@@ -864,7 +948,7 @@ fn mix_effects(mut eng: AudioMixer) -> Result[u64, miniaudio.Error] {
     }
     mix_vehicle_voices(mut eng)?
     distant_render(mut eng.distant, eng.reverb, mut eng.bus_distant)
-    scale_pcm(mut eng.bus_distant, eng.levels.weapons)
+    ramp_pcm(mut eng.bus_distant, bed * eng.levels.weapons, eng.scene.distant * eng.levels.weapons)
     eng.frames_pumped = end
     Ok(mixed)
 }
@@ -938,6 +1022,22 @@ fn transient_peak(dry: Bytes, spatial: Bytes) -> bool {
         }
     }
     false
+}
+
+// Scales a stereo block by a gain gliding linearly from `from` to `to` across it.
+fn ramp_pcm(mut pcm: Bytes, from: f32, to: f32) {
+    if float.eq(from, to) {
+        scale_pcm(mut pcm, to)
+        return
+    }
+    for frame in 0u64 .. AUDIO_BLOCK_FRAMES {
+        let u: f32 = float.from_int(frame)
+        let gain = from + (to - from) * u / 960.0f32
+        for ch in 0u64 .. 2u64 {
+            let at = frame * 2u64 + ch
+            write_f32_le(mut pcm, at, read_f32_le(pcm, at) * gain)
+        }
+    }
 }
 
 fn copy_pcm(mut to: Bytes, from: Bytes) {
