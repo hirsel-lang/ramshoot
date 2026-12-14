@@ -79,6 +79,13 @@ const VAULT_EXIT_SPEED_MPS: f32 = 3.0f32
 // The whole path is checked with the crouched capsule at most this far apart.
 const VAULT_PATH_STEP_M: f32 = 0.10f32
 
+// Reserve two samples from the 64-sample budget for the corner and endpoint.
+const MAX_PATH_M: f32 = 62.0f32 * VAULT_PATH_STEP_M
+
+const PEEK_M: f32 = 0.16f32
+
+const PEEK_TIME_S: f32 = 0.12f32
+
 /// Gravity on a soldier's capsule.
 pub fn soldier_gravity() -> physics.math.Vec3 noalloc {
     physics.math.v3(0.0f32, -SOLDIER_GRAVITY_MPS2, 0.0f32)
@@ -132,19 +139,20 @@ fn vault_point(
     }
 }
 
-// Whether the crouched capsule fits at `pos`, by physics' own stance-change rule: nothing in the
-// static world or the body store pushes into it deeper than `max_stance_pen`.
-fn crouch_fits(
+// Use the same contacts for stance, stair, lean and arc clearance.
+fn capsule_fits(
+    stance: physics.character.Stance,
+    tolerance: f32,
     pos: physics.math.Vec3,
     radius: f32,
     static_world: physics.shape.StaticWorld,
     bodies: physics.body.BodyStore,
 ) -> bool noalloc {
-    let floor = -SOLDIER_CONFIG.max_stance_pen
+    let floor = -tolerance
     let kind: physics.shape.ShapeKind = Capsule(physics.character.character_capsule(
         physics.math.v3(0.0f32, 0.0f32, 0.0f32),
         radius,
-        Crouch,
+        stance,
     ))
     let xf = physics.math.Transform(p: pos, q: physics.math.QUAT_IDENTITY)
     let mut batch = physics.shape.STATIC_CONTACT_BATCH_EMPTY
@@ -185,8 +193,39 @@ fn crouch_fits(
     true
 }
 
-// Whether the whole path from `start` to `end` is clear for the crouched capsule, sampled no more
-// than `VAULT_PATH_STEP_M` apart and at its corner, and whether `end` is inside the map.
+// Subdivide each straight leg separately so the corner and final sample are always tested.
+// Reject an over-budget candidate instead of increasing the spacing.
+fn clear_segment(
+    start: physics.math.Vec3,
+    end: physics.math.Vec3,
+    radius: f32,
+    stance: physics.character.Stance,
+    tolerance: f32,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+) -> bool noalloc {
+    let delta = physics.math.v3_sub(end, start)
+    let length = physics.math.v3_len(delta)
+    if !float.le(length, MAX_PATH_M) {
+        return false
+    }
+    let mut along = VAULT_PATH_STEP_M
+    while float.lt(along, length) {
+        if !capsule_fits(
+            stance,
+            tolerance,
+            physics.math.v3_mul_add(start, along / length, delta),
+            radius,
+            static_world,
+            bodies,
+        ) {
+            return false
+        }
+        along += VAULT_PATH_STEP_M
+    }
+    capsule_fits(stance, tolerance, end, radius, static_world, bodies)
+}
+
 fn vault_path_clear(
     start: physics.math.Vec3,
     end: physics.math.Vec3,
@@ -202,19 +241,28 @@ fn vault_path_clear(
         return false
     }
     let corner = physics.math.v3(start.x, end.y, start.z)
-    if !crouch_fits(corner, radius, static_world, bodies) {
+    let length = float.abs(end.y - start.y) + physics.math.v3_len(physics.math.v3_sub(end, corner))
+    if !float.le(length, MAX_PATH_M) {
         return false
     }
-    let length = physics.math.max_f32(end.y - start.y, 0.0f32)
-        + physics.math.v3_len(physics.math.v3_sub(end, corner))
-    let mut along = VAULT_PATH_STEP_M
-    while float.lt(along, length) {
-        if !crouch_fits(vault_point(start, end, along / length), radius, static_world, bodies) {
-            return false
-        }
-        along += VAULT_PATH_STEP_M
-    }
-    crouch_fits(end, radius, static_world, bodies)
+    clear_segment(
+        start,
+        corner,
+        radius,
+        Crouch,
+        SOLDIER_CONFIG.max_stance_pen,
+        static_world,
+        bodies,
+    )
+        && clear_segment(
+            corner,
+            end,
+            radius,
+            Crouch,
+            SOLDIER_CONFIG.max_stance_pen,
+            static_world,
+            bodies,
+        )
 }
 
 fn protocol_keep_inside(ch: physics.character.Character) -> physics.math.Vec3 noalloc {
@@ -255,31 +303,73 @@ pub fn plan_vault(
     static_world: physics.shape.StaticWorld,
     bodies: physics.body.BodyStore,
 ) -> Option[(physics.math.Vec3, bool)] noalloc {
-    let face_ray = math3d.Ray(
-        origin: physics.math.v3(position.x, position.y + VAULT_FACE_PROBE_Y_M, position.z),
-        dir: dir,
-    )
-    let face = static_world.raycast(face_ray, radius + VAULT_REACH_M)
-    if !face.hit || !float.gt(face.fraction, 0.0f32) || float.gt(float.abs(face.normal.y), 0.3f32) {
+    plan_reach(position, radius, dir, false, position.y, static_world, bodies)
+}
+
+fn plan_reach(
+    position: physics.math.Vec3,
+    radius: f32,
+    dir: physics.math.Vec3,
+    airborne: bool,
+    ground_y: f32,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+) -> Option[(physics.math.Vec3, bool)] noalloc {
+    // The lower airborne probe also hits taller faces. Only a missed face fans out;
+    // a failed top or clearance test never runs another full path search.
+    let probe_y = if airborne {
+        0.10f32
+    } else {
+        VAULT_FACE_PROBE_Y_M
+    }
+    let right = physics.math.v3(dir.z, 0.0f32, -dir.x)
+    let origin = physics.math.v3(position.x, position.y + probe_y, position.z)
+    let mut selected: Option[(physics.math.Vec3, physics.math.Vec3)] = None
+    for side in [0.0f32, 0.12f32, -0.12f32] {
+        let face = static_world.raycast(
+            math3d.Ray(origin: physics.math.v3_mul_add(origin, side, right), dir: dir),
+            radius + VAULT_REACH_M,
+        )
+        if face.hit
+            && float.gt(face.fraction, 0.0f32)
+            && float.le(float.abs(face.normal.y), 0.3f32) {
+            let into = physics
+                .math
+                .v3_normalize(physics.math.v3(-face.normal.x, 0.0f32, -face.normal.z))
+            if float.ge(physics.math.v3_dot(into, dir), VAULT_FACE_MIN_COS) {
+                selected = Some((physics.math.v3(face.point.x, position.y, face.point.z), into))
+                break
+            }
+        }
+        if !airborne {
+            break
+        }
+    }
+    let Some((wall, into)) = selected else {
         return None
     }
-    let into = physics.math.v3_normalize(physics.math.v3(-face.normal.x, 0.0f32, -face.normal.z))
-    if float.lt(physics.math.v3_dot(into, dir), VAULT_FACE_MIN_COS) {
+    let limit = float.min_f32(position.y, ground_y) + MANTLE_MAX_HEIGHT_M
+    let probe_from = limit + VAULT_CLEAR_M
+    if float.le(probe_from, origin.y) {
         return None
     }
-    let wall = physics.math.v3(face.point.x, position.y, face.point.z)
-    let probe_from = position.y + MANTLE_MAX_HEIGHT_M + VAULT_CLEAR_M
     let top = probe_top(
         static_world,
-        physics.math.v3_add(wall, physics.math.v3_scale(VAULT_TOP_INSET_M, into)),
+        physics.math.v3_mul_add(wall, VAULT_TOP_INSET_M, into),
         probe_from,
-        MANTLE_MAX_HEIGHT_M + VAULT_CLEAR_M - VAULT_MIN_HEIGHT_M,
+        probe_from - origin.y,
     )?
     let height = top.y - position.y
-    if !float.gt(height, VAULT_MIN_HEIGHT_M) || float.gt(height, MANTLE_MAX_HEIGHT_M) {
+    if !float.gt(height, probe_y)
+        || float.gt(top.y, limit)
+        || (
+            airborne
+                && float.le(height, VAULT_MIN_HEIGHT_M)
+                && float.le(top.y - ground_y, SOLDIER_CONFIG.step_up)
+        ) {
         return None
     }
-    if float.le(height, VAULT_OVER_MAX_HEIGHT_M) {
+    if !airborne && float.le(height, VAULT_OVER_MAX_HEIGHT_M) {
         // Find the far edge: the first probe along the top that finds no top within 20 cm.
         let mut depth = 0.30f32
         let mut far: Option[physics.math.Vec3] = None
@@ -326,7 +416,8 @@ pub fn plan_vault(
             physics.math.v3(wall.x, top.y + MANTLE_SETTLE_M, wall.z),
             physics.math.v3_scale(inset, into),
         )
-        if vault_path_clear(position, end, radius, static_world, bodies) {
+        if top_remains(end, MANTLE_SETTLE_M, static_world)
+            && vault_path_clear(position, end, radius, static_world, bodies) {
             return Some((end, false))
         }
     }
@@ -356,6 +447,64 @@ fn vault_push_dir(input: physics.character.CharacterInput) -> Option[physics.mat
     }
 }
 
+fn top_remains(
+    end: physics.math.Vec3,
+    offset: f32,
+    world: physics.shape.StaticWorld,
+) -> bool noalloc {
+    let Some(top) = probe_top(world, end, end.y + 0.05f32, offset + 0.10f32) else {
+        return false
+    }
+    float.le(float.abs(top.y + offset - end.y), physics.character.CHAR_PADDING)
+}
+
+fn ledge_remains(
+    ch: physics.character.Character,
+    world: physics.shape.StaticWorld,
+) -> bool noalloc {
+    let end = ch.vault_end
+    if !vault_goes_over(ch) {
+        return top_remains(end, MANTLE_SETTLE_M, world)
+    }
+    // A vault ends in space. Check the obstacle just inside the far edge instead.
+    let start = ch.vault_start
+    let back = physics.math.v3_normalize(physics.math.v3(start.x - end.x, 0.0f32, start.z - end.z))
+    let lip = physics.math.v3_mul_add(end, ch.radius + VAULT_CLEAR_M + VAULT_TOP_INSET_M, back)
+    top_remains(lip, VAULT_CLEAR_M, world)
+}
+
+fn drop_vault(
+    prev: physics.character.Character,
+    world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+) -> physics.character.Character noalloc {
+    let mut ch = prev
+    ch.ground_state = InAir
+    ch.vault_t = 0.0f32
+    ch.velocity = physics.math.VEC3_ZERO
+    ch.jumped_since_grounded = true
+    ch.time_since_grounded = SOLDIER_CONFIG.coyote_time
+    ch.buffered_jump_time = 0.0f32
+    // A new block may cover the previous sample itself. Search backwards along
+    // the committed path for the most recent clear sample, including the origin.
+    let corner = physics.math.v3(ch.vault_start.x, ch.position.y, ch.vault_start.z)
+    let length = ch.position.y -
+        ch.vault_start.y
+        + physics.math.v3_len(physics.math.v3_sub(ch.position, corner))
+    for i in 0u32 .. 64u32 {
+        if capsule_fits(Crouch, 0.00001f32, ch.position, ch.radius, world, bodies) {
+            break
+        }
+        let distance = float.from_int(i + 1u32) * VAULT_PATH_STEP_M
+        ch.position = if float.ge(distance, length) {
+            ch.vault_start
+        } else {
+            vault_point(ch.vault_start, prev.position, 1.0f32 - distance / length)
+        }
+    }
+    ch
+}
+
 // One tick along a vault in progress. Ends on the ledge (mantle) or airborne past the far face
 // (vault over); a path that has become blocked drops the soldier into the air where they are.
 fn advance_vault(
@@ -370,6 +519,20 @@ fn advance_vault(
     ch.step_height_offset = 0.0f32
     let over = vault_goes_over(prev)
     let t = prev.vault_t + dt / vault_duration_s(prev.vault_start, prev.vault_end, over)
+    let s = if over {
+        t
+    } else {
+        t * t * (3.0f32 - 2.0f32 * t)
+    }
+    let next = if float.ge(t, 1.0f32) {
+        prev.vault_end
+    } else {
+        vault_point(prev.vault_start, prev.vault_end, s)
+    }
+    if !ledge_remains(prev, static_world)
+        || !vault_path_clear(prev.position, next, prev.radius, static_world, bodies) {
+        return drop_vault(ch, static_world, bodies)
+    }
     if float.ge(t, 1.0f32) {
         ch.position = prev.vault_end
         ch.vault_t = 0.0f32
@@ -388,27 +551,532 @@ fn advance_vault(
         }
         return ch
     }
-    let s = if over {
-        t
-    } else {
-        t * t * (3.0f32 - 2.0f32 * t)
-    }
-    let next = vault_point(prev.vault_start, prev.vault_end, s)
-    if !crouch_fits(next, prev.radius, static_world, bodies) {
-        ch.ground_state = InAir
-        ch.vault_t = 0.0f32
-        ch.velocity = physics.math.v3(0.0f32, 0.0f32, 0.0f32)
-        ch.jumped_since_grounded = true
-        return ch
-    }
     ch.velocity = physics.math.v3_scale(1.0f32 / dt, physics.math.v3_sub(next, prev.position))
     ch.position = next
     ch.vault_t = t
     ch
 }
 
-/// One soldier step against a bound `StaticWorld`: a vault or mantle in progress or pressed now,
-/// else the physics step and the landing slowdown; then the map edge.
+// Physics keeps its slide solver private. Reconstruct the unblocked horizontal velocity
+// from the same ground controls so a long tangential slide cannot mask a blocked riser.
+fn ground_wish(
+    prev: physics.character.Character,
+    stance: physics.character.Stance,
+    input: physics.character.CharacterInput,
+    config: physics.character.CharacterConfig,
+    dt: f32,
+) -> physics.math.Vec3 noalloc {
+    let cs = physics.math.b3_compute_cos_sin(input.yaw)
+    let x = float.from_int(input.move_x) / 127.0f32
+    let z = float.from_int(input.move_y) / 127.0f32
+    let stick = physics.math.v3(x * cs.cosine + z * cs.sine, 0.0f32, z * cs.cosine - x * cs.sine)
+    let (mag, dir) = physics.math.v3_get_length_and_normalize(stick)
+    let wish = float.min_f32(1.0f32, mag)
+        * physics.character.stance_speed(config, stance, input.sprint)
+    let mut vel = physics.math.v3(prev.velocity.x, 0.0f32, prev.velocity.z)
+    let speed = physics.math.v3_len(vel)
+    if float.gt(speed, 0.00001f32) {
+        let drop = float.max_f32(speed, config.stop_speed) * config.ground_friction * dt
+        vel = physics.math.v3_scale(float.max_f32(0.0f32, speed - drop) / speed, vel)
+    } else {
+        vel = physics.math.VEC3_ZERO
+    }
+    let add = float.max_f32(0.0f32, wish - physics.math.v3_dot(vel, dir))
+    physics.math.v3_mul_add(vel, float.min_f32(config.ground_accel * dt * wish, add), dir)
+}
+
+fn step_riser(
+    prev: physics.character.Character,
+    moved: physics.character.Character,
+    velocity: physics.math.Vec3,
+    world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+    dt: f32,
+) -> physics.character.Character noalloc {
+    // On a voxel lip the rounded foot can report a steep edge or sink below
+    // the tread and launch upward on the following tick. Retain the supporting
+    // plane while the footprint still straddles that same walkable top.
+    let normal = moved.ground_normal
+    if float.lt(normal.y, 0.99999f32) && float.le(moved.position.y, prev.position.y) {
+        let back = physics.math.v3_normalize(physics.math.v3(-normal.x, 0.0f32, -normal.z))
+        let mut level = moved.position
+        level.y = prev.position.y
+        let toe = physics.math.v3_mul_add(level, moved.radius, back)
+        if top_remains(toe, 0.0f32, world)
+            && capsule_fits(moved.stance, 0.0001f32, level, moved.radius, world, bodies) {
+            let mut supported = moved
+            supported.position = level
+            supported.ground_state = OnGround
+            supported.ground_normal = physics.math.VEC3_AXIS_Y
+            supported.ground_body_id = physics.contact.BODY_INDEX_STATIC
+            supported.velocity.y = 0.0f32
+            return supported
+        }
+    }
+    let (speed, dir) = physics.math.v3_get_length_and_normalize(velocity)
+    let desired = speed * dt
+    let actual = physics.math.v3_sub(moved.position, prev.position)
+    let progress = float.max_f32(0.0f32, physics.math.v3_dot(actual, dir))
+    if float.le(desired - progress, 0.0001f32) {
+        return moved
+    }
+    let kind: physics.shape.ShapeKind = Capsule(physics.character.character_capsule(
+        physics.math.VEC3_ZERO,
+        moved.radius,
+        moved.stance,
+    ))
+    let mut batch = physics.shape.STATIC_CONTACT_BATCH_EMPTY
+    let pos = moved.position
+    world.collide_shape(
+        kind,
+        physics.math.Transform(p: pos, q: physics.math.QUAT_IDENTITY),
+        pos,
+        mut batch,
+    )
+    let mut opposition = 0.0f32
+    let mut into = physics.math.VEC3_ZERO
+    for i in 0u32 .. batch.count {
+        let c = batch.contacts[i]
+        let dot = -physics.math.v3_dot(c.normal, dir)
+        if float.le(c.separation, physics.character.CHAR_PADDING)
+            && float.lt(float.abs(c.normal.y), SOLDIER_CONFIG.max_slope_cos)
+            && float.gt(dot, opposition) {
+            opposition = dot
+            into = physics.math.v3_normalize(physics.math.v3(-c.normal.x, 0.0f32, -c.normal.z))
+        }
+    }
+    if !float.gt(opposition, 0.0f32) {
+        return moved
+    }
+    // Recover only the blocked component. The validation probe contributes no travel.
+    let remaining = physics.math.v3_dot(
+        physics.math.v3_sub(physics.math.v3_scale(desired, dir), actual),
+        into,
+    )
+    if !float.gt(remaining, 0.0001f32) {
+        return moved
+    }
+    let skin = physics.character.CHAR_PADDING
+    let mut high = pos
+    high.y = prev.position.y + SOLDIER_CONFIG.step_up + skin
+    let across = physics.math.v3_mul_add(high, remaining, into)
+    let front = physics.math.v3_mul_add(across, moved.radius, into)
+    let Some(top) = probe_top(world, front, high.y, SOLDIER_CONFIG.step_up + skin) else {
+        return moved
+    }
+    let rise = top.y - prev.position.y
+    if !float.gt(rise, 0.0001f32) || float.gt(rise, SOLDIER_CONFIG.step_up + skin) {
+        return moved
+    }
+    let landing = physics.math.v3(across.x, top.y, across.z)
+    let tread = physics.math.v3_mul_add(landing, SOLDIER_CONFIG.step_forward_test, into)
+    if !clear_segment(
+        pos,
+        high,
+        moved.radius,
+        moved.stance,
+        SOLDIER_CONFIG.max_stance_pen,
+        world,
+        bodies,
+    )
+        || !clear_segment(high, across, moved.radius, moved.stance, 0.0001f32, world, bodies)
+        || !clear_segment(across, landing, moved.radius, moved.stance, 0.0001f32, world, bodies)
+        || !clear_segment(landing, tread, moved.radius, moved.stance, 0.0001f32, world, bodies)
+        || !top_remains(physics.math.v3_mul_add(tread, moved.radius, into), 0.0f32, world) {
+        return moved
+    }
+    let mut stepped = moved
+    stepped.position = landing
+    stepped.velocity = velocity
+    stepped.step_height_offset = rise
+    stepped.ground_state = OnGround
+    stepped.ground_normal = physics.math.VEC3_AXIS_Y
+    stepped.ground_body_id = physics.contact.BODY_INDEX_STATIC
+    stepped.time_since_grounded = 0.0f32
+    stepped.jumped_since_grounded = false
+    stepped
+}
+
+/// Persistent, per-life movement state. A corrected frame must restore these clocks
+/// together with the physics jump clocks, capsule and any committed arc.
+pub type TraversalMotion: shareable + cross {
+    slide_ticks: u8,
+    cooldown_ticks: u8,
+    reach_ticks: u8,
+    previous_crouch: bool,
+    previous_jump: bool,
+    renewed: bool,
+    spent: bool,
+    last_ground_y: f32,
+    peek_m: f32,
+}
+
+pub const TRAVERSAL_ZERO: TraversalMotion = TraversalMotion(
+    slide_ticks: 0u8,
+    cooldown_ticks: 0u8,
+    reach_ticks: 0u8,
+    previous_crouch: false,
+    previous_jump: false,
+    renewed: false,
+    spent: false,
+    last_ground_y: 0.0f32,
+    peek_m: 0.0f32,
+)
+
+/// Use the consumed input and air state returned by bail_pre_step.
+pub type TraversalIntent: shareable + cross {
+    input: physics.character.CharacterInput,
+    alive: bool,
+    air: u8,
+    ads: bool,
+}
+
+fn on_foot_ground(ch: physics.character.Character) -> bool noalloc {
+    match ch.ground_state {
+        OnGround => true,
+        _ => false,
+    }
+}
+
+fn matches_airborne(ch: physics.character.Character) -> bool noalloc {
+    match ch.ground_state {
+        InAir => true,
+        _ => false,
+    }
+}
+
+fn traversal_speed(ch: physics.character.Character) -> f32 noalloc {
+    float.sqrt(ch.velocity.x * ch.velocity.x + ch.velocity.z * ch.velocity.z)
+}
+
+fn tick_down(ticks: u8) -> u8 noalloc {
+    if ticks > 0u8 {
+        ticks - 1u8
+    } else {
+        0u8
+    }
+}
+
+fn traversal_ticks(hz: u32, ms: u32) -> u8 noalloc {
+    let ticks = hz * ms / 1000u32
+    if ticks > 255u32 {
+        255u8
+    } else {
+        int.truncate(ticks)
+    }
+}
+
+fn peek_step(
+    prev: physics.character.Character,
+    mut input: physics.character.CharacterInput,
+    ads: bool,
+    offset: f32,
+    world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+    dt: f32,
+) -> (physics.character.Character, f32) noalloc {
+    if input.move_y != 0i8
+        || input.sprint
+        || (!ads && input.move_x != 0i8)
+        || float.gt(traversal_speed(prev), SOLDIER_CONFIG.walk_speed)
+        || (!float.eq(offset, 0.0f32) && !float.eq(input.yaw, prev.yaw)) {
+        return (prev, 0.0f32)
+    }
+    let cs = physics.math.b3_compute_cos_sin(input.yaw)
+    let side = physics.math.v3(cs.cosine, 0.0f32, -cs.sine)
+    // A held peek replaces locomotion. Carrying walk momentum through the
+    // shift would move the capsule farther than its return path.
+    let mut parked = prev
+    parked.velocity.x = 0.0f32
+    parked.velocity.z = 0.0f32
+    let mut target = 0.0f32
+    if ads && input.move_x != 0i8 {
+        let forward = physics.math.v3(cs.sine, 0.0f32, cs.cosine)
+        let mut eye = physics.math.v3_mul_add(prev.position, -offset, side)
+        eye.y += stance_eye_height_m(character_stance_to_u8(prev.stance))
+        if !world.raycast(math3d.Ray(origin: eye, dir: forward), 0.8f32).hit {
+            return (prev, 0.0f32)
+        }
+        target = if input.move_x > 0i8 {
+            PEEK_M
+        } else {
+            -PEEK_M
+        }
+        // Away from a corner keep an ordinary ADS strafe. At a corner consume
+        // the wish even if a side obstacle prevents the full capsule shift.
+        let side_eye = physics.math.v3_mul_add(eye, target, side)
+        if world.raycast(math3d.Ray(origin: side_eye, dir: forward), 0.8f32).hit {
+            return (prev, 0.0f32)
+        }
+        input.move_x = 0i8
+        let full = physics.math.v3_mul_add(prev.position, target - offset, side)
+        if !clear_segment(prev.position, full, prev.radius, prev.stance, 0.0001f32, world, bodies) {
+            return (parked, offset)
+        }
+    }
+    let requested = approach(offset, target, dt * (PEEK_M / PEEK_TIME_S))
+    let mut shifted = parked
+    shifted.position = physics.math.v3_mul_add(prev.position, requested - offset, side)
+    let _ = keep_inside_map(mut shifted)
+    if !clear_segment(
+        prev.position,
+        shifted.position,
+        prev.radius,
+        prev.stance,
+        0.0001f32,
+        world,
+        bodies,
+    ) {
+        return (prev, 0.0f32)
+    }
+    let actual = physics.math.v3_dot(physics.math.v3_sub(shifted.position, prev.position), side)
+    let result = offset + actual
+    (
+        shifted,
+        if float.lt(float.abs(result), 0.0001f32) {
+            0.0f32
+        } else {
+            result
+        },
+    )
+}
+
+pub fn step_traversal_static(
+    prev: physics.character.Character,
+    motion: TraversalMotion,
+    intent: TraversalIntent,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+    gravity: physics.math.Vec3,
+    hz: u32,
+    dt: f32,
+) -> (physics.character.Character, TraversalMotion) noalloc {
+    let free = prev.active
+        && prev.seated_body_id == physics.contact.BODY_INDEX_STATIC
+        && intent.alive
+        && intent.air == AIR_NONE
+    let mut m = if free {
+        motion
+    } else {
+        TRAVERSAL_ZERO
+    }
+    let mut input = intent.input
+    let grounded = on_foot_ground(prev)
+    let crouch = match input.desired_stance {
+        Crouch => true,
+        _ => false,
+    }
+    let upright = character_stance_to_u8(prev.stance) != game_rules.STANCE_PRONE
+        && character_stance_to_u8(input.desired_stance) != game_rules.STANCE_PRONE
+    let stick_x: f32 = float.from_int(input.move_x)
+    let stick_y: f32 = float.from_int(input.move_y)
+    let forward = float.ge(
+        stick_y,
+        0.5f32 * float.max_f32(127.0f32, float.sqrt(stick_x * stick_x + stick_y * stick_y)),
+    )
+    let can_move = free && upright
+    let fresh_crouch = crouch && !m.previous_crouch
+    input.jump = input.jump && !m.previous_jump
+    m.previous_jump = intent.input.jump
+    m.previous_crouch = crouch
+    if grounded {
+        m.last_ground_y = prev.position.y
+        m.spent = false
+        m.renewed = false
+        m.reach_ticks = 0u8
+    }
+    let wants_jump = input.jump || float.gt(prev.buffered_jump_time, 0.0f32)
+    let takeoff = wants_jump
+        && (
+            grounded
+                || (
+                    !prev.jumped_since_grounded
+                        && float.lt(prev.time_since_grounded, SOLDIER_CONFIG.coyote_time)
+                )
+        )
+    if can_move && matches_airborne(prev) && !takeoff && input.jump && !m.renewed && !m.spent {
+        m.renewed = true
+        let buffer = traversal_ticks(hz, 100u32)
+        if m.reach_ticks < buffer {
+            m.reach_ticks = buffer
+        }
+    }
+    let mut start = prev
+    let air_catch = matches_airborne(prev)
+        && !takeoff
+        && !m.spent
+        && m.reach_ticks > 0u8
+        && forward
+        && float.ge(prev.velocity.y, -3.0f32)
+    if can_move && ((grounded && wants_jump) || air_catch) {
+        if let Some(dir) = vault_push_dir(input) {
+            if let Some(
+                (end, over),
+            ) = plan_reach(
+                prev.position,
+                prev.radius,
+                dir,
+                !grounded,
+                m.last_ground_y,
+                static_world,
+                bodies,
+            ) {
+                start.vault_start = prev.position
+                start.vault_end = end
+                start.vault_t = 0.0f32
+                start.ground_state = Vaulting
+                start.ground_body_id = physics.contact.BODY_INDEX_STATIC
+                start.stance = Crouch
+                start.jumped_since_grounded = over
+                start.buffered_jump_time = 0.0f32
+            }
+        }
+    }
+    if free && soldier_vaulting(start) {
+        let mut moved = advance_vault(start, input, static_world, bodies, dt)
+        m.spent = !on_foot_ground(moved)
+        m.reach_ticks = 0u8
+        m.slide_ticks = 0u8
+        m.cooldown_ticks = tick_down(m.cooldown_ticks)
+        m.peek_m = 0.0f32
+        if !m.spent {
+            m.last_ground_y = moved.position.y
+        }
+        return (keep_inside_map(mut moved), m)
+    }
+    if !free && soldier_vaulting(start) {
+        start = drop_vault(start, static_world, bodies)
+    }
+    // Disable physics' length-based stair candidate. Keep its one ordinary step,
+    // collision clipping, headroom check, gravity and both jump clocks.
+    let mut config = SOLDIER_CONFIG
+    config.step_up = 0.0f32
+    config.stick_to_floor += physics.character.CHAR_PADDING
+    let speed = traversal_speed(prev)
+    if can_move
+        && grounded
+        && !wants_jump
+        && crouch
+        && input.move_y >= 0i8
+        && float.ge(speed, 2.5f32)
+        && (m.slide_ticks > 0u8 || fresh_crouch)
+        && capsule_fits(
+            Crouch,
+            SOLDIER_CONFIG.max_stance_pen,
+            prev.position,
+            prev.radius,
+            static_world,
+            bodies,
+        ) {
+        if fresh_crouch
+            && input.sprint
+            && forward
+            && float.ge(speed, 5.5f32)
+            && m.cooldown_ticks == 0u8 {
+            m.slide_ticks = traversal_ticks(hz, 350u32)
+            m.cooldown_ticks = traversal_ticks(hz, 900u32)
+        }
+    } else {
+        m.slide_ticks = 0u8
+    }
+    m.cooldown_ticks = tick_down(m.cooldown_ticks)
+    if m.slide_ticks > 0u8 {
+        input.move_x = 0i8
+        input.move_y = 0i8
+        config.ground_friction = 2.0f32
+        m.peek_m = 0.0f32
+    } else if can_move
+        && grounded
+        && !wants_jump
+        && ((intent.ads && input.move_x != 0i8) || !float.eq(m.peek_m, 0.0f32)) {
+        let (
+            shifted,
+            offset,
+        ) = peek_step(prev, mut input, intent.ads, m.peek_m, static_world, bodies, dt)
+        start = shifted
+        m.peek_m = offset
+    } else {
+        m.peek_m = 0.0f32
+    }
+    let mut next = start
+    physics.character.step_character(mut next, input, static_world, bodies, gravity, config, dt)
+    if free
+        && grounded
+        && !wants_jump
+        && start.ground_body_id == physics.contact.BODY_INDEX_STATIC {
+        next = step_riser(
+            start,
+            next,
+            ground_wish(start, next.stance, input, config, dt),
+            static_world,
+            bodies,
+            dt,
+        )
+    }
+    let supported = on_foot_ground(next)
+    if supported
+        && !grounded
+        && float.lt(
+            physics.math.v3_mul_add(prev.velocity, dt, gravity).y,
+            -SOLDIER_LANDING_MIN_VY_MPS,
+        ) {
+        next.velocity.x = next.velocity.x * SOLDIER_LANDING_SPEED_SCALE
+        next.velocity.z = next.velocity.z * SOLDIER_LANDING_SPEED_SCALE
+    }
+    if supported {
+        m.last_ground_y = next.position.y
+        m.spent = false
+        m.renewed = false
+        m.reach_ticks = 0u8
+    } else {
+        m.peek_m = 0.0f32
+        m.reach_ticks = if takeoff && forward && can_move {
+            traversal_ticks(hz, 300u32)
+        } else {
+            tick_down(m.reach_ticks)
+        }
+    }
+    let sliding = supported
+        && character_stance_to_u8(next.stance) == game_rules.STANCE_CROUCH
+        && float.ge(traversal_speed(next), 2.5f32)
+    m.slide_ticks = if sliding {
+        tick_down(m.slide_ticks)
+    } else {
+        0u8
+    }
+    (
+        keep_inside_map(mut next),
+        if free {
+            m
+        } else {
+            TRAVERSAL_ZERO
+        },
+    )
+}
+
+pub fn step_traversal(
+    prev: physics.character.Character,
+    motion: TraversalMotion,
+    intent: TraversalIntent,
+    world: voxel.World,
+    bodies: physics.body.BodyStore,
+    gravity: physics.math.Vec3,
+    hz: u32,
+    dt: f32,
+) -> (physics.character.Character, TraversalMotion) noalloc {
+    physics.voxel_collide.with_static_world(
+        world,
+        conquest_map.VOXEL_SIZE_M,
+        fn(
+            static_world: physics.shape.StaticWorld,
+        ) -> (physics.character.Character, TraversalMotion) noalloc {
+            step_traversal_static(prev, motion, intent, static_world, bodies, gravity, hz, dt)
+        },
+    )
+}
+
+/// Stateless adapter for existing callers. Only persistent callers can request a
+/// slide, renew an airborne reach, or hold and return a peek.
 pub fn step_soldier_static(
     prev: physics.character.Character,
     input: physics.character.CharacterInput,
@@ -417,65 +1085,15 @@ pub fn step_soldier_static(
     gravity: physics.math.Vec3,
     dt: f32,
 ) -> physics.character.Character noalloc {
-    let free = prev.active && prev.seated_body_id == physics.contact.BODY_INDEX_STATIC
-    if free && soldier_vaulting(prev) {
-        let mut moved = advance_vault(prev, input, static_world, bodies, dt)
-        return keep_inside_map(mut moved)
-    }
-    let was_on_ground = match prev.ground_state {
-        OnGround => true,
-        _ => false,
-    }
-    let wants_jump = input.jump || float.gt(prev.buffered_jump_time, 0.0f32)
-    let standing = match prev.stance {
-        Prone => false,
-        _ => true,
-    }
-    if free && was_on_ground && wants_jump && standing {
-        if let Some(dir) = vault_push_dir(input) {
-            if let Some(
-                (end, over),
-            ) = plan_vault(prev.position, prev.radius, dir, static_world, bodies) {
-                let mut start = prev
-                start.vault_start = prev.position
-                start.vault_end = end
-                start.vault_t = 0.0f32
-                start.ground_state = Vaulting
-                start.ground_body_id = physics.contact.BODY_INDEX_STATIC
-                start.stance = Crouch
-                start.jumped_since_grounded = over
-                // The vault spends the press, like a jump does.
-                start.buffered_jump_time = 0.0f32
-                let mut moved = advance_vault(start, input, static_world, bodies, dt)
-                return keep_inside_map(mut moved)
-            }
-        }
-    }
-    let mut next = prev
-    physics.character.step_character(
-        mut next,
-        input,
-        static_world,
-        bodies,
-        gravity,
-        SOLDIER_CONFIG,
-        dt,
-    )
-    // Landing slowdown: a step that began off walkable ground and ends on it, falling faster than
-    // `SOLDIER_LANDING_MIN_VY_MPS` after this tick's gravity, keeps 70% of its horizontal speed.
-    let landed = match next.ground_state {
-        OnGround => !was_on_ground,
-        _ => false,
-    }
-    if landed
-        && float.lt(
-            physics.math.v3_mul_add(prev.velocity, dt, gravity).y,
-            -SOLDIER_LANDING_MIN_VY_MPS,
-        ) {
-        next.velocity.x = next.velocity.x * SOLDIER_LANDING_SPEED_SCALE
-        next.velocity.z = next.velocity.z * SOLDIER_LANDING_SPEED_SCALE
-    }
-    keep_inside_map(mut next)
+    let mut motion = TRAVERSAL_ZERO
+    motion.previous_crouch = true
+    motion.renewed = true
+    let intent = TraversalIntent(input: input, alive: true, air: AIR_NONE, ads: false)
+    let (
+        ch,
+        _,
+    ) = step_traversal_static(prev, motion, intent, static_world, bodies, gravity, 60u32, dt)
+    ch
 }
 
 /// One soldier step against `SWISS WORKS` (`voxel_size_m = 0.5`).
