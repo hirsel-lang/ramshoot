@@ -29,13 +29,19 @@ pub const TANK_HE_MUZZLE_SPEED_MPS: f32 = 300.0
 pub const TANK_HE_DIRECT_DAMAGE: i32 = 450i32
 
 // An RPG-7 round striking a hull, before armour: a jeep (400 HP, 10%) dies to one, a heli (800 HP,
-// 25%) to two and a tank (1600 HP, 60%) to six. The blast at the strike point lands on soldiers.
-pub const RPG_DIRECT_VEHICLE_DAMAGE: i32 = 750i32
+// 25%) to two, and a tank (1000 HP) to four on its front, three on a side and two on its rear or
+// roof (`face_armor`). The blast at the strike point lands on soldiers.
+pub const RPG_DIRECT_VEHICLE_DAMAGE: i32 = 600i32
 
+// The main gun loads one HE shell every 3.2 s, rounded up to the first whole match tick.
 pub fn tank_he_reload_ticks(hz: u32) -> u32 noalloc {
-    // Round half a second up to the first whole match tick that may fire again.
-    hz / 2u32 + hz % 2u32
+    (hz * 16u32 + 4u32) / 5u32
 }
+
+// The turret slews at most this fast toward its gunner's aim (yaw about the hull, gun pitch).
+pub const TURRET_YAW_RATE_RAD_S: f32 = 1.6f32
+
+pub const TURRET_PITCH_RATE_RAD_S: f32 = 0.9f32
 
 // The crew of a wrecked tank or helicopter die with it; a wrecked jeep's crew take this much and
 // any survivors are thrown clear beside the wreck.
@@ -75,8 +81,8 @@ pub type VehicleSlot {
     phys_index: u32,
     hp: i32,
     max_hp: i32,
-    // Fraction of incoming damage absorbed by armor (0 = none, 1 = immune).
-    armor: f32,
+    // The match tick of the last blow that cost the hull health; None before the first.
+    last_damage_tick: Option[u32],
     seat_count: u8,
     seat_roles: Inline[SeatRole, 4],
     seats: Inline[u16, 4],
@@ -133,17 +139,103 @@ fn kind_seat_roles(kind: conquest_map.VehicleKind) -> Inline[SeatRole, 4] noallo
 pub fn kind_max_hp(kind: conquest_map.VehicleKind) -> i32 noalloc {
     match kind {
         Jeep => 400i32,
-        Tank => 1600i32,
+        Tank => 1000i32,
         Heli => 800i32,
     }
 }
 
-fn kind_armor(kind: conquest_map.VehicleKind) -> f32 noalloc {
+// How a blow meets a hull, which decides the fraction of it the armour turns.
+pub type HullBlow: cross =
+// A charge or a blast beside the hull: its all-round armour.
+    HullBlast
+    // A small-arms round: a jeep's and a heli's skin let it through (chip damage, the infantry's
+    // answer to a heli), a tank's plate turns it.
+    | HullRound
+    // A warhead or shell striking the hull at a point (map meters) along a direction: a tank's
+    // armour depends on the face it strikes (`struck_face`).
+    | HullStrike(math3d.Vec3, math3d.Vec3)
+
+// The face of a hull a strike lands on.
+pub type HullFace: key + cross = FaceFront | FaceSide | FaceRear | FaceTop
+
+// Fraction of a blast's damage the hull's armour absorbs (0 = none, 1 = immune).
+pub fn kind_armor(kind: conquest_map.VehicleKind) -> f32 noalloc {
     match kind {
         Jeep => 0.1,
-        Tank => 0.6,
+        Tank => 0.45,
         Heli => 0.25,
     }
+}
+
+// Fraction of a strike on `face` the armour absorbs. A tank is thick in front, thinner on its
+// flanks and thin behind and on its roof, so flanking pays; the light hulls are alike all round.
+pub fn face_armor(kind: conquest_map.VehicleKind, face: HullFace) -> f32 noalloc {
+    match kind {
+        Tank => match face {
+            FaceFront => 0.55,
+            FaceSide => 0.40,
+            FaceRear | FaceTop => 0.15,
+        },
+        _ => kind_armor(kind),
+    }
+}
+
+// A strike falling steeper than this below the horizontal (about 37 degrees) lands on the roof.
+const ROOF_STRIKE_SIN: f32 = 0.6
+
+// The face a strike travelling along `dir` lands on at `point_m` of a hull posed at `xf`: the
+// roof when it plunges onto the upper half, otherwise the front, rear or a flank by where the
+// point lies against the hull's box.
+pub fn struck_face(
+    kind: conquest_map.VehicleKind,
+    xf: physics.math.Transform,
+    point_m: math3d.Vec3,
+    dir: math3d.Vec3,
+) -> HullFace noalloc {
+    let local = physics.math.q_inv_rotate(xf.q, physics.math.v3_sub(point_m, xf.p))
+    let d = physics.math.q_inv_rotate(xf.q, physics.math.v3_normalize(dir))
+    if float.lt(d.y, -ROOF_STRIKE_SIN) && float.gt(local.y, 0.0) {
+        return FaceTop
+    }
+    let h = kind_half_extents_m(kind)
+    if float.ge(float.abs(local.z) / h.z, float.abs(local.x) / h.x) {
+        if float.gt(local.z, 0.0) {
+            FaceFront
+        } else {
+            FaceRear
+        }
+    } else {
+        FaceSide
+    }
+}
+
+// Fraction of `blow` hull `slot`'s armour absorbs.
+pub fn blow_armor(bf: Battlefield, slot: u32, blow: HullBlow) -> f32 noalloc {
+    let kind = bf.slots[slot].kind
+    match blow {
+        HullBlast => kind_armor(kind),
+        HullRound => if kind == Tank {
+            1.0
+        } else {
+            kind_armor(kind)
+        },
+        HullStrike(
+            point_m,
+            dir,
+        ) => face_armor(kind, struck_face(kind, vehicle_transform_phys(bf, slot), point_m, dir)),
+    }
+}
+
+// How long after a blow that cost it health a hull cannot be mended: repair is for the lulls
+// between fights, not for out-healing the rockets in one.
+pub const REPAIR_PAUSE_MS: u32 = 2500u32
+
+// Whether hull `slot` was hurt within the last `REPAIR_PAUSE_MS` at `hz` ticks a second.
+pub fn hull_under_fire(bf: Battlefield, slot: u32, hz: u32) -> bool noalloc {
+    let Some(at) = bf.slots[slot].last_damage_tick else {
+        return false
+    }
+    int.wrapping_sub(bf.tick, at) < hz * REPAIR_PAUSE_MS / 1000u32
 }
 
 // Chassis half extents in map meters.
@@ -455,7 +547,7 @@ fn empty_slot() -> VehicleSlot noalloc {
         phys_index: NO_SLOT,
         hp: 0i32,
         max_hp: 0i32,
-        armor: 0.0,
+        last_damage_tick: None,
         seat_count: 0u8,
         seat_roles: [Driver, Passenger, Passenger, Passenger],
         seats: [NO_OCCUPANT; 4],
@@ -532,7 +624,6 @@ fn fresh_slot(
     s.phys_index = phys_index
     s.max_hp = kind_max_hp(kind)
     s.hp = s.max_hp
-    s.armor = kind_armor(kind)
     s.seat_count = kind_seat_count(kind)
     s.seat_roles = kind_seat_roles(kind)
     s
@@ -1094,12 +1185,15 @@ pub fn set_drive_input(
 }
 
 // Tank cannon gunner (seat 1) aims the turret (yaw relative to hull, pitch clamped -10..+25 deg).
+// Over `dt` seconds the turret slews toward that aim by at most `TURRET_YAW_RATE_RAD_S` and
+// `TURRET_PITCH_RATE_RAD_S`, the short way round.
 pub fn set_turret_aim(
     mut bf: Battlefield,
     slot: u32,
     player: u16,
     yaw_rad: f32,
     pitch_rad: f32,
+    dt: f32,
 ) -> bool noalloc {
     match bf.slots[slot].kind {
         Tank => {},
@@ -1110,13 +1204,19 @@ pub fn set_turret_aim(
     if bf.slots[slot].destroyed || bf.slots[slot].seats[1] != player || player == NO_OCCUPANT {
         return false
     }
-    bf.slots[slot].turret_yaw = physics.math.b3_unwind_angle(yaw_rad)
+    let max_yaw = TURRET_YAW_RATE_RAD_S * dt
+    let max_pitch = TURRET_PITCH_RATE_RAD_S * dt
+    let yaw0 = bf.slots[slot].turret_yaw
+    let turn = physics.math.b3_unwind_angle(yaw_rad - yaw0)
     bf.slots[slot]
-        .turret_pitch = std.float.clamp(
+        .turret_yaw = physics.math.b3_unwind_angle(yaw0 + std.float.clamp(turn, -max_yaw, max_yaw))
+    let pitch = std.float.clamp(
         pitch_rad,
         -10.0 * physics.math.DEG_TO_RAD,
         25.0 * physics.math.DEG_TO_RAD,
     )
+    let pitch0 = bf.slots[slot].turret_pitch
+    bf.slots[slot].turret_pitch = pitch0 + std.float.clamp(pitch - pitch0, -max_pitch, max_pitch)
     true
 }
 
@@ -1165,8 +1265,8 @@ pub fn tank_muzzle_at(
 // A round's life: `ROUND_MAX_FLIGHT_S` from its launch tick.
 pub const ROUND_MAX_FLIGHT_S: u32 = 4u32
 
-// A cannon gunner fires at most every half second and an RPG every three, and each round flies
-// at most `ROUND_MAX_FLIGHT_S`, so twelve slots per owner never run out.
+// A cannon gunner fires at most every 3.2 s and an RPG every three, and each round flies at most
+// `ROUND_MAX_FLIGHT_S`, so twelve slots per owner never run out.
 pub const ROUNDS_PER_OWNER: u64 = 12u64
 
 type Round: cross {
@@ -1517,6 +1617,7 @@ pub fn step_round(
                     r.owner,
                     game_rules.WPN_TANK_HE,
                     TANK_HE_DIRECT_DAMAGE,
+                    HullStrike(impact_m, dir),
                 )
             } else if r.weapon_id == game_rules.WPN_RPG7 {
                 damage_vehicle(
@@ -1526,6 +1627,7 @@ pub fn step_round(
                     r.owner,
                     game_rules.WPN_RPG7,
                     RPG_DIRECT_VEHICLE_DAMAGE,
+                    HullStrike(impact_m, dir),
                 )
             } else {
                 0i32
@@ -1634,10 +1736,6 @@ fn no_terrain_edit() -> conquest_map.TerrainEditOutcome noalloc {
 }
 
 // ---------------------------------------------------------------- damage & destruction
-// Applies `raw_damage` (pre-armor) to a vehicle. On the lethal hit the hull is wrecked, the
-// `game_rules` `EvVehicleDestroyed` event is recorded, and every occupant is ejected beside the
-// wreck and takes the wreck's damage (`wreck_kills_crew`, `JEEP_WRECK_CREW_DAMAGE`), credited to the
-// attacker with the destroying weapon. Returns the actual hull HP lost.
 // Mends a live hull by up to `hp` points, never past its full health. Returns the points
 // restored: none for a wreck, an empty slot or a hull already at full health.
 pub fn repair_vehicle(mut bf: Battlefield, slot: u32, hp: i32) -> i32 noalloc {
@@ -1652,6 +1750,11 @@ pub fn repair_vehicle(mut bf: Battlefield, slot: u32, hp: i32) -> i32 noalloc {
     restored
 }
 
+// Applies `raw_damage` (pre-armor) to a vehicle, less what its armour turns of `blow`
+// (`blow_armor`). On the lethal hit the hull is wrecked, the `game_rules` `EvVehicleDestroyed`
+// event is recorded, and every occupant is ejected beside the wreck and takes the wreck's damage
+// (`wreck_kills_crew`, `JEEP_WRECK_CREW_DAMAGE`), credited to the attacker with the destroying
+// weapon. Returns the actual hull HP lost.
 pub fn damage_vehicle(
     mut bf: Battlefield,
     mut m: game_rules.ConquestMatch,
@@ -1659,6 +1762,7 @@ pub fn damage_vehicle(
     attacker: u16,
     weapon_id: u8,
     raw_damage: i32,
+    blow: HullBlow,
 ) -> i32 {
     if slot >= bf.slot_count
         || !bf.slots[slot].active
@@ -1679,7 +1783,7 @@ pub fn damage_vehicle(
         return 0i32
     }
     let raw_f: f32 = float.from_int(raw)
-    let absorbed = raw_f * (1.0 - bf.slots[slot].armor)
+    let absorbed = raw_f * (1.0 - blow_armor(bf, slot, blow))
     let dmg_r: Result[i32, FloatError] = float.to_int(float.round(absorbed))
     let Ok(after_armor) = dmg_r else {
         return 0i32
@@ -1687,6 +1791,9 @@ pub fn damage_vehicle(
     let dmg = order.min(after_armor, bf.slots[slot].hp)
     bf.slots[slot].hp = bf.slots[slot].hp - dmg
     bf.slots[slot].last_attacker = attacker
+    if dmg > 0i32 {
+        bf.slots[slot].last_damage_tick = Some(bf.tick)
+    }
     if bf.slots[slot].hp > 0i32 {
         return dmg
     }
