@@ -31,7 +31,7 @@ players to the desktop downloads in the latest GitHub release.
 `.github/workflows/site.yml` runs `deploy/deploy-site.sh` on each push to `main`
 that touches `site/`, the brand assets or the site deploy files, using the
 `FLY_SITE_API_TOKEN` deploy token scoped to the site app, then checks that
-`ramshoot.hirsel.ai` serves the new `index.html`, `/play/` and `/install.sh`.
+`ramshoot.hirsel.ai` serves the new `index.html` and `/install.sh`.
 
 `deploy/site/install.sh` is the install and update command
 (`curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh`). It resolves the latest

@@ -76,8 +76,7 @@ copyButton(el('install-copy'), el('install-command'));
     alt.href = linux;
     alt.textContent = 'Linux x86-64 (.tar.gz) ↓';
   }
-  el('install-os').textContent =
-    os === 'other' ? 'macOS · Linux · or play in browser' : os + ' detected';
+  el('install-os').textContent = os === 'other' ? 'macOS · Linux' : os + ' detected';
 }
 function svgNode(parent, name, attrs) {
   const node = document.createElementNS('http://www.w3.org/2000/svg', name);

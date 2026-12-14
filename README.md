@@ -8,7 +8,7 @@ Install or update on Linux x86-64 or macOS Apple Silicon:
 curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh
 ```
 
-Or [play in the browser](https://ramshoot.hirsel.ai/play/) with no install · [Downloads](https://github.com/hirsel-lang/ramshoot/releases/latest) · [ramshoot.hirsel.ai](https://ramshoot.hirsel.ai/)
+[Downloads](https://github.com/hirsel-lang/ramshoot/releases/latest) · [ramshoot.hirsel.ai](https://ramshoot.hirsel.ai/)
 
 | Component | Specs |
 | --- | --- |

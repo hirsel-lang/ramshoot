@@ -175,11 +175,11 @@ detect_platform() {
         Darwin/x86_64)
             # A Rosetta shell on Apple Silicon reports x86_64.
             if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" != 1 ]; then
-                die "Ramshoot for macOS needs Apple Silicon. Play in your browser at https://ramshoot.hirsel.ai/play/"
+                die "Ramshoot for macOS requires Apple Silicon (arm64, macOS 26+); see https://github.com/hirsel-lang/ramshoot/releases/latest"
             fi
             ;;
         Linux/x86_64 | Linux/amd64) ;;
-        *) die "no Ramshoot build for $kernel $arch yet. Play in your browser at https://ramshoot.hirsel.ai/play/" ;;
+        *) die "no native Ramshoot build for $kernel $arch yet (requires Linux x86_64 or macOS Apple Silicon 26+); see https://github.com/hirsel-lang/ramshoot/releases/latest" ;;
     esac
     case $kernel in
         Darwin)
