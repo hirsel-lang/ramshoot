@@ -497,18 +497,19 @@ pub fn kind_controller(
                 )
             }
             if kind == Tank {
-                // 9 t tracked hull: ~3.5 m/s^2 tractive limit, 14 m/s top speed, 6 m/s pivot.
-                v.max_drive_force = 32000.0
+                // 9 t tracked hull: ~4 m/s^2 tractive limit, 14 m/s top speed, 6 m/s pivot.
+                // `steer_tank_hull` turns it.
+                v.max_drive_force = 36000.0
                 v.max_brake_force = 60000.0
                 v.max_speed = 14.0
                 v.pivot_speed = 6.0
             } else {
-                // 1.4 t utility jeep: ~8 m/s^2 launch, 30 m/s top speed.
-                v.max_drive_force = 11000.0
-                v.max_brake_force = 16000.0
+                // 1.4 t utility jeep: ~9.5 m/s^2 launch, 30 m/s top speed, stiff anti-roll bars.
+                v.max_drive_force = 13500.0
+                v.max_brake_force = 22000.0
                 v.max_speed = 30.0
-                v.anti_roll_bars[0].stiffness = 20000.0
-                v.anti_roll_bars[1].stiffness = 20000.0
+                v.anti_roll_bars[0].stiffness = 32000.0
+                v.anti_roll_bars[1].stiffness = 32000.0
             }
             let n: u64 = int.widen(v.wheel_count)
             for wi in 0u64 .. n {
@@ -527,6 +528,63 @@ pub fn kind_controller(
             v.heli.air_drag = physics.vehicle.HELI_CONFIG_DEFAULT.air_drag
             v
         },
+    }
+}
+
+// A driver's keys ask full lock; past walking pace that asks a jeep's tyres for more grip than
+// they have and flips it. Keyboard lock is held to the front-wheel angle that corners at
+// `JEEP_KEY_LATERAL_MPS2` on the jeep's wheelbase; the handbrake frees `JEEP_HANDBRAKE_LOCK` of
+// lock for a skid turn.
+pub const JEEP_KEY_LATERAL_MPS2: f32 = 6.5f32
+
+pub const JEEP_HANDBRAKE_LOCK: f32 = 0.6f32
+
+// A tank's tracks cannot scrub its hull round on their own: their grip resists more yaw moment
+// than all eight drives give. A driver's steer turns it toward `TANK_PIVOT_RAD_S` in place and
+// `TANK_MOVING_TURN_RAD_S` on the move, both slower than the turret slews, through a yaw torque
+// that closes the gap in about 1 / `TANK_YAW_GAIN` s.
+pub const TANK_PIVOT_RAD_S: f32 = 0.9f32
+
+pub const TANK_MOVING_TURN_RAD_S: f32 = 0.6f32
+
+const TANK_YAW_GAIN: f32 = 32.0f32
+
+// The steer `kind` takes from a driver's key `steer` in [-1, 1] at `forward_mps` along the hull.
+pub fn keyboard_steer(
+    kind: conquest_map.VehicleKind,
+    steer: f32,
+    forward_mps: f32,
+    handbrake: bool,
+) -> f32 noalloc {
+    match kind {
+        Jeep => {
+            let v = float.abs(forward_mps)
+            // Physics' wheeled lock: 35 degrees up to 5 m/s, easing to 12 degrees at 30 m/s.
+            let lock_deg = if float.le(v, 5.0) {
+                35.0f32
+            } else if float.ge(v, 30.0) {
+                12.0f32
+            } else {
+                35.0f32 - 23.0f32 * (v - 5.0f32) / 25.0f32
+            }
+            let wheelbase = 2.0f32 * kind_ride_dims(Jeep).half_base_m
+            let grip_rad = physics.math.b3_atan2(
+                JEEP_KEY_LATERAL_MPS2 * wheelbase,
+                float.max_f32(v * v, 0.01f32),
+            )
+            let grip = std.float.clamp(
+                grip_rad / (lock_deg * physics.math.DEG_TO_RAD),
+                0.15f32,
+                1.0f32,
+            )
+            let limit = if handbrake {
+                float.max_f32(grip, JEEP_HANDBRAKE_LOCK)
+            } else {
+                grip
+            }
+            steer * limit
+        },
+        Tank | Heli => steer,
     }
 }
 
@@ -1917,6 +1975,31 @@ pub fn notify_terrain_edits(
     conquest_map.clear_pending_terrain_edits(mut d)
 }
 
+// Turns a driven tank toward the yaw rate its driver's steer asks (`TANK_PIVOT_RAD_S`).
+fn steer_tank_hull(mut bf: Battlefield, slot: u32) noalloc {
+    let id = bf.slots[slot].body
+    let input = bf.veh_inputs[bf.slots[slot].phys_index]
+    let steer = std.float.clamp(input.steer, -1.0f32, 1.0f32)
+    if float.lt(float.abs(steer), 0.05f32) {
+        return
+    }
+    let rate = if float.lt(float.abs(input.throttle), 0.1f32) {
+        TANK_PIVOT_RAD_S
+    } else {
+        TANK_MOVING_TURN_RAD_S
+    }
+    let xf = vehicle_transform_phys(bf, slot)
+    let spin = physics.math.q_inv_rotate(xf.q, bf.world.bodies.states.angular_velocity[id.index])
+    let yaw = bf.world.bodies.sims.inertia_local[id.index].yy
+        * TANK_YAW_GAIN
+        * (steer * rate - spin.y)
+    physics.body.apply_torque(
+        mut bf.world.bodies,
+        id,
+        physics.math.q_rotate(xf.q, v3(0.0, yaw, 0.0)),
+    )
+}
+
 // One match tick: vehicle controllers and Box3D Soft Step against the map, then turret reload.
 // Allocation-free, so client prediction steps it in its frame loop.
 pub fn step_battlefield(mut bf: Battlefield, grid: voxel.World, dt: f32) noalloc {
@@ -1935,6 +2018,9 @@ pub fn step_battlefield(mut bf: Battlefield, grid: voxel.World, dt: f32) noalloc
         if v.kind == Heli && v.seats[0] != NO_OCCUPANT && !v.destroyed {
             pilot_inputs[v.phys_index] = bf.veh_inputs[v.phys_index]
             guard_heli_pilot(mut bf, grid, slot)
+        }
+        if v.kind == Tank && v.seats[0] != NO_OCCUPANT && !v.destroyed {
+            steer_tank_hull(mut bf, slot)
         }
     }
     physics.step_world_with_voxels(mut bf.world, grid, bf.char_inputs, bf.veh_inputs, dt)
