@@ -2,7 +2,13 @@
 
 Ramshoot is a 254-player first-person shooter built around 120 Hz conquest and a destructible voxel battlefield. The game and simulation are written entirely in Hirsel.
 
-**[Download for Linux x86-64 or macOS Apple Silicon](https://github.com/hirsel-lang/ramshoot/releases/latest)** · [ramshoot.hirsel.ai](https://ramshoot.hirsel.ai/)
+Install or update on Linux x86-64 or macOS Apple Silicon:
+
+```sh
+curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh
+```
+
+Or [play in the browser](https://ramshoot.hirsel.ai/play/) with no install · [Downloads](https://github.com/hirsel-lang/ramshoot/releases/latest) · [ramshoot.hirsel.ai](https://ramshoot.hirsel.ai/)
 
 | Component | Specs |
 | --- | --- |
@@ -12,27 +18,30 @@ Ramshoot is a 254-player first-person shooter built around 120 Hz conquest and a
 
 See the [254-player benchmark](BENCH-254.md) for tick measurements and the [architecture](DESIGN.md) for implementation details.
 
-## Play on Linux
+## Install and update
 
-Extract `ramshoot-linux-x86_64.tar.gz` from the release and run `./play-ramshoot.sh` inside the extracted directory to open the lobby (pass `--solo` for a local match with bots).
+The install command downloads the latest release, checks it against the release's `SHA256SUMS.txt` and installs it without `sudo`. Run it again, or run `ramshoot --update`, to update in place; it reports the old and new version and downloads nothing when you already have the latest. `ramshoot --version` prints the installed release.
 
-For an application menu entry, install [the launcher template](assets/brand/ramshoot.desktop.example) as `~/.local/share/applications/ramshoot.desktop` and set `Exec` to the full path of `play-ramshoot.sh`. Install [the 256 px icon](assets/brand/icon-256.png) as `~/.local/share/icons/hicolor/256x256/apps/ramshoot.png`.
+| | Linux x86-64 | macOS Apple Silicon |
+| --- | --- | --- |
+| Requires | Wayland, a Vulkan 1.3 driver, PipeWire | macOS 26 (Tahoe) or newer |
+| Game | `~/.local/share/ramshoot` | `/Applications/Ramshoot.app`, or `~/Applications` when `/Applications` is not writable |
+| Launch | App launcher (XDG desktop entry and icon) or `ramshoot` | Spotlight, Launchpad or `ramshoot` |
 
-## Play on macOS
-
-Requires **Apple Silicon (arm64)** and **macOS 26 (Tahoe) or newer**.
-
-1. Download `ramshoot-macos-arm64.tar.gz` from the [latest release](https://github.com/hirsel-lang/ramshoot/releases/latest).
-2. Extract it and clear the browser quarantine attribute once in Terminal (the alpha bundle is ad-hoc signed, not notarized):
+`ramshoot` lands in `~/.local/bin` (on macOS, `/usr/local/bin` when that is on your `PATH` and writable). Pass options through `sh -s --`: `--version v0.5.8-alpha` installs a specific release, `--force` reinstalls and `--uninstall` removes the game, the command and the launcher entry.
 
 ```sh
-tar -xzf ramshoot-macos-arm64.tar.gz
-xattr -dr com.apple.quarantine ramshoot-macos-arm64
+curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall
 ```
 
-3. Double-click `ramshoot-macos-arm64/Ramshoot.app` in Finder (or drag `Ramshoot.app` into `/Applications`) to open the lobby.
+Run `ramshoot` to open the lobby, or `ramshoot --solo` for a local match with bots. Voice capture stays closed until you press Push-to-Talk or switch to Open Mic, keeping Bluetooth headphones in stereo audio mode until you talk.
 
-You can also launch from Terminal with `./ramshoot-macos-arm64/play-ramshoot.sh` (lobby) or `./ramshoot-macos-arm64/ramshoot-client --solo` (local match with bots), or symlink `ramshoot-client` onto your `PATH`. Voice capture stays closed until you press Push-to-Talk or switch to Open Mic, keeping Bluetooth headphones in stereo audio mode until you talk.
+### Manual downloads
+
+The [latest release](https://github.com/hirsel-lang/ramshoot/releases/latest) has `ramshoot-linux-x86_64.tar.gz`, `ramshoot-macos-arm64.dmg`, `ramshoot-macos-arm64.tar.gz` and `SHA256SUMS.txt`.
+
+- **Linux:** extract the tarball and run `./play-ramshoot.sh` inside it.
+- **macOS:** open the `.dmg` and drag `Ramshoot.app` onto `Applications`. The alpha is ad-hoc signed, not notarized, so clear the download quarantine once before the first launch: `xattr -dr com.apple.quarantine /Applications/Ramshoot.app`. The install command needs no such step, because `curl` does not quarantine what it downloads.
 
 ## Build from source
 

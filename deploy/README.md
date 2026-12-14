@@ -31,4 +31,23 @@ players to the desktop downloads in the latest GitHub release.
 `.github/workflows/site.yml` runs `deploy/deploy-site.sh` on each push to `main`
 that touches `site/`, the brand assets or the site deploy files, using the
 `FLY_SITE_API_TOKEN` deploy token scoped to the site app, then checks that
-`ramshoot.hirsel.ai` serves the new `index.html`.
+`ramshoot.hirsel.ai` serves the new `index.html`, `/play/` and `/install.sh`.
+
+`deploy/site/install.sh` is the install and update command
+(`curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh`). It resolves the latest
+tag from the `/releases/latest` redirect, which is not a rate-limited API call,
+checks the tarball against the release's `SHA256SUMS.txt`, and compares the tag
+with the `VERSION` file inside the installed bundle to skip a current install.
+
+## Releases
+
+1. Run **Build Ramshoot playtest artifact** at the release commit with
+   `version` set to the tag and `build_macos` on:
+   `gh workflow run build-client-artifact.yml --ref main -f version=v0.5.8-alpha -f build_macos=true`.
+   The `version` input fills each bundle's `VERSION` file and the app's
+   `CFBundleShortVersionString`; the macOS job also builds the drag-to-Applications
+   `ramshoot-macos-arm64.dmg`.
+2. Publish that run: `deploy/publish-release.sh v0.5.8-alpha <run-id> [notes.md]`.
+   It requires a successful run whose bundles carry that tag, refuses a tag that
+   points elsewhere, writes `SHA256SUMS.txt` over both tarballs and the disk image,
+   and creates the release as latest.

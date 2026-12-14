@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the static landing page and /play/ WebGPU client, then deploy to hirsel-ramshoot-site.
+# Build the static landing page, install.sh and /play/ WebGPU client, then deploy to hirsel-ramshoot-site.
 # Match machines keep running: the game server replays page paths to this app (server_app/status_http.hirsel).
 set -euo pipefail
 

@@ -1,4 +1,4 @@
-"""Build the static landing page, icons, and /play/ WebGPU client that deploy/deploy-site.sh ships to hirsel-ramshoot-site."""
+"""Build the static landing page, icons, install.sh, and /play/ WebGPU client that deploy/deploy-site.sh ships to hirsel-ramshoot-site."""
 import argparse
 from pathlib import Path
 import re
@@ -35,8 +35,9 @@ WEB_CLIENT_REQUIRED = [
     "client_sdk/compute.wasm",
 ]
 RELEASE_BASE = "https://github.com/hirsel-lang/ramshoot/releases/latest/download"
-RELEASE_ASSETS = {"LINUX": "ramshoot-linux-x86_64.tar.gz", "MACOS": "ramshoot-macos-arm64.tar.gz",
+RELEASE_ASSETS = {"LINUX": "ramshoot-linux-x86_64.tar.gz", "MACOS": "ramshoot-macos-arm64.dmg",
                   "CHECKSUM": "SHA256SUMS.txt"}
+INSTALLER = ROOT / "deploy" / "site" / "install.sh"
 
 
 def assemble(site: Path, web_client: Path) -> None:
@@ -55,6 +56,7 @@ def assemble(site: Path, web_client: Path) -> None:
     (site / "icons").mkdir(parents=True)
     (site / "index.html").write_text(html)
     shutil.copyfile(HERE / "site.js", site / "site.js")
+    shutil.copyfile(INSTALLER, site / "install.sh")
     for name, filename in BRAND_ASSETS:
         shutil.copyfile(BRAND / filename, site / "icons" / name)
     shutil.copyfile(BRAND / "favicon.ico", site / "favicon.ico")

@@ -1,94 +1,93 @@
 #!/usr/bin/env bash
+# Publish the bundles one "Build Ramshoot playtest artifact" run built as a GitHub release.
+#
+#   deploy/publish-release.sh <tag> <run-id> [notes.md]
+#
+# The run must have succeeded with build_macos on and version=<tag>. The release gets
+# both tarballs, the macOS disk image and a SHA256SUMS.txt over all three, which
+# deploy/site/install.sh and the site's download links read.
 set -euo pipefail
 
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-HIRSEL=${HIRSEL:-/workspace/code/ramshoot-toolchain/CURRENT/hirsel}
 repo=${RAMSHOOT_RELEASE_REPO:-hirsel-lang/ramshoot}
+workflow='Build Ramshoot playtest artifact'
 
-if [[ $# != 1 || ( $1 == -* && $1 != --build-only ) ]]; then
-    printf 'Usage: %s <release-tag | --build-only>\n' "$0" >&2
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    printf 'Usage: %s <release-tag> <run-id> [notes.md]\n' "$0" >&2
     exit 2
 fi
 tag=$1
-HIRSEL=$(realpath -- "$(command -v -- "$HIRSEL")")
-release_sha=$(git rev-parse HEAD)
-require_release_source() {
-    local changes
-    changes=$(git status --porcelain --untracked-files=normal)
-    if [[ $(git rev-parse HEAD) != "$release_sha" || -n $changes ]]; then
-        printf 'Release qualification requires a clean checkout of %s\n' "$release_sha" >&2
-        exit 1
-    fi
-}
-if [[ $tag != --build-only ]]; then
-    require_release_source
+run=$2
+notes=${3:-}
+if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    printf 'Release tags look like v0.5.8-alpha, not %s\n' "$tag" >&2
+    exit 2
 fi
-# The workflow's qualify job runs the laws at this SHA; do not run them again here.
-
-bundle=ramshoot-linux-x86_64
-target=x86_64-unknown-linux-gnu
-mkdir -p target/releases
-stage=$(mktemp -d "$PWD/target/releases/.stage.XXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
-
-mkdir -p "$stage/libexec"
-"$HIRSEL" build client_app --locked --release --target "$target" -o "$stage/libexec/ramshoot-game"
-"$HIRSEL" build server_app --locked --release --target "$target" -o "$stage/ramshoot-server"
-
-# DNS grants require the Hirsel resolver broker. Ship it so players need no toolchain.
-install -m755 "$HIRSEL" "$stage/libexec/hirsel"
-"${STRIP:-strip}" --strip-debug "$stage/libexec/hirsel"
-"${CC:-cc}" -O2 -Wall -Wextra -Werror deploy/linux-client.c -o "$stage/ramshoot-client"
-toolchain=$(dirname -- "$(realpath -- "$HIRSEL")")
-if [[ -d "$toolchain/notices" ]]; then
-    cp -a -- "$toolchain/notices" "$stage/libexec/notices"
-else
-    mkdir -p "$stage/libexec/notices"
-    commit=$(jq -er '.commit' "$toolchain/hirsel-build.json")
-    git -C "${HIRSEL_SOURCE:-/workspace/code/hirsellang}" archive "$commit" LICENSE NOTICES.md third-party |
-        tar -x -C "$stage/libexec/notices"
+if [[ -n $notes && ! -f $notes ]]; then
+    printf 'No release notes file at %s\n' "$notes" >&2
+    exit 2
 fi
-rm -f -- "$stage/libexec/ramshoot-game.hirsel-debug"
 
-cat > "$stage/play-ramshoot.sh" <<'SH'
-#!/bin/sh
-set -eu
-exec "$(dirname -- "$(realpath -- "$0")")/ramshoot-client" "$@"
-SH
-chmod +x "$stage/play-ramshoot.sh"
-
-install -Dm644 assets/music.rsopus "$stage/assets/music.rsopus"
-install -Dm644 assets/brand/icon-256.png "$stage/assets/brand/icon-256.png"
-install -Dm644 assets/brand/ramshoot.desktop.example "$stage/assets/brand/ramshoot.desktop.example"
-tar -czf "$stage/$bundle.tar.gz" -C "$stage" \
-    ramshoot-client ramshoot-server play-ramshoot.sh assets libexec
-(
-    cd -- "$stage"
-    sha256sum "$bundle.tar.gz" > SHA256SUMS.txt
-)
-mv -- "$stage/$bundle.tar.gz" "$stage/SHA256SUMS.txt" target/releases/
-if [[ $tag == --build-only ]]; then
-    exit 0
+read -r run_name run_conclusion release_sha < <(
+    gh run view "$run" --repo "$repo" --json workflowName,conclusion,headSha \
+        --jq '[.workflowName, .conclusion, .headSha] | map(gsub(" "; "_")) | join(" ")')
+if [[ $run_name != "${workflow// /_}" || $run_conclusion != success ]]; then
+    printf 'Run %s is "%s" with conclusion %s; publish a successful "%s" run\n' \
+        "$run" "${run_name//_/ }" "$run_conclusion" "$workflow" >&2
+    exit 1
 fi
-require_release_source
-# An existing tag, including an annotated tag, must point to the qualified source.
+
+# An existing tag, including an annotated tag, must point to the built source.
 # gh release create ignores --target when the tag already exists.
 tag_ref="refs/tags/$tag"
-git check-ref-format "$tag_ref"
 tag_refs=$(git ls-remote "https://github.com/$repo.git" "$tag_ref" "$tag_ref^{}")
 tag_sha=$(awk -v ref="$tag_ref" '$2 == ref { tag = $1 } $2 == ref "^{}" { peeled = $1 }
     END { print (peeled ? peeled : tag) }' <<< "$tag_refs")
 if [[ -n $tag_sha && $tag_sha != "$release_sha" ]]; then
-    printf 'Release tag %s points to %s, expected %s\n' "$tag" "$tag_sha" "$release_sha" >&2
+    printf 'Release tag %s points to %s, but run %s built %s\n' "$tag" "$tag_sha" "$run" "$release_sha" >&2
     exit 1
 fi
-assets=("target/releases/$bundle.tar.gz" target/releases/SHA256SUMS.txt)
+
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+gh run download "$run" --repo "$repo" --dir "$stage/artifacts"
+
+assets=(ramshoot-linux-x86_64.tar.gz ramshoot-macos-arm64.tar.gz ramshoot-macos-arm64.dmg)
+for asset in "${assets[@]}"; do
+    found=$(find "$stage/artifacts" -type f -name "$asset")
+    if [[ $(wc -l <<< "$found") != 1 || -z $found ]]; then
+        printf 'Run %s has no single %s; rerun it with build_macos enabled\n' "$run" "$asset" >&2
+        exit 1
+    fi
+    mv -- "$found" "$stage/$asset"
+done
+
+# Each bundle names its release; the installer trusts that file for update checks.
+check_version() {
+    local archive=$1 member=$2 got
+    got=$(tar -xzOf "$stage/$archive" "$member")
+    if [[ $got != "$tag" ]]; then
+        printf '%s carries version %s, not %s\n' "$archive" "$got" "$tag" >&2
+        exit 1
+    fi
+}
+check_version ramshoot-linux-x86_64.tar.gz ramshoot-linux-x86_64/VERSION
+check_version ramshoot-macos-arm64.tar.gz ramshoot-macos-arm64/Ramshoot.app/Contents/Resources/VERSION
+
+(cd -- "$stage" && sha256sum -- "${assets[@]}" > SHA256SUMS.txt)
+cat "$stage/SHA256SUMS.txt"
+files=("${assets[@]/#/$stage/}" "$stage/SHA256SUMS.txt")
+
 if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
     if [[ $tag_sha != "$release_sha" ]]; then
         printf 'Existing release %s has no tag at %s\n' "$tag" "$release_sha" >&2
         exit 1
     fi
-    gh release upload "$tag" --repo "$repo" "${assets[@]}"
+    gh release upload "$tag" --repo "$repo" --clobber "${files[@]}"
 else
-    gh release create "$tag" --repo "$repo" --target "$release_sha" --latest --title "$tag" "${assets[@]}"
+    notes_args=(--notes "Install or update: curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh")
+    if [[ -n $notes ]]; then
+        notes_args=(--notes-file "$notes")
+    fi
+    gh release create "$tag" --repo "$repo" --target "$release_sha" --latest --title "Ramshoot $tag" \
+        "${notes_args[@]}" "${files[@]}"
 fi

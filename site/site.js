@@ -36,22 +36,49 @@ async function refresh() {
 }
 document.addEventListener('visibilitychange', refresh);
 refresh();
-el('copy').onclick = async () => {
-  const node = el('address'),
-    label = el('copy').lastElementChild;
-  try {
-    await navigator.clipboard.writeText(node.textContent);
-    label.textContent = 'Copied ✓';
-  } catch {
-    const selection = getSelection(),
-      range = document.createRange();
-    range.selectNodeContents(node);
-    selection.removeAllRanges();
-    selection.addRange(range);
-    label.textContent = 'Selected';
+// Copy the text of `node`; select it instead where the clipboard is unavailable.
+function copyButton(button, node) {
+  const label = button.lastElementChild,
+    idle = label.textContent;
+  button.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(node.textContent);
+      label.textContent = 'Copied ✓';
+    } catch {
+      const selection = getSelection(),
+        range = document.createRange();
+      range.selectNodeContents(node);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      label.textContent = 'Selected';
+    }
+    setTimeout(() => (label.textContent = idle), 1800);
+  };
+}
+copyButton(el('copy'), el('address'));
+copyButton(el('install-copy'), el('install-command'));
+// Lead with the visitor's own build; the install command is the same everywhere.
+{
+  const ua = navigator.userAgentData?.platform || navigator.platform || navigator.userAgent;
+  const os = /android|iphone|ipad/i.test(navigator.userAgent)
+    ? 'other'
+    : /mac/i.test(ua) && navigator.maxTouchPoints < 2
+      ? 'macOS'
+      : /linux|x11/i.test(ua)
+        ? 'Linux'
+        : 'other';
+  if (os === 'macOS') {
+    const main = el('download'),
+      alt = el('download-alt'),
+      linux = main.href;
+    main.href = alt.href;
+    main.firstChild.textContent = 'Download for macOS Apple Silicon (.dmg) ';
+    alt.href = linux;
+    alt.textContent = 'Linux x86-64 (.tar.gz) ↓';
   }
-  setTimeout(() => (label.textContent = 'Copy ↗'), 1800);
-};
+  el('install-os').textContent =
+    os === 'other' ? 'macOS · Linux · or play in browser' : os + ' detected';
+}
 function svgNode(parent, name, attrs) {
   const node = document.createElementNS('http://www.w3.org/2000/svg', name);
   for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
