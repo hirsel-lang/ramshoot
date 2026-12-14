@@ -1,9 +1,15 @@
 import { createRamshootBrowserApp } from './client_app.mjs';
 import { inviteCode, quickPlayTarget } from './online_match.mjs';
+import { describeWebGpuIssue, probeWebGpuSupport } from './webgpu_init.mjs';
 
 const params = new URLSearchParams(location.search);
 const canvas = document.getElementById('viewport');
 const overlay = document.getElementById('overlay');
+const webgpuNotice = document.getElementById('webgpu-notice');
+const webgpuTitle = document.getElementById('webgpu-title');
+const webgpuBody = document.getElementById('webgpu-body');
+const webgpuHint = document.getElementById('webgpu-hint');
+const webgpuRetryBtn = document.getElementById('webgpu-retry');
 const quickBtn = document.getElementById('quick-btn');
 const quickNote = document.getElementById('quick-note');
 const refreshBtn = document.getElementById('refresh-btn');
@@ -34,11 +40,17 @@ let bootEpoch = 0;
 window.addEventListener('error', (e) => pageErrors.push(String(e.message || e.error || e)));
 window.addEventListener('unhandledrejection', (e) => pageErrors.push(String(e.reason?.stack || e.reason || e)));
 
+let webGpuIssue = null;
+let checkingWebGpu = false;
+let webGpuProbeEpoch = 0;
+
 const app = createRamshootBrowserApp({
   canvas,
   onStatus(text, isErr = false) {
-    statusEl.textContent = text;
-    statusEl.classList.toggle('err', !!isErr);
+    setStatus(text, !!isErr);
+  },
+  onWebGpuUnavailable(err) {
+    showWebGpuNotice(err);
   },
   onEnd: showMenu,
 });
@@ -51,14 +63,55 @@ const opts = {
 };
 
 function setStatus(text, isErr = false) {
+  statusEl.hidden = false;
   statusEl.textContent = text;
   statusEl.classList.toggle('err', isErr);
 }
 
-function setMenuEnabled(enabled) {
-  for (const control of overlay.querySelectorAll('button, input')) {
-    control.disabled = !enabled || control.dataset.closed === '1';
+function showWebGpuNotice(err) {
+  webGpuIssue = err;
+  const info = describeWebGpuIssue(err);
+  webgpuTitle.textContent = info.title;
+  webgpuBody.textContent = info.body;
+  webgpuHint.textContent = info.hint;
+  webgpuNotice.hidden = false;
+  statusEl.hidden = true;
+  statusEl.classList.remove('err');
+  setMenuEnabled(bootEpoch === menuEpoch);
+}
+
+function clearWebGpuNotice() {
+  if (!webGpuIssue && webgpuNotice.hidden) return;
+  webGpuIssue = null;
+  webgpuNotice.hidden = true;
+  if (statusEl.hidden) setStatus('Ready');
+  setMenuEnabled(bootEpoch === menuEpoch);
+}
+
+async function checkWebGpu() {
+  const epoch = ++webGpuProbeEpoch;
+  checkingWebGpu = true;
+  setMenuEnabled(bootEpoch === menuEpoch);
+  const res = await probeWebGpuSupport();
+  if (epoch !== webGpuProbeEpoch) return;
+  checkingWebGpu = false;
+  if (res.ok) {
+    clearWebGpuNotice();
+  } else {
+    showWebGpuNotice(res.error);
   }
+}
+
+function setMenuEnabled(enabled) {
+  const canPlay = enabled && !webGpuIssue;
+  for (const control of overlay.querySelectorAll('.servers button, .servers input')) {
+    if (control === refreshBtn) {
+      control.disabled = !enabled;
+    } else {
+      control.disabled = !canPlay || control.dataset.closed === '1';
+    }
+  }
+  webgpuRetryBtn.disabled = !enabled || checkingWebGpu;
 }
 
 function serverOpen(row) {
@@ -132,6 +185,7 @@ function showMenu() {
   leaveBtn.hidden = true;
   overlay.classList.remove('hidden');
   refreshServers();
+  if (!webGpuIssue) checkWebGpu();
 }
 
 async function boot(mode = 'offline', options = {}) {
@@ -141,6 +195,7 @@ async function boot(mode = 'offline', options = {}) {
   leaveBtn.hidden = false;
   const admission = await app.start({ ...opts, ...options, mode });
   if (epoch === bootEpoch) {
+    clearWebGpuNotice();
     overlay.classList.add('hidden');
     inviteBtn.hidden = !app.invite();
   }
@@ -182,9 +237,10 @@ async function leave() {
   bootEpoch++;
   await app.stop();
   showMenu();
-  setStatus('Ready');
+  if (!webGpuIssue) setStatus('Ready');
 }
 
+webgpuRetryBtn.addEventListener('click', () => { checkWebGpu(); });
 quickBtn.addEventListener('click', () => { boot('online', { target: { kind: 'quick' } }).catch(() => {}); });
 refreshBtn.addEventListener('click', () => { refreshServers(); });
 codeForm.addEventListener('submit', joinByCode);

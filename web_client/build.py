@@ -55,6 +55,7 @@ SHELL_FILES = [
     "index.html",
     "boot.mjs",
     "client_app.mjs",
+    "webgpu_init.mjs",
     "online_match.mjs",
     "server_worker.mjs",
     "web_audio.mjs",

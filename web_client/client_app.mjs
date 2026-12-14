@@ -6,6 +6,11 @@ import { load as loadClientSdk } from './client_sdk/index.js';
 import { domCodeToEvdev, domButtonToBindCode, BIND_MOUSE } from './input_map.mjs';
 import { createWebAudio } from './web_audio.mjs';
 import { openOnlineMatch } from './online_match.mjs';
+import {
+  createHgfxContext,
+  isWebGpuUnavailableError,
+  requestWebGpuAdapter,
+} from './webgpu_init.mjs';
 
 const LIMITS = Object.freeze({ bytes: 240_000_000n, steps: 20_000_000_000n });
 const STORAGE_UPLOAD = hgfx.USAGE_STORAGE | hgfx.USAGE_HOST_RING;
@@ -180,7 +185,12 @@ function buildResourceIds(psos, shared, frame, targets) {
   };
 }
 
-export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = () => {} }) {
+export function createRamshootBrowserApp({
+  canvas,
+  onStatus = () => {},
+  onWebGpuUnavailable = null,
+  onEnd = () => {},
+}) {
   const audio = createWebAudio();
   const errors = [];
   let ctx = null;
@@ -252,7 +262,11 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = 
   function recordError(err) {
     const msg = String(err && err.stack || err);
     errors.push(msg);
-    onStatus(err.message || String(err), true);
+    if (isWebGpuUnavailableError(err) && onWebGpuUnavailable) {
+      onWebGpuUnavailable(err);
+    } else {
+      onStatus(err.message || String(err), true);
+    }
   }
 
   function failMatch(err) {
@@ -624,6 +638,9 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = 
     onStatus('Initializing WebGPU & Wasm32 modules...');
     video = { samples, shadow_px: shadowPx, scale_pct: 100, brightness: 1.0 };
 
+    const adapterPick = await requestWebGpuAdapter();
+    signal.throwIfAborted();
+
     const [localAdmission, clientBinding, shaderLib, stencilBuf] = await Promise.all([
       mode === 'offline' ? startOffline(signal, { bots, tickHz, seed, playerName }) : null,
       fetch('./client_sdk/compute.wasm', { signal }).then(response => loadClientSdk(response)),
@@ -635,7 +652,7 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = 
     ]);
 
     signal.throwIfAborted();
-    ctx = await hgfx.create({ canvas, flags: hgfx.FLAG_VALIDATION });
+    ctx = await createHgfxContext(hgfx, { canvas, flags: hgfx.FLAG_VALIDATION }, adapterPick);
     signal.throwIfAborted();
     checkOk(await ctx.loadShaderLibrary(shaderLib), ctx, 'loadShaderLibrary');
     psos = await createAllPipelines(ctx, colorFmt, video.samples);
