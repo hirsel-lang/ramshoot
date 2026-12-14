@@ -27,7 +27,19 @@ pub const TEAM_B_U8: u8 = 2u8
 /// TeamNone represents an unassigned player or a neutral capture point.
 pub type Team: codec + key + cross = TeamNone | TeamA | TeamB
 
-pub type MatchPhase: cross = Warmup | Live | Ended(Team)
+// A team holding every active flag bleeds the other this many times faster, so a stomp ends
+// briskly instead of grinding out its last few hundred tickets.
+pub const MERCY_BLEED_MULTIPLIER: i32 = 3i32
+
+// Overtime opens when the round clock runs out, or a team falls to this many tickets or fewer,
+// while a flag is contested.
+pub const OVERTIME_TICKET_THRESHOLD: i32 = 15i32
+
+pub const OVERTIME_SECONDS: u32 = 15u32
+
+/// `Overtime` carries the ticks left in its grace window. While it lasts flags still capture but
+/// the round clock and flag bleed hold, and only a team running out of tickets ends the match.
+pub type MatchPhase: cross = Warmup | Live | Overtime(u32) | Ended(Team)
 
 pub type CapturePoint: cross {
     id: u8,
@@ -71,6 +83,8 @@ pub type ConquestState: cross {
     team_b_hq_z: f32,
     captures_a: u32,
     captures_b: u32,
+    // A match grants one overtime; once spent, the next end condition ends it.
+    overtime_spent: bool,
 }
 
 pub fn team_to_u8(t: Team) -> u8 {
@@ -179,6 +193,7 @@ pub fn new_conquest_state(tick_hz: u32, warmup_ticks: u32, round_ticks: u32) -> 
         team_b_hq_z: 0.0f32,
         captures_a: 0u32,
         captures_b: 0u32,
+        overtime_spent: false,
     )
 }
 
@@ -269,11 +284,96 @@ pub fn conquest_accumulate_player_presence(
     }
 }
 
+/// Whether flags capture: in the live round and through its overtime.
 pub fn conquest_is_live(c: ConquestState) -> bool {
     match c.phase {
-        Live => true,
-        _ => false,
+        Live | Overtime(_) => true,
+        Warmup | Ended(_) => false,
     }
+}
+
+/// Ticks left in the overtime grace window, or 0 outside overtime.
+pub fn conquest_overtime_ticks(c: ConquestState) -> u32 {
+    match c.phase {
+        Overtime(left) => left,
+        _ => 0u32,
+    }
+}
+
+pub fn conquest_any_contested(c: ConquestState) -> bool {
+    let count: u64 = int.widen(c.point_count)
+    for i in 0u64 .. count {
+        if c.points[i].active != 0u8 && c.points[i].contested {
+            return true
+        }
+    }
+    false
+}
+
+fn conquest_active_count(c: ConquestState) -> u8 {
+    let mut n: u8 = 0u8
+    let count: u64 = int.widen(c.point_count)
+    for i in 0u64 .. count {
+        if c.points[i].active != 0u8 {
+            n += 1u8
+        }
+    }
+    n
+}
+
+/// Tickets the trailing team loses per bleed interval: one per flag of the leader's majority,
+/// `MERCY_BLEED_MULTIPLIER` times that while the leader holds every active flag.
+pub fn conquest_bleed_per_interval(c: ConquestState) -> i32 {
+    let owned_a = conquest_count_owned(c, TeamA)
+    let owned_b = conquest_count_owned(c, TeamB)
+    let (lead, trail) = if owned_a >= owned_b {
+        (owned_a, owned_b)
+    } else {
+        (owned_b, owned_a)
+    }
+    let diff: i32 = int.widen(lead - trail)
+    if lead == conquest_active_count(c) && diff > 0i32 {
+        diff * MERCY_BLEED_MULTIPLIER
+    } else {
+        diff
+    }
+}
+
+// The phase the round ends in now, or None while it plays on: a team out of tickets loses, and
+// once the clock has run out the team with more tickets wins.
+fn conquest_end_phase(c: ConquestState) -> Option[MatchPhase] {
+    if c.tickets_a <= 0i32 && c.tickets_b <= 0i32 {
+        Some(Ended(TeamNone))
+    } else if c.tickets_a <= 0i32 {
+        Some(Ended(TeamB))
+    } else if c.tickets_b <= 0i32 {
+        Some(Ended(TeamA))
+    } else if c.round_ticks_remaining == 0u32 {
+        if c.tickets_a > c.tickets_b {
+            Some(Ended(TeamA))
+        } else if c.tickets_b > c.tickets_a {
+            Some(Ended(TeamB))
+        } else {
+            Some(Ended(TeamNone))
+        }
+    } else {
+        None
+    }
+}
+
+// Whether a live round turns to overtime this tick instead of playing on or ending: a flag is
+// contested, the match has not spent its overtime, no team is out of tickets, and the clock has
+// run out or a team is down to `OVERTIME_TICKET_THRESHOLD`.
+fn conquest_overtime_due(c: ConquestState) -> bool {
+    !c.overtime_spent
+        && c.tickets_a > 0i32
+        && c.tickets_b > 0i32
+        && (
+            c.round_ticks_remaining == 0u32
+                || c.tickets_a <= OVERTIME_TICKET_THRESHOLD
+                || c.tickets_b <= OVERTIME_TICKET_THRESHOLD
+        )
+        && conquest_any_contested(c)
 }
 
 pub fn conquest_step_flags(mut c: ConquestState, mut transitions: Inline[FlagTransition, 8]) -> u8 {
@@ -393,19 +493,18 @@ pub fn conquest_step_phase_and_bleed(mut c: ConquestState) {
             }
         },
         Live => {
-            let owned_a = conquest_count_owned(c, TeamA)
-            let owned_b = conquest_count_owned(c, TeamB)
-            if owned_a != owned_b {
+            let bleed = conquest_bleed_per_interval(c)
+            if bleed > 0i32 {
                 c.bleed_accum_ticks += 1u32
                 if c.bleed_accum_ticks >= c.bleed_interval_ticks {
                     c.bleed_accum_ticks = 0u32
-                    if owned_a > owned_b {
-                        let diff: i32 = int.widen(owned_a - owned_b)
-                        conquest_drain_ticket(mut c, TeamB, diff)
+                    let trailing = if conquest_count_owned(c, TeamA)
+                        > conquest_count_owned(c, TeamB) {
+                        TeamB
                     } else {
-                        let diff: i32 = int.widen(owned_b - owned_a)
-                        conquest_drain_ticket(mut c, TeamA, diff)
+                        TeamA
                     }
+                    conquest_drain_ticket(mut c, trailing, bleed)
                 }
             } else {
                 c.bleed_accum_ticks = 0u32
@@ -413,20 +512,30 @@ pub fn conquest_step_phase_and_bleed(mut c: ConquestState) {
             if c.round_ticks_remaining > 0u32 {
                 c.round_ticks_remaining -= 1u32
             }
-            if c.tickets_a <= 0i32 && c.tickets_b <= 0i32 {
-                c.phase = Ended(TeamNone)
-            } else if c.tickets_a <= 0i32 {
-                c.phase = Ended(TeamB)
-            } else if c.tickets_b <= 0i32 {
-                c.phase = Ended(TeamA)
-            } else if c.round_ticks_remaining == 0u32 {
-                if c.tickets_a > c.tickets_b {
-                    c.phase = Ended(TeamA)
-                } else if c.tickets_b > c.tickets_a {
-                    c.phase = Ended(TeamB)
-                } else {
-                    c.phase = Ended(TeamNone)
+            if conquest_overtime_due(c) {
+                c.overtime_spent = true
+                c.phase = Overtime(OVERTIME_SECONDS * c.tick_hz)
+            } else if let Some(end) = conquest_end_phase(c) {
+                c.phase = end
+            }
+        },
+        // The clock and bleed hold. Overtime closes when its window runs out or no flag is
+        // contested any longer, and the round then ends or plays on as its tickets and clock say.
+        Overtime(left) => {
+            let remaining = if left > 0u32 {
+                left - 1u32
+            } else {
+                0u32
+            }
+            let out_of_tickets = c.tickets_a <= 0i32 || c.tickets_b <= 0i32
+            if out_of_tickets || remaining == 0u32 || !conquest_any_contested(c) {
+                c.bleed_accum_ticks = 0u32
+                c.phase = match conquest_end_phase(c) {
+                    Some(end) => end,
+                    None => Live,
                 }
+            } else {
+                c.phase = Overtime(remaining)
             }
         },
         Ended(_) => {},

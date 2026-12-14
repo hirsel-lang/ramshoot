@@ -242,6 +242,115 @@ pub fn hull_under_fire(bf: Battlefield, slot: u32, hz: u32) -> bool noalloc {
     int.wrapping_sub(bf.tick, at) < hz * REPAIR_PAUSE_MS / 1000u32
 }
 
+// A hull below a quarter of its health is crippled: it limps, slower and weaker, and the HUD and
+// effects show it smoking. A wreck is not crippled, it is destroyed.
+pub fn hull_crippled(hp: i32, max_hp: i32) -> bool noalloc {
+    hp > 0i32 && hp * 4i32 < max_hp
+}
+
+pub fn vehicle_crippled(bf: Battlefield, slot: u32) -> bool noalloc {
+    slot < bf.slot_count
+        && !bf.slots[slot].destroyed
+        && hull_crippled(bf.slots[slot].hp, bf.slots[slot].max_hp)
+}
+
+// The share of its drive a crippled hull keeps: throttle for the ground hulls, which caps their
+// top speed and their pull alike, and cyclic for the heli. Steering, brakes and collective keep
+// full authority, so a limping hull can still turn, stop and land.
+pub const CRIPPLED_DRIVE_SCALE: f32 = 0.8f32
+
+pub fn crippled_drive_input(
+    kind: conquest_map.VehicleKind,
+    input: physics.vehicle.VehicleInput,
+) -> physics.vehicle.VehicleInput noalloc {
+    let mut out = input
+    match kind {
+        Heli => {
+            out.pitch = input.pitch * CRIPPLED_DRIVE_SCALE
+            out.roll = input.roll * CRIPPLED_DRIVE_SCALE
+        },
+        Jeep | Tank => {
+            out.throttle = input.throttle * CRIPPLED_DRIVE_SCALE
+        },
+    }
+    out
+}
+
+// How a hit sounds and shows on a hull: a tank's front plate turns a strike aside with a ping,
+// its flanks take a plain hit, and a strike on its thin rear or roof, or any blow that gets
+// through a light hull's skin, is a heavy penetrating crunch.
+pub type ArmorHitClass: codec + key + cross = ArmorRicochet | ArmorHit | ArmorPenetration
+
+pub fn face_hit_class(kind: conquest_map.VehicleKind, face: HullFace) -> ArmorHitClass noalloc {
+    match kind {
+        Tank => match face {
+            FaceFront => ArmorRicochet,
+            FaceSide => ArmorHit,
+            FaceRear | FaceTop => ArmorPenetration,
+        },
+        Jeep | Heli => ArmorPenetration,
+    }
+}
+
+// The class of `blow` on hull `slot`: a round off a tank's plate ricochets, a blast beside a hull
+// is a plain hit, and a strike is classed by the face it lands on.
+pub fn blow_hit_class(bf: Battlefield, slot: u32, blow: HullBlow) -> ArmorHitClass noalloc {
+    let kind = bf.slots[slot].kind
+    match blow {
+        HullBlast => ArmorHit,
+        HullRound => if kind == Tank {
+            ArmorRicochet
+        } else {
+            ArmorHit
+        },
+        HullStrike(
+            point_m,
+            dir,
+        ) => face_hit_class(
+            kind,
+            struck_face(kind, vehicle_transform_phys(bf, slot), point_m, dir),
+        ),
+    }
+}
+
+// What `raw` damage leaves after armour absorbing `armor` of it, rounded to whole health.
+pub fn armored_damage(raw: i32, armor: f32) -> i32 noalloc {
+    let raw_f: f32 = float.from_int(raw)
+    let dmg_r: Result[i32, FloatError] = float.to_int(float.round(raw_f * (1.0 - armor)))
+    match dmg_r {
+        Ok(d) => d,
+        Error(_) => 0i32,
+    }
+}
+
+// The class of a hull hit read back from the health it cost, for a client that hears only the
+// weapon and the damage: a tank's RPG and cannon strikes deal a distinct amount per face, so the
+// face is recovered exactly; any other damage on a tank (a blast, a killing blow capped at the
+// health left) is a plain hit, and damage through a light hull's skin penetrates.
+pub fn strike_hit_class(
+    kind: conquest_map.VehicleKind,
+    weapon_id: u8,
+    dealt: i32,
+) -> ArmorHitClass noalloc {
+    if kind != Tank {
+        return ArmorPenetration
+    }
+    let raw = if weapon_id == game_rules.WPN_RPG7 {
+        RPG_DIRECT_VEHICLE_DAMAGE
+    } else if weapon_id == game_rules.WPN_TANK_HE {
+        TANK_HE_DIRECT_DAMAGE
+    } else {
+        0i32
+    }
+    let faces: Inline[HullFace, 3] = [FaceFront, FaceSide, FaceRear]
+    for face in faces {
+        if raw > 0i32 && armored_damage(raw, face_armor(Tank, face)) == dealt {
+            return face_hit_class(Tank, face)
+        }
+    }
+    ArmorHit
+}
+
 // Chassis half extents in map meters.
 // The tank turret in the body frame at turret yaw 0: it slews about +Y through `pivot_m` and
 // fills the box `lo_m`..`hi_m`, from the hull roof to the turret roof and from the bustle to the
@@ -1255,7 +1364,8 @@ pub fn try_exit_seat(
 }
 
 // ---------------------------------------------------------------- controls
-// Driver (Jeep/Tank seat 0) or Pilot (Heli seat 0) controls; refused for any other occupant.
+// Driver (Jeep/Tank seat 0) or Pilot (Heli seat 0) controls; refused for any other occupant. A
+// crippled hull takes them at `crippled_drive_input`.
 pub fn set_drive_input(
     mut bf: Battlefield,
     slot: u32,
@@ -1269,7 +1379,11 @@ pub fn set_drive_input(
         return false
     }
     let pi: u64 = int.widen(bf.slots[slot].phys_index)
-    bf.veh_inputs[pi] = input
+    bf.veh_inputs[pi] = if vehicle_crippled(bf, slot) {
+        crippled_drive_input(bf.slots[slot].kind, input)
+    } else {
+        input
+    }
     true
 }
 
@@ -1871,13 +1985,7 @@ pub fn damage_vehicle(
     if raw <= 0i32 {
         return 0i32
     }
-    let raw_f: f32 = float.from_int(raw)
-    let absorbed = raw_f * (1.0 - blow_armor(bf, slot, blow))
-    let dmg_r: Result[i32, FloatError] = float.to_int(float.round(absorbed))
-    let Ok(after_armor) = dmg_r else {
-        return 0i32
-    }
-    let dmg = order.min(after_armor, bf.slots[slot].hp)
+    let dmg = order.min(armored_damage(raw, blow_armor(bf, slot, blow)), bf.slots[slot].hp)
     bf.slots[slot].hp = bf.slots[slot].hp - dmg
     bf.slots[slot].last_attacker = attacker
     if dmg > 0i32 {

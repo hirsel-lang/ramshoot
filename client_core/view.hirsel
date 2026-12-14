@@ -394,6 +394,7 @@ pub type ShownMatch {
     presented: PresentedReplica,
     camera: ViewCamera,
     chase: ChaseCamera,
+    kick: ViewKick,
 }
 
 pub fn new_shown_match(take first: ClientView) -> ShownMatch {
@@ -403,6 +404,7 @@ pub fn new_shown_match(take first: ClientView) -> ShownMatch {
         presented: take presented,
         camera: new_view_camera(),
         chase: new_chase_camera(),
+        kick: new_view_kick(),
     )
 }
 
@@ -417,7 +419,176 @@ pub fn adopt_client_view(mut shown: ShownMatch, take incoming: ClientView) {
     }
     next.voip = shown.view.voip
     camera_adopt(mut shown.camera, next.camera)
+    let feet = next.own.capsule.position
+    let eye = math3d.vec3.new(feet.x, feet.y + shown.camera.eye_height_m, feet.z)
+    view_kick_observe(
+        mut shown.kick,
+        next.audio,
+        eye,
+        server.u16_angle_to_rad(next.own.cmd.yaw_q16),
+    )
     shown.view = take next
+}
+
+// ---------------------------------------------------------------------------------------------
+// Impact kick
+// ---------------------------------------------------------------------------------------------
+/// Angular frequency of the impact kick's critically damped spring: a kick from rest peaks
+/// 1/omega = 42 ms after it lands, never swings back past rest, and is under 2 % of its peak by
+/// 300 ms, so blasts punch the view without leaving it swaying.
+pub const KICK_OMEGA_RAD_S: f32 = 24.0f32
+
+/// The most any axis of the view is kicked, however many blasts land together: two degrees.
+pub const KICK_MAX_RAD: f32 = 0.035f32
+
+/// The peak pitch of a blast on the listener, before falloff.
+pub const KICK_BLAST_RAD: f32 = 0.030f32
+
+/// A blast kicks out to four times its splash radius, and never less than this far.
+pub const KICK_BLAST_MIN_REACH_M: f32 = 12.0f32
+
+/// A structure coming down kicks within this far, at most this hard for 300 cells or more.
+pub const KICK_COLLAPSE_REACH_M: f32 = 16.0f32
+
+pub const KICK_COLLAPSE_RAD: f32 = 0.012f32
+
+/// The kick of 50 damage or more taken; lighter hits kick in proportion, down to 30 %.
+pub const KICK_HURT_RAD: f32 = 0.020f32
+
+const E_F32: f32 = 2.7182817f32
+
+/// The presented view's impact kick: (pitch up, yaw, roll toward the right ear) in radians and
+/// their rates as of `at_ns`, and the peaks of kicks observed since. Only the shown camera reads
+/// it: aim, prediction and every replicated angle are untouched.
+pub type ViewKick {
+    angle: math3d.Vec3,
+    rate: math3d.Vec3,
+    pending: math3d.Vec3,
+    at_ns: Option[u64],
+}
+
+pub fn new_view_kick() -> ViewKick noalloc {
+    ViewKick(
+        angle: math3d.vec3.zero(),
+        rate: math3d.vec3.zero(),
+        pending: math3d.vec3.zero(),
+        at_ns: None,
+    )
+}
+
+// A kick of peak `peak` from a source at view-relative bearing `rel` (0 ahead, +pi/2 right): the
+// view is thrown up and turned and tilted away from the source.
+fn kick_from(mut kick: ViewKick, peak: f32, rel: f32) noalloc {
+    let (side, ahead) = std.float.sin_cos_f32(rel)
+    let p = kick.pending
+    kick
+        .pending = math3d.vec3.new(
+        std.float.clamp(
+            p.x + peak * (0.55f32 + 0.45f32 * float.abs(ahead)),
+            -KICK_MAX_RAD,
+            KICK_MAX_RAD,
+        ),
+        std.float.clamp(p.y - 0.35f32 * peak * side, -KICK_MAX_RAD, KICK_MAX_RAD),
+        std.float.clamp(p.z - 0.6f32 * peak * side, -KICK_MAX_RAD, KICK_MAX_RAD),
+    )
+}
+
+fn kick_falloff(eye: math3d.Vec3, at: math3d.Vec3, reach_m: f32) -> f32 noalloc {
+    let d = math3d.vec3.length(math3d.vec3.sub(eye, at))
+    if !float.lt(d, reach_m) {
+        return 0.0f32
+    }
+    let s = 1.0f32 - d / reach_m
+    s * s
+}
+
+fn kick_rel(eye: math3d.Vec3, at: math3d.Vec3, yaw_rad: f32) -> f32 noalloc {
+    let bearing = physics.math.b3_atan2(at.z - eye.z, at.x - eye.x)
+    physics.math.b3_unwind_angle(bearing - yaw_rad)
+}
+
+/// Queues the kicks of a published view's events on an eye at `eye` looking along `yaw_rad`:
+/// blasts and collapses by distance, and damage taken by its amount and bearing. The ring is read
+/// in place; its events still go to the mixer.
+pub fn view_kick_observe(
+    mut kick: ViewKick,
+    ring: AudioEventRing,
+    eye: math3d.Vec3,
+    yaw_rad: f32,
+) noalloc {
+    for i in 0u64 .. ring.count {
+        let Some(event) = ring.slots[(ring.head + i) % AUDIO_EVENT_CAPACITY] else {
+            continue
+        }
+        match event {
+            EvExplosion(_, at, radius) => {
+                let reach = std.float.max_f32(4.0f32 * radius, KICK_BLAST_MIN_REACH_M)
+                let s = kick_falloff(eye, at, reach)
+                if float.gt(s, 0.0f32) {
+                    kick_from(mut kick, KICK_BLAST_RAD * s, kick_rel(eye, at, yaw_rad))
+                }
+            },
+            EvVoxelCollapse(at, removed) => {
+                let s = kick_falloff(eye, at, KICK_COLLAPSE_REACH_M)
+                if float.gt(s, 0.0f32) {
+                    let cells: f32 = float.from_int(removed)
+                    let size = std.float.clamp(cells / 300.0f32, 0.25f32, 1.0f32)
+                    kick_from(mut kick, KICK_COLLAPSE_RAD * size * s, kick_rel(eye, at, yaw_rad))
+                }
+            },
+            EvHurt(damage, bearing) => {
+                let dmg: f32 = float.from_int(damage)
+                let share = std.float.clamp(dmg / 50.0f32, 0.3f32, 1.0f32)
+                kick_from(
+                    mut kick,
+                    KICK_HURT_RAD * share,
+                    physics.math.b3_unwind_angle(bearing - yaw_rad),
+                )
+            },
+            _ => {},
+        }
+    }
+}
+
+// One axis of the critically damped spring `t` seconds on from angle `x0` at rate `v0`.
+fn kick_axis(x0: f32, v0: f32, t: f32) -> (f32, f32) noalloc {
+    let w = KICK_OMEGA_RAD_S
+    let decay = std.float.exp2_f32(-w * t * 1.442695f32)
+    let b = v0 + w * x0
+    ((x0 + b * t) * decay, (v0 - w * b * t) * decay)
+}
+
+// The rate that throws an axis at rest to `peak` 1/omega later.
+fn kick_rate(peak: f32) -> f32 noalloc {
+    peak * KICK_OMEGA_RAD_S * E_F32
+}
+
+/// The kick at `now` (pitch, yaw, roll in radians, each within `KICK_MAX_RAD`), springing the
+/// pending kicks from their observed peaks. Allocation-free, once per presented frame.
+pub fn view_kick_at(mut kick: ViewKick, now: u64) -> math3d.Vec3 noalloc {
+    let t = match kick.at_ns {
+        Some(at) => (float.from_int(now - order.min(now, at)) : f32) / 1000000000.0f32,
+        None => 0.0f32,
+    }
+    let (px, pv) = kick_axis(kick.angle.x, kick.rate.x, t)
+    let (yx, yv) = kick_axis(kick.angle.y, kick.rate.y, t)
+    let (rx, rv) = kick_axis(kick.angle.z, kick.rate.z, t)
+    let cap = kick_rate(KICK_MAX_RAD)
+    let p = kick.pending
+    kick.angle = math3d.vec3.new(px, yx, rx)
+    kick
+        .rate = math3d.vec3.new(
+        std.float.clamp(pv + kick_rate(p.x), -cap, cap),
+        std.float.clamp(yv + kick_rate(p.y), -cap, cap),
+        std.float.clamp(rv + kick_rate(p.z), -cap, cap),
+    )
+    kick.pending = math3d.vec3.zero()
+    kick.at_ns = Some(now)
+    math3d.vec3.new(
+        std.float.clamp(px, -KICK_MAX_RAD, KICK_MAX_RAD),
+        std.float.clamp(yx, -KICK_MAX_RAD, KICK_MAX_RAD),
+        std.float.clamp(rx, -KICK_MAX_RAD, KICK_MAX_RAD),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
