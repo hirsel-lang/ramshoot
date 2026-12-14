@@ -276,12 +276,13 @@ struct pixelInput_0
 {
     @location(0) p_rel_0 : vec3<f32>,
     @interpolate(flat) @location(1) normal_0 : vec3<f32>,
-    @interpolate(flat) @location(7) albedo_0 : vec3<f32>,
+    @interpolate(flat) @location(8) albedo_0 : vec3<f32>,
     @location(3) uv_1 : vec2<f32>,
     @interpolate(flat) @location(4) role_0 : u32,
     @interpolate(flat) @location(5) glyph_0 : u32,
     @interpolate(flat) @location(6) aux_0 : f32,
     @interpolate(flat) @location(2) mode_1 : u32,
+    @interpolate(flat) @location(7) rim_0 : f32,
 };
 
 struct Trixel_0
@@ -674,6 +675,11 @@ fn fs_mesh_main( _S9 : pixelInput_0, @builtin(position) clip_pos_0 : vec4<f32>) 
     else
     {
         lit_rgb_1 = lit_rgb_0;
+    }
+    if(((_S9.rim_0) > 0.5f))
+    {
+        var fres_0 : f32 = pow(1.0f - saturate(abs(dot(n_0, normalize(cam_0.cam_eye_0.xyz - _S9.p_rel_0)))), 2.0f);
+        lit_rgb_1 = lit_rgb_1 * vec3<f32>((1.0f + 0.23999999463558197f * fres_0)) + albedo_1 * vec3<f32>((0.05000000074505806f * fres_0));
     }
     if((_S9.mode_1) != u32(2))
     {

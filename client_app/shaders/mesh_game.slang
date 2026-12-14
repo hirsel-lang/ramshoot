@@ -67,6 +67,8 @@ struct MeshMainVsOut {
     nointerpolation uint glyph : TEXCOORD5;
     nointerpolation float aux : TEXCOORD6;
     nointerpolation uint   mode   : TEXCOORD2;
+    // 1 on another soldier's body (rig models 0..3), 0 elsewhere: the Fresnel rim's gate.
+    nointerpolation float  rim    : TEXCOORD7;
 };
 
 [shader("vertex")]
@@ -97,6 +99,7 @@ MeshMainVsOut vs_mesh_main(
     o.normal   = n;
     o.albedo   = unpack_srgb_rgba8(color_rgba8).rgb;
     o.mode     = v.mesh == 16 ? 3 : g_pc.mode;
+    o.rim      = (v.mesh <= 3u && g_pc.mode != 2u) ? 1.0 : 0.0;
     return o;
 }
 
@@ -138,6 +141,14 @@ float4 fs_mesh_main(MeshMainVsOut i) : SV_Target0 {
     float3 lit_rgb = albedo * (combat_light(g_heap.buffers[NonUniformResourceIndex(frame.tex_and_buf_ids0.y)],frame.counts_and_buf_ids1.x,i.p_rel,n,0) + bounce + sun_diff * frame.sun_color_and_intensity.rgb * frame.sun_color_and_intensity.w);
 
     if (i.mode == 2 && i.role == 3) lit_rgb += albedo * i.aux * 6;
+    // Soldiers' silhouettes lift off the voxels: a view-angle Fresnel rim brightens faces turning
+    // away from the eye, up to a 0.24 luminance boost at grazing faces, plus a little of their own
+    // colour so a soldier in shadow still has an edge.
+    if (i.rim > 0.5) {
+        float3 V = normalize(cam.cam_eye.xyz - i.p_rel);
+        float fres = pow(1.0 - saturate(abs(dot(n, V))), 2.0);
+        lit_rgb = lit_rgb * (1.0 + 0.24 * fres) + albedo * (0.05 * fres);
+    }
     // Viewmodel (mode == 2) skips distant aerial perspective fog.
     if (i.mode != 2u) {
         float dist = length(i.p_rel - cam.cam_eye.xyz);

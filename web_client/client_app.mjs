@@ -229,8 +229,25 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = 
     lastFrameMs: 0,
     frameTotalMs: 0,
     admission: null,
+    deadSinceMs: null,
   });
   let state = initialState();
+
+  // game_rules.LIFE_DEAD; the deploy map follows the death camera's look at the killer.
+  const LIFE_DEAD = 2;
+  const DEATH_CAMERA_MS = 2500;
+
+  // The audio scene for this frame, as desktop: the deploy map (dead past the death camera)
+  // silences the battlefield, a released pointer (the pause menu) ducks it, play is full.
+  function audioScene(lifeState, nowMs) {
+    if (lifeState === LIFE_DEAD) {
+      state.deadSinceMs ??= nowMs;
+      if (nowMs - state.deadSinceMs >= DEATH_CAMERA_MS) return 'deploy';
+    } else {
+      state.deadSinceMs = null;
+    }
+    return isLocked() ? 'match' : 'paused';
+  }
 
   function recordError(err) {
     const msg = String(err && err.stack || err);
@@ -286,6 +303,7 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = 
     const onPointerUp = (e) => syncButtons(e.buttons, e.timeStamp);
     const onContextMenu = (e) => e.preventDefault();
     const onVisibility = () => {
+      audio.setHidden(document.visibilityState === 'hidden');
       if (!worker) return;
       if (document.visibilityState === 'hidden') {
         worker.postMessage({ type: 'suspend' });
@@ -294,6 +312,7 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = 
       }
     };
     const onPageHide = () => {
+      audio.setHidden(true);
       worker?.postMessage({ type: 'suspend' });
     };
     const onBlur = () => {
@@ -409,6 +428,7 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = 
       if (online && performance.now() - lastSnapshotAt > 5000) {
         throw new Error('The match stopped sending snapshots. Choose Online Play to rejoin.');
       }
+      audio.setScene(audioScene(state.lastHud?.life_state, performance.now()));
       if (out.audio_events.length > 0) {
         state.audioEventsTotal += out.audio_events.length;
         audio.playEvents(out.audio_events, state.lastCamera);
@@ -502,6 +522,7 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = 
       const camF32 = new Float32Array(camBytes.buffer, camBytes.byteOffset, camBytes.byteLength / 4);
       checkOk(ctx.latchAndSubmit(frame.camera, 0, camF32), ctx, 'latchAndSubmit');
 
+      audio.setScene(audioScene(out.hud_summary.life_state, performance.now()));
       if (out.audio_events.length > 0) {
         state.audioEventsTotal += out.audio_events.length;
         audio.playEvents(out.audio_events, out.camera);

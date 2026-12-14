@@ -101,12 +101,13 @@ struct MeshMainVsOut_0
     @builtin(position) clip_pos_0 : vec4<f32>,
     @location(0) p_rel_0 : vec3<f32>,
     @interpolate(flat) @location(1) normal_0 : vec3<f32>,
-    @interpolate(flat) @location(7) albedo_0 : vec3<f32>,
+    @interpolate(flat) @location(8) albedo_0 : vec3<f32>,
     @location(3) uv_0 : vec2<f32>,
     @interpolate(flat) @location(4) role_0 : u32,
     @interpolate(flat) @location(5) glyph_0 : u32,
     @interpolate(flat) @location(6) aux_0 : f32,
     @interpolate(flat) @location(2) mode_1 : u32,
+    @interpolate(flat) @location(7) rim_0 : f32,
 };
 
 struct PosedVertex_0
@@ -243,6 +244,23 @@ fn vs_mesh_main(@builtin(vertex_index) vertex_id_0 : u32, @builtin(instance_inde
         _S29 = g_pc_0.mode_0;
     }
     o_0.mode_1 = _S29;
+    if(((_S16.mesh_0) <= u32(3)))
+    {
+        _S11 = (g_pc_0.mode_0) != u32(2);
+    }
+    else
+    {
+        _S11 = false;
+    }
+    if(_S11)
+    {
+        _S26 = 1.0f;
+    }
+    else
+    {
+        _S26 = 0.0f;
+    }
+    o_0.rim_0 = _S26;
     return o_0;
 }
 
