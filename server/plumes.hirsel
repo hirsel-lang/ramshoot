@@ -1,0 +1,1470 @@
+// Voxel-flooded volumetric smoke and collapse dust kernel (M3).
+// Pure, deterministic, zero-allocation (`noalloc` / `bound bytes 0`) standalone simulation kernel
+// shared by server perception/replication and client presentation.
+//
+// Each active plume floods up to 96 air-connected cells within a centered 5x5x5 (125-cell) local
+// domain around its voxel origin against exact L0 `voxel.world_is_solid` occupancy, with face-only
+// 6-neighbor connectivity (no diagonal leaks), blast exclusion clearing & timed reflood, exact
+// symmetric integer-grid DDA line-of-sight queries, and a 24-byte wire record codec.
+
+pub const PLUME_KIND_NONE: u8 = 0u8
+
+pub const PLUME_KIND_DUST: u8 = 1u8
+
+pub const PLUME_KIND_SMOKE: u8 = 2u8
+
+// Fixed slot capacities: 8 total active slots, with 4 always reserved for explicit smoke grenades
+// (so collapse dust may hold at most 4 slots at once and can never starve smoke).
+pub const PLUME_SLOTS: u64 = 8u64
+
+pub const PLUME_SMOKE_RESERVED: u64 = 4u64
+
+pub const PLUME_DUST_MAX_SLOTS: u64 = 4u64
+
+const _: () = assert(PLUME_SLOTS == PLUME_SMOKE_RESERVED + PLUME_DUST_MAX_SLOTS)
+
+// Centered 5x5x5 local domain geometry and BFS limits.
+pub const PLUME_SIDE: i32 = 5i32
+
+pub const PLUME_HALF: i32 = 2i32
+
+pub const PLUME_DOMAIN_CELLS: u64 = 125u64
+
+pub const PLUME_MASK_BYTES: u64 = 16u64
+
+pub const PLUME_MAX_OCCUPIED: u64 = 96u64
+
+pub const PLUME_MAX_PROBES_PER_SLOT: u32 = 576u32
+
+pub const PLUME_CENTER_INDEX: u64 = 62u64
+
+const _: () = assert(PLUME_MAX_OCCUPIED * 6u64 == 576u64)
+
+// Default wall-clock durations and blast clearing radius.
+pub const PLUME_DUST_LIFETIME_MS: u32 = 1500u32
+
+pub const PLUME_SMOKE_LIFETIME_MS: u32 = 6000u32
+
+pub const PLUME_EXCLUSION_MS: u32 = 500u32
+
+pub const PLUME_BLAST_CLEAR_RADIUS_M: f32 = 1.5f32
+
+// Fixed wire record size: slot/kind (1) + origin XYZ (3) + generation (2) + lifetime_left (2)
+// + 125-bit occupied_mask (16) = 24 bytes.
+pub const PLUME_WIRE_RECORD_BYTES: u64 = 24u64
+
+// Minimum positive traversal length inside an occupied cell (in voxel units = 0.5 m) required
+// to count as a blocking intersection rather than an edge/corner graze.
+const PLUME_POSITIVE_LEN_VOX: f32 = 1.0e-4f32
+
+// Tolerance for detecting a segment lying directly on an integer voxel boundary plane.
+const PLUME_PLANE_EPS: f32 = 1.0e-5f32
+
+// Tolerance for advancing tied axis crossings simultaneously during DDA.
+const PLUME_DDA_TIE_EPS: f32 = 1.0e-6f32
+
+// Canonical 6-neighbor face visit order: +Y, -X, +X, -Z, +Z, -Y.
+const PLUME_DIR_DX: Inline[i32, 6] = [0i32, -1i32, 1i32, 0i32, 0i32, 0i32]
+
+const PLUME_DIR_DY: Inline[i32, 6] = [1i32, 0i32, 0i32, 0i32, 0i32, -1i32]
+
+const PLUME_DIR_DZ: Inline[i32, 6] = [0i32, 0i32, 0i32, -1i32, 1i32, 0i32]
+
+// Integer world-voxel coordinate.
+pub type PlumeCell: cross {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+// Per-slot authoritative plume state (value-typed, zero heap storage).
+pub type PlumeSlot: cross {
+    active: bool,
+    kind: u8,
+    origin_x: u8,
+    origin_y: u8,
+    origin_z: u8,
+    generation: u16,
+    created_tick: u32,
+    expire_tick: u32,
+    occupied_count: u8,
+    occupied_mask: Inline[u8, 16],
+    exclusion_active: bool,
+    exclusion_until_tick: u32,
+    exclusion_mask: Inline[u8, 16],
+    // Tight inclusive world-voxel bounds of currently occupied cells (valid when occupied_count > 0).
+    min_vx: i32,
+    min_vy: i32,
+    min_vz: i32,
+    max_vx: i32,
+    max_vy: i32,
+    max_vz: i32,
+    // Set whenever the slot's replicated state changes; consumers clear once transmitted.
+    net_dirty: bool,
+    // Neighbor probes performed during the most recent BFS flood of this slot (<= 576).
+    last_probes: u32,
+}
+
+// Fixed-capacity 8-slot plume pool with precomputed coarse union AABB for fast LOS early-out.
+pub type PlumePool: cross {
+    slots: Inline[PlumeSlot, 8],
+    active_count: u8,
+    active_mask: u8,
+    dust_count: u8,
+    smoke_count: u8,
+    has_occupied: bool,
+    union_min_vx: i32,
+    union_min_vy: i32,
+    union_min_vz: i32,
+    union_max_vx: i32,
+    union_max_vy: i32,
+    union_max_vz: i32,
+    declined_count: u32,
+    merged_count: u32,
+}
+
+// Summary returned by `plumes_step`.
+pub type PlumeStepResult: cross {
+    expired: u32,
+    reflooded: u32,
+    active_count: u8,
+}
+
+// Decoded 24-byte wire record ready for S/W/R snapshot integration.
+pub type PlumeWireRecord: cross {
+    slot: u8,
+    kind: u8,
+    origin_x: u8,
+    origin_y: u8,
+    origin_z: u8,
+    generation: u16,
+    lifetime_left: u16,
+    occupied_mask: Inline[u8, 16],
+}
+
+pub fn empty_plume_slot() -> PlumeSlot noalloc {
+    PlumeSlot(
+        active: false,
+        kind: PLUME_KIND_NONE,
+        origin_x: 0u8,
+        origin_y: 0u8,
+        origin_z: 0u8,
+        generation: 0u16,
+        created_tick: 0u32,
+        expire_tick: 0u32,
+        occupied_count: 0u8,
+        occupied_mask: [0u8; 16],
+        exclusion_active: false,
+        exclusion_until_tick: 0u32,
+        exclusion_mask: [0u8; 16],
+        min_vx: 0i32,
+        min_vy: 0i32,
+        min_vz: 0i32,
+        max_vx: -1i32,
+        max_vy: -1i32,
+        max_vz: -1i32,
+        net_dirty: false,
+        last_probes: 0u32,
+    )
+}
+
+pub fn new_plume_pool() -> PlumePool noalloc {
+    PlumePool(
+        slots: [empty_plume_slot(); 8],
+        active_count: 0u8,
+        active_mask: 0u8,
+        dust_count: 0u8,
+        smoke_count: 0u8,
+        has_occupied: false,
+        union_min_vx: 0i32,
+        union_min_vy: 0i32,
+        union_min_vz: 0i32,
+        union_max_vx: -1i32,
+        union_max_vy: -1i32,
+        union_max_vz: -1i32,
+        declined_count: 0u32,
+        merged_count: 0u32,
+    )
+}
+
+// Converts a millisecond duration into deterministic ticks at `hz` (exact for 60 & 120 Hz).
+pub fn plume_ms_to_ticks(ms: u32, hz: u32) -> u32 noalloc {
+    if ms == 0u32 || hz == 0u32 {
+        return 0u32
+    }
+    let num: u64 = (int.widen(ms) : u64) * (int.widen(hz) : u64) + 999u64
+    let ticks: u64 = num / 1000u64
+    if ticks == 0u64 {
+        1u32
+    } else if ticks > 65535u64 {
+        65535u32
+    } else {
+        int.truncate(ticks)
+    }
+}
+
+// Maps local 5x5x5 coordinate `(lx, ly, lz)` in `0..5` to index `0..125`.
+pub fn plume_local_index(lx: i32, ly: i32, lz: i32) -> u64 noalloc {
+    let ux: u64 = int.narrow(lx)
+    let uy: u64 = int.narrow(ly)
+    let uz: u64 = int.narrow(lz)
+    uy * 25u64 + uz * 5u64 + ux
+}
+
+pub fn plume_mask_get(mask: Inline[u8, 16], idx: u64) -> bool noalloc {
+    if idx >= PLUME_DOMAIN_CELLS {
+        return false
+    }
+    let byte_idx = idx >> 3u64
+    let bit_shift: u8 = int.truncate(idx & 7u64)
+    (mask[byte_idx] & (1u8 << bit_shift)) != 0u8
+}
+
+fn plume_mask_set(mut mask: Inline[u8, 16], idx: u64) noalloc {
+    if idx >= PLUME_DOMAIN_CELLS {
+        return
+    }
+    let byte_idx = idx >> 3u64
+    let bit_shift: u8 = int.truncate(idx & 7u64)
+    mask[byte_idx] = mask[byte_idx] | (1u8 << bit_shift)
+}
+
+fn plume_mask_clear(mut mask: Inline[u8, 16], idx: u64) noalloc {
+    if idx >= PLUME_DOMAIN_CELLS {
+        return
+    }
+    let byte_idx = idx >> 3u64
+    let bit_shift: u8 = int.truncate(idx & 7u64)
+    mask[byte_idx] = mask[byte_idx] & ((1u8 << bit_shift) ^ 255u8)
+}
+
+pub fn plume_mask_count(mask: Inline[u8, 16]) -> u32 noalloc {
+    let mut count = 0u32
+    for idx in 0u64 .. PLUME_DOMAIN_CELLS {
+        if plume_mask_get(mask, idx) {
+            count += 1u32
+        }
+    }
+    count
+}
+
+pub fn plume_mask_eq(a: Inline[u8, 16], b: Inline[u8, 16]) -> bool noalloc {
+    for i in 0u64 .. PLUME_MASK_BYTES {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn plume_in_world(x: i32, y: i32, z: i32) -> bool noalloc {
+    x >= 0i32
+        && x < conquest_map.MAP_SIZE_X
+        && y >= 0i32
+        && y < conquest_map.MAP_SIZE_Y
+        && z >= 0i32
+        && z < conquest_map.MAP_SIZE_Z
+}
+
+fn plume_cell_is_open_air(world: voxel.World, x: i32, y: i32, z: i32) -> bool noalloc {
+    if !plume_in_world(x, y, z) {
+        return false
+    }
+    !voxel.world_is_solid(world, x, y, z)
+}
+
+// Finds the first open air origin: the seed cell itself, or the first open 6-face neighbor
+// in canonical order `+Y, -X, +X, -Z, +Z, -Y`.
+fn plume_resolve_origin(world: voxel.World, seed: PlumeCell) -> Option[PlumeCell] noalloc {
+    if plume_cell_is_open_air(world, seed.x, seed.y, seed.z) {
+        return Some(seed)
+    }
+    for d in 0u64 .. 6u64 {
+        let nx = seed.x + PLUME_DIR_DX[d]
+        let ny = seed.y + PLUME_DIR_DY[d]
+        let nz = seed.z + PLUME_DIR_DZ[d]
+        if plume_cell_is_open_air(world, nx, ny, nz) {
+            return Some(PlumeCell(x: nx, y: ny, z: nz))
+        }
+    }
+    None
+}
+
+// Recomputes `occupied_count` and tight inclusive world-voxel bounds from `occupied_mask`.
+fn plume_recompute_slot_bounds(mut slot: PlumeSlot) noalloc {
+    let ox: i32 = int.widen(slot.origin_x)
+    let oy: i32 = int.widen(slot.origin_y)
+    let oz: i32 = int.widen(slot.origin_z)
+    let mut count = 0u8
+    let mut min_x = conquest_map.MAP_SIZE_X
+    let mut min_y = conquest_map.MAP_SIZE_Y
+    let mut min_z = conquest_map.MAP_SIZE_Z
+    let mut max_x = -1i32
+    let mut max_y = -1i32
+    let mut max_z = -1i32
+    for ly in 0i32 .. PLUME_SIDE {
+        for lz in 0i32 .. PLUME_SIDE {
+            for lx in 0i32 .. PLUME_SIDE {
+                let idx = plume_local_index(lx, ly, lz)
+                if plume_mask_get(slot.occupied_mask, idx) {
+                    let wx = ox + lx - PLUME_HALF
+                    let wy = oy + ly - PLUME_HALF
+                    let wz = oz + lz - PLUME_HALF
+                    count += 1u8
+                    min_x = order.min(min_x, wx)
+                    min_y = order.min(min_y, wy)
+                    min_z = order.min(min_z, wz)
+                    max_x = order.max(max_x, wx)
+                    max_y = order.max(max_y, wy)
+                    max_z = order.max(max_z, wz)
+                }
+            }
+        }
+    }
+    slot.occupied_count = count
+    if count == 0u8 {
+        slot.min_vx = 0i32
+        slot.min_vy = 0i32
+        slot.min_vz = 0i32
+        slot.max_vx = -1i32
+        slot.max_vy = -1i32
+        slot.max_vz = -1i32
+    } else {
+        slot.min_vx = min_x
+        slot.min_vy = min_y
+        slot.min_vz = min_z
+        slot.max_vx = max_x
+        slot.max_vy = max_y
+        slot.max_vz = max_z
+    }
+}
+
+// Recomputes pool slot counts, active bitmask, and coarse union AABB.
+fn plume_refresh_pool_summary(mut pool: PlumePool) noalloc {
+    let mut active_count = 0u8
+    let mut active_mask = 0u8
+    let mut dust_count = 0u8
+    let mut smoke_count = 0u8
+    let mut has_occ = false
+    let mut min_x = conquest_map.MAP_SIZE_X
+    let mut min_y = conquest_map.MAP_SIZE_Y
+    let mut min_z = conquest_map.MAP_SIZE_Z
+    let mut max_x = -1i32
+    let mut max_y = -1i32
+    let mut max_z = -1i32
+    for i in 0u64 .. PLUME_SLOTS {
+        let s = pool.slots[i]
+        if !s.active {
+            continue
+        }
+        active_count += 1u8
+        let shift: u8 = int.truncate(i)
+        active_mask = active_mask | (1u8 << shift)
+        if s.kind == PLUME_KIND_DUST {
+            dust_count += 1u8
+        } else if s.kind == PLUME_KIND_SMOKE {
+            smoke_count += 1u8
+        }
+        if s.occupied_count > 0u8 {
+            has_occ = true
+            min_x = order.min(min_x, s.min_vx)
+            min_y = order.min(min_y, s.min_vy)
+            min_z = order.min(min_z, s.min_vz)
+            max_x = order.max(max_x, s.max_vx)
+            max_y = order.max(max_y, s.max_vy)
+            max_z = order.max(max_z, s.max_vz)
+        }
+    }
+    pool.active_count = active_count
+    pool.active_mask = active_mask
+    pool.dust_count = dust_count
+    pool.smoke_count = smoke_count
+    pool.has_occupied = has_occ
+    if has_occ {
+        pool.union_min_vx = min_x
+        pool.union_min_vy = min_y
+        pool.union_min_vz = min_z
+        pool.union_max_vx = max_x
+        pool.union_max_vy = max_y
+        pool.union_max_vz = max_z
+    } else {
+        pool.union_min_vx = 0i32
+        pool.union_min_vy = 0i32
+        pool.union_min_vz = 0i32
+        pool.union_max_vx = -1i32
+        pool.union_max_vy = -1i32
+        pool.union_max_vz = -1i32
+    }
+}
+
+fn plume_deactivate_slot(mut slot: PlumeSlot) noalloc {
+    slot.active = false
+    slot.kind = PLUME_KIND_NONE
+    slot.occupied_count = 0u8
+    slot.occupied_mask = [0u8; 16]
+    slot.exclusion_active = false
+    slot.exclusion_until_tick = 0u32
+    slot.exclusion_mask = [0u8; 16]
+    slot.min_vx = 0i32
+    slot.min_vy = 0i32
+    slot.min_vz = 0i32
+    slot.max_vx = -1i32
+    slot.max_vy = -1i32
+    slot.max_vz = -1i32
+    slot.net_dirty = true
+    slot.last_probes = 0u32
+}
+
+// Shifts a 5x5x5 bitmask when the origin moves by `(dx, dy, dz)` so blast exclusions stay pinned
+// to exact world coordinates.
+fn plume_shift_mask(src: Inline[u8, 16], dx: i32, dy: i32, dz: i32) -> Inline[u8, 16] noalloc {
+    let mut dst: Inline[u8, 16] = [0u8; 16]
+    for ly in 0i32 .. PLUME_SIDE {
+        for lz in 0i32 .. PLUME_SIDE {
+            for lx in 0i32 .. PLUME_SIDE {
+                let old_idx = plume_local_index(lx, ly, lz)
+                if !plume_mask_get(src, old_idx) {
+                    continue
+                }
+                let nlx = lx - dx
+                let nly = ly - dy
+                let nlz = lz - dz
+                if nlx >= 0i32
+                    && nlx < PLUME_SIDE
+                    && nly >= 0i32
+                    && nly < PLUME_SIDE
+                    && nlz >= 0i32
+                    && nlz < PLUME_SIDE {
+                    plume_mask_set(mut dst, plume_local_index(nlx, nly, nlz))
+                }
+            }
+        }
+    }
+    dst
+}
+
+// Runs the bounded 96-cell BFS flood inside `slot`'s centered 5x5x5 domain against exact L0
+// occupancy, visiting neighbors in `+Y, -X, +X, -Z, +Z, -Y` order (<= 576 probes per slot).
+// Any active blast-exclusion bits are subtracted from `occupied_mask` after connectivity is found.
+// If the origin cell became solid and no open face neighbor remains, the slot expires cleanly.
+fn plume_flood_slot(mut slot: PlumeSlot, world: voxel.World) -> bool noalloc {
+    let cur_ox: i32 = int.widen(slot.origin_x)
+    let cur_oy: i32 = int.widen(slot.origin_y)
+    let cur_oz: i32 = int.widen(slot.origin_z)
+
+    // Re-validate origin; if filled solid, shift to first open face neighbor or expire the slot.
+    if !plume_cell_is_open_air(world, cur_ox, cur_oy, cur_oz) {
+        let Some(
+            new_origin,
+        ) = plume_resolve_origin(world, PlumeCell(x: cur_ox, y: cur_oy, z: cur_oz)) else {
+            plume_deactivate_slot(mut slot)
+            return false
+        }
+        let dx = new_origin.x - cur_ox
+        let dy = new_origin.y - cur_oy
+        let dz = new_origin.z - cur_oz
+        slot.origin_x = int.truncate(new_origin.x)
+        slot.origin_y = int.truncate(new_origin.y)
+        slot.origin_z = int.truncate(new_origin.z)
+        if slot.exclusion_active {
+            slot.exclusion_mask = plume_shift_mask(slot.exclusion_mask, dx, dy, dz)
+        }
+    }
+
+    let ox: i32 = int.widen(slot.origin_x)
+    let oy: i32 = int.widen(slot.origin_y)
+    let oz: i32 = int.widen(slot.origin_z)
+
+    let mut queue: Inline[u8, 96] = [0u8; 96]
+    let mut visited: Inline[u8, 16] = [0u8; 16]
+    let mut head = 0u64
+    let mut tail = 1u64
+    let mut probes = 0u32
+
+    queue[0] = int.truncate(PLUME_CENTER_INDEX)
+    plume_mask_set(mut visited, PLUME_CENTER_INDEX)
+
+    while head < tail {
+        let cur: u64 = int.widen(queue[head])
+        head += 1u64
+        let lx: i32 = int.narrow(cur % 5u64)
+        let lz: i32 = int.narrow((cur / 5u64) % 5u64)
+        let ly: i32 = int.narrow(cur / 25u64)
+
+        for d in 0u64 .. 6u64 {
+            if tail >= PLUME_MAX_OCCUPIED {
+                break
+            }
+            probes += 1u32
+            let nx = lx + PLUME_DIR_DX[d]
+            let ny = ly + PLUME_DIR_DY[d]
+            let nz = lz + PLUME_DIR_DZ[d]
+            if nx < 0i32
+                || nx >= PLUME_SIDE
+                || ny < 0i32
+                || ny >= PLUME_SIDE
+                || nz < 0i32
+                || nz >= PLUME_SIDE {
+                continue
+            }
+            let nidx = plume_local_index(nx, ny, nz)
+            if plume_mask_get(visited, nidx) {
+                continue
+            }
+            let wx = ox + nx - PLUME_HALF
+            let wy = oy + ny - PLUME_HALF
+            let wz = oz + nz - PLUME_HALF
+            if !plume_cell_is_open_air(world, wx, wy, wz) {
+                continue
+            }
+            plume_mask_set(mut visited, nidx)
+            queue[tail] = int.truncate(nidx)
+            tail += 1u64
+        }
+    }
+
+    let mut new_mask: Inline[u8, 16] = [0u8; 16]
+    if slot.exclusion_active {
+        for b in 0u64 .. PLUME_MASK_BYTES {
+            new_mask[b] = visited[b] & (slot.exclusion_mask[b] ^ 255u8)
+        }
+    } else {
+        new_mask = visited
+    }
+    // Keep unused top 3 bits (125..127) strictly zero.
+    new_mask[15] = new_mask[15] & 31u8
+
+    let changed = !plume_mask_eq(slot.occupied_mask, new_mask)
+    slot.occupied_mask = new_mask
+    slot.last_probes = probes
+    plume_recompute_slot_bounds(mut slot)
+    if changed {
+        slot.net_dirty = true
+    }
+    true
+}
+
+// Expires any active slots whose `expire_tick <= now_tick`.
+fn plume_expire_due_slots(mut pool: PlumePool, now_tick: u32) -> u32 noalloc {
+    let mut expired = 0u32
+    for i in 0u64 .. PLUME_SLOTS {
+        if pool.slots[i].active && now_tick >= pool.slots[i].expire_tick {
+            plume_deactivate_slot(mut pool.slots[i])
+            expired += 1u32
+        }
+    }
+    if expired > 0u32 {
+        plume_refresh_pool_summary(mut pool)
+    }
+    expired
+}
+
+// Spawns a plume of `kind` (`PLUME_KIND_DUST` or `PLUME_KIND_SMOKE`) at `seed` for `lifetime_ticks`.
+// Expires overdue slots by `now_tick` first, merges same-cell collapse dust without consuming a
+// new slot, preserves 4 slots for smoke, and declines deterministically when full without ever
+// overwriting an active slot.
+pub fn plumes_spawn(
+    mut pool: PlumePool,
+    world: voxel.World,
+    kind: u8,
+    seed: PlumeCell,
+    now_tick: u32,
+    lifetime_ticks: u32,
+) -> Option[u8] noalloc {
+    let _ = plume_expire_due_slots(mut pool, now_tick)
+
+    if (kind != PLUME_KIND_DUST && kind != PLUME_KIND_SMOKE) || lifetime_ticks == 0u32 {
+        pool.declined_count = int.wrapping_add(pool.declined_count, 1u32)
+        return None
+    }
+
+    let Some(origin) = plume_resolve_origin(world, seed) else {
+        pool.declined_count = int.wrapping_add(pool.declined_count, 1u32)
+        return None
+    }
+
+    let ox_u8: u8 = int.truncate(origin.x)
+    let oy_u8: u8 = int.truncate(origin.y)
+    let oz_u8: u8 = int.truncate(origin.z)
+    let capped_life = order.min(lifetime_ticks, 65535u32)
+    let target_expire = now_tick + capped_life
+
+    // Merge same-cell collapse dust into the existing slot instead of allocating a duplicate.
+    if kind == PLUME_KIND_DUST {
+        for i in 0u64 .. PLUME_SLOTS {
+            if pool.slots[i].active
+                && pool.slots[i].kind == PLUME_KIND_DUST
+                && pool.slots[i].origin_x == ox_u8
+                && pool.slots[i].origin_y == oy_u8
+                && pool.slots[i].origin_z == oz_u8 {
+                if target_expire > pool.slots[i].expire_tick {
+                    pool.slots[i].expire_tick = target_expire
+                    pool.slots[i].net_dirty = true
+                }
+                pool.merged_count = int.wrapping_add(pool.merged_count, 1u32)
+                return Some(int.truncate(i))
+            }
+        }
+        // Preserve 4 slots for explicit smoke grenades: dust may hold at most 4 active slots.
+        if (int.widen(pool.dust_count) : u64) >= PLUME_DUST_MAX_SLOTS {
+            pool.declined_count = int.wrapping_add(pool.declined_count, 1u32)
+            return None
+        }
+    }
+
+    // Deterministic lowest-index free slot; never overwrite an active slot.
+    let mut free_idx: u64 = PLUME_SLOTS
+    for i in 0u64 .. PLUME_SLOTS {
+        if !pool.slots[i].active {
+            free_idx = i
+            break
+        }
+    }
+    if free_idx >= PLUME_SLOTS {
+        pool.declined_count = int.wrapping_add(pool.declined_count, 1u32)
+        return None
+    }
+
+    let next_gen = int.wrapping_add(pool.slots[free_idx].generation, 1u16)
+    pool.slots[free_idx] = empty_plume_slot()
+    pool.slots[free_idx].active = true
+    pool.slots[free_idx].kind = kind
+    pool.slots[free_idx].origin_x = ox_u8
+    pool.slots[free_idx].origin_y = oy_u8
+    pool.slots[free_idx].origin_z = oz_u8
+    pool.slots[free_idx].generation = next_gen
+    pool.slots[free_idx].created_tick = now_tick
+    pool.slots[free_idx].expire_tick = target_expire
+    pool.slots[free_idx].net_dirty = true
+
+    if !plume_flood_slot(mut pool.slots[free_idx], world) {
+        pool.declined_count = int.wrapping_add(pool.declined_count, 1u32)
+        plume_refresh_pool_summary(mut pool)
+        return None
+    }
+
+    plume_refresh_pool_summary(mut pool)
+    Some(int.truncate(free_idx))
+}
+
+pub fn plumes_spawn_dust(
+    mut pool: PlumePool,
+    world: voxel.World,
+    seed: PlumeCell,
+    now_tick: u32,
+    hz: u32,
+) -> Option[u8] noalloc {
+    let ticks = plume_ms_to_ticks(PLUME_DUST_LIFETIME_MS, hz)
+    plumes_spawn(mut pool, world, PLUME_KIND_DUST, seed, now_tick, ticks)
+}
+
+pub fn plumes_spawn_smoke(
+    mut pool: PlumePool,
+    world: voxel.World,
+    seed: PlumeCell,
+    now_tick: u32,
+    hz: u32,
+) -> Option[u8] noalloc {
+    let ticks = plume_ms_to_ticks(PLUME_SMOKE_LIFETIME_MS, hz)
+    plumes_spawn(mut pool, world, PLUME_KIND_SMOKE, seed, now_tick, ticks)
+}
+
+// Advances plume timers at `now_tick`: expires finished slots first, then clears expired blast
+// exclusions and automatically refloods those slots against `world`.
+pub fn plumes_step(
+    mut pool: PlumePool,
+    world: voxel.World,
+    now_tick: u32,
+) -> PlumeStepResult noalloc {
+    let expired = plume_expire_due_slots(mut pool, now_tick)
+    let mut reflooded = 0u32
+    let mut changed = false
+    for i in 0u64 .. PLUME_SLOTS {
+        if !pool.slots[i].active {
+            continue
+        }
+        if pool.slots[i].exclusion_active && now_tick >= pool.slots[i].exclusion_until_tick {
+            pool.slots[i].exclusion_active = false
+            pool.slots[i].exclusion_until_tick = 0u32
+            pool.slots[i].exclusion_mask = [0u8; 16]
+            let _ = plume_flood_slot(mut pool.slots[i], world)
+            pool.slots[i].net_dirty = true
+            reflooded += 1u32
+            changed = true
+        }
+    }
+    if changed {
+        plume_refresh_pool_summary(mut pool)
+    }
+    PlumeStepResult(expired: expired, reflooded: reflooded, active_count: pool.active_count)
+}
+
+// Rebuilds ONLY active plume slots whose centered 5x5x5 domain intersects the inclusive voxel
+// box `[min_xyz, max_xyz]`. Returns the number of slots rebuilt.
+pub fn plumes_on_terrain_changed(
+    mut pool: PlumePool,
+    world: voxel.World,
+    min_xyz: PlumeCell,
+    max_xyz: PlumeCell,
+) -> u32 noalloc {
+    if pool.active_count == 0u8
+        || min_xyz.x > max_xyz.x
+        || min_xyz.y > max_xyz.y
+        || min_xyz.z > max_xyz.z {
+        return 0u32
+    }
+    let mut rebuilt = 0u32
+    for i in 0u64 .. PLUME_SLOTS {
+        if !pool.slots[i].active {
+            continue
+        }
+        let ox: i32 = int.widen(pool.slots[i].origin_x)
+        let oy: i32 = int.widen(pool.slots[i].origin_y)
+        let oz: i32 = int.widen(pool.slots[i].origin_z)
+        if ox + PLUME_HALF < min_xyz.x
+            || ox - PLUME_HALF > max_xyz.x
+            || oy + PLUME_HALF < min_xyz.y
+            || oy - PLUME_HALF > max_xyz.y
+            || oz + PLUME_HALF < min_xyz.z
+            || oz - PLUME_HALF > max_xyz.z {
+            continue
+        }
+        let _ = plume_flood_slot(mut pool.slots[i], world)
+        rebuilt += 1u32
+    }
+    if rebuilt > 0u32 {
+        plume_refresh_pool_summary(mut pool)
+    }
+    rebuilt
+}
+
+// Clears occupied cells within `radius_m` (metres) of `center_m` across all intersecting active
+// slots, unions the cleared region into each affected slot's exclusion mask for 0.5 s since the
+// latest intersecting burst, and returns total occupied cells immediately cleared.
+pub fn plumes_on_explosion(
+    mut pool: PlumePool,
+    _world: voxel.World,
+    center_m: math3d.Vec3,
+    radius_m: f32,
+    now_tick: u32,
+    hz: u32,
+) -> u32 noalloc {
+    if pool.active_count == 0u8 || !float.gt(radius_m, 0.0f32) {
+        return 0u32
+    }
+    let excl_ticks = plume_ms_to_ticks(PLUME_EXCLUSION_MS, hz)
+    let excl_until = now_tick + excl_ticks
+    let r_sq = radius_m * radius_m
+    let v_size = conquest_map.VOXEL_SIZE_M
+    let mut total_cleared = 0u32
+    let mut any_changed = false
+
+    for i in 0u64 .. PLUME_SLOTS {
+        if !pool.slots[i].active {
+            continue
+        }
+        let ox: i32 = int.widen(pool.slots[i].origin_x)
+        let oy: i32 = int.widen(pool.slots[i].origin_y)
+        let oz: i32 = int.widen(pool.slots[i].origin_z)
+
+        // Coarse sphere vs 5x5x5 domain AABB reject.
+        let dom_min_x = (float.from_int(ox - PLUME_HALF) : f32) * v_size
+        let dom_max_x = (float.from_int(ox + PLUME_HALF + 1i32) : f32) * v_size
+        let dom_min_y = (float.from_int(oy - PLUME_HALF) : f32) * v_size
+        let dom_max_y = (float.from_int(oy + PLUME_HALF + 1i32) : f32) * v_size
+        let dom_min_z = (float.from_int(oz - PLUME_HALF) : f32) * v_size
+        let dom_max_z = (float.from_int(oz + PLUME_HALF + 1i32) : f32) * v_size
+        if float.gt(dom_min_x, center_m.x + radius_m)
+            || float.lt(dom_max_x, center_m.x - radius_m)
+            || float.gt(dom_min_y, center_m.y + radius_m)
+            || float.lt(dom_max_y, center_m.y - radius_m)
+            || float.gt(dom_min_z, center_m.z + radius_m)
+            || float.lt(dom_max_z, center_m.z - radius_m) {
+            continue
+        }
+
+        // First collect all local cells within `radius_m` and check if the blast touches any
+        // currently occupied or already-excluded cell of this plume.
+        let mut blast_mask: Inline[u8, 16] = [0u8; 16]
+        let mut intersects_plume = false
+        let mut slot_cleared = 0u32
+        for ly in 0i32 .. PLUME_SIDE {
+            let cy = ((float.from_int(oy + ly - PLUME_HALF) : f32) + 0.5f32) * v_size
+            let dy = cy - center_m.y
+            let dy2 = dy * dy
+            if float.gt(dy2, r_sq) {
+                continue
+            }
+            for lz in 0i32 .. PLUME_SIDE {
+                let cz = ((float.from_int(oz + lz - PLUME_HALF) : f32) + 0.5f32) * v_size
+                let dz = cz - center_m.z
+                let dyz2 = dy2 + dz * dz
+                if float.gt(dyz2, r_sq) {
+                    continue
+                }
+                for lx in 0i32 .. PLUME_SIDE {
+                    let cx = ((float.from_int(ox + lx - PLUME_HALF) : f32) + 0.5f32) * v_size
+                    let dx = cx - center_m.x
+                    if float.le(dyz2 + dx * dx, r_sq) {
+                        let idx = plume_local_index(lx, ly, lz)
+                        plume_mask_set(mut blast_mask, idx)
+                        if plume_mask_get(pool.slots[i].occupied_mask, idx) {
+                            intersects_plume = true
+                            slot_cleared += 1u32
+                        } else if pool.slots[i].exclusion_active
+                            && plume_mask_get(pool.slots[i].exclusion_mask, idx) {
+                            intersects_plume = true
+                        }
+                    }
+                }
+            }
+        }
+
+        if !intersects_plume {
+            continue
+        }
+
+        for b in 0u64 .. PLUME_MASK_BYTES {
+            pool.slots[i].exclusion_mask[b] = pool.slots[i].exclusion_mask[b] | blast_mask[b]
+            pool.slots[i].occupied_mask[
+                b
+            ] = pool.slots[i].occupied_mask[b] & (blast_mask[b] ^ 255u8)
+        }
+        pool.slots[i].exclusion_mask[15] = pool.slots[i].exclusion_mask[15] & 31u8
+        pool.slots[i].occupied_mask[15] = pool.slots[i].occupied_mask[15] & 31u8
+        pool.slots[i].exclusion_active = true
+        if excl_until > pool.slots[i].exclusion_until_tick {
+            pool.slots[i].exclusion_until_tick = excl_until
+        }
+        if slot_cleared > 0u32 {
+            plume_recompute_slot_bounds(mut pool.slots[i])
+            pool.slots[i].net_dirty = true
+            total_cleared += slot_cleared
+            any_changed = true
+        }
+    }
+
+    if any_changed {
+        plume_refresh_pool_summary(mut pool)
+    }
+    total_cleared
+}
+
+// Queries whether a single slot currently occupies world voxel `cell`.
+pub fn plume_slot_cell_occupied(slot: PlumeSlot, cell: PlumeCell) -> bool noalloc {
+    if !slot.active || slot.occupied_count == 0u8 {
+        return false
+    }
+    let lx = cell.x - (int.widen(slot.origin_x) : i32) + PLUME_HALF
+    let ly = cell.y - (int.widen(slot.origin_y) : i32) + PLUME_HALF
+    let lz = cell.z - (int.widen(slot.origin_z) : i32) + PLUME_HALF
+    if lx < 0i32
+        || lx >= PLUME_SIDE
+        || ly < 0i32
+        || ly >= PLUME_SIDE
+        || lz < 0i32
+        || lz >= PLUME_SIDE {
+        return false
+    }
+    plume_mask_get(slot.occupied_mask, plume_local_index(lx, ly, lz))
+}
+
+// Queries whether any active plume currently occupies world voxel `cell`.
+pub fn plumes_cell_occupied(pool: PlumePool, cell: PlumeCell) -> bool noalloc {
+    if !pool.has_occupied {
+        return false
+    }
+    if cell.x < pool.union_min_vx
+        || cell.x > pool.union_max_vx
+        || cell.y < pool.union_min_vy
+        || cell.y > pool.union_max_vy
+        || cell.z < pool.union_min_vz
+        || cell.z > pool.union_max_vz {
+        return false
+    }
+    for i in 0u64 .. PLUME_SLOTS {
+        if plume_slot_cell_occupied(pool.slots[i], cell) {
+            return true
+        }
+    }
+    false
+}
+
+fn plume_fmin(a: f32, b: f32) -> f32 noalloc {
+    if float.lt(a, b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn plume_fmax(a: f32, b: f32) -> f32 noalloc {
+    if float.gt(a, b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn plume_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 noalloc {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+// Clips parametric segment `s0 + t * d` (`t in [0, 1]`) against axis-aligned voxel-space box
+// `[bmin, bmax]`. Returns `Some((t_enter, t_exit))` when `t_enter <= t_exit`.
+fn plume_clip_segment_box(
+    s0: math3d.Vec3,
+    d: math3d.Vec3,
+    bmin_x: f32,
+    bmin_y: f32,
+    bmin_z: f32,
+    bmax_x: f32,
+    bmax_y: f32,
+    bmax_z: f32,
+) -> Option[(f32, f32)] noalloc {
+    let mut t0 = 0.0f32
+    let mut t1 = 1.0f32
+
+    // X slab
+    if float.eq(d.x, 0.0f32) {
+        if float.lt(s0.x, bmin_x) || float.gt(s0.x, bmax_x) {
+            return None
+        }
+    } else {
+        let inv = 1.0f32 / d.x
+        let a = (bmin_x - s0.x) * inv
+        let b = (bmax_x - s0.x) * inv
+        t0 = plume_fmax(t0, plume_fmin(a, b))
+        t1 = plume_fmin(t1, plume_fmax(a, b))
+        if float.gt(t0, t1) {
+            return None
+        }
+    }
+
+    // Y slab
+    if float.eq(d.y, 0.0f32) {
+        if float.lt(s0.y, bmin_y) || float.gt(s0.y, bmax_y) {
+            return None
+        }
+    } else {
+        let inv = 1.0f32 / d.y
+        let a = (bmin_y - s0.y) * inv
+        let b = (bmax_y - s0.y) * inv
+        t0 = plume_fmax(t0, plume_fmin(a, b))
+        t1 = plume_fmin(t1, plume_fmax(a, b))
+        if float.gt(t0, t1) {
+            return None
+        }
+    }
+
+    // Z slab
+    if float.eq(d.z, 0.0f32) {
+        if float.lt(s0.z, bmin_z) || float.gt(s0.z, bmax_z) {
+            return None
+        }
+    } else {
+        let inv = 1.0f32 / d.z
+        let a = (bmin_z - s0.z) * inv
+        let b = (bmax_z - s0.z) * inv
+        t0 = plume_fmax(t0, plume_fmin(a, b))
+        t1 = plume_fmin(t1, plume_fmax(a, b))
+        if float.gt(t0, t1) {
+            return None
+        }
+    }
+
+    Some((t0, t1))
+}
+
+// Checks whether every local cell in `[x0..=x1] x [y0..=y1] x [z0..=z1]` is occupied.
+// For an interior ray (`x0 == x1, y0 == y1, z0 == z1`), this tests the single cell.
+// For a ray running directly along an integer face or edge plane, requiring all cells bordering
+// that plane/edge to be occupied ignores exterior face/edge grazes while still blocking rays that
+// travel straight through the interior of adjacent occupied cells.
+fn plume_span_all_occupied(
+    mask: Inline[u8, 16],
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    z0: i32,
+    z1: i32,
+) -> bool noalloc {
+    if x0 < 0i32
+        || x1 >= PLUME_SIDE
+        || y0 < 0i32
+        || y1 >= PLUME_SIDE
+        || z0 < 0i32
+        || z1 >= PLUME_SIDE {
+        return false
+    }
+    let mut y = y0
+    while y <= y1 {
+        let mut z = z0
+        while z <= z1 {
+            let mut x = x0
+            while x <= x1 {
+                if !plume_mask_get(mask, plume_local_index(x, y, z)) {
+                    return false
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+    true
+}
+
+// Initializes one DDA axis for local coordinate `0..5`.
+// Returns `(valid, step, lo, hi, t_max, inv_d)`.
+fn plume_dda_init_axis(
+    s0_k: f32,
+    d_k: f32,
+    t_enter: f32,
+    base_k: i32,
+    lmin_k: i32,
+    lmax_k: i32,
+) -> (bool, i32, i32, i32, f32, f32) noalloc {
+    if float.eq(d_k, 0.0f32) {
+        let local_f = s0_k - (float.from_int(base_k) : f32)
+        if float.le(local_f, 0.0f32) || float.ge(local_f, 5.0f32) {
+            return (false, 0i32, 0i32, 0i32, 2.0f32, 0.0f32)
+        }
+        let rounded = float.round(local_f)
+        if float.le(float.abs(local_f - rounded), PLUME_PLANE_EPS) {
+            let r_res: Result[i32, FloatError] = float.to_int(rounded)
+            let plane = result.unwrap_or(r_res, 0i32)
+            // On an integer boundary: spans [plane - 1, plane]. Exterior domain boundaries (0 or 5)
+            // cannot have occupied cells on both sides.
+            if plane <= 0i32 || plane >= PLUME_SIDE {
+                return (false, 0i32, 0i32, 0i32, 2.0f32, 0.0f32)
+            }
+            return (true, 0i32, plane - 1i32, plane, 2.0f32, 0.0f32)
+        }
+        let f_res: Result[i32, FloatError] = float.to_int(float.floor(local_f))
+        let cell = plume_clamp_i32(result.unwrap_or(f_res, 0i32), 0i32, PLUME_SIDE - 1i32)
+        return (true, 0i32, cell, cell, 2.0f32, 0.0f32)
+    }
+
+    let inv_d = 1.0f32 / d_k
+    let p_enter = s0_k + t_enter * d_k - (float.from_int(base_k) : f32)
+    if float.gt(d_k, 0.0f32) {
+        let f_res: Result[i32, FloatError] = float.to_int(float.floor(p_enter))
+        let cell = plume_clamp_i32(result.unwrap_or(f_res, lmin_k), lmin_k, lmax_k)
+        let next_plane: f32 = float.from_int(base_k + cell + 1i32)
+        let t_max = plume_fmax(t_enter, (next_plane - s0_k) * inv_d)
+        (true, 1i32, cell, cell, t_max, inv_d)
+    } else {
+        let c_res: Result[i32, FloatError] = float.to_int(float.ceil(p_enter))
+        let cell = plume_clamp_i32(result.unwrap_or(c_res, lmax_k + 1i32) - 1i32, lmin_k, lmax_k)
+        let next_plane: f32 = float.from_int(base_k + cell)
+        let t_max = plume_fmax(t_enter, (next_plane - s0_k) * inv_d)
+        (true, -1i32, cell, cell, t_max, inv_d)
+    }
+}
+
+// Tests whether canonicalized voxel-space segment `(s0, d)` with length `seg_len_vox` has a
+// positive-length intersection with any occupied cell in `slot` via integer-grid DDA (<= 13 cells).
+fn plume_slot_segment_blocked(
+    slot: PlumeSlot,
+    s0: math3d.Vec3,
+    d: math3d.Vec3,
+    seg_len_vox: f32,
+) -> bool noalloc {
+    if !slot.active || slot.occupied_count == 0u8 {
+        return false
+    }
+    let bmin_x: f32 = float.from_int(slot.min_vx)
+    let bmin_y: f32 = float.from_int(slot.min_vy)
+    let bmin_z: f32 = float.from_int(slot.min_vz)
+    let bmax_x: f32 = float.from_int(slot.max_vx + 1i32)
+    let bmax_y: f32 = float.from_int(slot.max_vy + 1i32)
+    let bmax_z: f32 = float.from_int(slot.max_vz + 1i32)
+
+    let Some(
+        (t_enter, t_exit),
+    ) = plume_clip_segment_box(s0, d, bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z) else {
+        return false
+    }
+    if !float.gt((t_exit - t_enter) * seg_len_vox, PLUME_POSITIVE_LEN_VOX) {
+        return false
+    }
+
+    let base_x = (int.widen(slot.origin_x) : i32) - PLUME_HALF
+    let base_y = (int.widen(slot.origin_y) : i32) - PLUME_HALF
+    let base_z = (int.widen(slot.origin_z) : i32) - PLUME_HALF
+
+    let lmin_x = plume_clamp_i32(slot.min_vx - base_x, 0i32, PLUME_SIDE - 1i32)
+    let lmax_x = plume_clamp_i32(slot.max_vx - base_x, 0i32, PLUME_SIDE - 1i32)
+    let lmin_y = plume_clamp_i32(slot.min_vy - base_y, 0i32, PLUME_SIDE - 1i32)
+    let lmax_y = plume_clamp_i32(slot.max_vy - base_y, 0i32, PLUME_SIDE - 1i32)
+    let lmin_z = plume_clamp_i32(slot.min_vz - base_z, 0i32, PLUME_SIDE - 1i32)
+    let lmax_z = plume_clamp_i32(slot.max_vz - base_z, 0i32, PLUME_SIDE - 1i32)
+
+    let (
+        ok_x,
+        step_x,
+        cx_lo0,
+        cx_hi0,
+        t_max_x0,
+        inv_dx,
+    ) = plume_dda_init_axis(s0.x, d.x, t_enter, base_x, lmin_x, lmax_x)
+    if !ok_x {
+        return false
+    }
+    let (
+        ok_y,
+        step_y,
+        cy_lo0,
+        cy_hi0,
+        t_max_y0,
+        inv_dy,
+    ) = plume_dda_init_axis(s0.y, d.y, t_enter, base_y, lmin_y, lmax_y)
+    if !ok_y {
+        return false
+    }
+    let (
+        ok_z,
+        step_z,
+        cz_lo0,
+        cz_hi0,
+        t_max_z0,
+        inv_dz,
+    ) = plume_dda_init_axis(s0.z, d.z, t_enter, base_z, lmin_z, lmax_z)
+    if !ok_z {
+        return false
+    }
+
+    let mut cx_lo = cx_lo0
+    let mut cx_hi = cx_hi0
+    let mut t_max_x = t_max_x0
+    let mut cy_lo = cy_lo0
+    let mut cy_hi = cy_hi0
+    let mut t_max_y = t_max_y0
+    let mut cz_lo = cz_lo0
+    let mut cz_hi = cz_hi0
+    let mut t_max_z = t_max_z0
+
+    let mut t_cur = t_enter
+    // A ray across a 5x5x5 voxel grid can visit at most 5 + 5 + 5 - 2 = 13 local cells.
+    for _step in 0u32 .. 13u32 {
+        if !float.lt(t_cur, t_exit) {
+            break
+        }
+        let t_next = plume_fmin(t_exit, plume_fmin(t_max_x, plume_fmin(t_max_y, t_max_z)))
+        if float.gt((t_next - t_cur) * seg_len_vox, PLUME_POSITIVE_LEN_VOX) {
+            if plume_span_all_occupied(
+                slot.occupied_mask,
+                cx_lo,
+                cx_hi,
+                cy_lo,
+                cy_hi,
+                cz_lo,
+                cz_hi,
+            ) {
+                return true
+            }
+        }
+        t_cur = t_next
+        if !float.lt(t_cur, t_exit) {
+            break
+        }
+        let tie = t_next + PLUME_DDA_TIE_EPS
+        if step_x != 0i32 && float.le(t_max_x, tie) {
+            let nx = cx_lo + step_x
+            if nx < 0i32 || nx >= PLUME_SIDE {
+                break
+            }
+            cx_lo = nx
+            cx_hi = nx
+            let plane: f32 = float.from_int(
+                base_x
+                    + nx
+                    + (
+                        if step_x > 0i32 {
+                            1i32
+                        } else {
+                            0i32
+                        }
+                    ),
+            )
+            t_max_x = (plane - s0.x) * inv_dx
+        }
+        if step_y != 0i32 && float.le(t_max_y, tie) {
+            let ny = cy_lo + step_y
+            if ny < 0i32 || ny >= PLUME_SIDE {
+                break
+            }
+            cy_lo = ny
+            cy_hi = ny
+            let plane: f32 = float.from_int(
+                base_y
+                    + ny
+                    + (
+                        if step_y > 0i32 {
+                            1i32
+                        } else {
+                            0i32
+                        }
+                    ),
+            )
+            t_max_y = (plane - s0.y) * inv_dy
+        }
+        if step_z != 0i32 && float.le(t_max_z, tie) {
+            let nz = cz_lo + step_z
+            if nz < 0i32 || nz >= PLUME_SIDE {
+                break
+            }
+            cz_lo = nz
+            cz_hi = nz
+            let plane: f32 = float.from_int(
+                base_z
+                    + nz
+                    + (
+                        if step_z > 0i32 {
+                            1i32
+                        } else {
+                            0i32
+                        }
+                    ),
+            )
+            t_max_z = (plane - s0.z) * inv_dz
+        }
+    }
+    false
+}
+
+// Exact line-of-sight visibility oracle against all active plumes in `pool`.
+// - Early-outs immediately when `active_count == 0` or the segment misses the coarse union AABB.
+// - Canonicalizes `(a_m, b_m)` so `A -> B` and `B -> A` are strictly bit-for-bit symmetric.
+// - Returns `true` iff the segment has a positive-length intersection with an occupied plume cell
+//   (edge-only and exterior-face grazes return `false`).
+pub fn plumes_segment_blocked(pool: PlumePool, a_m: math3d.Vec3, b_m: math3d.Vec3) -> bool noalloc {
+    if pool.active_count == 0u8 || !pool.has_occupied {
+        return false
+    }
+
+    // Strict lexicographic canonicalization of endpoints for exact symmetry.
+    let swap = float.gt(a_m.x, b_m.x)
+        || (
+            float.eq(a_m.x, b_m.x)
+                && (float.gt(a_m.y, b_m.y) || (float.eq(a_m.y, b_m.y) && float.gt(a_m.z, b_m.z)))
+        )
+    let p0 = if swap {
+        b_m
+    } else {
+        a_m
+    }
+    let p1 = if swap {
+        a_m
+    } else {
+        b_m
+    }
+
+    let inv_v = conquest_map.INV_VOXEL_SIZE_M
+    let s0 = math3d.vec3.new(p0.x * inv_v, p0.y * inv_v, p0.z * inv_v)
+    let d = math3d.vec3.new((p1.x - p0.x) * inv_v, (p1.y - p0.y) * inv_v, (p1.z - p0.z) * inv_v)
+    let len_sq = d.x * d.x + d.y * d.y + d.z * d.z
+    if !float.gt(len_sq, 0.0f32) {
+        return false
+    }
+    let seg_len_vox = float.sqrt(len_sq)
+
+    // Coarse union AABB early-out.
+    let umin_x: f32 = float.from_int(pool.union_min_vx)
+    let umin_y: f32 = float.from_int(pool.union_min_vy)
+    let umin_z: f32 = float.from_int(pool.union_min_vz)
+    let umax_x: f32 = float.from_int(pool.union_max_vx + 1i32)
+    let umax_y: f32 = float.from_int(pool.union_max_vy + 1i32)
+    let umax_z: f32 = float.from_int(pool.union_max_vz + 1i32)
+    let Some(
+        (ut0, ut1),
+    ) = plume_clip_segment_box(s0, d, umin_x, umin_y, umin_z, umax_x, umax_y, umax_z) else {
+        return false
+    }
+    if !float.gt((ut1 - ut0) * seg_len_vox, PLUME_POSITIVE_LEN_VOX) {
+        return false
+    }
+
+    for i in 0u64 .. PLUME_SLOTS {
+        if plume_slot_segment_blocked(pool.slots[i], s0, d, seg_len_vox) {
+            return true
+        }
+    }
+    false
+}
+
+// Builds a wire record snapshot for `slot_idx` at `now_tick`.
+pub fn plume_slot_to_wire_record(
+    pool: PlumePool,
+    slot_idx: u64,
+    now_tick: u32,
+) -> PlumeWireRecord noalloc {
+    let idx = if slot_idx < PLUME_SLOTS {
+        slot_idx
+    } else {
+        0u64
+    }
+    let s = pool.slots[idx]
+    let left: u16 = if s.active && s.expire_tick > now_tick {
+        let diff = s.expire_tick - now_tick
+        int.truncate(order.min(diff, 65535u32))
+    } else {
+        0u16
+    }
+    PlumeWireRecord(
+        slot: int.truncate(idx),
+        kind: if s.active {
+            s.kind
+        } else {
+            PLUME_KIND_NONE
+        },
+        origin_x: s.origin_x,
+        origin_y: s.origin_y,
+        origin_z: s.origin_z,
+        generation: s.generation,
+        lifetime_left: left,
+        occupied_mask: if s.active {
+            s.occupied_mask
+        } else {
+            [0u8; 16]
+        },
+    )
+}
+
+// Encodes `rec` into a stack-allocated 24-byte buffer:
+//   [0]     slot (bits 0..2) | kind (bits 3..4) | reserved 0 (bits 5..7)
+//   [1..4]  origin XYZ (u8 each)
+//   [4..6]  generation (u16 LE)
+//   [6..8]  lifetime_left (u16 LE)
+//   [8..24] occupied_mask (16 B, bits 125..127 masked to 0)
+pub fn encode_plume_wire_record_inline(rec: PlumeWireRecord) -> Inline[u8, 24] noalloc {
+    let mut raw: Inline[u8, 24] = [0u8; 24]
+    raw[0] = (rec.slot & 7u8) | ((rec.kind & 3u8) << 3u8)
+    raw[1] = rec.origin_x
+    raw[2] = rec.origin_y
+    raw[3] = rec.origin_z
+    raw[4] = int.truncate(rec.generation & 255u16)
+    raw[5] = int.truncate((rec.generation >> 8u16) & 255u16)
+    raw[6] = int.truncate(rec.lifetime_left & 255u16)
+    raw[7] = int.truncate((rec.lifetime_left >> 8u16) & 255u16)
+    for b in 0u64 .. PLUME_MASK_BYTES {
+        raw[8u64 + b] = rec.occupied_mask[b]
+    }
+    raw[23] = raw[23] & 31u8
+    raw
+}
+
+// Appends a 24-byte wire record to a preallocated `Bytes` buffer without allocating.
+pub fn encode_plume_wire_record(mut out: Bytes, rec: PlumeWireRecord) -> bool noalloc {
+    if list.len(out) + PLUME_WIRE_RECORD_BYTES > list.capacity(out) {
+        return false
+    }
+    let raw = encode_plume_wire_record_inline(rec)
+    for i in 0u64 .. PLUME_WIRE_RECORD_BYTES {
+        if !list.push_within(mut out, raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// Decodes a 24-byte wire record from a fixed inline array, validating reserved and range invariants.
+pub fn decode_plume_wire_record_inline(raw: Inline[u8, 24]) -> Option[PlumeWireRecord] noalloc {
+    let hdr = raw[0]
+    if (hdr & 224u8) != 0u8 {
+        return None
+    }
+    let slot = hdr & 7u8
+    let kind = (hdr >> 3u8) & 3u8
+    if kind > PLUME_KIND_SMOKE {
+        return None
+    }
+    let origin_x = raw[1]
+    let origin_y = raw[2]
+    let origin_z = raw[3]
+    if kind != PLUME_KIND_NONE && (int.widen(origin_y) : i32) >= conquest_map.MAP_SIZE_Y {
+        return None
+    }
+    if (raw[23] & 224u8) != 0u8 {
+        return None
+    }
+    let gen_lo: u16 = int.widen(raw[4])
+    let gen_hi: u16 = int.widen(raw[5])
+    let generation = gen_lo | (gen_hi << 8u16)
+    let life_lo: u16 = int.widen(raw[6])
+    let life_hi: u16 = int.widen(raw[7])
+    let lifetime_left = life_lo | (life_hi << 8u16)
+    let mut mask: Inline[u8, 16] = [0u8; 16]
+    for b in 0u64 .. PLUME_MASK_BYTES {
+        mask[b] = raw[8u64 + b]
+    }
+    Some(PlumeWireRecord(
+        slot: slot,
+        kind: kind,
+        origin_x: origin_x,
+        origin_y: origin_y,
+        origin_z: origin_z,
+        generation: generation,
+        lifetime_left: lifetime_left,
+        occupied_mask: mask,
+    ))
+}
+
+// Decodes a 24-byte wire record from `src` starting at byte offset `at`.
+pub fn decode_plume_wire_record(src: Bytes, at: u64) -> Option[PlumeWireRecord] noalloc {
+    if at + PLUME_WIRE_RECORD_BYTES > list.len(src) {
+        return None
+    }
+    let mut raw: Inline[u8, 24] = [0u8; 24]
+    for i in 0u64 .. PLUME_WIRE_RECORD_BYTES {
+        raw[i] = src[at + i]
+    }
+    decode_plume_wire_record_inline(raw)
+}
+
+// Applies a decoded authoritative wire record to a replica `PlumePool` without re-running BFS.
+pub fn plumes_apply_wire_record(
+    mut pool: PlumePool,
+    rec: PlumeWireRecord,
+    now_tick: u32,
+) -> bool noalloc {
+    let idx: u64 = int.widen(rec.slot)
+    if idx >= PLUME_SLOTS || rec.kind > PLUME_KIND_SMOKE {
+        return false
+    }
+    if rec.kind == PLUME_KIND_NONE || rec.lifetime_left == 0u16 {
+        plume_deactivate_slot(mut pool.slots[idx])
+        pool.slots[idx].generation = rec.generation
+        pool.slots[idx].net_dirty = false
+        plume_refresh_pool_summary(mut pool)
+        return true
+    }
+    if (int.widen(rec.origin_y) : i32) >= conquest_map.MAP_SIZE_Y {
+        return false
+    }
+    pool.slots[idx].active = true
+    pool.slots[idx].kind = rec.kind
+    pool.slots[idx].origin_x = rec.origin_x
+    pool.slots[idx].origin_y = rec.origin_y
+    pool.slots[idx].origin_z = rec.origin_z
+    pool.slots[idx].generation = rec.generation
+    pool.slots[idx].created_tick = now_tick
+    pool.slots[idx].expire_tick = now_tick + (int.widen(rec.lifetime_left) : u32)
+    pool.slots[idx].occupied_mask = rec.occupied_mask
+    pool.slots[idx].occupied_mask[15] = pool.slots[idx].occupied_mask[15] & 31u8
+    pool.slots[idx].exclusion_active = false
+    pool.slots[idx].exclusion_until_tick = 0u32
+    pool.slots[idx].exclusion_mask = [0u8; 16]
+    pool.slots[idx].net_dirty = false
+    plume_recompute_slot_bounds(mut pool.slots[idx])
+    plume_refresh_pool_summary(mut pool)
+    true
+}

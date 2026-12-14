@@ -1,0 +1,733 @@
+// Deterministic unit laws for the M3 voxel-flooded volumetric smoke & collapse dust kernel.
+
+fn plume_law_require(cond: bool, msg: String) -> Result[(), String] {
+    if cond {
+        Ok(())
+    } else {
+        Error(clone(msg))
+    }
+}
+
+fn plume_law_empty_world() -> voxel.World {
+    voxel.world_new()
+}
+
+fn plume_law_cell_center_m(x: i32, y: i32, z: i32) -> math3d.Vec3 noalloc {
+    let s = conquest_map.VOXEL_SIZE_M
+    math3d.vec3.new(
+        ((float.from_int(x) : f32) + 0.5f32) * s,
+        ((float.from_int(y) : f32) + 0.5f32) * s,
+        ((float.from_int(z) : f32) + 0.5f32) * s,
+    )
+}
+
+// Builds a sealed concrete wall separating x < wall_x from x > wall_x across the full 5x5x5 span
+// around (wall_x, cy, cz), with generous margin to rule out any wrap-around or diagonal leak.
+fn plume_law_build_wall(mut world: voxel.World, wall_x: i32, cy: i32, cz: i32) {
+    for y in cy - 4i32 ..= cy + 4i32 {
+        for z in cz - 4i32 ..= cz + 4i32 {
+            let _ = voxel.world_set_voxel(mut world, wall_x, y, z, conquest_map.MAT_CONCRETE)
+        }
+    }
+}
+
+@test
+fn law_plumes_empty_room_floods_exact_96_cells() -> Result[(), String] {
+    let world = plume_law_empty_world()
+    let mut pool = new_plume_pool()
+    let seed = PlumeCell(x: 64i32, y: 16i32, z: 64i32)
+
+    let Some(slot_u8) = plumes_spawn_smoke(mut pool, world, seed, 10u32, 60u32) else {
+        return Error("smoke spawn in empty room must succeed")
+    }
+    let idx: u64 = int.widen(slot_u8)
+    let slot = pool.slots[idx]
+    plume_law_require(slot.active && slot.kind == PLUME_KIND_SMOKE, "slot must be active smoke")?
+    plume_law_require(
+        slot.occupied_count == 96u8 && plume_mask_count(slot.occupied_mask) == 96u32,
+        "empty room must flood to exactly 96 unique air cells",
+    )?
+    plume_law_require(
+        slot.last_probes <= PLUME_MAX_PROBES_PER_SLOT,
+        "BFS probe count must stay within 576 per slot",
+    )?
+    plume_law_require(
+        plumes_cell_occupied(pool, seed),
+        "origin cell must be occupied in an empty room",
+    )?
+    plume_law_require(
+        (slot.occupied_mask[15] & 224u8) == 0u8,
+        "unused bits 125..127 must remain zero",
+    )
+}
+
+@test
+fn law_plumes_sealed_wall_zero_leaks_and_doorway_toggle() -> Result[(), String] {
+    let mut world = plume_law_empty_world()
+    let wall_x = 40i32
+    let cy = 16i32
+    let cz = 40i32
+    plume_law_build_wall(mut world, wall_x, cy, cz)
+
+    // Seed on the west side of the concrete wall (x = 39).
+    let mut pool = new_plume_pool()
+    let seed = PlumeCell(x: wall_x - 1i32, y: cy, z: cz)
+    let Some(slot_u8) = plumes_spawn_smoke(mut pool, world, seed, 0u32, 60u32) else {
+        return Error("smoke spawn beside concrete wall must succeed")
+    }
+    let slot_idx: u64 = int.widen(slot_u8)
+
+    // Verify zero cells leaked into or across x >= wall_x.
+    for y in cy - 2i32 ..= cy + 2i32 {
+        for z in cz - 2i32 ..= cz + 2i32 {
+            for x in wall_x ..= wall_x + 1i32 {
+                plume_law_require(
+                    !plumes_cell_occupied(pool, PlumeCell(x: x, y: y, z: z)),
+                    "sealed concrete wall must leak zero cells across it",
+                )?
+            }
+        }
+    }
+    // All 5x5x3 = 75 air cells on the west half of the 5x5x5 domain must be filled.
+    plume_law_require(
+        pool.slots[slot_idx].occupied_count == 75u8,
+        "west side of 5x5x5 domain beside sealed wall must fill all 75 connected air cells",
+    )?
+
+    // Carve a 1-cell doorway at (wall_x, cy, cz) and notify terrain change.
+    let _ = voxel.world_set_voxel(mut world, wall_x, cy, cz, voxel.MAT_AIR)
+    let rebuilt = plumes_on_terrain_changed(
+        mut pool,
+        world,
+        PlumeCell(x: wall_x, y: cy, z: cz),
+        PlumeCell(x: wall_x, y: cy, z: cz),
+    )
+    plume_law_require(rebuilt == 1u32, "doorway carve must rebuild exactly the intersecting slot")?
+    plume_law_require(
+        plumes_cell_occupied(pool, PlumeCell(x: wall_x, y: cy, z: cz))
+            && plumes_cell_occupied(pool, PlumeCell(x: wall_x + 1i32, y: cy, z: cz)),
+        "carved 1-cell doorway must admit a connected flood path to the far room",
+    )?
+    plume_law_require(
+        pool.slots[slot_idx].occupied_count == 96u8,
+        "opening doorway should expand flood up to the 96-cell cap",
+    )?
+
+    // Non-intersecting terrain edit far away must rebuild zero slots.
+    let far_rebuilt = plumes_on_terrain_changed(
+        mut pool,
+        world,
+        PlumeCell(x: 200i32, y: 16i32, z: 200i32),
+        PlumeCell(x: 205i32, y: 20i32, z: 205i32),
+    )
+    plume_law_require(far_rebuilt == 0u32, "unrelated terrain change must rebuild zero slots")?
+
+    // Reseal the doorway and verify EVERY disconnected cell on x >= wall_x is removed.
+    let _ = voxel.world_set_voxel(mut world, wall_x, cy, cz, conquest_map.MAT_CONCRETE)
+    let reseal_rebuilt = plumes_on_terrain_changed(
+        mut pool,
+        world,
+        PlumeCell(x: wall_x, y: cy, z: cz),
+        PlumeCell(x: wall_x, y: cy, z: cz),
+    )
+    plume_law_require(reseal_rebuilt == 1u32, "resealing doorway must rebuild intersecting slot")?
+    for y in cy - 2i32 ..= cy + 2i32 {
+        for z in cz - 2i32 ..= cz + 2i32 {
+            for x in wall_x ..= wall_x + 1i32 {
+                plume_law_require(
+                    !plumes_cell_occupied(pool, PlumeCell(x: x, y: y, z: z)),
+                    "resealing doorway must remove every disconnected cell across the wall",
+                )?
+            }
+        }
+    }
+    plume_law_require(
+        pool.slots[slot_idx].occupied_count == 75u8,
+        "resealed west room must return to exact 75-cell occupancy",
+    )
+}
+
+@test
+fn law_plumes_no_diagonal_leak_and_solid_seed_fallback() -> Result[(), String] {
+    let mut world = plume_law_empty_world()
+    // Seal a 3x3x3 shell around (50, 20, 50) leaving ONLY a diagonal corner open at (51, 20, 51).
+    let cx = 50i32
+    let cy = 20i32
+    let cz = 50i32
+    let _ = voxel.world_set_voxel(mut world, cx + 1i32, cy, cz, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx - 1i32, cy, cz, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx, cy + 1i32, cz, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx, cy - 1i32, cz, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx, cy, cz + 1i32, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx, cy, cz - 1i32, conquest_map.MAT_CONCRETE)
+
+    let mut pool = new_plume_pool()
+    let Some(
+        s0,
+    ) = plumes_spawn_smoke(mut pool, world, PlumeCell(x: cx, y: cy, z: cz), 0u32, 60u32) else {
+        return Error("smoke spawn inside 1-cell sealed pocket must succeed")
+    }
+    plume_law_require(
+        pool.slots[int.widen(s0)].occupied_count == 1u8
+            && !plumes_cell_occupied(pool, PlumeCell(x: cx + 1i32, y: cy, z: cz + 1i32)),
+        "6-neighbor flood must never leak through a diagonal corner",
+    )?
+
+    // Filling the sole air cell leaves no open face neighbor -> terrain change expires the slot.
+    let _ = voxel.world_set_voxel(mut world, cx, cy, cz, conquest_map.MAT_CONCRETE)
+    let _ = plumes_on_terrain_changed(
+        mut pool,
+        world,
+        PlumeCell(x: cx, y: cy, z: cz),
+        PlumeCell(x: cx, y: cy, z: cz),
+    )
+    plume_law_require(
+        !pool.slots[int.widen(s0)].active && pool.active_count == 0u8,
+        "filling an enclosed origin with no open neighbor must expire the slot",
+    )?
+
+    // Spawning at a solid block with open +Y neighbor picks (x, y + 1, z) as origin.
+    let _ = voxel.world_set_voxel(mut world, 80i32, 10i32, 80i32, conquest_map.MAT_CONCRETE)
+    let Some(
+        s1,
+    ) = plumes_spawn_dust(
+        mut pool,
+        world,
+        PlumeCell(x: 80i32, y: 10i32, z: 80i32),
+        0u32,
+        60u32,
+    ) else {
+        return Error("solid seed with open +Y neighbor must resolve to +Y")
+    }
+    plume_law_require(
+        pool.slots[int.widen(s1)].origin_x == 80u8
+            && pool.slots[int.widen(s1)].origin_y == 11u8
+            && pool.slots[int.widen(s1)].origin_z == 80u8,
+        "solid seed must fall back to +Y open face neighbor first",
+    )
+}
+
+@test
+fn law_plumes_overlap_slots_reserved_dust_merge_and_no_9th_overwrite() -> Result[(), String] {
+    let world = plume_law_empty_world()
+    let mut pool = new_plume_pool()
+
+    // Overlap: short dust (lifetime 10) + long smoke (lifetime 50) sharing cell (32, 16, 32).
+    let shared = PlumeCell(x: 32i32, y: 16i32, z: 32i32)
+    let Some(d0) = plumes_spawn(mut pool, world, PLUME_KIND_DUST, shared, 0u32, 10u32) else {
+        return Error("first dust spawn must succeed")
+    }
+    let Some(
+        sm0,
+    ) = plumes_spawn(
+        mut pool,
+        world,
+        PLUME_KIND_SMOKE,
+        PlumeCell(x: 33i32, y: 16i32, z: 32i32),
+        0u32,
+        50u32,
+    ) else {
+        return Error("overlapping smoke spawn must succeed")
+    }
+    plume_law_require(plumes_cell_occupied(pool, shared), "shared cell must be occupied")?
+
+    // Same-cell dust merge extends lifetime without consuming a second dust slot.
+    let Some(d0_merged) = plumes_spawn(mut pool, world, PLUME_KIND_DUST, shared, 5u32, 20u32) else {
+        return Error("same-cell dust merge must succeed")
+    }
+    plume_law_require(
+        d0_merged == d0 && pool.dust_count == 1u8 && pool.slots[int.widen(d0)].expire_tick == 25u32,
+        "same-cell dust must merge and extend expiry without allocating a second slot",
+    )?
+
+    // Expire dust at tick 25; overlapping smoke must keep `shared` occupied and blocking LOS.
+    let step = plumes_step(mut pool, world, 25u32)
+    plume_law_require(
+        step.expired == 1u32
+            && !pool.slots[int.widen(d0)].active
+            && pool.slots[int.widen(sm0)].active
+            && plumes_cell_occupied(pool, shared),
+        "overlapping plume must survive expiry of one source",
+    )?
+
+    // Reset pool to test 4 dust cap + 4 reserved smoke slots + no 9th overwrite.
+    let mut pool2 = new_plume_pool()
+    for i in 0i32 .. 4i32 {
+        let ok = plumes_spawn_dust(
+            mut pool2,
+            world,
+            PlumeCell(x: 20i32 + i * 10i32, y: 16i32, z: 20i32),
+            0u32,
+            60u32,
+        )
+        plume_law_require(option.is_some(ok), "first 4 dust slots must allocate")?
+    }
+    // 5th dust must be declined to protect the 4 reserved smoke slots.
+    let dust5 = plumes_spawn_dust(
+        mut pool2,
+        world,
+        PlumeCell(x: 100i32, y: 16i32, z: 20i32),
+        0u32,
+        60u32,
+    )
+    plume_law_require(
+        option.is_none(dust5) && pool2.dust_count == 4u8,
+        "5th dust must be declined so 4 slots remain reserved for smoke",
+    )?
+
+    // All 4 reserved smoke slots must still succeed.
+    for i in 0i32 .. 4i32 {
+        let ok = plumes_spawn_smoke(
+            mut pool2,
+            world,
+            PlumeCell(x: 20i32 + i * 10i32, y: 16i32, z: 60i32),
+            0u32,
+            60u32,
+        )
+        plume_law_require(option.is_some(ok), "all 4 reserved smoke slots must allocate")?
+    }
+    plume_law_require(pool2.active_count == 8u8, "pool must now hold 8 active slots")?
+
+    // Snapshot generations & origins before attempting a 9th spawn (both smoke and dust).
+    let mut gens: Inline[u16, 8] = [0u16; 8]
+    let mut origs: Inline[u8, 8] = [0u8; 8]
+    for i in 0u64 .. PLUME_SLOTS {
+        gens[i] = pool2.slots[i].generation
+        origs[i] = pool2.slots[i].origin_x
+    }
+    let ninth_smoke = plumes_spawn_smoke(
+        mut pool2,
+        world,
+        PlumeCell(x: 150i32, y: 16i32, z: 150i32),
+        1u32,
+        60u32,
+    )
+    let ninth_dust = plumes_spawn_dust(
+        mut pool2,
+        world,
+        PlumeCell(x: 160i32, y: 16i32, z: 150i32),
+        1u32,
+        60u32,
+    )
+    plume_law_require(
+        option.is_none(ninth_smoke) && option.is_none(ninth_dust),
+        "9th plume must be declined deterministically",
+    )?
+    for i in 0u64 .. PLUME_SLOTS {
+        plume_law_require(
+            pool2.slots[i].active
+                && pool2.slots[i].generation == gens[i]
+                && pool2.slots[i].origin_x == origs[i],
+            "9th spawn attempt must never overwrite any active slot",
+        )?
+    }
+
+    // Expiry-first: at tick 90 (1.5 s at 60 Hz), the 4 dust plumes expire automatically inside spawn.
+    let after_exp = plumes_spawn_smoke(
+        mut pool2,
+        world,
+        PlumeCell(x: 150i32, y: 16i32, z: 150i32),
+        90u32,
+        60u32,
+    )
+    plume_law_require(
+        option.is_some(after_exp) && pool2.dust_count == 0u8 && pool2.smoke_count == 5u8,
+        "spawn must expire overdue slots by tick first before checking capacity",
+    )
+}
+
+@test
+fn law_plumes_explosion_clears_holds_exclusion_and_refloods() -> Result[(), String] {
+    let world = plume_law_empty_world()
+    let mut pool = new_plume_pool()
+    let origin = PlumeCell(x: 64i32, y: 16i32, z: 64i32)
+
+    let Some(s0) = plumes_spawn_smoke(mut pool, world, origin, 0u32, 60u32) else {
+        return Error("smoke spawn must succeed")
+    }
+    let idx: u64 = int.widen(s0)
+    plume_law_require(pool.slots[idx].occupied_count == 96u8, "initial smoke must have 96 cells")?
+
+    // Detonate a blast at the center of the smoke cloud at tick 10 (60 Hz -> 0.5 s = 30 ticks,
+    // exclusion expires at tick 40). Zero terrain damage occurs.
+    let center_m = plume_law_cell_center_m(origin.x, origin.y, origin.z)
+    let cleared = plumes_on_explosion(
+        mut pool,
+        world,
+        center_m,
+        PLUME_BLAST_CLEAR_RADIUS_M,
+        10u32,
+        60u32,
+    )
+    plume_law_require(
+        cleared > 0u32,
+        "explosion at smoke center must clear occupied cells immediately",
+    )?
+    plume_law_require(
+        !plumes_cell_occupied(pool, origin),
+        "origin cell at blast center must be empty immediately after explosion",
+    )?
+    plume_law_require(
+        pool.slots[idx].exclusion_active && pool.slots[idx].exclusion_until_tick == 40u32,
+        "exclusion must stay active until now_tick + 0.5 s",
+    )?
+
+    // Line of sight right through the blasted center must now be unblocked.
+    let ray_a = plume_law_cell_center_m(origin.x - 4i32, origin.y, origin.z)
+    let ray_b = plume_law_cell_center_m(origin.x + 4i32, origin.y, origin.z)
+    plume_law_require(
+        !plumes_segment_blocked(pool, ray_a, ray_b),
+        "center ray through 1.5 m blast hole must be unblocked immediately",
+    )?
+
+    // Still empty at tick 39 (1 tick before expiry).
+    let pre = plumes_step(mut pool, world, 39u32)
+    plume_law_require(
+        pre.reflooded == 0u32 && !plumes_cell_occupied(pool, origin),
+        "blast hole must stay empty until exact expiry tick",
+    )?
+
+    // A second intersecting blast at tick 35 extends exclusion to tick 65 (0.5 s since latest burst)
+    // and unions another offset region into the exclusion mask.
+    let off_cell = PlumeCell(x: origin.x + 2i32, y: origin.y, z: origin.z)
+    let _ = plumes_on_explosion(
+        mut pool,
+        world,
+        plume_law_cell_center_m(off_cell.x, off_cell.y, off_cell.z),
+        0.6f32,
+        35u32,
+        60u32,
+    )
+    plume_law_require(
+        pool.slots[idx].exclusion_until_tick == 65u32,
+        "latest intersecting burst must extend exclusion expiry to now_tick + 0.5 s",
+    )?
+    let still_held = plumes_step(mut pool, world, 40u32)
+    plume_law_require(
+        still_held.reflooded == 0u32
+            && !plumes_cell_occupied(pool, origin)
+            && !plumes_cell_occupied(pool, off_cell),
+        "union exclusion must hold both blast regions empty until extended expiry",
+    )?
+
+    // At tick 65, exclusion expires and the plume automatically refloods back to 96 cells.
+    let post = plumes_step(mut pool, world, 65u32)
+    plume_law_require(
+        post.reflooded == 1u32
+            && !pool.slots[idx].exclusion_active
+            && pool.slots[idx].occupied_count == 96u8
+            && plumes_cell_occupied(pool, origin)
+            && plumes_segment_blocked(pool, ray_a, ray_b),
+        "plume must reflood cleanly to 96 cells and block LOS when exclusion expires",
+    )
+}
+
+@test
+fn law_plumes_los_symmetry_grazes_and_60_vs_120_hz() -> Result[(), String] {
+    let mut world = plume_law_empty_world()
+    // Build a 1-cell isolated air pocket at (64, 16, 64) so only that exact cell [32.0, 32.5] x
+    // [8.0, 8.5] x [32.0, 32.5] is occupied — ideal for razor-sharp graze vs interior LOS checks.
+    let cx = 64i32
+    let cy = 16i32
+    let cz = 64i32
+    let _ = voxel.world_set_voxel(mut world, cx + 1i32, cy, cz, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx - 1i32, cy, cz, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx, cy + 1i32, cz, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx, cy - 1i32, cz, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx, cy, cz + 1i32, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx, cy, cz - 1i32, conquest_map.MAT_CONCRETE)
+
+    let mut pool = new_plume_pool()
+    let Some(
+        _,
+    ) = plumes_spawn_smoke(mut pool, world, PlumeCell(x: cx, y: cy, z: cz), 0u32, 60u32) else {
+        return Error("1-cell smoke spawn must succeed")
+    }
+
+    // 1. Interior piercing rays (axis-aligned & oblique): must block in BOTH directions.
+    let a1 = math3d.vec3.new(30.0f32, 8.25f32, 32.25f32)
+    let b1 = math3d.vec3.new(35.0f32, 8.25f32, 32.25f32)
+    plume_law_require(
+        plumes_segment_blocked(pool, a1, b1) && plumes_segment_blocked(pool, b1, a1),
+        "interior horizontal ray must block symmetrically",
+    )?
+
+    let a2 = math3d.vec3.new(31.5f32, 7.75f32, 31.5f32)
+    let b2 = math3d.vec3.new(33.0f32, 8.75f32, 33.0f32)
+    plume_law_require(
+        plumes_segment_blocked(pool, a2, b2) && plumes_segment_blocked(pool, b2, a2),
+        "interior 3D diagonal ray must block symmetrically",
+    )?
+
+    // 2. Exterior face graze (y == 8.5, top face of [8.0, 8.5]): must NOT block.
+    let fg_a = math3d.vec3.new(30.0f32, 8.5f32, 32.25f32)
+    let fg_b = math3d.vec3.new(35.0f32, 8.5f32, 32.25f32)
+    plume_law_require(
+        !plumes_segment_blocked(pool, fg_a, fg_b) && !plumes_segment_blocked(pool, fg_b, fg_a),
+        "exterior face graze must not block LOS",
+    )?
+
+    // 3. Exterior edge graze (y == 8.5, z == 32.0): must NOT block.
+    let eg_a = math3d.vec3.new(30.0f32, 8.5f32, 32.0f32)
+    let eg_b = math3d.vec3.new(35.0f32, 8.5f32, 32.0f32)
+    plume_law_require(
+        !plumes_segment_blocked(pool, eg_a, eg_b) && !plumes_segment_blocked(pool, eg_b, eg_a),
+        "exterior edge graze must not block LOS",
+    )?
+
+    // 4. Diagonal corner graze touching only corner (32.0, 8.25, 32.0): must NOT block.
+    let cg_a = math3d.vec3.new(31.0f32, 8.25f32, 33.0f32)
+    let cg_b = math3d.vec3.new(33.0f32, 8.25f32, 31.0f32)
+    plume_law_require(
+        !plumes_segment_blocked(pool, cg_a, cg_b) && !plumes_segment_blocked(pool, cg_b, cg_a),
+        "diagonal corner-only graze must not block LOS",
+    )?
+
+    // 5. Coarse AABB miss far from plume: must return false.
+    plume_law_require(
+        !plumes_segment_blocked(
+            pool,
+            math3d.vec3.new(1.0f32, 1.0f32, 1.0f32),
+            math3d.vec3.new(5.0f32, 1.0f32, 5.0f32),
+        ),
+        "segment missing coarse union AABB must return false",
+    )?
+
+    // 6. Interior shared face between two occupied cells must block, while exterior face does not.
+    let _ = voxel.world_set_voxel(mut world, cx, cy + 1i32, cz, voxel.MAT_AIR)
+    let _ = voxel.world_set_voxel(mut world, cx + 1i32, cy + 1i32, cz, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx - 1i32, cy + 1i32, cz, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx, cy + 2i32, cz, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx, cy + 1i32, cz + 1i32, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, cx, cy + 1i32, cz - 1i32, conquest_map.MAT_CONCRETE)
+    let _ = plumes_on_terrain_changed(
+        mut pool,
+        world,
+        PlumeCell(x: cx, y: cy + 1i32, z: cz),
+        PlumeCell(x: cx, y: cy + 1i32, z: cz),
+    )
+    plume_law_require(
+        plumes_segment_blocked(pool, fg_a, fg_b) && plumes_segment_blocked(pool, fg_b, fg_a),
+        "ray along interior shared face of two occupied cells must block symmetrically",
+    )?
+    let top_ext_a = math3d.vec3.new(30.0f32, 9.0f32, 32.25f32)
+    let top_ext_b = math3d.vec3.new(35.0f32, 9.0f32, 32.25f32)
+    plume_law_require(
+        !plumes_segment_blocked(pool, top_ext_a, top_ext_b),
+        "new exterior top face graze must remain unblocked",
+    )?
+
+    // 7. 60 Hz vs 120 Hz timeline parity + broad symmetry sweep across a full 96-cell smoke cloud
+    //    and a collapse dust cloud with a mid-flight blast and recovery.
+    let open = plume_law_empty_world()
+    let mut p60 = new_plume_pool()
+    let mut p120 = new_plume_pool()
+    let smoke_seed = PlumeCell(x: 40i32, y: 16i32, z: 40i32)
+    let dust_seed = PlumeCell(x: 43i32, y: 16i32, z: 40i32)
+    let _ = plumes_spawn_smoke(mut p60, open, smoke_seed, 0u32, 60u32)
+    let _ = plumes_spawn_dust(mut p60, open, dust_seed, 0u32, 60u32)
+    let _ = plumes_spawn_smoke(mut p120, open, smoke_seed, 0u32, 120u32)
+    let _ = plumes_spawn_dust(mut p120, open, dust_seed, 0u32, 120u32)
+
+    // Blast at t = 0.25 s (tick 15 @ 60 Hz, tick 30 @ 120 Hz).
+    let blast_pos = plume_law_cell_center_m(40i32, 16i32, 40i32)
+    let c60 = plumes_on_explosion(mut p60, open, blast_pos, 1.0f32, 15u32, 60u32)
+    let c120 = plumes_on_explosion(mut p120, open, blast_pos, 1.0f32, 30u32, 120u32)
+    plume_law_require(c60 == c120 && c60 > 0u32, "60 Hz and 120 Hz blast clear counts must match")?
+
+    // Check parity at t = 0.50 s (in exclusion), t = 0.75 s (reflooded), and t = 1.50 s (dust expired).
+    let t60s: Inline[u32, 3] = [30u32, 45u32, 90u32]
+    let t120s: Inline[u32, 3] = [60u32, 90u32, 180u32]
+    for phase in 0u64 .. 3u64 {
+        let _ = plumes_step(mut p60, open, t60s[phase])
+        let _ = plumes_step(mut p120, open, t120s[phase])
+        plume_law_require(
+            p60.active_mask == p120.active_mask
+                && plume_mask_eq(p60.slots[0].occupied_mask, p120.slots[0].occupied_mask)
+                && plume_mask_eq(p60.slots[1].occupied_mask, p120.slots[1].occupied_mask),
+            "60 Hz and 120 Hz plume masks must match at identical wall-clock timestamps",
+        )?
+        for k in 0i32 .. 12i32 {
+            let fk: f32 = float.from_int(k)
+            let ra = math3d.vec3.new(17.5f32, 7.0f32 + fk * 0.25f32, 18.5f32 + fk * 0.25f32)
+            let rb = math3d.vec3.new(24.5f32, 9.25f32 - fk * 0.2f32, 22.0f32 - fk * 0.2f32)
+            let ab60 = plumes_segment_blocked(p60, ra, rb)
+            let ba60 = plumes_segment_blocked(p60, rb, ra)
+            let ab120 = plumes_segment_blocked(p120, ra, rb)
+            let ba120 = plumes_segment_blocked(p120, rb, ra)
+            plume_law_require(
+                ab60 == ba60 && ab60 == ab120 && ab120 == ba120,
+                "LOS must be strictly symmetric and identical across 60 Hz and 120 Hz",
+            )?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_plumes_wire_24b_round_trip_bit_exact() -> Result[(), String] {
+    let mut world = plume_law_empty_world()
+    plume_law_build_wall(mut world, 66i32, 16i32, 64i32)
+
+    let mut srv_pool = new_plume_pool()
+    let Some(
+        s0,
+    ) = plumes_spawn_smoke(
+        mut srv_pool,
+        world,
+        PlumeCell(x: 64i32, y: 16i32, z: 64i32),
+        100u32,
+        60u32,
+    ) else {
+        return Error("smoke spawn must succeed")
+    }
+    let Some(
+        s1,
+    ) = plumes_spawn_dust(
+        mut srv_pool,
+        world,
+        PlumeCell(x: 120i32, y: 24i32, z: 130i32),
+        105u32,
+        60u32,
+    ) else {
+        return Error("dust spawn must succeed")
+    }
+
+    let now_tick = 110u32
+    let mut buf: Bytes = list.with_capacity(64u64)
+    let mut cli_pool = new_plume_pool()
+    let slots: Inline[u8, 2] = [s0, s1]
+
+    for k in 0u64 .. 2u64 {
+        let slot_idx: u64 = int.widen(slots[k])
+        let rec = plume_slot_to_wire_record(srv_pool, slot_idx, now_tick)
+        let before_len = list.len(buf)
+        let ok_enc = encode_plume_wire_record(mut buf, rec)
+        plume_law_require(
+            ok_enc && list.len(buf) == before_len + PLUME_WIRE_RECORD_BYTES,
+            "wire encoder must emit exactly 24 bytes per record",
+        )?
+        let Some(dec) = decode_plume_wire_record(buf, before_len) else {
+            return Error("wire decoder must accept valid 24-byte record")
+        }
+        plume_law_require(
+            dec.slot == rec.slot
+                && dec.kind == rec.kind
+                && dec.origin_x == rec.origin_x
+                && dec.origin_y == rec.origin_y
+                && dec.origin_z == rec.origin_z
+                && dec.generation == rec.generation
+                && dec.lifetime_left == rec.lifetime_left
+                && plume_mask_eq(dec.occupied_mask, rec.occupied_mask),
+            "24-byte wire record round-trip must be bit-exact",
+        )?
+        let re_enc = encode_plume_wire_record_inline(dec)
+        for b in 0u64 .. PLUME_WIRE_RECORD_BYTES {
+            plume_law_require(
+                re_enc[b] == buf[before_len + b],
+                "re-encoded wire bytes must be bit-for-bit identical",
+            )?
+        }
+        plume_law_require(
+            plumes_apply_wire_record(mut cli_pool, dec, now_tick),
+            "applying decoded wire record to replica pool must succeed",
+        )?
+    }
+
+    // Replica pool built purely from wire records must match server LOS oracle identically.
+    let probe_a = plume_law_cell_center_m(60i32, 16i32, 64i32)
+    let probe_b = plume_law_cell_center_m(68i32, 16i32, 64i32)
+    plume_law_require(
+        plumes_segment_blocked(srv_pool, probe_a, probe_b)
+            == plumes_segment_blocked(cli_pool, probe_a, probe_b)
+            && plumes_segment_blocked(cli_pool, probe_a, probe_b),
+        "replica pool reconstructed from 24 B wire records must match server LOS oracle",
+    )?
+
+    // Corrupted reserved header bits or unused mask bits must be rejected by decoder.
+    let mut bad = encode_plume_wire_record_inline(plume_slot_to_wire_record(
+        srv_pool,
+        0u64,
+        now_tick,
+    ))
+    bad[0] = bad[0] | 128u8
+    plume_law_require(
+        option.is_none(decode_plume_wire_record_inline(bad)),
+        "decoder must reject non-zero reserved header bits",
+    )?
+    let mut bad2 = encode_plume_wire_record_inline(plume_slot_to_wire_record(
+        srv_pool,
+        0u64,
+        now_tick,
+    ))
+    bad2[23] = bad2[23] | 64u8
+    plume_law_require(
+        option.is_none(decode_plume_wire_record_inline(bad2)),
+        "decoder must reject non-zero unused mask bits 125..127",
+    )
+}
+
+@test
+fn law_plumes_bound_bytes_zero_all_hot_paths() -> Result[(), String] {
+    let world = plume_law_empty_world()
+    let mut pool = new_plume_pool()
+    let mut wire_buf: Bytes = list.with_capacity(PLUME_WIRE_RECORD_BYTES * PLUME_SLOTS)
+
+    let origin = PlumeCell(x: 64i32, y: 16i32, z: 64i32)
+    let blast_center = plume_law_cell_center_m(64i32, 16i32, 64i32)
+    let ray_a = plume_law_cell_center_m(60i32, 16i32, 64i32)
+    let ray_b = plume_law_cell_center_m(68i32, 16i32, 64i32)
+
+    let hot = bound bytes 0 {
+        let s0 = plumes_spawn_smoke(mut pool, world, origin, 0u32, 60u32)
+        let s1 = plumes_spawn_dust(
+            mut pool,
+            world,
+            PlumeCell(x: 80i32, y: 16i32, z: 64i32),
+            0u32,
+            60u32,
+        )
+        let blocked_before = plumes_segment_blocked(pool, ray_a, ray_b)
+        let rebuilt = plumes_on_terrain_changed(mut pool, world, origin, origin)
+        let cleared = plumes_on_explosion(
+            mut pool,
+            world,
+            blast_center,
+            PLUME_BLAST_CLEAR_RADIUS_M,
+            10u32,
+            60u32,
+        )
+        let blocked_during = plumes_segment_blocked(pool, ray_a, ray_b)
+        let stepped = plumes_step(mut pool, world, 40u32)
+        let blocked_after = plumes_segment_blocked(pool, ray_a, ray_b)
+        let rec = plume_slot_to_wire_record(pool, 0u64, 40u32)
+        let enc_ok = encode_plume_wire_record(mut wire_buf, rec)
+        let dec = decode_plume_wire_record(wire_buf, 0u64)
+        (
+            option.is_some(s0) && option.is_some(s1),
+            blocked_before,
+            rebuilt,
+            cleared,
+            blocked_during,
+            stepped.reflooded,
+            blocked_after,
+            enc_ok && option.is_some(dec),
+        )
+    }
+
+    let Ok((spawned, before, rebuilt, cleared, during, reflooded, after, wire_ok)) = hot else {
+        return Error("bound bytes 0 refused plume flood/terrain/explosion/step/LOS/wire hot path")
+    }
+    plume_law_require(spawned, "both spawns must succeed under bound bytes 0")?
+    plume_law_require(before, "LOS must be blocked before blast under bound bytes 0")?
+    plume_law_require(rebuilt == 1u32, "terrain rebuild must run under bound bytes 0")?
+    plume_law_require(
+        cleared > 0u32 && !during,
+        "blast clear must unblock LOS under bound bytes 0",
+    )?
+    plume_law_require(
+        reflooded == 1u32 && after,
+        "step reflood must restore LOS under bound bytes 0",
+    )?
+    plume_law_require(wire_ok, "wire encode/decode must succeed under bound bytes 0")
+}
