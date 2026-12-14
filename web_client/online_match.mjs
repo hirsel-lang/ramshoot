@@ -4,8 +4,55 @@ const MATCH_MTU = 1200;
 const RECEIVE_LIMIT = 64;
 const RETRY_MS = 200;
 const JOIN_TIMEOUT_MS = 10_000;
+const ROOM_START_MS = 30_000;
+const SQUAD_POLL_MS = 1_000;
+const INVITE_CODE = /^[A-Za-z0-9_-]{1,32}$/;
+const MEMBER_TOKEN = /^[0-9a-f]{32}$/;
+const WIDE_KEYS = new Set(['match_id', 'squad_id', 'target_match_id']);
 
 const encode = new TextEncoder();
+
+/// A room or squad code from a link or the code field, upper-cased, or null when it cannot be one.
+export function inviteCode(raw) {
+  const code = String(raw ?? '').trim();
+  return INVITE_CODE.test(code) ? code.toUpperCase() : null;
+}
+
+function humans(row) {
+  return row.humans ?? row.players ?? 0;
+}
+
+/// The server Quick Play joins: the open server with the most people, the official match on a tie.
+export function quickPlayTarget(servers) {
+  let best = null;
+  for (const row of servers) {
+    if (!(row.accepting || row.status === 'sleeping')) continue;
+    if (!best || humans(row) > humans(best) || (humans(row) === humans(best) && !row.room && best.room)) {
+      best = row;
+    }
+  }
+  return best;
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+function retryMs(data) {
+  const ms = Number(data?.retry_ms);
+  return Number.isFinite(ms) ? Math.min(Math.max(ms, 100), 1000) : 500;
+}
 
 function returned(outcome, label) {
   if (outcome.tag === 'Returned') return outcome.value;
@@ -25,7 +72,7 @@ function bytes(hex, length) {
   return Uint8Array.fromHex(hex);
 }
 
-async function lobby(path, signal, body) {
+async function request(path, signal, body) {
   const response = await fetch(path, {
     signal,
     cache: 'no-store',
@@ -36,10 +83,34 @@ async function lobby(path, signal, body) {
       body: JSON.stringify(body),
     }),
   });
-  if (!response.ok) throw new Error(`Lobby refused the request (HTTP ${response.status})`);
-  return JSON.parse(await response.text(), (key, value, context) =>
-    key === 'match_id' && typeof value === 'number' ? BigInt(context.source) : value,
-  );
+  const text = await response.text();
+  let data = null;
+  try {
+    data = JSON.parse(text, (key, value, context) =>
+      WIDE_KEYS.has(key) && typeof value === 'number' ? BigInt(context.source) : value,
+    );
+  } catch (error) {
+    if (response.ok) throw error;
+  }
+  return { status: response.status, data };
+}
+
+function refused(status, data) {
+  if (data?.error === 'RoomFull') return new Error('That server is full.');
+  if (data?.error === 'NoCapacity' || data?.error === 'RoomOpenFailed') {
+    return new Error('No server could start right now. Try again shortly.');
+  }
+  return new Error(`Lobby refused the request (HTTP ${status})`);
+}
+
+async function lobby(path, signal, body) {
+  const { status, data } = await request(path, signal, body);
+  if (status !== 200) throw refused(status, data);
+  return data;
+}
+
+function serverNotFound() {
+  return new Error('No server has this code.');
 }
 
 function matchUrl(raw, matchId) {
@@ -52,9 +123,9 @@ function matchUrl(raw, matchId) {
   return url.href;
 }
 
-function grantTicket(reply, matchId, playerId, playerName) {
+function grantTicket(reply, matchId, squadId, playerId, playerName) {
   if (reply.revision !== GRANT_REVISION || reply.carrier !== CARRIER_WEBTRANSPORT
-      || reply.match_id !== matchId || reply.squad_id !== 0
+      || reply.match_id !== matchId || reply.squad_id !== squadId
       || reply.player_id !== playerId || reply.name !== playerName
       || !Number.isSafeInteger(reply.issued_ms) || !Number.isSafeInteger(reply.expires_ms)
       || !(reply.expires_ms > reply.issued_ms) || Date.now() >= reply.expires_ms
@@ -64,7 +135,7 @@ function grantTicket(reply, matchId, playerId, playerName) {
   }
   return {
     match_id: matchId,
-    squad_id: 0n,
+    squad_id: squadId,
     player_id: playerId,
     name: playerName,
     issued_ms: BigInt(reply.issued_ms),
@@ -120,13 +191,146 @@ function waitForReady(ready, signal) {
   });
 }
 
+function grantFields(recipientHex) {
+  return { revision: GRANT_REVISION, carrier: CARRIER_WEBTRANSPORT, recipient_hex: recipientHex };
+}
+
+function officialSeat(row, player) {
+  if (!row.wt_url) throw new Error('The match lobby has no online browser endpoint');
+  return {
+    matchId: row.match_id,
+    squadId: 0n,
+    listedUrl: row.wt_url,
+    invite: null,
+    mint: (recipientHex, signal) => lobby('/api/v1/tickets', signal, {
+      match_id: JSON.rawJSON(String(row.match_id)),
+      player_id: player.id,
+      name: player.name,
+      ...grantFields(recipientHex),
+    }),
+  };
+}
+
+/// Joins a custom server by code: waits while it starts, then each join bound to its match
+/// carries the recipient its seat ticket is sealed for.
+async function roomSeat(code, player, signal, onStatus) {
+  onStatus(`Starting server ${code}…`);
+  const join = { room: code, player_id: player.id, name: player.name, class_id: 0, revision: GRANT_REVISION };
+  const starting = AbortSignal.any([signal, AbortSignal.timeout(ROOM_START_MS)]);
+  let bound;
+  try {
+    for (;;) {
+      const { status, data } = await request('/api/v1/rooms', starting, join);
+      if (status === 404) throw serverNotFound();
+      if (status !== 202) throw refused(status, data);
+      if (data?.state === 'bind' && typeof data.match_id === 'bigint') {
+        bound = data;
+        break;
+      }
+      await sleep(retryMs(data), starting);
+    }
+  } catch (error) {
+    if (starting.aborted && !signal.aborted) throw new Error('The server did not start within 30 seconds.');
+    throw error;
+  }
+  return {
+    matchId: bound.match_id,
+    squadId: 0n,
+    listedUrl: undefined,
+    invite: { room: typeof bound.room === 'string' ? bound.room : code },
+    async mint(recipientHex, mintSignal) {
+      const seat = { ...join, match_id: JSON.rawJSON(String(bound.match_id)), ...grantFields(recipientHex) };
+      for (;;) {
+        const { status, data } = await request('/api/v1/rooms', mintSignal, seat);
+        if (status === 200) {
+          if (!data?.ticket) throw new Error('The server seat has no ticket.');
+          return data.ticket;
+        }
+        if (status === 404) throw serverNotFound();
+        if (status !== 202) throw refused(status, data);
+        if (data?.match_id !== bound.match_id) throw new Error('The server moved to another match while joining.');
+        await sleep(retryMs(data), mintSignal);
+      }
+    },
+  };
+}
+
+/// Joins a squad by its invite code and waits for its leader's deploy order; squads deploy to the
+/// official match only.
+async function squadSeat(code, player, signal, onStatus, enrolled) {
+  onStatus(`Joining squad ${code}…`);
+  const joined = await lobby('/api/v1/squads/join', signal, {
+    player_id: player.id, name: player.name, class_id: 0, weapon_id: 0, invite_code: code,
+  });
+  if (typeof joined?.squad_id !== 'bigint' || typeof joined.invite_code !== 'string'
+      || !inviteCode(joined.invite_code) || !MEMBER_TOKEN.test(joined.member_token ?? '')) {
+    throw new Error('Invalid squad enrolment');
+  }
+  const squadId = joined.squad_id;
+  const squad = joined.invite_code;
+  const token = joined.member_token;
+  const path = `/api/v1/squads/${encodeURIComponent(squad)}`;
+  enrolled(() => {
+    fetch(`${path}/leave`, {
+      method: 'POST',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ player_id: player.id, member_token: token }),
+    }).catch(() => {});
+  });
+  let order = joined.deploy_order;
+  while (!order) {
+    onStatus(`In squad ${squad}. Waiting for the leader to deploy…`);
+    await sleep(SQUAD_POLL_MS, signal);
+    const roster = await lobby(path, signal);
+    if (roster.squad_id !== squadId) throw new Error('The squad code now names a different squad.');
+    if (!roster.members?.some(member => member.player_id === player.id)) {
+      throw new Error('You are no longer in this squad.');
+    }
+    order = roster.deploy_order;
+  }
+  if (order.squad_id !== squadId || typeof order.match_id !== 'bigint') {
+    throw new Error('Deploy order belongs to a different squad');
+  }
+  return {
+    matchId: order.match_id,
+    squadId,
+    listedUrl: order.wt_url,
+    invite: { squad },
+    mint: (recipientHex, mintSignal) => lobby('/api/v1/tickets', mintSignal, {
+      match_id: JSON.rawJSON(String(order.match_id)),
+      squad_id: JSON.rawJSON(String(squadId)),
+      player_id: player.id,
+      member_token: token,
+      ...grantFields(recipientHex),
+    }),
+  };
+}
+
+/// Where a join lands: `quick` (the Quick Play pick), `listed` (a server list row by match id),
+/// `room` (a custom server code) or `squad` (a squad invite code).
+async function seatPlan(target, player, signal, onStatus, enrolled) {
+  if (target.kind === 'room') return roomSeat(target.code, player, signal, onStatus);
+  if (target.kind === 'squad') return squadSeat(target.code, player, signal, onStatus, enrolled);
+  const { servers = [] } = await lobby('/api/v1/servers', signal);
+  const row = target.kind === 'listed'
+    ? servers.find(server => server.match_id === target.matchId)
+    : quickPlayTarget(servers) ?? servers[0];
+  if (!row || typeof row.match_id !== 'bigint') throw new Error('That server is no longer listed.');
+  if (row.room) return roomSeat(row.room, player, signal, onStatus);
+  return officialSeat(row, player);
+}
+
 export async function openOnlineMatch({
   binding, resources, video, limits, parentSignal, playerName, certificateHashes, nowNs, onLost,
+  target = { kind: 'quick' }, onStatus = () => {},
 }) {
   if (!globalThis.WebTransport) throw new Error('This browser does not support WebTransport');
   const carrier = new AbortController();
   const signal = AbortSignal.any([parentSignal, carrier.signal]);
-  const joining = AbortSignal.any([signal, AbortSignal.timeout(JOIN_TIMEOUT_MS)]);
+  let joining = signal;
+  let leaveSquad;
+  let invite = null;
   const call = binding.call.modules.client_render.entries;
   const stats = { sent: 0, received: 0, dropped: 0, maxDatagramSize: 0 };
   let transport, reader, writer, seat, machine, ticket, confirmation, acceptPacket;
@@ -142,6 +346,7 @@ export async function openOnlineMatch({
       }
     } finally {
       carrier.abort(reason);
+      leaveSquad?.();
       seat?.close();
       reader?.cancel().catch(() => {});
       writer?.abort().catch(() => {});
@@ -229,38 +434,17 @@ export async function openOnlineMatch({
   parentSignal.throwIfAborted();
   parentSignal.addEventListener('abort', abort, { once: true });
   try {
-    const listed = (await lobby('/api/v1/servers', joining)).servers?.[0];
-    if (typeof listed?.match_id !== 'bigint' || !listed.wt_url) {
-      throw new Error('The match lobby has no online browser endpoint');
-    }
-    const endpoint = matchUrl(listed.wt_url, listed.match_id);
-    const playerId = crypto.randomUUID();
-    transport = new WebTransport(endpoint, {
-      requireUnreliable: true,
-      ...(certificateHashes && { serverCertificateHashes: certificateHashes }),
-    });
-    transport.closed.then(() => lost(new Error('WebTransport session closed')), lost);
-    await waitForReady(transport.ready, joining);
-    stats.maxDatagramSize = transport.datagrams.maxDatagramSize;
-    if (stats.maxDatagramSize < MATCH_MTU) {
-      throw new Error(`WebTransport offers ${stats.maxDatagramSize} B per datagram, match requires ${MATCH_MTU} B`);
-    }
-    transport.datagrams.outgoingMaxAge = 150;
-    reader = transport.datagrams.readable.getReader();
-    writer = transport.datagrams.writable.getWriter();
-    receive().catch(lost);
-
+    const player = { id: crypto.randomUUID(), name: playerName };
+    const plan = await seatPlan(target, player, signal, onStatus, leave => { leaveSquad = leave; });
+    invite = plan.invite;
+    joining = AbortSignal.any([signal, AbortSignal.timeout(JOIN_TIMEOUT_MS)]);
+    onStatus('Connecting to the online match…');
+    let endpoint;
     seat = await waitForReady(binding.reservePacketSeat(signal, async (seed, mintSignal) => {
-      const reply = await lobby('/api/v1/tickets', mintSignal, {
-        match_id: JSON.rawJSON(String(listed.match_id)),
-        player_id: playerId,
-        name: playerName,
-        revision: GRANT_REVISION,
-        carrier: CARRIER_WEBTRANSPORT,
-        recipient_hex: seed.toHex(),
-      });
-      ticket = grantTicket(reply, listed.match_id, playerId, playerName);
-      if (matchUrl(reply.wt_url, listed.match_id) !== endpoint) {
+      const reply = await plan.mint(seed.toHex(), mintSignal);
+      ticket = grantTicket(reply, plan.matchId, plan.squadId, player.id, playerName);
+      endpoint = matchUrl(reply.wt_url, plan.matchId);
+      if (plan.listedUrl && matchUrl(plan.listedUrl, plan.matchId) !== endpoint) {
         throw new Error('Lobby changed the WebTransport endpoint during admission');
       }
       const envelope = bytes(reply.grant_hex, 80);
@@ -275,6 +459,20 @@ export async function openOnlineMatch({
         },
       };
     }), joining);
+    transport = new WebTransport(endpoint, {
+      requireUnreliable: true,
+      ...(certificateHashes && { serverCertificateHashes: certificateHashes }),
+    });
+    transport.closed.then(() => lost(new Error('WebTransport session closed')), lost);
+    await waitForReady(transport.ready, joining);
+    stats.maxDatagramSize = transport.datagrams.maxDatagramSize;
+    if (stats.maxDatagramSize < MATCH_MTU) {
+      throw new Error(`WebTransport offers ${stats.maxDatagramSize} B per datagram, match requires ${MATCH_MTU} B`);
+    }
+    transport.datagrams.outgoingMaxAge = 150;
+    reader = transport.datagrams.readable.getReader();
+    writer = transport.datagrams.writable.getWriter();
+    receive().catch(lost);
     machine = success(returned(
       await waitForReady(seat.open.modules.client_render.entries.browser_client_open_online(limits), joining),
       'Packet seat',
@@ -292,7 +490,7 @@ export async function openOnlineMatch({
     joining.throwIfAborted();
     joined = true;
     return {
-      machine, admission, send, close, stats,
+      machine, admission, send, close, stats, invite,
       receive() {
         const packets = inbound;
         inbound = [];

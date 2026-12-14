@@ -67,6 +67,8 @@ pub type LobbyNetReply: send {
 }
 
 pub opaque type LobbyNetwork {
+    /// The lobby origin, which also serves the browser client at `/play/`.
+    origin: String,
     requests: Sender[LobbyNetRequest],
     events: Receiver[LobbyNetReply],
     cancel: Sender[u64],
@@ -978,7 +980,7 @@ fn lobby_room_join(
         )
             ?=> lobby_unreachable
         if status == 404u16 {
-            return Error(LobbyFault(cause: RoomNotFound, detail: "No room has this code."))
+            return Error(LobbyFault(cause: ServerNotFound, detail: "No server has this code."))
         }
         if status != 200u16 && status != 202u16 {
             return Error(lobby_refusal(status, reply))
@@ -1163,6 +1165,7 @@ pub fn start_lobby_network(
         (network, clock, take ping_inbox, channel.sender(outbox)),
         run_lobby_pings,
     )
+    let shared_origin = clone(origin)
     let job = LobbyNetWorker(
         random: random,
         network: network,
@@ -1181,6 +1184,7 @@ pub fn start_lobby_network(
         run_lobby_network,
     )
     LobbyNetwork(
+        origin: take shared_origin,
         requests: take requests,
         events: take events,
         cancel: take cancel,
@@ -1298,7 +1302,7 @@ pub type LobbyHostAction =
     // The first-launch prompt: keep this name, or offer another.
     | ChooseName(client_core.PlayerName)
     | SuggestName
-    // Puts the squad or room code on the system clipboard.
+    // Puts the server or squad code, or its browser invite link, on the system clipboard.
     | CopyText(String)
     // Reads the clipboard into the code field being edited.
     | PasteClipboard
@@ -1330,7 +1334,7 @@ pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
     let mut model = client_hud.empty_lobby_model()
     model.player_id = take player_id
     LobbyFlow(
-        screen: Lobby(QuickPlay),
+        screen: Lobby(Servers),
         model: take model,
         last_deploy: client_hud.initial_deploy_choice(),
         credentials: None,
@@ -1343,7 +1347,7 @@ pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
         observed_epoch: 0u64,
         connection_started_ns: 0u64,
         target_match: 0u64,
-        return_tab: QuickPlay,
+        return_tab: Servers,
         attempt: Background,
         quiet_reads: false,
     )
@@ -1425,7 +1429,7 @@ fn flow_live_join(
     }
 }
 
-/// Joins the room with `code`, or opens one with `create` and joins it.
+/// Joins the custom server with `code`, or opens one with `create` and joins it.
 fn flow_room_join(
     mut flow: LobbyFlow,
     worker: LobbyNetwork,
@@ -1450,7 +1454,7 @@ fn flow_room_join(
     }
 }
 
-/// The room code of the listed match `target`; empty for the official match.
+/// The code of the listed custom server `target`; empty for the official server.
 fn flow_listed_room(flow: LobbyFlow, target: u64) -> String {
     for row in flow.model.servers {
         if row.match_id == target {
@@ -1498,9 +1502,12 @@ fn flow_roster_command(flow: LobbyFlow) -> Option[LobbyNetCmd] {
     }
 }
 
-/// The code a Copy code button puts on the clipboard: the squad's invite code or the room's code.
-fn copied_code(
+/// What a copy button puts on the clipboard: the squad's or the custom server's code, or the
+/// browser invite link `<origin>/play/?room=CODE` (a custom server, which seats no squads) or
+/// `<origin>/play/?squad=CODE`.
+pub fn copied_text(
     model: client_hud.LobbyOverlayModel,
+    origin: String,
     action: client_hud.LobbyAction,
 ) -> Option[String] {
     match action {
@@ -1508,10 +1515,23 @@ fn copied_code(
             Some(squad) => Some(clone(squad.invite_code)),
             None => None,
         },
-        CopyRoomCode => if model.room_code != "" {
+        CopyServerCode => if model.room_code != "" {
             Some(clone(model.room_code))
         } else {
             None
+        },
+        CopyInviteLink => {
+            let mut link = string.from(origin)
+            if model.room_code != "" {
+                string.push(mut link, "/play/?room=")
+                string.push(mut link, model.room_code)
+            } else if let Some(squad) = model.squad {
+                string.push(mut link, "/play/?squad=")
+                string.push(mut link, squad.invite_code)
+            } else {
+                return None
+            }
+            Some(take link)
         },
         _ => None,
     }
@@ -1540,9 +1560,14 @@ fn flow_intent(
             flow.attempt = Requested(PlayPractice)
             return StartPractice
         },
-        JoinLiveMatch => {
-            let target = flow_primary_match(flow)
-            flow_live_join(mut flow, worker, action, target, now)
+        QuickPlay => match client_hud.quick_play_target(flow.model.servers) {
+            Some(
+                target,
+            ) => return flow_intent(mut flow, worker, choice, JoinListedMatch(target), now),
+            None => {
+                let target = flow_primary_match(flow)
+                flow_live_join(mut flow, worker, action, target, now)
+            },
         },
         JoinListedMatch(target) => {
             let room = flow_listed_room(flow, target)
@@ -1552,7 +1577,7 @@ fn flow_intent(
                 flow_room_join(mut flow, worker, choice, action, take room, None, now)
             }
         },
-        CreateRoom(form) => {
+        CreateServer(form) => {
             let settings = fleet_control.RoomSettings(
                 title: client_core.player_name_text(form.title),
                 listed: form.listed,
@@ -1562,7 +1587,7 @@ fn flow_intent(
             )
             flow_room_join(mut flow, worker, choice, action, "", Some(take settings), now)
         },
-        JoinRoomByCode(
+        JoinServerByCode(
             code,
         ) => flow_room_join(
             mut flow,
@@ -1615,7 +1640,7 @@ fn flow_intent(
                 CreateSquad(take player, take zone),
             )
         },
-        JoinByCode(code) => {
+        JoinSquadByCode(code) => {
             let player = flow_player(flow, choice)
             let _ = flow_submit(
                 mut flow,
@@ -1626,13 +1651,12 @@ fn flow_intent(
         },
         ChoosePlayerName(name) => return ChooseName(name),
         SuggestPlayerName => return SuggestName,
-        CopySquadCode => {
-            if let Some(take text) = copied_code(flow.model, action) {
-                return CopyText(take text)
-            }
-        },
-        CopyRoomCode => {
-            if let Some(take text) = copied_code(flow.model, action) {
+        CopySquadCode | CopyServerCode | CopyInviteLink => {
+            if let Some(take text) = copied_text(flow.model, worker.origin, action) {
+                flow.model.clipboard_link = match action {
+                    CopyInviteLink => true,
+                    _ => false,
+                }
                 return CopyText(take text)
             }
         },
@@ -1848,9 +1872,6 @@ pub fn tick_lobby_flow(
         }
         if let RoomStarting(code) = event {
             flow.model.room_code = clone(code)
-            if let Waking(..) = flow.screen {
-                flow.screen = Waking(flow_progress(flow, now), StartingRoom)
-            }
             continue
         }
         flow.pending = None

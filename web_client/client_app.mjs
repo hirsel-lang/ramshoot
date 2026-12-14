@@ -596,6 +596,7 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = 
   async function startMatch({
     mode = 'offline', bots = 8, tickHz = 60, seed = '0x52414d53484f4f54',
     playerName = 'BrowserPilot', samples = 4, shadowPx = 2048, certificateHashes,
+    target = { kind: 'quick' },
   }, signal) {
     state = initialState();
     errors.length = 0;
@@ -672,7 +673,7 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = 
       onStatus('Connecting to the online match…');
       online = await openOnlineMatch({
         binding: clientBinding, resources: initResIds, video, limits: LIMITS,
-        parentSignal: signal, playerName, certificateHashes,
+        parentSignal: signal, playerName, certificateHashes, target, onStatus,
         nowNs: () => msToNs(performance.now()), onLost: failMatch,
       });
       signal.throwIfAborted();
@@ -798,6 +799,10 @@ export function createRamshootBrowserApp({ canvas, onStatus = () => {}, onEnd = 
     stop,
     capturePixels,
     workerStats,
+    // The room or squad code a friend can join this online match with, or null.
+    invite() {
+      return running && online ? online.invite : null;
+    },
     setLocked(val) {
       syntheticLock = val === null ? null : !!val;
     },

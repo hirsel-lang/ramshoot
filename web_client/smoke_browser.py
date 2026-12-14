@@ -148,15 +148,23 @@ def run_smoke(
                 self.end_headers()
                 self.wfile.write(data)
 
+        def lobby_route(self, raw_path: str) -> bool:
+            # The page's lobby calls: tickets, rooms (join, create) and squads (join, roster, leave).
+            return bool(online_server) and (
+                raw_path in ("/api/v1/servers", "/api/v1/tickets")
+                or raw_path == "/api/v1/rooms" or raw_path.startswith("/api/v1/rooms/")
+                or raw_path == "/api/v1/squads" or raw_path.startswith("/api/v1/squads/")
+            )
+
         def do_POST(self):
-            if not online_server or self.path != "/api/v1/tickets":
+            if not self.lobby_route(self.path.split("?", 1)[0]):
                 self.send_error(404)
                 return
             self.proxy_lobby(self.rfile.read(int(self.headers["Content-Length"])))
 
         def do_GET(self):
             raw_path = self.path.split("?", 1)[0]
-            if online_server and raw_path == "/api/v1/servers":
+            if self.lobby_route(raw_path):
                 self.proxy_lobby()
                 return
             if raw_path.endswith("/"):
@@ -271,7 +279,21 @@ const pins = arguments[0];
     throw new Error(`Timeout waiting for ${label}: ${JSON.stringify(api.stats())}`);
   }
 
-  if (online) await api.boot('online', online);
+  if (online) {
+    // The Servers card lists the live lobby's official match as a joinable OFFICIAL row.
+    const end = performance.now() + 10000;
+    let row = null;
+    while (performance.now() < end) {
+      row = [...document.querySelectorAll('#server-list li')]
+        .find(li => li.querySelector('.badge')?.textContent === 'OFFICIAL');
+      if (row) break;
+      await sleep(50);
+    }
+    if (!row || row.querySelector('button')?.disabled || document.getElementById('quick-note').hidden) {
+      throw new Error(`Servers card never listed a joinable official match: ${document.getElementById('list-note').textContent}`);
+    }
+    await api.boot('online', { ...online, target: { kind: 'quick' } });
+  }
 
   // 1. Wait for live match boot, >= 4 rendered frames, and >= 3 ingested snapshots.
   const baseline = await waitFor(
