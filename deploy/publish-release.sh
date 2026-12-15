@@ -48,8 +48,12 @@ trap 'rm -rf -- "$stage"' EXIT
 gh api -H 'Accept: application/vnd.github.raw' \
     "repos/$repo/contents/.github/workflows/build-client-artifact.yml?ref=$release_sha" \
     > "$stage/workflow.yml"
-mapfile -t shards < <(bash "$here/qualify-release.sh" --list-shards "$stage/workflow.yml")
-if (( ${#shards[@]} == 0 )); then
+if ! shard_list=$(bash "$here/qualify-release.sh" --list-shards "$stage/workflow.yml"); then
+    printf 'Cannot list the qualify shards in the workflow at %s\n' "$release_sha" >&2
+    exit 1
+fi
+mapfile -t shards <<< "$shard_list"
+if [[ -z $shard_list ]]; then
     printf 'No qualify shards found in the workflow at %s\n' "$release_sha" >&2
     exit 1
 fi

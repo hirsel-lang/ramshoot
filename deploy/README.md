@@ -60,8 +60,10 @@ with the `VERSION` file inside the installed bundle to skip a current install.
    Twelve Linux qualify shards run every workspace law fresh in release mode
    (`--locked --rerun`, no cached verdicts, the loopback soak required), and the
    Linux and macOS builds run beside them on the same commit and toolchain. The
-   run takes as long as its slowest shard, about 30 minutes, since the builds
-   (5 to 10 minutes) no longer wait for qualification. The bundles upload before
+   run takes as long as its slowest shard, since the builds (measured at 5 to 10
+   minutes) no longer wait for qualification. That is an estimated 30 minutes,
+   projected from earlier runs' job timings rather than measured on a run with
+   this layout, and shard compile times vary between runs. The bundles upload before
    the shards finish, so a run's artifacts are qualified only once the whole run
    has succeeded. The `version` input fills each bundle's `VERSION` file and the
    app's `CFBundleShortVersionString`; the macOS job also builds the

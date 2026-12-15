@@ -34,6 +34,25 @@ else
     fail 'a workflow without fleet_control is refused'
 fi
 
+# --list-shards feeds the publish gate, so it must name every entry that has specs,
+# and fail rather than omit one it cannot attribute.
+list_shards() { bash "$root/deploy/qualify-release.sh" --list-shards "$1"; }
+expected_shards=$(list_shards "$workflow")
+awk '{ print } /^ *- name: server-app$/ { print "            # note"; print "" }' "$workflow" > "$work/spaced.yml"
+if [[ $(grep -c '^ *specs:' "$workflow") == "$(wc -l <<< "$expected_shards")" ]] &&
+   ! cmp -s "$workflow" "$work/spaced.yml" &&
+   [[ $(list_shards "$work/spaced.yml") == "$expected_shards" ]]; then
+    pass 'a comment or blank line between name and specs keeps the shard'
+else
+    fail 'a comment or blank line between name and specs keeps the shard'
+fi
+sed 's/^\( *\)- name: server-app$/\1- label: server-app/' "$workflow" > "$work/unnamed.yml"
+if ! cmp -s "$workflow" "$work/unnamed.yml" && ! list_shards "$work/unnamed.yml" >/dev/null 2>&1; then
+    pass 'specs without a shard name fail the listing'
+else
+    fail 'specs without a shard name fail the listing'
+fi
+
 # --- 2. publish gate ---------------------------------------------------------------
 sha=0123456789abcdef0123456789abcdef01234567
 tag=v9.9.9-test
@@ -119,6 +138,12 @@ if publish good "$work/jobs-good" && [[ -e $work/created ]]; then
 else
     fail 'published: every shard and both builds succeeded'; cat "$work/good.out" >&2
 fi
+
+grep -v 'qualify (server-app)' "$work/jobs-good" > "$work/jobs-unnamed"
+good_workflow=$workflow
+workflow="$work/unnamed.yml"
+expect_refused 'the workflow at the built commit has an unnamed shard' "$work/jobs-unnamed"
+workflow=$good_workflow
 
 grep -v 'qualify (fleet-control)' "$work/jobs-good" > "$work/jobs-missing"
 expect_refused 'a qualify shard is absent' "$work/jobs-missing"

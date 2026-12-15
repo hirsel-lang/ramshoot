@@ -136,25 +136,39 @@ verify_workflow_matrix() {
         "$(wc -l <<< "$expected_members")"
 }
 
-# The qualify matrix entry names, one per line: each "- name:" line directly followed by
-# a "specs:" line. deploy/publish-release.sh expects a "qualify (<name>)" job for each.
+# The qualify matrix entry names, one per line. Each "specs:" line must follow its entry's
+# "- name: <plain-name>" line, with only blank or comment lines between; anything else
+# fails, because deploy/publish-release.sh requires a "qualify (<name>)" job for each
+# listed name and an omitted shard would go unchecked.
 list_workflow_shards() {
     local workflow=${1:-.github/workflows/build-client-artifact.yml}
     awk '
-        /^[[:space:]]*- name:[[:space:]]*/ {
+        /^[[:space:]]*(#|$)/ { next }
+        /^[[:space:]]*- name:/ {
             name = $0
             sub(/^[[:space:]]*- name:[[:space:]]*/, "", name)
             sub(/[[:space:]]*$/, "", name)
             next
         }
-        /^[[:space:]]*specs:[[:space:]]*"/ && name != "" { print name }
+        /^[[:space:]]*(- )?specs:/ {
+            if (name !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) {
+                printf "%s:%d: specs without a plain shard name before it\n", FILENAME, FNR > "/dev/stderr"
+                bad = 1
+            } else if (listed[name]++) {
+                printf "%s:%d: duplicate shard name %s\n", FILENAME, FNR, name > "/dev/stderr"
+                bad = 1
+            } else {
+                print name
+            }
+        }
         { name = "" }
+        END { exit bad }
     ' "$workflow"
 }
 
 if [[ "${1:-}" == "--list-shards" ]]; then
     list_workflow_shards "${2:-.github/workflows/build-client-artifact.yml}"
-    exit 0
+    exit
 fi
 
 if [[ "${1:-}" == "--verify-workflow" ]]; then
