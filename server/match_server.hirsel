@@ -250,6 +250,15 @@ pub type MatchServer {
     peer_give_up_ticks: Inline[u16, 254],
     // Each soldier's bail-out state after leaving a helicopter high up (`AirState`).
     peer_air: Inline[AirState, 254],
+    // Each soldier's persistent traversal clocks (slide, reach, peek) between movement steps.
+    // Each soldier's traversal state between ticks (heap, beside `peer_chars`).
+    peer_motion: List[TraversalMotion],
+    // Smoke and collapse dust: blocks sight for fog of war, the snapshot scope and bots.
+    plumes: PlumePool,
+    // The next active plume slot a snapshot refreshes, and the snapshots left that still carry
+    // the plume block after the last plume ended.
+    plume_cursor: u8,
+    plume_tail: u8,
     // Each hull's mending carried between ticks (`step_repair`).
     repair_acc: Inline[i32, 8],
     // True after a bandage completes while BTN_BANDAGE is still held, preventing back-to-back spend.
@@ -535,6 +544,12 @@ fn build_match(
         netcode.priority.EntityKinematics,
     ] = list.with_capacity(SERVER_MAX_ENTITIES)
     list.fill(mut kinematics, SERVER_MAX_ENTITIES, netcode.priority.empty_kinematics())
+    let mut peer_motion: List[TraversalMotion] = list.with_capacity(SERVER_MAX_PLAYERS)
+    list.fill(mut peer_motion, SERVER_MAX_PLAYERS, TRAVERSAL_ZERO)
+    let mut viewer_motions: List[Option[OwnerMotion]] = list.with_capacity(SERVER_MAX_PLAYERS)
+    list.fill(mut viewer_motions, SERVER_MAX_PLAYERS, None)
+    let mut eyes: List[math3d.Vec3] = list.with_capacity(SERVER_MAX_PLAYERS)
+    list.fill(mut eyes, SERVER_MAX_PLAYERS, math3d.vec3.zero())
     // Every journal record removes at least one voxel. The map never adds voxels, so its
     // total volume bounds the journal even when every clear affects just one voxel.
     let carve_capacity: u64 = int.narrow(
@@ -607,6 +622,9 @@ fn build_match(
             shots: empty_tick_shots(),
             viewers: [None; 254],
             carves: list.with_capacity(SERVER_MAX_PLAYERS),
+            plumes: new_plume_pool(),
+            motions: take viewer_motions,
+            eyes: take eyes,
         ),
         feedback: list.with_capacity(int.widen(SERVER_UDP_SLOTS)),
         feedback_data: list.with_capacity(rx_cap),
@@ -652,6 +670,10 @@ fn build_match(
         peer_prev_seat_slot: [0u8; 254],
         peer_give_up_ticks: [0u16; 254],
         peer_air: [AIR_STATE_NONE; 254],
+        peer_motion: take peer_motion,
+        plumes: new_plume_pool(),
+        plume_cursor: 0u8,
+        plume_tail: 0u8,
         repair_acc: [0i32; 8],
         peer_bandage_hold_used: [false; 254],
         peer_mark_ns: [0u64; 254],
@@ -1182,6 +1204,7 @@ fn place_admitted_player(
         49152u16
     }
     srv.peer_chars[slot] = default_player_capsule(pos, capsule_yaw(init_yaw))
+    srv.peer_motion[slot] = TRAVERSAL_ZERO
     srv.peer_last_px[slot] = pos.x
     srv.peer_last_py[slot] = pos.y
     srv.peer_last_pz[slot] = pos.z
@@ -2027,6 +2050,7 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     srv.rules.weapons.primary_mag[slot] = primary.mag_size
     srv.rules.weapons.primary_reserve[slot] = primary.reserve_max
     srv.peer_chars[slot] = default_player_capsule(pos, capsule_yaw(srv.peer_yaw[slot]))
+    srv.peer_motion[slot] = TRAVERSAL_ZERO
     srv.peer_last_px[slot] = pos.x
     srv.peer_last_py[slot] = pos.y
     srv.peer_last_pz[slot] = pos.z
@@ -2753,6 +2777,8 @@ fn snapshot_world_common(srv: MatchServer) -> SnapshotWorld noalloc {
         support: empty_support_view(),
         driver: None,
         vehicle_respawn_s: [0u8; 8],
+        motion: None,
+        plumes: None,
     )
 }
 
@@ -3699,7 +3725,7 @@ fn leave_vehicle_at(mut srv: MatchServer, pid: u64, vslot: u32, pos: math3d.Vec3
     if air.state != AIR_NONE {
         ch.ground_state = InAir
     }
-    merge_capsule(mut srv, pid, ch)
+    merge_capsule(mut srv, pid, ch, TRAVERSAL_ZERO)
     srv.peer_air[pid] = air
 }
 
@@ -3923,6 +3949,15 @@ fn detonate_charge(mut srv: MatchServer, owner: u64, at: math3d.Vec3) {
 }
 
 fn broadcast_explosion(mut srv: MatchServer, actor: u16, weapon_id: u8, pos: math3d.Vec3) {
+    // A blast blows the smoke and dust around it away for a moment.
+    let _ = plumes_on_explosion(
+        mut srv.plumes,
+        srv.map.world,
+        pos,
+        PLUME_BLAST_CLEAR_RADIUS_M,
+        srv.server_tick,
+        srv.tick_hz,
+    )
     let ev = explosion_event(next_aux_ch0_seq(mut srv), actor, weapon_id, pos)
     if queue_ch0_to_active_peers(mut srv, ev, 0u8) > 0u32 {
         srv.stats.ch0_events_broadcast += 1u64
@@ -4311,6 +4346,7 @@ fn prepare_movement(mut srv: MatchServer) {
             srv.peer_last_py[pid] = cur_py
             srv.peer_last_pz[pid] = cur_pz
             srv.peer_air[pid] = AIR_STATE_NONE
+            srv.peer_motion[pid] = TRAVERSAL_ZERO
         }
         let alive = srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
         // A soldier downed or killed mid air falls as a body; the chute goes with them.
@@ -4342,6 +4378,7 @@ fn prepare_movement(mut srv: MatchServer) {
                         let (seat_req, _) = unpack_embarked_slot(cmd.weapon_slot)
                         srv.peer_prev_seat_slot[pid] = seat_req
                         srv.peer_air[pid] = AIR_STATE_NONE
+                        srv.peer_motion[pid] = TRAVERSAL_ZERO
                         occupied = true
                     }
                 }
@@ -4454,7 +4491,13 @@ fn prepare_movement(mut srv: MatchServer) {
                 srv.rules.dt,
             )
             srv.peer_air[pid] = air
-            srv.movement[pid] = Some(CapsuleStep(character: bail_ch, input: bail_input))
+            srv.movement[
+                pid
+            ] = Some(CapsuleStep(
+                character: bail_ch,
+                motion: srv.peer_motion[pid],
+                intent: traversal_intent_from_cmd(bail_input, cmd, true, air.state),
+            ))
             let sw_slot = if cmd.weapon_slot <= game_rules.SLOT_REPAIR {
                 cmd.weapon_slot
             } else {
@@ -4528,7 +4571,13 @@ fn prepare_movement(mut srv: MatchServer) {
                 pid
             ] = Some(CapsuleStep(
                 character: srv.peer_chars[pid],
-                input: downed_character_input(srv.peer_chars[pid]),
+                motion: srv.peer_motion[pid],
+                intent: traversal_intent_from_cmd(
+                    downed_character_input(srv.peer_chars[pid]),
+                    cmd,
+                    false,
+                    AIR_NONE,
+                ),
             ))
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
             step_give_up(mut srv, pid, prev_btn, cmd.buttons)
@@ -4600,7 +4649,12 @@ fn body_yaw_q16(srv: MatchServer, pid: u64) -> u16 noalloc {
     }
 }
 
-fn merge_capsule(mut srv: MatchServer, pid: u64, next_ch: physics.character.Character) {
+fn merge_capsule(
+    mut srv: MatchServer,
+    pid: u64,
+    next_ch: physics.character.Character,
+    motion: TraversalMotion,
+) {
     // Landing damage: a falling capsule that touches down is charged for the drop its fall speed
     // implies (v^2 / 2g). Spawns, seat exits and teleports start at rest, so no stale drop.
     let prev = srv.peer_chars[pid]
@@ -4617,6 +4671,7 @@ fn merge_capsule(mut srv: MatchServer, pid: u64, next_ch: physics.character.Char
         )
     }
     srv.peer_chars[pid] = next_ch
+    srv.peer_motion[pid] = motion
     srv.rules.combatants.px[pid] = next_ch.position.x
     srv.rules.combatants.py[pid] = next_ch.position.y
     srv.rules.combatants.pz[pid] = next_ch.position.z
@@ -4740,9 +4795,109 @@ fn step_vehicle_respawns(mut srv: MatchServer) {
     }
 }
 
+// Most collapse islands one tick seeds dust at; the pool holds four dust plumes and merges
+// islands that settle in one cell.
+const COLLAPSE_DUST_SEEDS: u64 = 8u64
+
+// Snapshots that still carry an empty plume block after the last plume ends, so a client that
+// lost the final records still drops its puffs.
+const PLUME_TAIL_SNAPSHOTS: u8 = 30u8
+
+fn voxel_cell_of(p: math3d.Vec3) -> PlumeCell noalloc {
+    PlumeCell(
+        x: conquest_map.meters_to_voxel_floor(p.x),
+        y: conquest_map.meters_to_voxel_floor(p.y),
+        z: conquest_map.meters_to_voxel_floor(p.z),
+    )
+}
+
+// Raises dust where this tick's collapse islands broke away, before their descriptors drain into
+// rubble.
+fn spawn_collapse_dust(mut srv: MatchServer) noalloc {
+    let n = order.min(list.len(srv.destruction.collapse_spawns), COLLAPSE_DUST_SEEDS)
+    for i in 0u64 .. n {
+        let at = voxel_cell_of(srv.destruction.collapse_spawns[i].pos_m)
+        let _ = plumes_spawn_dust(mut srv.plumes, srv.map.world, at, srv.server_tick, srv.tick_hz)
+    }
+}
+
+// Ages the plumes and refloods those whose cells the terrain edits since the last tick touched.
+fn step_plumes(mut srv: MatchServer) noalloc {
+    if srv.plumes.active_count == 0u8 {
+        return
+    }
+    if conquest_map.pending_terrain_edits_overflowed(srv.destruction) {
+        let _ = plumes_on_terrain_changed(
+            mut srv.plumes,
+            srv.map.world,
+            PlumeCell(x: 0i32, y: 0i32, z: 0i32),
+            PlumeCell(
+                x: conquest_map.MAP_SIZE_X - 1i32,
+                y: conquest_map.MAP_SIZE_Y - 1i32,
+                z: conquest_map.MAP_SIZE_Z - 1i32,
+            ),
+        )
+    } else {
+        for i in 0u64 .. conquest_map.pending_terrain_edit_count(srv.destruction) {
+            let b = conquest_map.pending_terrain_edit(srv.destruction, i)
+            let _ = plumes_on_terrain_changed(
+                mut srv.plumes,
+                srv.map.world,
+                PlumeCell(x: b.x0, y: b.y0, z: b.z0),
+                PlumeCell(x: b.x1 - 1i32, y: b.y1 - 1i32, z: b.z1 - 1i32),
+            )
+        }
+    }
+    let _ = plumes_step(mut srv.plumes, srv.map.world, srv.server_tick)
+}
+
+// This tick's plume block: changed slots first, then the next active slots in turn, two at most.
+// The block rides every snapshot while a plume is live and for a short tail after.
+fn next_plume_update(mut srv: MatchServer) -> Option[PlumeUpdate] noalloc {
+    if srv.plumes.active_mask == 0u8 {
+        if srv.plume_tail == 0u8 {
+            return None
+        }
+        srv.plume_tail -= 1u8
+        return Some(empty_plume_update())
+    }
+    srv.plume_tail = PLUME_TAIL_SNAPSHOTS
+    let mut update = empty_plume_update()
+    update.active_mask = srv.plumes.active_mask
+    let mut picked = 0u8
+    for i in 0u64 .. PLUME_SLOTS {
+        if update.count == 2u8 {
+            break
+        }
+        if srv.plumes.slots[i].active && srv.plumes.slots[i].net_dirty {
+            update.records[
+                int.widen(update.count)
+            ] = plume_slot_to_wire_record(srv.plumes, i, srv.server_tick)
+            update.count += 1u8
+            picked = picked | (1u8 << int.truncate(i))
+            srv.plumes.slots[i].net_dirty = false
+        }
+    }
+    for k in 0u64 .. PLUME_SLOTS {
+        if update.count == 2u8 {
+            break
+        }
+        let i = (int.widen(srv.plume_cursor) + k) % PLUME_SLOTS
+        if srv.plumes.slots[i].active && picked & (1u8 << int.truncate(i)) == 0u8 {
+            update.records[
+                int.widen(update.count)
+            ] = plume_slot_to_wire_record(srv.plumes, i, srv.server_tick)
+            update.count += 1u8
+            srv.plume_cursor = int.truncate((i + 1u64) % PLUME_SLOTS)
+        }
+    }
+    Some(update)
+}
+
 fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     let tick = srv.server_tick
     // 2. Step Box3D vehicles + rubble + sync seated occupant positions + record 262-slot PoseRing.
+    step_plumes(mut srv)
     vehicles.notify_terrain_edits(mut srv.battlefield.world, mut srv.destruction)
     vehicles.step_battlefield(mut srv.battlefield, srv.map.world, srv.rules.dt)
     vehicles.step_rubble_lifetimes(mut srv.battlefield, tick, srv.rules.tick_hz)
@@ -4976,6 +5131,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             record_carve(mut srv, cmd)
         }
         if list.len(srv.destruction.collapse_spawns) > 0u64 {
+            spawn_collapse_dust(mut srv)
             let spawned = vehicles.spawn_rubble_from_collapse(
                 mut srv.battlefield.rubble,
                 mut srv.battlefield.world,
@@ -5364,6 +5520,21 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     list.copy_from_slice(mut srv.snapshot.visibility, 0u64, srv.fow_engine.matrix.bits)
     list.clear(mut srv.snapshot.carves)
     srv.snapshot.world = snapshot_world_common(srv)
+    let plume_update = next_plume_update(mut srv)
+    srv.snapshot.world.plumes = plume_update
+    srv.snapshot.plumes = srv.plumes
+    if srv.plumes.has_occupied {
+        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            srv.snapshot.eyes[
+                pid
+            ] = math3d.vec3.new(
+                srv.rules.combatants.px[pid],
+                srv.rules.combatants.py[pid]
+                    + stance_eye_height_m(srv.rules.combatants.stance[pid]),
+                srv.rules.combatants.pz[pid],
+            )
+        }
+    }
     srv.snapshot.shots = srv.tick_shots
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         if !srv.peers[pid].active {
@@ -5499,6 +5670,11 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             support: support_view(srv, pid, box_owners, box_total, charge_marks),
             vehicle_respawn_s: team_vehicle_respawns(srv, srv.rules.combatants.team[pid]),
         ))
+        srv.snapshot.motions[pid] = if vid == 0u16 {
+            Some(owner_motion_of(srv.peer_chars[pid], srv.peer_motion[pid]))
+        } else {
+            None
+        }
     }
     HotTickReport(
         server_tick: tick,
@@ -5650,15 +5826,20 @@ fn simulate_movement(mut srv: MatchServer) {
     let gravity = soldier_gravity()
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         if let Some(step) = srv.movement[pid] {
-            let next = step_soldier(
+            let (
+                next,
+                motion,
+            ) = step_traversal(
                 step.character,
-                step.input,
+                step.motion,
+                step.intent,
                 srv.map.world,
                 srv.char_bodies,
                 gravity,
+                srv.tick_hz,
                 srv.rules.dt,
             )
-            merge_capsule(mut srv, pid, next)
+            merge_capsule(mut srv, pid, next, motion)
         }
     }
 }
@@ -5789,9 +5970,7 @@ fn step_shard_movement(
         send_shard(srv.shards[i].requests, MovePlayers(frame: shared.share(movement)))
     }
     drop(take movement)
-    let mut completed: List[
-        Shared[List[Option[physics.character.Character]]],
-    ] = list.with_capacity(count)
+    let mut completed: List[Shared[List[Option[MovedSoldier]]]] = list.with_capacity(count)
     let mut ok = true
     let mut latest_finish = 0u64
     let mut viewer = 0u64
@@ -5830,7 +6009,7 @@ fn step_shard_movement(
                 let row = pid / count
                 let worker = (pid % count + row) % count
                 if let Some(next) = completed[worker][row] {
-                    merge_capsule(mut srv, pid, next)
+                    merge_capsule(mut srv, pid, next.character, next.motion)
                 }
             }
         }

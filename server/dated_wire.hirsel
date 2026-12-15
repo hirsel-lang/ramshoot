@@ -84,7 +84,66 @@ pub fn empty_support_view() -> SupportView noalloc {
     )
 }
 
-// Every snapshot's world section (match wire revision 10), at the snapshot's server tick.
+// The owner's committed vault arc at the own-state ack tick.
+pub type OwnerVault: cross {
+    start: physics.math.Vec3,
+    end: physics.math.Vec3,
+    t: f32,
+}
+
+// The owner's traversal state at the own-state ack tick: the persistent traversal clocks, physics'
+// coyote and jump-buffer clocks and any vault arc. A correction seeds all of them, so a replay
+// from the ack tick takes the slide, reach, peek and jump decisions the server took.
+pub type OwnerMotion: cross {
+    motion: TraversalMotion,
+    time_since_grounded: f32,
+    buffered_jump_time: f32,
+    jumped_since_grounded: bool,
+    vault: Option[OwnerVault],
+}
+
+pub fn owner_motion_of(
+    ch: physics.character.Character,
+    motion: TraversalMotion,
+) -> OwnerMotion noalloc {
+    OwnerMotion(
+        motion: motion,
+        time_since_grounded: ch.time_since_grounded,
+        buffered_jump_time: ch.buffered_jump_time,
+        jumped_since_grounded: ch.jumped_since_grounded,
+        vault: if soldier_vaulting(ch) {
+            Some(OwnerVault(start: ch.vault_start, end: ch.vault_end, t: ch.vault_t))
+        } else {
+            None
+        },
+    )
+}
+
+// At most this many plume records ride one snapshot.
+pub const SNAPSHOT_PLUME_RECORDS_CAP: u64 = 2u64
+
+// The plume slots active at the snapshot's server tick and up to two refreshed slot records.
+pub type PlumeUpdate: cross {
+    active_mask: u8,
+    count: u8,
+    records: Inline[PlumeWireRecord, 2],
+}
+
+pub fn empty_plume_update() -> PlumeUpdate noalloc {
+    let none = PlumeWireRecord(
+        slot: 0u8,
+        kind: PLUME_KIND_NONE,
+        origin_x: 0u8,
+        origin_y: 0u8,
+        origin_z: 0u8,
+        generation: 0u16,
+        lifetime_left: 0u16,
+        occupied_mask: [0u8; 16],
+    )
+    PlumeUpdate(active_mask: 0u8, count: 0u8, records: [none; 2])
+}
+
+// Every snapshot's world section (match wire revision 18), at the snapshot's server tick.
 pub type SnapshotWorld: cross {
     // Server carve-journal length: Ch 1 commands in journal order, wall chips included.
     terrain_revision: u32,
@@ -103,6 +162,10 @@ pub type SnapshotWorld: cross {
     // Per vehicle slot of the viewer's team whose hull is destroyed: whole seconds until its pad
     // builds the next one (1 while the pad is held up), else 0.
     vehicle_respawn_s: Inline[u8, 8],
+    // The viewer's own traversal state while on foot, at the own-state ack tick.
+    motion: Option[OwnerMotion],
+    // Plume slots while any is live (and briefly after the last one ends).
+    plumes: Option[PlumeUpdate],
 }
 
 // The rounds soldiers on foot launched this tick, each as its shooter and the launch direction in
@@ -141,6 +204,20 @@ const SHOT_IMPACT_BYTES: u64 = 22u64
 const SNAPSHOT_WORLD_BYTES: u64 = 29u64
 
 const BOX_MARK_BYTES: u64 = 6u64
+
+const OWNER_MOTION_BYTES: u64 = 20u64
+
+const OWNER_VAULT_BYTES: u64 = 28u64
+
+const WORLD_FLAG_DRIVER: u8 = 1u8
+
+const WORLD_FLAG_MOTION: u8 = 32u8
+
+const WORLD_FLAG_VAULT: u8 = 64u8
+
+const WORLD_FLAG_PLUMES: u8 = 128u8
+
+const WORLD_CHARGE_BITS: u8 = 30u8
 
 // Where the world section's box and charge marks start, past its fixed fields.
 const MARKS_AT: u64 = 27u64
@@ -502,8 +579,10 @@ fn append_snapshot_aim(mut out: Bytes, aim: AimBaseline, receipt: Option[ShotRec
 // Ends the datagram: `[terrain_revision u32][rubble_live u64][vehicle_live u8]
 // [vehicle_generation u16, 2 bits per slot][bandages_and_ally u8][bandage_progress_q8 u8]
 // [resupply_q8 u8][support_flags u8][vehicle_respawn_s u8 x 8][box x,y,z i16 dm x box_count]
-// [charge x,y,z i16 dm x charge_count][driver block 10 B?][box_count u8]
-// [world_flags u8: bit 0 driver block, bits 1..4 charge_count]`.
+// [charge x,y,z i16 dm x charge_count][driver block 10 B?][owner motion 20 B?][owner vault 28 B?]
+// [plume record 24 B x plume_count][plume_active u8][plume_count u8]?[box_count u8]
+// [world_flags u8: bit 0 driver block, bits 1..4 charge_count, bit 5 owner motion,
+// bit 6 owner vault, bit 7 plumes]`.
 fn append_snapshot_world(mut out: Bytes, world: SnapshotWorld) noalloc {
     push_u32_le(mut out, world.terrain_revision)
     push_u32_le(mut out, int.truncate(world.rubble_live))
@@ -549,10 +628,54 @@ fn append_snapshot_world(mut out: Bytes, world: SnapshotWorld) noalloc {
         for k in 0u64 .. 3u64 {
             push_u16_le(mut out, int.truncate(hull.ang_vel_mrads[k]))
         }
-        flags = flags | 1u8
+        flags = flags | WORLD_FLAG_DRIVER
+    }
+    if let Some(m) = world.motion {
+        let _ = list.push_within(mut out, m.motion.slide_ticks)
+        let _ = list.push_within(mut out, m.motion.cooldown_ticks)
+        let _ = list.push_within(mut out, m.motion.reach_ticks)
+        let _ = list.push_within(
+            mut out,
+            motion_bit(m.motion.previous_crouch, 1u8)
+                | motion_bit(m.motion.previous_jump, 2u8)
+                | motion_bit(m.motion.renewed, 4u8)
+                | motion_bit(m.motion.spent, 8u8)
+                | motion_bit(m.jumped_since_grounded, 16u8),
+        )
+        push_u32_le(mut out, float.to_bits32(m.motion.last_ground_y))
+        push_u32_le(mut out, float.to_bits32(m.motion.peek_m))
+        push_u32_le(mut out, float.to_bits32(m.time_since_grounded))
+        push_u32_le(mut out, float.to_bits32(m.buffered_jump_time))
+        flags = flags | WORLD_FLAG_MOTION
+        if let Some(v) = m.vault {
+            push_wire_position(mut out, v.start)
+            push_wire_position(mut out, v.end)
+            push_u32_le(mut out, float.to_bits32(v.t))
+            flags = flags | WORLD_FLAG_VAULT
+        }
+    }
+    if let Some(p) = world.plumes {
+        let count = order.min(p.count, int.truncate(SNAPSHOT_PLUME_RECORDS_CAP))
+        for k in 0u64 .. int.widen(count) {
+            let raw = encode_plume_wire_record_inline(p.records[k])
+            for b in 0u64 .. PLUME_WIRE_RECORD_BYTES {
+                let _ = list.push_within(mut out, raw[b])
+            }
+        }
+        let _ = list.push_within(mut out, p.active_mask)
+        let _ = list.push_within(mut out, count)
+        flags = flags | WORLD_FLAG_PLUMES
     }
     let _ = list.push_within(mut out, box_count)
     let _ = list.push_within(mut out, flags)
+}
+
+fn motion_bit(on: bool, bit: u8) -> u8 noalloc {
+    if on {
+        bit
+    } else {
+        0u8
+    }
 }
 
 // The trailer `encode_snapshots` seals after the netcode payload: receipt, aim footer, remote
@@ -580,6 +703,10 @@ const SNAPSHOT_TRAILER_CAPACITY: u64 = SNAPSHOT_AIM_BYTES
     + DRIVER_HULL_BYTES
     + SUPPORT_BOXES_CAP * BOX_MARK_BYTES
     + SNAPSHOT_CHARGES_CAP * BOX_MARK_BYTES
+    + OWNER_MOTION_BYTES
+    + OWNER_VAULT_BYTES
+    + 2u64
+    + SNAPSHOT_PLUME_RECORDS_CAP * PLUME_WIRE_RECORD_BYTES
 
 fn snapshot_world_bytes(src: Bytes) -> Option[u64] noalloc {
     let n = list.len(src)
@@ -588,17 +715,33 @@ fn snapshot_world_bytes(src: Bytes) -> Option[u64] noalloc {
     }
     let flags = src[n - 1u64]
     let box_count: u64 = int.widen(src[n - 2u64])
-    let charge_count: u64 = int.widen(flags >> 1u8)
+    let charge_count: u64 = int.widen((flags & WORLD_CHARGE_BITS) >> 1u8)
     if box_count > SUPPORT_BOXES_CAP || charge_count > SNAPSHOT_CHARGES_CAP {
         return None
     }
-    let section = SNAPSHOT_WORLD_BYTES
-        + (box_count + charge_count) * BOX_MARK_BYTES
-        + if flags & 1u8 == 1u8 {
-            DRIVER_HULL_BYTES
-        } else {
-            0u64
+    if flags & WORLD_FLAG_VAULT != 0u8 && flags & WORLD_FLAG_MOTION == 0u8 {
+        return None
+    }
+    let mut section = SNAPSHOT_WORLD_BYTES + (box_count + charge_count) * BOX_MARK_BYTES
+    if flags & WORLD_FLAG_DRIVER != 0u8 {
+        section += DRIVER_HULL_BYTES
+    }
+    if flags & WORLD_FLAG_MOTION != 0u8 {
+        section += OWNER_MOTION_BYTES
+    }
+    if flags & WORLD_FLAG_VAULT != 0u8 {
+        section += OWNER_VAULT_BYTES
+    }
+    if flags & WORLD_FLAG_PLUMES != 0u8 {
+        if n < SNAPSHOT_WORLD_BYTES + 2u64 {
+            return None
         }
+        let plumes: u64 = int.widen(src[n - 3u64])
+        if plumes > SNAPSHOT_PLUME_RECORDS_CAP {
+            return None
+        }
+        section += 2u64 + plumes * PLUME_WIRE_RECORD_BYTES
+    }
     if n < section {
         return None
     }
@@ -617,6 +760,8 @@ pub fn empty_snapshot_world() -> SnapshotWorld noalloc {
         support: empty_support_view(),
         driver: None,
         vehicle_respawn_s: [0u8; 8],
+        motion: None,
+        plumes: None,
     )
 }
 
@@ -657,7 +802,8 @@ pub fn read_snapshot_world(src: Bytes) -> Option[SnapshotWorld] noalloc {
             read_box_dm(src, b + 4u64),
         )
     }
-    support.charge_count = src[list.len(src) - 1u64] >> 1u8
+    let flags = src[list.len(src) - 1u64]
+    support.charge_count = (flags & WORLD_CHARGE_BITS) >> 1u8
     let charges: u64 = int.widen(support.charge_count)
     for k in 0u64 .. charges {
         let c = at + MARKS_AT + (boxes + k) * BOX_MARK_BYTES
@@ -670,8 +816,10 @@ pub fn read_snapshot_world(src: Bytes) -> Option[SnapshotWorld] noalloc {
         )
     }
     let marks = boxes + charges
-    let driver = if section > SNAPSHOT_WORLD_BYTES + marks * BOX_MARK_BYTES {
-        let d = at + MARKS_AT + marks * BOX_MARK_BYTES
+    let mut cursor = at + MARKS_AT + marks * BOX_MARK_BYTES
+    let driver = if flags & WORLD_FLAG_DRIVER != 0u8 {
+        let d = cursor
+        cursor += DRIVER_HULL_BYTES
         Some(DriverHull(
             rot_lo: read_u16_le(src, d),
             rot_hi: read_u16_le(src, d + 2u64),
@@ -681,6 +829,57 @@ pub fn read_snapshot_world(src: Bytes) -> Option[SnapshotWorld] noalloc {
                 int.truncate(read_u16_le(src, d + 8u64)),
             ],
         ))
+    } else {
+        None
+    }
+    let motion = if flags & WORLD_FLAG_MOTION != 0u8 {
+        let m = cursor
+        cursor += OWNER_MOTION_BYTES
+        let bits = src[m + 3u64]
+        let vault = if flags & WORLD_FLAG_VAULT != 0u8 {
+            let v = cursor
+            cursor += OWNER_VAULT_BYTES
+            Some(OwnerVault(
+                start: read_wire_position(src, v),
+                end: read_wire_position(src, v + 12u64),
+                t: float.from_bits32(read_u32_le(src, v + 24u64)),
+            ))
+        } else {
+            None
+        }
+        Some(OwnerMotion(
+            motion: TraversalMotion(
+                slide_ticks: src[m],
+                cooldown_ticks: src[m + 1u64],
+                reach_ticks: src[m + 2u64],
+                previous_crouch: bits & 1u8 != 0u8,
+                previous_jump: bits & 2u8 != 0u8,
+                renewed: bits & 4u8 != 0u8,
+                spent: bits & 8u8 != 0u8,
+                last_ground_y: float.from_bits32(read_u32_le(src, m + 4u64)),
+                peek_m: float.from_bits32(read_u32_le(src, m + 8u64)),
+            ),
+            time_since_grounded: float.from_bits32(read_u32_le(src, m + 12u64)),
+            buffered_jump_time: float.from_bits32(read_u32_le(src, m + 16u64)),
+            jumped_since_grounded: bits & 16u8 != 0u8,
+            vault: vault,
+        ))
+    } else {
+        None
+    }
+    let plumes = if flags & WORLD_FLAG_PLUMES != 0u8 {
+        let mut update = empty_plume_update()
+        update.count = src[list.len(src) - 3u64]
+        update.active_mask = src[list.len(src) - 4u64]
+        for k in 0u64 .. int.widen(update.count) {
+            let Some(
+                rec,
+            ) = decode_plume_wire_record(src, cursor + k * PLUME_WIRE_RECORD_BYTES) else {
+                return None
+            }
+            update.records[k] = rec
+        }
+        Some(update)
     } else {
         None
     }
@@ -695,6 +894,8 @@ pub fn read_snapshot_world(src: Bytes) -> Option[SnapshotWorld] noalloc {
         support: support,
         driver: driver,
         vehicle_respawn_s: vehicle_respawn_s,
+        motion: motion,
+        plumes: plumes,
     ))
 }
 

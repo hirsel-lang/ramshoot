@@ -1,9 +1,18 @@
 pub const DEFAULT_MATCH_SHARDS: u64 = 8u64
 
 // Workers start with the same map seed and apply the new authoritative carves before movement.
+// One soldier's movement for this tick: the capsule after `bail_pre_step`, its persistent
+// traversal clocks and the intent derived once from the consumed command.
 type CapsuleStep: shareable + cross {
     character: physics.character.Character,
-    input: physics.character.CharacterInput,
+    motion: TraversalMotion,
+    intent: TraversalIntent,
+}
+
+// A stepped soldier: the capsule and the traversal clocks it carries into the next tick.
+type MovedSoldier: shareable + cross {
+    character: physics.character.Character,
+    motion: TraversalMotion,
 }
 
 type MovementFrame: shareable + cross {
@@ -66,6 +75,13 @@ type SnapshotFrame: shareable + cross {
     shots: TickShots,
     viewers: Inline[Option[ViewerFrame], 254],
     carves: List[ViewerCarve],
+    // Each viewer's own traversal state while on foot, by player id (heap, so the frame stays
+    // small enough to hold by value).
+    motions: List[Option[OwnerMotion]],
+    // Smoke and dust occupancy at this tick, and every soldier's eye for the smoke test. Eyes are
+    // filled only while a plume holds an occupied cell.
+    plumes: PlumePool,
+    eyes: List[math3d.Vec3],
 }
 
 type VoiceFrame: shareable + cross {
@@ -101,6 +117,8 @@ type ShardEncoder {
     voice_sealed: Bytes,
     aim_trailer: Bytes,
     feedback_plain: Bytes,
+    // A viewer's copy of the frame's kinematics with its smoke-hidden enemies deactivated.
+    smoke_kinematics: List[netcode.priority.EntityKinematics],
 }
 
 type ShardRequest: cross =
@@ -133,7 +151,7 @@ type DatagramOutcome: cross {
 }
 
 type MovementOutput: cross {
-    positions: Shared[List[Option[physics.character.Character]]],
+    positions: Shared[List[Option[MovedSoldier]]],
     rtts: Shared[List[u64]],
     bounded: bool,
     compute_ns: u64,
@@ -210,7 +228,44 @@ fn new_shard_encoder(hz: u32, slice: netcode.types.ViewerSlice) -> ShardEncoder 
         voice_sealed: list.with_capacity(256u64),
         aim_trailer: list.with_capacity(SNAPSHOT_TRAILER_CAPACITY),
         feedback_plain: list.with_capacity(SERVER_MAX_DATAGRAM_BYTES),
+        smoke_kinematics: new_smoke_kinematics(),
     )
+}
+
+fn new_smoke_kinematics() -> List[netcode.priority.EntityKinematics] {
+    let mut kinematics: List[
+        netcode.priority.EntityKinematics,
+    ] = list.with_capacity(SERVER_MAX_ENTITIES)
+    list.fill(mut kinematics, SERVER_MAX_ENTITIES, netcode.priority.empty_kinematics())
+    kinematics
+}
+
+fn smoke_bit(bits: Inline[u64, 4], e: u64) -> bool noalloc {
+    (bits[e >> 6u64] >> (e & 63u64)) & 1u64 != 0u64
+}
+
+// The enemy soldiers on foot that viewer `id` cannot see through smoke: the segment between their
+// eyes crosses an occupied plume cell. Hidden soldiers leave the viewer's scope altogether, even
+// while firing or under fire, so neither their pose nor their shots reach the viewer.
+fn smoke_hidden_soldiers(frame: SnapshotFrame, id: u64) -> Inline[u64, 4] noalloc {
+    let mut bits: Inline[u64, 4] = [0u64; 4]
+    if !frame.plumes.has_occupied || id >= SERVER_MAX_PLAYERS || id >= list.len(frame.kinematics) {
+        return bits
+    }
+    let viewer = frame.kinematics[id]
+    if !viewer.active || viewer.vehicle_id != 0u16 {
+        return bits
+    }
+    for e in 0u64 .. SERVER_MAX_PLAYERS {
+        let k = frame.kinematics[e]
+        if e == id || !k.active || k.team == viewer.team || k.vehicle_id != 0u16 {
+            continue
+        }
+        if plumes_segment_blocked(frame.plumes, frame.eyes[id], frame.eyes[e]) {
+            bits[e >> 6u64] = bits[e >> 6u64] | (1u64 << (e & 63u64))
+        }
+    }
+    bits
 }
 
 fn admit_plain_to_encoder(mut encoder: ShardEncoder, id: u16, conn_id: u16, addr: Addr) {
@@ -364,8 +419,19 @@ fn build_viewer_snapshot_plain(
         }
     }
     list.clear(mut encoder.aim_trailer)
+    let smoke = smoke_hidden_soldiers(frame, id)
+    let smoked = smoke[0] | smoke[1] | smoke[2] | smoke[3] != 0u64
+    if smoked {
+        list.copy_from_slice(mut encoder.smoke_kinematics, 0u64, frame.kinematics)
+        for e in 0u64 .. SERVER_MAX_PLAYERS {
+            if smoke_bit(smoke, e) {
+                encoder.smoke_kinematics[e].active = false
+            }
+        }
+    }
     let mut world = frame.world
     world.driver = viewer.driver
+    world.motion = frame.motions[id]
     world.bandages_left = viewer.bandages_left
     world.bandage_progress_q8 = viewer.bandage_progress_q8
     world.bandage_ally_prompt = viewer.bandage_ally_prompt
@@ -379,30 +445,47 @@ fn build_viewer_snapshot_plain(
         frame.shots,
         id,
         scoped fn(shooter: u64) -> bool noalloc {
-            !frame.use_fow
-                || frame.kinematics[shooter].team == frame.kinematics[id].team
-                || netcode.priority.vis_matrix_get(
-                    frame.visibility,
-                    max_entities,
-                    cid,
-                    int.truncate(shooter),
+            !smoke_bit(smoke, shooter)
+                && (
+                    !frame.use_fow
+                        || frame.kinematics[shooter].team == frame.kinematics[id].team
+                        || netcode.priority.vis_matrix_get(
+                            frame.visibility,
+                            max_entities,
+                            cid,
+                            int.truncate(shooter),
+                        )
                 )
         },
         world,
     )
-    if let Ok(
-        (seq, len, _),
-    ) = netcode.transport.server_build_snapshot_plain_with_trailer(
-        mut encoder.net,
-        cid,
-        frame.now_ns,
-        viewer.own,
-        frame.kinematics,
-        frame.visibility,
-        frame.use_fow,
-        frame.entity_limit,
-        list.len(encoder.aim_trailer),
-    ) {
+    let trailer_bytes = list.len(encoder.aim_trailer)
+    let built = if smoked {
+        netcode.transport.server_build_snapshot_plain_with_trailer(
+            mut encoder.net,
+            cid,
+            frame.now_ns,
+            viewer.own,
+            encoder.smoke_kinematics,
+            frame.visibility,
+            frame.use_fow,
+            frame.entity_limit,
+            trailer_bytes,
+        )
+    } else {
+        netcode.transport.server_build_snapshot_plain_with_trailer(
+            mut encoder.net,
+            cid,
+            frame.now_ns,
+            viewer.own,
+            frame.kinematics,
+            frame.visibility,
+            frame.use_fow,
+            frame.entity_limit,
+            trailer_bytes,
+        )
+    }
+    if let Ok((seq, len, _)) = built {
         if len > 0u64 {
             return Some((seq, has_carve))
         }
@@ -692,9 +775,7 @@ fn run_match_shard(take arg: ShardArgs) waits {
     let bodies = physics.body.new_body_store(1u32)
     let mut encoder = new_shard_encoder(hz, slice)
     let movement_count = (SERVER_MAX_PLAYERS + movement_stride - 1u64) / movement_stride
-    let mut positions: List[
-        Option[physics.character.Character],
-    ] = list.with_capacity(movement_count)
+    let mut positions: List[Option[MovedSoldier]] = list.with_capacity(movement_count)
     list.fill(mut positions, movement_count, None)
     let mut batch = new_datagram_batch(slice.end - slice.start)
     let mut rtts: List[u64] = list.with_capacity(slice.end - slice.start)
@@ -730,16 +811,22 @@ fn run_match_shard(take arg: ShardArgs) waits {
                                     continue
                                 }
                                 let moved = match frame.steps[id] {
-                                    Some(
-                                        step,
-                                    ) => Some(step_soldier_static(
-                                        step.character,
-                                        step.input,
-                                        world,
-                                        bodies,
-                                        gravity,
-                                        frame.dt,
-                                    )),
+                                    Some(step) => {
+                                        let (
+                                            character,
+                                            motion,
+                                        ) = step_traversal_static(
+                                            step.character,
+                                            step.motion,
+                                            step.intent,
+                                            world,
+                                            bodies,
+                                            gravity,
+                                            hz,
+                                            frame.dt,
+                                        )
+                                        Some(MovedSoldier(character: character, motion: motion))
+                                    },
                                     None => None,
                                 }
                                 positions[local] = moved
@@ -749,7 +836,7 @@ fn run_match_shard(take arg: ShardArgs) waits {
                 }
                 let finished_ns = host.mono_ns(clock)
                 drop(take frame)
-                let moved: List[Option[physics.character.Character]] = clone(positions)
+                let moved: List[Option[MovedSoldier]] = clone(positions)
                 let measured: List[u64] = clone(rtts)
                 if let Error(
                     _,

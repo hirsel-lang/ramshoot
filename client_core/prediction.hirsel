@@ -262,6 +262,10 @@ pub type PredictedFrame {
     pre_kick_aim: Option[game_rules.AimWeaponState],
     // Bail-out state on foot (`server.AirState`).
     air: server.AirState,
+    // Slide, reach, peek and jump-edge state the server's traversal step carries between ticks.
+    motion: server.TraversalMotion,
+    // Supported step rises summed over predicted ticks, for the camera's step smoothing.
+    step_eye: StepEyeAccumulator,
 }
 
 pub type InputHistory {
@@ -287,6 +291,8 @@ pub fn empty_predicted_frame() -> PredictedFrame {
         weapon: empty_weapon_row(),
         pre_kick_aim: None,
         air: server.AIR_STATE_NONE,
+        motion: server.TRAVERSAL_ZERO,
+        step_eye: STEP_EYE_ZERO,
     )
 }
 
@@ -458,7 +464,21 @@ fn simulate_frame(
             dt,
         )
         next.air = air
-        next.capsule = server.step_soldier(bail_ch, bail_input, world, bodies, gravity, dt)
+        let (
+            capsule,
+            motion,
+        ) = server.step_traversal(
+            bail_ch,
+            prev.motion,
+            server.traversal_intent_from_cmd(bail_input, cmd, true, air.state),
+            world,
+            bodies,
+            gravity,
+            tick_hz,
+            dt,
+        )
+        next.capsule = capsule
+        next.motion = motion
         let vel = next.capsule.velocity
         let move_speed = float.sqrt(vel.x * vel.x + vel.z * vel.z)
         // Mid vault, falling from a bail or under a chute the server idles the weapon (no shot,
@@ -486,15 +506,26 @@ fn simulate_frame(
         next.weapon = weapon
         next.pre_kick_aim = aim
     } else if prev.vehicle_id == 0u16 && prev.life_state == game_rules.LIFE_DOWNED {
-        next
-            .capsule = server.step_soldier(
+        let (
+            capsule,
+            motion,
+        ) = server.step_traversal(
             prev.capsule,
-            server.downed_character_input(prev.capsule),
+            prev.motion,
+            server.traversal_intent_from_cmd(
+                server.downed_character_input(prev.capsule),
+                cmd,
+                false,
+                server.AIR_NONE,
+            ),
             world,
             bodies,
             gravity,
+            tick_hz,
             dt,
         )
+        next.capsule = capsule
+        next.motion = motion
     } else if prev.vehicle_id != 0u16
         && prev.life_state == game_rules.LIFE_ALIVE
         && prev.passenger_armed {
@@ -512,7 +543,38 @@ fn simulate_frame(
         next.weapon = weapon
         next.pre_kick_aim = aim
     }
+    if prev.vehicle_id != 0u16 {
+        next.motion = server.TRAVERSAL_ZERO
+    }
+    // A seat, a bail or chute, or a life change breaks the camera's step baseline.
+    let discontinuity = prev.vehicle_id != 0u16
+        || prev.life_state != game_rules.LIFE_ALIVE
+        || prev.air.state != server.AIR_NONE
+        || next.air.state != server.AIR_NONE
     next
+        .step_eye = accumulate_step_eye(
+        prev.step_eye,
+        cmd.tick,
+        prev.capsule,
+        next.capsule,
+        discontinuity,
+    )
+    next
+}
+
+// Starts a new step-eye generation: a seed or a correction moves the capsule by something other
+// than a step, so the camera must not smooth it as one.
+fn rebase_step_eye(acc: StepEyeAccumulator) -> StepEyeAccumulator noalloc {
+    StepEyeAccumulator(
+        tick: acc.tick,
+        generation: int.wrapping_add(acc.generation, 1u32),
+        sum_m: 0.0f32,
+    )
+}
+
+/// The predicted step-eye accumulator the view publishes with the predicted feet.
+pub fn predictor_step_eye(p: MovementPredictor) -> StepEyeAccumulator noalloc {
+    p.current.step_eye
 }
 
 // Predicts the local tick `cmd.tick` (already assigned by `NetClient`) and records it.
@@ -559,14 +621,15 @@ pub fn authoritative_position(own: netcode.types.OwnPlayerState) -> physics.math
 }
 
 // Overwrites the authoritative parts of `f` (pose, velocity, stance, ground state, seat, ammo).
-// Physics' coyote and jump-buffer clocks are not on the wire: they stay in the predicted capsule so
-// a replay from the ack tick takes the same jump decision the server took. Nor is a vault's arc: a
-// frame predicted mid vault that the server reports off the ground keeps its arc, so a replay
-// carries the vault on exactly as the server does.
+// On foot the snapshot also carries the owner's traversal state (`motion`): its slide, reach and
+// peek clocks, physics' coyote and jump-buffer clocks and any vault arc are seeded from it, so a
+// replay from the ack tick takes the decisions the server took. Without it, the predicted clocks
+// and a predicted vault arc stay.
 pub fn apply_authoritative(
     f: PredictedFrame,
     own: netcode.types.OwnPlayerState,
     aim: server.AimBaseline,
+    motion: Option[server.OwnerMotion],
 ) -> PredictedFrame noalloc {
     let mut out = f
     out.vehicle_id = own.vehicle_id
@@ -624,11 +687,51 @@ pub fn apply_authoritative(
             cms_to_mps(own.vel_z_cms),
         )
     }
+    if own.vehicle_id != 0u16 {
+        out.motion = server.TRAVERSAL_ZERO
+    } else if let Some(m) = motion {
+        out.motion = m.motion
+        out.capsule.time_since_grounded = m.time_since_grounded
+        out.capsule.buffered_jump_time = m.buffered_jump_time
+        out.capsule.jumped_since_grounded = m.jumped_since_grounded
+        if let Some(v) = m.vault {
+            out.capsule.vault_start = v.start
+            out.capsule.vault_end = v.end
+            out.capsule.vault_t = v.t
+            if !grounded {
+                out.capsule.ground_state = Vaulting
+            }
+        } else if !grounded {
+            out.capsule.ground_state = InAir
+        }
+    }
     out.cmd.yaw_q16 = aim.raw_yaw_q16
     out.cmd.pitch_q16 = aim.raw_pitch_q16
     out.pre_kick_aim = None
     out.weapon = reconcile_weapon_row(out.weapon, own, aim)
     out
+}
+
+// Whether the frame predicted at the ack tick carries the server's traversal state: counters and
+// flags exactly, heights within the reconcile tolerance and clocks within half a tick (the wire
+// position is millimetre-rounded, so a corrected frame's heights differ in their low bits).
+fn motion_in_sync(f: PredictedFrame, m: server.OwnerMotion, dt: f32) -> bool noalloc {
+    let a = f.motion
+    let b = m.motion
+    let half_tick = dt * 0.5f32
+    a.slide_ticks == b.slide_ticks
+        && a.cooldown_ticks == b.cooldown_ticks
+        && a.reach_ticks == b.reach_ticks
+        && a.previous_crouch == b.previous_crouch
+        && a.previous_jump == b.previous_jump
+        && a.renewed == b.renewed
+        && a.spent == b.spent
+        && f.capsule.jumped_since_grounded == m.jumped_since_grounded
+        && server.soldier_vaulting(f.capsule) == option.is_some(m.vault)
+        && !float.gt(float.abs(a.last_ground_y - b.last_ground_y), RECONCILE_EPSILON_M)
+        && !float.gt(float.abs(a.peek_m - b.peek_m), RECONCILE_EPSILON_M)
+        && !float.gt(float.abs(f.capsule.time_since_grounded - m.time_since_grounded), half_tick)
+        && !float.gt(float.abs(f.capsule.buffered_jump_time - m.buffered_jump_time), half_tick)
 }
 
 fn reconcile_weapon_row(
@@ -688,6 +791,7 @@ pub fn predictor_seed(
     mut p: MovementPredictor,
     own: netcode.types.OwnPlayerState,
     aim: server.AimBaseline,
+    motion: Option[server.OwnerMotion],
     local_tick: u32,
 ) {
     let mut base = p.current
@@ -702,8 +806,11 @@ pub fn predictor_seed(
     base.capsule.vault_start = physics.character.CHARACTER_DEFAULT.vault_start
     base.capsule.vault_end = physics.character.CHARACTER_DEFAULT.vault_end
     base.capsule.vault_t = physics.character.CHARACTER_DEFAULT.vault_t
-    let mut f = frame_with_vehicle_pose(apply_authoritative(base, own, aim), p)
+    base.motion = server.TRAVERSAL_ZERO
+    let mut f = frame_with_vehicle_pose(apply_authoritative(base, own, aim, motion), p)
     f.tick = local_tick
+    f.step_eye = rebase_step_eye(f.step_eye)
+    f.step_eye.tick = local_tick
     history_invalidate_all(mut p.history)
     history_record(mut p.history, f)
     p.current = f
@@ -715,13 +822,18 @@ fn predictor_seed_with_replay(
     world: voxel.World,
     own: netcode.types.OwnPlayerState,
     aim: server.AimBaseline,
+    motion: Option[server.OwnerMotion],
     local_tick: u32,
 ) {
     let ack = own.ack_input_tick
     if ack > 0u32 && local_tick >= ack && (local_tick - ack) <= MAX_REPLAY_TICKS {
         if let Some(ack_rec) = history_get(p.history, ack) {
-            let mut seeded = frame_with_vehicle_pose(apply_authoritative(ack_rec, own, aim), p)
+            let mut seeded = frame_with_vehicle_pose(
+                apply_authoritative(ack_rec, own, aim, motion),
+                p,
+            )
             seeded.tick = ack
+            seeded.step_eye = rebase_step_eye(seeded.step_eye)
             history_record(mut p.history, seeded)
             let mut prev = seeded
             let mut t = ack + 1u32
@@ -748,7 +860,7 @@ fn predictor_seed_with_replay(
             return
         }
     }
-    predictor_seed(mut p, own, aim, local_tick)
+    predictor_seed(mut p, own, aim, motion, local_tick)
 }
 
 // Reconciles against an authoritative snapshot. Divergence past `RECONCILE_EPSILON_M` (or an ammo
@@ -759,16 +871,18 @@ pub fn reconcile_with_snapshot(
     world: voxel.World,
     own: netcode.types.OwnPlayerState,
     aim: server.AimBaseline,
+    motion: Option[server.OwnerMotion],
     local_tick: u32,
 ) -> ReconcileOutcome {
     p.stats.checks += 1u64
     if !p.seeded {
-        predictor_seed_with_replay(mut p, world, own, aim, local_tick)
+        predictor_seed_with_replay(mut p, world, own, aim, motion, local_tick)
         return Seeded
     }
     let ack = own.ack_input_tick
     let Some(predicted) = history_get(p.history, ack) else {
-        let mut f = frame_with_vehicle_pose(apply_authoritative(p.current, own, aim), p)
+        let mut f = frame_with_vehicle_pose(apply_authoritative(p.current, own, aim, motion), p)
+        f.step_eye = rebase_step_eye(f.step_eye)
         // An older baseline without its history cannot correct the current weapon row.
         if ack < p.current.tick {
             f.weapon = p.current.weapon
@@ -785,10 +899,13 @@ pub fn reconcile_with_snapshot(
         // Vehicle motion and orientation come from authoritative Box3D snapshots. For armed
         // passenger seats, reconcile and replay predicted weapon/ammo/recoil state cleanly across
         // snapshots instead of overwriting newer local shots with stale ack ammo.
-        let vehicle_frame = frame_with_vehicle_pose(apply_authoritative(predicted, own, aim), p)
+        let vehicle_frame = frame_with_vehicle_pose(
+            apply_authoritative(predicted, own, aim, motion),
+            p,
+        )
         if !vehicle_frame.passenger_armed {
             history_record(mut p.history, vehicle_frame)
-            p.current = frame_with_vehicle_pose(apply_authoritative(p.current, own, aim), p)
+            p.current = frame_with_vehicle_pose(apply_authoritative(p.current, own, aim, motion), p)
             p.stats.in_sync += 1u64
             p.stats.last_error_m = 0.0f32
             p.stats.last_post_error_m = 0.0f32
@@ -887,8 +1004,13 @@ pub fn reconcile_with_snapshot(
         && float.to_bits32(state.recoil_pitch_deg) == float.to_bits32(aim.state.recoil_pitch_deg)
         && float.to_bits32(state.recoil_yaw_deg) == float.to_bits32(aim.state.recoil_yaw_deg)
     let air_ok = predicted.air.state == own.seat_idx
+    let motion_ok = match motion {
+        Some(m) => life == game_rules.LIFE_DEAD || motion_in_sync(predicted, m, p.dt_s),
+        None => true,
+    }
     if seat_ok
         && air_ok
+        && motion_ok
         && life_ok
         && stance_ok
         && !float.gt(err, RECONCILE_EPSILON_M)
@@ -901,7 +1023,10 @@ pub fn reconcile_with_snapshot(
     if !ammo_ok {
         p.stats.ammo_corrections += 1u64
     }
-    let corrected = frame_with_vehicle_pose(apply_authoritative(predicted, own, aim), p)
+    let mut corrected = frame_with_vehicle_pose(apply_authoritative(predicted, own, aim, motion), p)
+    if float.gt(err, RECONCILE_EPSILON_M) || !stance_ok || !seat_ok || !air_ok || !life_ok {
+        corrected.step_eye = rebase_step_eye(corrected.step_eye)
+    }
     p.stats.last_post_error_m = dist3(corrected.capsule.position, auth_pos)
     history_record(mut p.history, corrected)
     let mut prev = corrected
@@ -943,10 +1068,11 @@ pub fn reconcile_bounded(
     world: voxel.World,
     own: netcode.types.OwnPlayerState,
     aim: server.AimBaseline,
+    motion: Option[server.OwnerMotion],
     local_tick: u32,
 ) -> Result[ReconcileOutcome, ()] {
     let res = bound bytes 0 {
-        reconcile_with_snapshot(mut p, world, own, aim, local_tick)
+        reconcile_with_snapshot(mut p, world, own, aim, motion, local_tick)
     }
     match res {
         Ok(o) => Ok(o),
