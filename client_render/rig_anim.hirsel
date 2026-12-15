@@ -285,21 +285,35 @@ pub opaque type SoldierAnimPool {
     // None while their hands are off it. Callers read it before posing the next soldier.
     weapon_slot: u64,
     weapon_root: Option[PoseJoint],
-    // Per soldier mesh, how far the chest's front and the pack's back reach from the spine at rest,
-    // measured from the catalog's vertices the first time that soldier lies down. The key is the
-    // mesh's vertex range, so another catalog's mesh is measured afresh.
-    lying_key: Inline[u64, 4],
-    lying_depth: Inline[f32, 8],
+    // Per soldier mesh, measured from the catalog's vertices the first time that soldier lies
+    // down: how far the chest's front reaches from the spine, and the downed trunk pitch and height
+    // that rest the pelvis and the pack's lower edge on the floor together. The key is the mesh's
+    // vertex range, so another catalog's mesh is measured afresh.
+    lying_key: Inline[u32, 4],
+    lying_fit: Inline[f32, 12],
 }
 
-// The prone and downed heights rest a soldier with this chest front and pack back on the floor.
+// The prone height rests a soldier with this chest front on the floor.
 const SOLDIER_PRONE_CHEST_DEPTH_M: f32 = 0.135
 
-const SOLDIER_DOWNED_PACK_BACK_M: f32 = 0.34
+// A downed soldier lies back against the pack, the lumbar bent this far, with the heels on the
+// floor and the boots pitched toes-up. The heel drop is the boots' lowest point below the ankle at
+// that pitch.
+const SOLDIER_DOWNED_HEIGHT_M: f32 = -0.76
+
+const SOLDIER_DOWNED_PITCH: f32 = 0.85
+
+const SOLDIER_DOWNED_LUMBAR: f32 = -0.10
+
+const SOLDIER_DOWNED_BOOT_PITCH: f32 = 1.25
+
+const SOLDIER_DOWNED_HEEL_M: f32 = 0.108
+
+const SOLDIER_LYING_CLEARANCE_M: f32 = 0.008
 
 fn soldier_stance_base_height(life_state: u8, stance: u8) -> f32 noalloc {
     if life_state == game_rules.LIFE_DOWNED {
-        -0.58f32
+        SOLDIER_DOWNED_HEIGHT_M
     } else if stance == game_rules.STANCE_PRONE {
         -0.73f32
     } else if stance == game_rules.STANCE_CROUCH {
@@ -350,52 +364,118 @@ pub fn new_soldier_anim_pool() -> SoldierAnimPool noalloc {
         ik_count: 0u64,
         weapon_slot: RIG_SOLDIER_SLOTS,
         weapon_root: None,
-        lying_key: [18446744073709551615u64; 4],
-        lying_depth: [0.0f32; 8],
+        lying_key: [4294967295u32; 4],
+        lying_fit: [0.0f32; 12],
     )
 }
 
-// How far a lying soldier rises above the stance height so a deeper chest or pack rests on the
-// floor instead of sinking into it: prone lies on the chest, downed on the pack. Returns the
-// prone and downed parts.
-fn soldier_lying_lift(
+// How far a prone soldier rises above the stance height so a deeper chest rests on the floor
+// instead of sinking into it, and the downed trunk pitch and height for this soldier's mesh.
+fn soldier_lying_fit(
     mut pool: SoldierAnimPool,
     catalog: RigCatalog,
     model: RigModel,
     mesh: u32,
     prone_w: f32,
     downed_w: f32,
-) -> (f32, f32) noalloc {
+) -> (f32, f32, f32) noalloc {
     let m: u64 = int.widen(mesh)
     if m >= 4u64 || !(float.gt(prone_w, 0.0f32) || float.gt(downed_w, 0.0f32)) {
-        return (0.0f32, 0.0f32)
+        return (0.0f32, SOLDIER_DOWNED_PITCH, SOLDIER_DOWNED_HEIGHT_M)
     }
-    let first: u64 = int.widen(model.first_vertex)
-    let count: u64 = int.widen(model.vertex_count)
-    let key = (count << 32u64) | first
+    let key = (model.vertex_count << 16u32) ^ model.first_vertex
     if pool.lying_key[m] != key {
         let raw = rig_vertex_bytes(catalog)
-        let pack_z = catalog.joints[int.widen(model.first_joint) + 3u64].pivot.z
+        let first: u64 = int.widen(model.first_vertex)
+        let count: u64 = int.widen(model.vertex_count)
+        let joint: u64 = int.widen(model.first_joint)
+        let chest = catalog.joints[joint + 1u64].pivot
+        let pack = catalog.joints[joint + 3u64].pivot
+        let lumbar = anim_rot_x(SOLDIER_DOWNED_LUMBAR)
+        // Pitching back, the trunk settles where the lowest pelvis vertex and the lowest pack
+        // vertex sit level: on the line through both. Each pass re-picks both from the last pitch.
         let mut front = 0.0f32
-        let mut back = 0.0f32
-        for v in first .. first + count {
-            let at = v * 32u64
-            let tag: u32 = list.word_le(raw, at + 24u64)
-            let z = float.from_bits32(list.word_le(raw, at + 8u64))
-            if (tag & 255u32) == 1u32 {
-                front = std.float.min_f32(front, z)
-            } else if (tag & 255u32) == 3u32 {
-                back = std.float.max_f32(back, pack_z + z)
+        let mut pitch = SOLDIER_DOWNED_PITCH
+        let mut seat = math3d.vec3.zero()
+        let mut edge = math3d.vec3.zero()
+        let mut lowest = 0.0f32
+        for pass in 0u64 .. 3u64 {
+            if pass > 0u64 {
+                pitch = std.float.atan2_f32(edge.y - seat.y, edge.z - seat.z)
             }
+            let (sp, cp) = std.float.sin_cos_f32(pitch)
+            let mut seat_y = 1000.0f32
+            let mut edge_y = 1000.0f32
+            for v in first .. first + count {
+                let at = v * 32u64
+                let tag: u32 = list.word_le(raw, at + 24u64) & 255u32
+                let z = float.from_bits32(list.word_le(raw, at + 8u64))
+                if tag == 1u32 {
+                    front = std.float.min_f32(front, z)
+                    continue
+                }
+                if tag != 0u32 && tag != 3u32 {
+                    continue
+                }
+                let local = point(
+                    float.from_bits32(list.word_le(raw, at)),
+                    float.from_bits32(list.word_le(raw, at + 4u64)),
+                    z,
+                )
+                let at_pelvis = if tag == 0u32 {
+                    local
+                } else {
+                    math3d.vec3.add(
+                        chest,
+                        math3d.quat.rotate_vec3(lumbar, math3d.vec3.add(pack, local)),
+                    )
+                }
+                let y = at_pelvis.y * cp - at_pelvis.z * sp
+                if tag == 0u32 && float.lt(y, seat_y) {
+                    seat_y = y
+                    seat = at_pelvis
+                } else if tag == 3u32 && float.lt(y, edge_y) {
+                    edge_y = y
+                    edge = at_pelvis
+                }
+            }
+            lowest = std.float.min_f32(seat_y, edge_y)
         }
         pool.lying_key[m] = key
-        pool.lying_depth[m * 2u64] = -front
-        pool.lying_depth[m * 2u64 + 1u64] = back
+        pool.lying_fit[m * 3u64] = -front
+        pool.lying_fit[m * 3u64 + 1u64] = pitch
+        pool.lying_fit[
+            m * 3u64 + 2u64
+        ] = SOLDIER_LYING_CLEARANCE_M - catalog.joints[joint].pivot.y - lowest
     }
     (
-        prone_w * (pool.lying_depth[m * 2u64] - SOLDIER_PRONE_CHEST_DEPTH_M),
-        downed_w * (pool.lying_depth[m * 2u64 + 1u64] - SOLDIER_DOWNED_PACK_BACK_M),
+        prone_w * (pool.lying_fit[m * 3u64] - SOLDIER_PRONE_CHEST_DEPTH_M),
+        pool.lying_fit[m * 3u64 + 1u64],
+        pool.lying_fit[m * 3u64 + 2u64],
     )
+}
+
+// How far a downed soldier's thigh pitches forward from hanging straight down so that, with this
+// knee bend and the boot at SOLDIER_DOWNED_BOOT_PITCH, the heel rests on the floor.
+fn soldier_downed_thigh(
+    catalog: RigCatalog,
+    model: RigModel,
+    index: u64,
+    pitch: f32,
+    height: f32,
+    knee: f32,
+) -> f32 noalloc {
+    let first: u64 = int.widen(model.first_joint)
+    let hip = catalog.joints[first + index].pivot
+    let a = -catalog.joints[first + index + 1u64].pivot.y
+    let b = -catalog.joints[first + index + 2u64].pivot.y
+    let (sp, cp) = std.float.sin_cos_f32(pitch)
+    let hip_y = catalog.joints[first].pivot.y + height + hip.y * cp - hip.z * sp
+    let drop = hip_y - SOLDIER_LYING_CLEARANCE_M - SOLDIER_DOWNED_HEEL_M
+    let (sk, ck) = std.float.sin_cos_f32(knee)
+    let reach = float.sqrt(a * a + b * b + 2.0f32 * a * b * ck)
+    std.float.acos_f32(anim_clamp(drop / reach, -1.0f32, 1.0f32)) -
+        std.float.atan2_f32(b * sk, a + b * ck)
 }
 
 // A fixed per-soldier phase so gait and breathing never move in step across a squad.
@@ -840,16 +920,25 @@ fn pose_soldier_arm(
             anim_rot_x(swing + fold),
             anim_rot_z(-side * 0.08f32 * run_speed_w),
         )
-        let down_u = math3d.quat.mul(
-            math3d.quat.mul(anim_rot_x(0.28f32), anim_rot_z(side * 0.42f32)),
-            anim_rot_x(-0.12f32),
-        )
+        // One arm lies along the side, the other hand rests on the belly.
+        let (down_u, down_l, down_hand) = if left {
+            (
+                math3d.quat.mul(anim_rot_x(0.35f32), anim_rot_z(side * 0.30f32)),
+                anim_rot_x(-0.35f32),
+                -0.10f32,
+            )
+        } else {
+            (
+                math3d.quat.mul(anim_rot_x(0.80f32), anim_rot_z(side * 0.05f32)),
+                anim_rot_x(-1.50f32),
+                -0.20f32,
+            )
+        }
         let stand_l = anim_rot_x(-0.15f32 - 0.85f32 * run_speed_w - fold * 0.6f32)
-        let down_l = anim_rot_x(-0.52f32)
         (
             math3d.quat.nlerp(stand_u, down_u, downed_w),
             math3d.quat.nlerp(stand_l, down_l, downed_w),
-            anim_rot_x(-0.12f32 * downed_w),
+            anim_rot_x(down_hand * downed_w),
         )
     } else {
         (
@@ -1200,8 +1289,10 @@ pub fn soldier_animation_pose(
     let stand_drop = 0.105f32 * anim_saturate(state.speed / 1.4f32) * (1.0f32 - crouch_w)
     let (
         prone_lift,
-        downed_lift,
-    ) = soldier_lying_lift(mut pool, catalog, model, mesh, prone_w, downed_w)
+        downed_pitch,
+        downed_height,
+    ) = soldier_lying_fit(mut pool, catalog, model, mesh, prone_w, downed_w)
+    let downed_lift = downed_w * (downed_height - SOLDIER_DOWNED_HEIGHT_M)
     let height = if downed || prone {
         base_height + prone_lift + downed_lift
     } else {
@@ -1217,7 +1308,7 @@ pub fn soldier_animation_pose(
             anim_clamp(state.accel_forward * 0.008f32, -0.06f32, 0.06f32)
     )
         * ground_w
-    let pelvis_pitch = 1.50f32 * downed_w -
+    let pelvis_pitch = downed_pitch * downed_w -
         math3d.FRAC_PI_2 * prone_w -
         0.10f32 * crouch_w * ground_w
         + run_lean
@@ -1295,7 +1386,7 @@ pub fn soldier_animation_pose(
         2.0f32 * prone_lift -
         0.16f32 * crouch_w * ground_w
         + vault_chest_pitch
-    let chest_pitch = aim_chest_pitch + breath_pitch
+    let chest_pitch = aim_chest_pitch + breath_pitch + SOLDIER_DOWNED_LUMBAR * downed_w
     let chest_yaw = -pelvis_yaw * (0.78f32 + 0.22f32 * aim)
     pose.joints[1]
         .rotation = math3d.quat.mul(
@@ -1308,7 +1399,8 @@ pub fn soldier_animation_pose(
     let head_pitch = 0.45f32 * pitch * aim -
         breath_pitch * 0.4f32
         + 0.22f32 * vault_w
-        + 0.55f32 * prone_w
+        + 0.55f32 * prone_w -
+        0.35f32 * downed_w
     pose.joints[2]
         .rotation = math3d.quat.mul(
         anim_rot_y(head_yaw),
@@ -1380,19 +1472,39 @@ pub fn soldier_animation_pose(
                     + 0.12f32 * std.float.max_f32(0.0f32, side * step)
             )
                 * amplitude
+            // Downed, the bent leg's knee rises and both thighs reach the heels to the floor.
+            let downed_knee = -0.475f32 + 0.275f32 * side
+            let downed_hip = if float.gt(downed_w, 0.0f32) {
+                soldier_downed_thigh(
+                    catalog,
+                    model,
+                    7u64 + foot * 6u64,
+                    downed_pitch,
+                    downed_height,
+                    downed_knee,
+                ) -
+                    downed_pitch
+            } else {
+                0.0f32
+            }
             let hx = walk_hip_x * ground_w
-                + (0.60f32 + 0.09f32 * side) * downed_w
+                + downed_hip * downed_w
                 + (0.05f32 + 0.03f32 * side) * prone_w
                 // A chest propped higher slopes the legs down to the floor.
                 + 1.6f32 * prone_lift
                 + (1.20f32 + 0.25f32 * side * (0.6f32 + 0.4f32 * vault_lead)) * vault_w
             // Lying legs splay outwards: a positive roll moves the foot towards +x, inwards for foot 0.
             let hz = walk_hip_z * ground_w - 0.09f32 * side * downed_w - 0.07f32 * side * prone_w
-            let kn = walk_knee * ground_w -
-                1.45f32 * downed_w -
+            let kn = walk_knee * ground_w
+                + downed_knee * downed_w -
                 0.16f32 * prone_w
                 + (-1.70f32 + 0.30f32 * side) * vault_w
-            (hx, hz, kn, walk_ankle * ground_w)
+            (
+                hx,
+                hz,
+                kn,
+                walk_ankle * ground_w + (SOLDIER_DOWNED_BOOT_PITCH - downed_pitch) * downed_w,
+            )
         }
         pose_soldier_arm(
             mut pose.joints,
