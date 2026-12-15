@@ -139,32 +139,78 @@ desktop_exec() {
     printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"`$]/\\\\&/g')"
 }
 
+refresh_linux_caches() {
+    if [ -d "$data_home/icons/hicolor" ]; then
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -q -f -t "$data_home/icons/hicolor" >/dev/null 2>&1 || true
+        elif command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+            gtk4-update-icon-cache -q -f -t "$data_home/icons/hicolor" >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ -d "$data_home/applications" ] && command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q "$data_home/applications" >/dev/null 2>&1 || true
+    fi
+}
+
 write_desktop_entry() {
     apps="$data_home/applications"
-    icon_dir="$data_home/icons/hicolor/256x256/apps"
-    icon=ramshoot
-    if [ -f "$dest/assets/brand/icon-256.png" ]; then
-        mkdir -p "$icon_dir"
-        cp "$dest/assets/brand/icon-256.png" "$icon_dir/ramshoot.png"
+    hicolor="$data_home/icons/hicolor"
+    installed_icon=0
+
+    icon_256=
+    if [ -f "$dest/assets/brand/app-icon-256.png" ]; then
+        icon_256="$dest/assets/brand/app-icon-256.png"
+    elif [ -f "$dest/assets/brand/icon-256.png" ]; then
+        icon_256="$dest/assets/brand/icon-256.png"
+    fi
+    if [ -n "$icon_256" ]; then
+        mkdir -p "$hicolor/256x256/apps"
+        cp "$icon_256" "$hicolor/256x256/apps/ramshoot.png"
+        installed_icon=1
+    fi
+
+    icon_512=
+    if [ -f "$dest/assets/brand/app-icon-512.png" ]; then
+        icon_512="$dest/assets/brand/app-icon-512.png"
+    elif [ -f "$dest/assets/brand/icon-512.png" ]; then
+        icon_512="$dest/assets/brand/icon-512.png"
+    fi
+    if [ -n "$icon_512" ]; then
+        mkdir -p "$hicolor/512x512/apps"
+        cp "$icon_512" "$hicolor/512x512/apps/ramshoot.png"
+        installed_icon=1
+    fi
+
+    if [ -f "$dest/assets/brand/app-icon.svg" ]; then
+        mkdir -p "$hicolor/scalable/apps"
+        cp "$dest/assets/brand/app-icon.svg" "$hicolor/scalable/apps/ramshoot.svg"
+        installed_icon=1
+    fi
+
+    if [ "$installed_icon" = 1 ]; then
+        icon=ramshoot
     else
         icon=applications-games
     fi
+
     mkdir -p "$apps"
+    # StartupWMClass matches the Wayland app_id emitted by hirsel.ai/gfx
+    # (`xdg_toplevel_set_app_id("ai.hirsel.gfx")`) so docks and bars bind
+    # the running game window to this launcher entry and icon.
     cat > "$apps/ramshoot.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Ramshoot
-GenericName=Multiplayer Shooter
+GenericName=Voxel FPS
 Comment=254-player conquest in a destructible voxel battlefield
 Exec=$(desktop_exec "$launcher")
 Icon=$icon
+StartupWMClass=ai.hirsel.gfx
 Terminal=false
 Categories=Game;ActionGame;
 Keywords=fps;shooter;voxel;multiplayer;
 EOF
-    if command -v update-desktop-database >/dev/null 2>&1; then
-        update-desktop-database -q "$apps" 2>/dev/null || true
-    fi
+    refresh_linux_caches
 }
 
 detect_platform() {
@@ -221,7 +267,12 @@ uninstall() {
         fi
     done
     if [ "$os" = linux ]; then
-        rm -f "$data_home/applications/ramshoot.desktop" "$data_home/icons/hicolor/256x256/apps/ramshoot.png"
+        rm -f \
+            "$data_home/applications/ramshoot.desktop" \
+            "$data_home/icons/hicolor/256x256/apps/ramshoot.png" \
+            "$data_home/icons/hicolor/512x512/apps/ramshoot.png" \
+            "$data_home/icons/hicolor/scalable/apps/ramshoot.svg"
+        refresh_linux_caches
     fi
 }
 
@@ -312,6 +363,7 @@ main() {
         write_desktop_entry
         say "Ramshoot $tag is ready: open it from your app launcher or run \`ramshoot\`"
     else
+        touch "$dest" 2>/dev/null || true
         lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
         if [ -x "$lsregister" ]; then
             "$lsregister" -f "$dest" 2>/dev/null || true
