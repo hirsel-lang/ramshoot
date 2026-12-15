@@ -1,1 +1,781 @@
-// Wave 4 — reserved for utilities.
+// Fixed per-round storage. A preview has no slot or authority. Keep the
+// generation across removal so an old handle cannot name the next occupant.
+pub type UtilityPreview: cross {
+    kind: game_rules.UtilityKind,
+    anchor: PlumeCell,
+    p0: math3d.Vec3,
+    p1: math3d.Vec3,
+}
+
+pub type UtilityHandle: key + cross {
+    slot: u8,
+    generation: u16,
+}
+
+pub type UtilityOwner: key + cross {
+    player: u8,
+    generation: u64,
+    life: u32,
+    team: u8,
+}
+
+pub type UtilityEntry: cross {
+    shape: UtilityPreview,
+    owner: UtilityOwner,
+    end_tick: u32,
+    disarmer: Option[UtilityOwner],
+    held: u16,
+}
+
+pub type UtilityPool: cross {
+    slots: Inline[Option[UtilityEntry], 64],
+    generations: Inline[u16, 64],
+    abilities: vehicles.AbilityClock,
+    refusals: u64,
+}
+
+pub fn new_utility_pool() -> UtilityPool noalloc {
+    UtilityPool(
+        slots: [None; 64],
+        generations: [0u16; 64],
+        abilities: vehicles.new_ability_clock(),
+        refusals: 0u64,
+    )
+}
+
+pub fn utility_owner(srv: MatchServer, pid: u64) -> UtilityOwner noalloc {
+    UtilityOwner(
+        player: int.narrow(pid),
+        generation: srv.peer_generation[pid],
+        life: srv.rules.combatants.life_sequence[pid],
+        team: srv.rules.combatants.team[pid],
+    )
+}
+
+fn utility_current(srv: MatchServer, who: UtilityOwner) -> bool noalloc {
+    let i: u64 = int.widen(who.player)
+    i < SERVER_MAX_PLAYERS && player_present(srv, i) && who == utility_owner(srv, i)
+}
+
+pub fn utility_lookup(pool: UtilityPool, h: UtilityHandle) -> Option[UtilityEntry] noalloc {
+    if h.slot >= game_rules.UTILITY_CAPACITY
+        || h.generation == 0u16
+        || pool.generations[h.slot] != h.generation {
+        return None
+    }
+    pool.slots[h.slot]
+}
+
+pub fn utility_count(pool: UtilityPool, who: UtilityOwner) -> u8 noalloc {
+    let mut count = 0u8
+    for i in 0u8 .. game_rules.UTILITY_CAPACITY {
+        if let Some(e) = pool.slots[i] {
+            if e.owner == who && e.shape.kind != game_rules.ObjectFlare {
+                count += 1u8
+            }
+        }
+    }
+    count
+}
+
+fn utility_insert(
+    mut pool: UtilityPool,
+    owner: UtilityOwner,
+    shape: UtilityPreview,
+    end_tick: u32,
+) -> Option[UtilityHandle] noalloc {
+    let mut free = game_rules.WAVE_NONE
+    let mut count = 0u8
+    for i in 0u8 .. game_rules.UTILITY_CAPACITY {
+        let Some(e) = pool.slots[i] else {
+            if free == game_rules.WAVE_NONE {
+                free = i
+            }
+            continue
+        }
+        if shape.kind == game_rules.ObjectFlare || e.shape.kind == game_rules.ObjectFlare {
+            continue
+        }
+        if e.owner == owner {
+            count += 1u8
+            if count >= 2u8
+                || (shape.kind == game_rules.ObjectRope && e.shape.kind == game_rules.ObjectRope) {
+                pool.refusals += 1u64
+                return None
+            }
+        }
+        if float.lt(physics.math.v3_len(physics.math.v3_sub(shape.p0, e.shape.p0)), 0.4f32) {
+            pool.refusals += 1u64
+            return None
+        }
+    }
+    if free == game_rules.WAVE_NONE {
+        pool.refusals += 1u64
+        return None
+    }
+    let generation = order.max(1u16, int.wrapping_add(pool.generations[free], 1u16))
+    pool.generations[free] = generation
+    pool.slots[
+        free
+    ] = Some(UtilityEntry(
+        shape: shape,
+        owner: owner,
+        end_tick: end_tick,
+        disarmer: None,
+        held: 0u16,
+    ))
+    Some(UtilityHandle(slot: free, generation: generation))
+}
+
+fn utility_beacons(srv: MatchServer) -> BuildBeacons noalloc {
+    let mut beacons = no_build_beacons()
+    for i in 0u64 .. game_rules.MAX_SQUADS {
+        let sq = srv.rules.squads.squads[i]
+        if sq.beacon_hp > 0i32 {
+            beacons.positions[i] = Some(math3d.vec3.new(sq.beacon_x, sq.beacon_y, sq.beacon_z))
+        }
+    }
+    beacons
+}
+
+fn utility_rope(shape: UtilityPreview) -> RoofRope noalloc {
+    RoofRope(anchor: shape.anchor, bottom: shape.p0, top: shape.p1)
+}
+
+fn utility_clear_cell(
+    layout: conquest_map.ConquestMapLayout,
+    beacons: BuildBeacons,
+    c: PlumeCell,
+) -> bool noalloc {
+    plume_in_world(c.x, c.y, c.z)
+        && !build_reserved(
+            layout,
+            beacons,
+            conquest_map.StampCell(x: c.x, y: c.y, z: c.z, material: voxel.MAT_AIR),
+        )
+}
+
+pub fn preview_utility(
+    w: voxel.World,
+    layout: conquest_map.ConquestMapLayout,
+    beacons: BuildBeacons,
+    eye: math3d.Vec3,
+    yaw: u16,
+    pitch: i16,
+    choice: game_rules.Utility,
+) -> Option[UtilityPreview] noalloc {
+    let kind = match choice {
+        UtilityMine => game_rules.ObjectMine,
+        UtilityClaymore => game_rules.ObjectClaymore,
+        UtilityRope => game_rules.ObjectRope,
+        _ => return None,
+    }
+    let (x, y, z) = yaw_pitch_to_look(yaw, pitch)
+    let ray = math3d.Ray(origin: eye, dir: physics.math.v3(x, y, z))
+    let hit = physics.voxel_collide.raycast_voxels(w, conquest_map.VOXEL_SIZE_M, ray, 3.0f32)
+    if !hit.hit {
+        return None
+    }
+    let anchor = voxel_cell_of(physics.math.v3_mul_add(hit.point, -0.01f32, hit.normal))
+    if !utility_clear_cell(layout, beacons, anchor) {
+        return None
+    }
+    let mut top = conquest_map.voxel_to_meters(anchor.x, anchor.y + 1i32, anchor.z)
+    top.x += 0.2f32
+    top.z += 0.2f32
+    if kind != game_rules.ObjectRope {
+        if !float.gt(hit.normal.y, 0.9f32)
+            || voxel.world_is_solid(w, anchor.x, anchor.y + 1i32, anchor.z) {
+            return None
+        }
+        return Some(UtilityPreview(kind: kind, anchor: anchor, p0: top, p1: physics.math.VEC3_ZERO))
+    }
+    if float.gt(float.abs(hit.normal.y), 0.01f32)
+        || voxel.world_is_solid(w, anchor.x, anchor.y + 1i32, anchor.z) {
+        return None
+    }
+    top = physics.math.v3_mul_add(top, 0.8f32, hit.normal)
+    let c = voxel_cell_of(top)
+    for n in 1i32 ..= 49i32 {
+        let gy = c.y - n
+        if gy < 0i32 {
+            break
+        }
+        if !utility_clear_cell(layout, beacons, PlumeCell(x: c.x, y: gy, z: c.z)) {
+            return None
+        }
+        if voxel.world_is_solid(w, c.x, gy, c.z) {
+            let mut bottom = top
+            bottom.y = (float.from_int(gy + 1i32) : f32) * conquest_map.VOXEL_SIZE_M
+            let shape = UtilityPreview(kind: kind, anchor: anchor, p0: bottom, p1: top)
+            if rope_supported(w, utility_rope(shape)) {
+                return Some(shape)
+            }
+            return None
+        }
+    }
+    None
+}
+
+// Caller supplies the accepted kit and consumed dated action, never a client point.
+pub fn place_utility(
+    srv: MatchServer,
+    mut pool: UtilityPool,
+    owner: UtilityOwner,
+    choice: game_rules.Utility,
+    input: game_rules.WaveInput,
+) -> Option[UtilityHandle] noalloc {
+    let pid: u64 = int.widen(owner.player)
+    if input.flags & game_rules.WAVE_UTILITY_PRESS == 0u16
+        || !utility_current(srv, owner)
+        || !world_on_foot(srv, pid)
+        || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE {
+        return None
+    }
+    let Some(
+        shape,
+    ) = preview_utility(
+        srv.map.world,
+        srv.map.layout,
+        utility_beacons(srv),
+        world_eye(srv, pid),
+        srv.peer_yaw[pid],
+        srv.peer_pitch[pid],
+        choice,
+    ) else {
+        return None
+    }
+    let c = voxel_cell_of(shape.p0)
+    if overlaps_battlefield(
+        srv,
+        placement_cell(conquest_map.StampCell(x: c.x, y: c.y, z: c.z, material: voxel.MAT_AIR)),
+        0u64,
+    ) {
+        return None
+    }
+    if shape.kind == game_rules.ObjectRope
+        && !rope_clear(srv.map.world, srv.battlefield.world.bodies, utility_rope(shape)) {
+        return None
+    }
+    utility_insert(mut pool, owner, shape, 0u32)
+}
+
+pub type UtilityTerminal: key + cross =
+    UtilityExpired
+    | UtilityHit
+    | UtilityContact
+    | UtilityDisarmed
+
+// Authoritative game contact and hit events are stamped with the observed
+// slot generation. Repeated events coalesce before the one ordered drain.
+pub type UtilityEvents: cross {
+    hits: Inline[u16, 64],
+    contacts: Inline[u16, 64],
+    disarm: Inline[Option[(UtilityHandle, UtilityOwner)], 64],
+}
+
+pub fn new_utility_events() -> UtilityEvents noalloc {
+    UtilityEvents(hits: [0u16; 64], contacts: [0u16; 64], disarm: [None; 64])
+}
+
+pub fn utility_contact(
+    pool: UtilityPool,
+    mut events: UtilityEvents,
+    h: UtilityHandle,
+    vehicle: bool,
+    team: u8,
+) noalloc {
+    let Some(e) = utility_lookup(pool, h) else {
+        return
+    }
+    if team == e.owner.team {
+        return
+    }
+    if (vehicle && e.shape.kind == game_rules.ObjectMine)
+        || (!vehicle && e.shape.kind == game_rules.ObjectClaymore) {
+        events.contacts[h.slot] = h.generation
+    }
+}
+
+pub fn utility_hit(pool: UtilityPool, mut events: UtilityEvents, h: UtilityHandle) noalloc {
+    if option.is_some(utility_lookup(pool, h)) {
+        events.hits[h.slot] = h.generation
+    }
+}
+
+fn utility_anchor_live(w: voxel.World, shape: UtilityPreview) -> bool noalloc {
+    if shape.kind == game_rules.ObjectFlare {
+        return true
+    }
+    if shape.kind == game_rules.ObjectRope {
+        return rope_supported(w, utility_rope(shape))
+    }
+    let a = shape.anchor
+    voxel.world_is_solid(w, a.x, a.y, a.z) && !voxel.world_is_solid(w, a.x, a.y + 1i32, a.z)
+}
+
+fn utility_in_set(set: game_rules.UtilitySet, h: UtilityHandle) -> bool noalloc {
+    for k in 0u8 .. order.min(set.count, 4u8) {
+        if set.rows[k].slot == h.slot && set.rows[k].generation == h.generation {
+            return true
+        }
+    }
+    false
+}
+
+fn utility_interaction(
+    srv: MatchServer,
+    pool: UtilityPool,
+    pid: u64,
+    input: game_rules.WaveInput,
+    visible: game_rules.UtilitySet,
+) -> Option[UtilityEntry] noalloc {
+    let h = UtilityHandle(slot: input.object, generation: input.object_gen)
+    if !utility_in_set(visible, h)
+        || !world_on_foot(srv, pid)
+        || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE {
+        return None
+    }
+    let Some(e) = utility_lookup(pool, h) else {
+        return None
+    }
+    if !utility_current(srv, e.owner) || !utility_anchor_live(srv.map.world, e.shape) {
+        return None
+    }
+    Some(e)
+}
+
+pub fn utility_disarm(
+    srv: MatchServer,
+    pool: UtilityPool,
+    mut events: UtilityEvents,
+    pid: u64,
+    input: game_rules.WaveInput,
+    visible: game_rules.UtilitySet,
+) noalloc {
+    if input.flags & game_rules.WAVE_DISARM == 0u16 {
+        return
+    }
+    let Some(e) = utility_interaction(srv, pool, pid, input, visible) else {
+        return
+    }
+    if e.shape.kind != game_rules.ObjectMine && e.shape.kind != game_rules.ObjectClaymore {
+        return
+    }
+    let mut at = e.shape.p0
+    at.y += 0.1f32
+    if float.gt(physics.math.v3_len(physics.math.v3_sub(srv.peer_chars[pid].position, at)), 2.0f32)
+        || !world_sight(srv, world_eye(srv, pid), at) {
+        return
+    }
+    if let Some((_, prev)) = events.disarm[input.object] {
+        if (int.widen(prev.player) : u64) <= pid {
+            return
+        }
+    }
+    events.disarm[
+        input.object
+    ] = Some((
+        UtilityHandle(slot: input.object, generation: input.object_gen),
+        utility_owner(srv, pid),
+    ))
+}
+
+// One call per tick. The result is indexed by slot for stable dispatch
+// before admitting replacements. An absent hold resets partial progress.
+pub fn step_utilities(
+    srv: MatchServer,
+    mut pool: UtilityPool,
+    mut events: UtilityEvents,
+) -> Inline[Option[UtilityTerminal], 64] noalloc {
+    let mut resolved: Inline[Option[UtilityTerminal], 64] = [None; 64]
+    let ended = match srv.rules.conquest.phase {
+        Ended(_) => true,
+        _ => false,
+    }
+    for i in 0u8 .. game_rules.UTILITY_CAPACITY {
+        let Some(row) = pool.slots[i] else {
+            continue
+        }
+        let mut e = row
+        let generation = pool.generations[i]
+        if ended
+            || !utility_current(srv, e.owner)
+            || !utility_anchor_live(srv.map.world, e.shape)
+            || (
+                e.shape.kind == game_rules.ObjectFlare
+                    && int.wrapping_sub(srv.server_tick, e.end_tick) < 0x80000000u32
+            ) {
+            resolved[i] = Some(UtilityExpired)
+        } else if events.hits[i] == generation {
+            resolved[i] = Some(UtilityHit)
+        } else if events.contacts[i] == generation {
+            resolved[i] = Some(UtilityContact)
+        } else {
+            let mut active: Option[UtilityOwner] = None
+            if let Some((h, who)) = events.disarm[i] {
+                if generation == h.generation && utility_current(srv, who) {
+                    active = Some(who)
+                }
+            }
+            if option.is_none(active) || active != e.disarmer {
+                e.held = 0u16
+            }
+            e.disarmer = active
+            if option.is_some(active) {
+                e.held += 1u16
+                if (int.widen(e.held) : u32) >= srv.tick_hz {
+                    resolved[i] = Some(UtilityDisarmed)
+                }
+            }
+        }
+        pool.slots[i] = if option.is_some(resolved[i]) {
+            None
+        } else {
+            Some(e)
+        }
+    }
+    events = new_utility_events()
+    resolved
+}
+
+pub fn merge_rope(
+    mut srv: MatchServer,
+    pool: UtilityPool,
+    pid: u64,
+    input: game_rules.WaveInput,
+    movement: physics.character.CharacterInput,
+    visible: game_rules.UtilitySet,
+) -> bool {
+    if input.flags & game_rules.WAVE_ROPE == 0u16 {
+        return false
+    }
+    let Some(e) = utility_interaction(srv, pool, pid, input, visible) else {
+        return false
+    }
+    if e.shape.kind != game_rules.ObjectRope || e.owner.team != srv.rules.combatants.team[pid] {
+        return false
+    }
+    let ch = srv.peer_chars[pid]
+    let Some(
+        next,
+    ) = climb_step(
+        ch,
+        utility_rope(e.shape),
+        movement,
+        true,
+        srv.map.world,
+        srv.battlefield.world.bodies,
+        srv.rules.dt,
+    ) else {
+        return false
+    }
+    if !player_path_free(srv, pid, ch.position, next.position) {
+        return false
+    }
+    merge_capsule(mut srv, pid, next, TRAVERSAL_ZERO)
+    true
+}
+
+pub fn vehicle_ability(
+    mut srv: MatchServer,
+    mut pool: UtilityPool,
+    who: UtilityOwner,
+    input: game_rules.WaveInput,
+) -> bool noalloc {
+    if input.flags & game_rules.WAVE_ABILITY_PRESS == 0u16
+        || !utility_current(srv, who)
+        || srv.rules.combatants.life_state[who.player] != game_rules.LIFE_ALIVE {
+        return false
+    }
+    let Some(slot) = vehicles.ability_vehicle(srv.battlefield, int.widen(who.player)) else {
+        return false
+    }
+    if vehicles.ability_remaining(
+        pool.abilities,
+        srv.battlefield,
+        slot,
+        srv.server_tick,
+        srv.tick_hz,
+    )
+        != 0u16 {
+        return false
+    }
+    let pos = vehicles.vehicle_position_m(srv.battlefield, slot)
+    if srv.battlefield.slots[slot].kind == conquest_map.Tank {
+        if option
+            .is_none(plumes_spawn_smoke(
+            mut srv.plumes,
+            srv.map.world,
+            voxel_cell_of(pos),
+            srv.server_tick,
+            srv.tick_hz,
+        )) {
+            return false
+        }
+    } else {
+        let mut at = pos
+        at.y += 1.0f32
+        let flare = UtilityPreview(
+            kind: game_rules.ObjectFlare,
+            anchor: voxel_cell_of(at),
+            p0: at,
+            p1: physics.math.VEC3_ZERO,
+        )
+        if option
+            .is_none(utility_insert(
+            mut pool,
+            who,
+            flare,
+            int.wrapping_add(srv.server_tick, 3u32 * srv.tick_hz),
+        )) {
+            return false
+        }
+    }
+    vehicles.record_ability(mut pool.abilities, srv.battlefield, slot, srv.server_tick)
+    true
+}
+
+// Attention marker only. Existing combat decisions are never rewritten.
+pub fn flare_decoy(
+    pool: UtilityPool,
+    h: UtilityHandle,
+    team: u8,
+    tick: u32,
+) -> Option[math3d.Vec3] noalloc {
+    let Some(e) = utility_lookup(pool, h) else {
+        return None
+    }
+    if e.shape.kind != game_rules.ObjectFlare
+        || e.owner.team == team
+        || int.wrapping_sub(tick, e.end_tick) < 0x80000000u32 {
+        return None
+    }
+    Some(e.shape.p0)
+}
+
+pub type HammerOpening: cross {
+    owner: UtilityOwner,
+    panel: conquest_map.HammerPanel,
+    revision: u64,
+}
+
+fn hammer_aim(
+    srv: MatchServer,
+    pid: u64,
+    previous: Option[HammerOpening],
+) -> Option[(conquest_map.HammerPanel, bool)] noalloc {
+    let eye = world_eye(srv, pid)
+    let (x, y, z) = yaw_pitch_to_look(srv.peer_yaw[pid], srv.peer_pitch[pid])
+    let dir = physics.math.v3(x, y, z)
+    let ray = math3d.Ray(origin: eye, dir: dir)
+    let hit = physics.voxel_collide.raycast_voxels(
+        srv.map.world,
+        conquest_map.VOXEL_SIZE_M,
+        ray,
+        2.0f32,
+    )
+    if let Some(old) = previous {
+        if old.owner == utility_owner(srv, pid) {
+            let p = old.panel
+            if hit.hit {
+                let cell = voxel_cell_of(physics.math.v3_mul_add(hit.point, -0.01f32, hit.normal))
+                let b = conquest_map.hammer_bounds(p, true)
+                if cell.x >= b.x0
+                    && cell.x < b.x1
+                    && cell.y >= b.y0
+                    && cell.y < b.y1
+                    && cell.z >= b.z0
+                    && cell.z < b.z1 {
+                    if old.revision != list.len(srv.carve_journal) {
+                        return None
+                    }
+                    return Some((p, true))
+                }
+            }
+            let centre = physics.math.v3_add(
+                conquest_map.voxel_to_meters(p.x, p.y + 2i32, p.z),
+                math3d.vec3.splat(0.25f32),
+            )
+            let delta = physics.math.v3_sub(centre, eye)
+            let t = physics.math.v3_dot(delta, dir)
+            let offset = physics.math.v3_sub(delta, physics.math.v3_scale(t, dir))
+            if float.gt(t, 0.0f32)
+                && float.le(t, 2.0f32)
+                && float.le(physics.math.v3_len(offset), 0.25f32) {
+                if old.revision != list.len(srv.carve_journal) || !world_sight(srv, eye, centre) {
+                    return None
+                }
+                return Some((p, true))
+            }
+        }
+    }
+    if !hit.hit || float.gt(float.abs(hit.normal.y), 0.01f32) {
+        return None
+    }
+    let c = voxel_cell_of(physics.math.v3_mul_add(hit.point, -0.01f32, hit.normal))
+    let base = conquest_map.meters_to_voxel_floor(srv.peer_chars[pid].position.y + 0.02f32)
+    if c.y < base || c.y >= base + 4i32 {
+        return None
+    }
+    Some((
+        conquest_map.HammerPanel(
+            x: c.x,
+            y: base,
+            z: c.z,
+            along_x: float.gt(float.abs(hit.normal.z), 0.5f32),
+        ),
+        false,
+    ))
+}
+
+// Retain the opening per actor. Busy returns without consuming the swing.
+// Only a matching aim, lifetime and journal revision can widen the opening.
+pub fn hammer_swing(
+    mut srv: MatchServer,
+    mut opening: Option[HammerOpening],
+    owner: UtilityOwner,
+    choice: game_rules.Utility,
+    input: game_rules.WaveInput,
+    revision: u64,
+) -> PlacementStatus {
+    let pid: u64 = int.widen(owner.player)
+    if choice != game_rules.UtilityHammer
+        || input.flags & game_rules.WAVE_UTILITY_PRESS == 0u16
+        || !utility_current(srv, owner)
+        || !world_on_foot(srv, pid)
+        || !on_foot_ground(srv.peer_chars[pid])
+        || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE
+        || revision != list.len(srv.carve_journal) {
+        return Blocked
+    }
+    if list.len(srv.deferred_explosions) != 0u64 {
+        return Busy
+    }
+    let Some((panel, second)) = hammer_aim(srv, pid, opening) else {
+        return Blocked
+    }
+    if !conquest_map.hammer_supported(srv.map.world, panel, second) {
+        return Blocked
+    }
+    let b = conquest_map.hammer_bounds(panel, true)
+    let beacons = utility_beacons(srv)
+    for x in b.x0 .. b.x1 {
+        for y in b.y0 .. b.y1 {
+            for z in b.z0 .. b.z1 {
+                if !utility_clear_cell(srv.map.layout, beacons, PlumeCell(x: x, y: y, z: z)) {
+                    return Blocked
+                }
+            }
+        }
+    }
+    let free = list.capacity(srv.carve_journal) - revision
+    let out = conquest_map.apply_hammer_stamp(
+        mut srv.map.world,
+        mut srv.destruction,
+        panel,
+        second,
+        list.len(srv.carve_journal),
+        revision,
+        free,
+    )
+    if out.deferred {
+        return Busy
+    }
+    if !out.carved {
+        return Blocked
+    }
+    record_carve(mut srv, out.cmd)
+    opening = if second {
+        None
+    } else {
+        Some(HammerOpening(owner: owner, panel: panel, revision: revision + 1u64))
+    }
+    Accepted
+}
+
+fn utility_dm(v: f32) -> i16 noalloc {
+    result.unwrap_or((float.to_int(float.round(v * 10.0f32)) : Result[i16, FloatError]), 0i16)
+}
+
+fn utility_point(p: math3d.Vec3) -> game_rules.WavePoint noalloc {
+    game_rules.WavePoint(x: utility_dm(p.x), y: utility_dm(p.y), z: utility_dm(p.z))
+}
+
+// Visibility masks come from the snapshot owner. Rank only eligible rows,
+// with the current interaction first and stable slot order at equal range.
+pub fn visible_utilities(
+    pool: UtilityPool,
+    eye: math3d.Vec3,
+    allowed: u64,
+    owners: Inline[bool, 254],
+    focus: Option[UtilityHandle],
+) -> game_rules.UtilitySet noalloc {
+    let zero = utility_point(physics.math.VEC3_ZERO)
+    let empty = game_rules.UtilityObject(
+        slot: game_rules.WAVE_NONE,
+        generation: 0u16,
+        kind: game_rules.ObjectMine,
+        owner: game_rules.WAVE_NONE,
+        flags: 0u8,
+        p0: zero,
+        p1: zero,
+        end_tick: 0u32,
+    )
+    let mut set = game_rules.UtilitySet(count: 0u8, rows: [empty; 4])
+    let mut ranks = [0.0f32; 4]
+    for i in 0u8 .. game_rules.UTILITY_CAPACITY {
+        if allowed & (1u64 << int.widen(i)) == 0u64 {
+            continue
+        }
+        let Some(e) = pool.slots[i] else {
+            continue
+        }
+        let h = UtilityHandle(slot: i, generation: pool.generations[i])
+        let mut nearest = e.shape.p0
+        if e.shape.kind == game_rules.ObjectRope {
+            nearest.y = float.max_f32(nearest.y, float.min_f32(eye.y, e.shape.p1.y))
+        }
+        let delta = physics.math.v3_sub(nearest, eye)
+        let rank = if focus == Some(h) {
+            -1.0f32
+        } else {
+            physics.math.v3_dot(delta, delta)
+        }
+        let mut k = set.count
+        while k > 0u8 && float.lt(rank, ranks[k - 1u8]) {
+            if k < 4u8 {
+                ranks[k] = ranks[k - 1u8]
+                set.rows[k] = set.rows[k - 1u8]
+            }
+            k -= 1u8
+        }
+        if k >= 4u8 {
+            continue
+        }
+        ranks[k] = rank
+        let flags = if option.is_some(e.disarmer) {
+            game_rules.OBJECT_ACTIVE | game_rules.OBJECT_DISARMING
+        } else {
+            game_rules.OBJECT_ACTIVE
+        }
+        set.rows[
+            k
+        ] = game_rules.UtilityObject(
+            slot: i,
+            generation: h.generation,
+            kind: e.shape.kind,
+            owner: if owners[e.owner.player] {
+                e.owner.player
+            } else {
+                game_rules.WAVE_NONE
+            },
+            flags: flags,
+            p0: utility_point(e.shape.p0),
+            p1: utility_point(e.shape.p1),
+            end_tick: e.end_tick,
+        )
+        set.count = order.min(4u8, set.count + 1u8)
+    }
+    set
+}

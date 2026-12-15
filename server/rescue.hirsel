@@ -1,1 +1,272 @@
-// Wave 4 — reserved for rescue.
+// Allocate once per round. Both ends are lifetime-bound, never raw pointers.
+pub type RescueState: cross {
+    partner: Inline[u8, 254],
+    generation: Inline[u64, 254],
+    life: Inline[u32, 254],
+    carrier: Inline[bool, 254],
+}
+
+pub fn new_rescue_state() -> RescueState noalloc {
+    RescueState(
+        partner: [game_rules.WAVE_NONE; 254],
+        generation: [0u64; 254],
+        life: [0u32; 254],
+        carrier: [false; 254],
+    )
+}
+
+// Shared by the movement worker and replay before ordinary traversal.
+pub fn rescue_input(
+    input: physics.character.CharacterInput,
+    carrying: bool,
+) -> physics.character.CharacterInput noalloc {
+    let mut next = input
+    if carrying {
+        next.move_x = input.move_x / 2i8
+        next.move_y = input.move_y / 2i8
+        next.sprint = false
+        next.jump = false
+        next.desired_stance = Crouch
+    }
+    next
+}
+
+fn world_on_foot(srv: MatchServer, pid: u64) -> bool noalloc {
+    if pid >= SERVER_MAX_PLAYERS
+        || !player_present(srv, pid)
+        || !srv.peer_chars[pid].active
+        || srv.peer_air[pid].state != AIR_NONE
+        || soldier_vaulting(srv.peer_chars[pid])
+        || srv.peer_veh_id[pid] != 0u16 {
+        return false
+    }
+    let (seat, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(pid))
+    seat == vehicles.NO_SLOT
+}
+
+fn world_sight(srv: MatchServer, a: math3d.Vec3, b: math3d.Vec3) -> bool noalloc {
+    let (distance, dir) = physics.math.v3_get_length_and_normalize(physics.math.v3_sub(b, a))
+    if plumes_segment_blocked(srv.plumes, a, b) {
+        return false
+    }
+    if float.le(distance, 0.001f32) {
+        return true
+    }
+    let ray = math3d.Ray(origin: a, dir: dir)
+    !physics.voxel_collide.raycast_voxels(srv.map.world, conquest_map.VOXEL_SIZE_M, ray, distance)
+        .hit
+}
+
+fn world_eye(srv: MatchServer, pid: u64) -> math3d.Vec3 noalloc {
+    let mut eye = srv.peer_chars[pid].position
+    eye.y += stance_eye_height_m(character_stance_to_u8(srv.peer_chars[pid].stance))
+    eye
+}
+
+fn rescue_candidate(srv: MatchServer, pid: u64, other: u64) -> Option[f32] noalloc {
+    if srv.rules.combatants.life_state[other] != game_rules.LIFE_DOWNED
+        || srv.rules.combatants.downed_ticks[other] == 0u16
+        || srv.rules.combatants.revive_held[other] != 0u8
+        || srv.rules.combatants.team[other] != srv.rules.combatants.team[pid]
+        || !world_on_foot(srv, other) {
+        return None
+    }
+    let a = srv.peer_chars[pid].position
+    let mut b = srv.peer_chars[other].position
+    let d = physics.math.v3_sub(a, b)
+    let dist = physics.math.v3_dot(d, d)
+    if !float.le(dist, 4.0f32) || float.gt(float.abs(d.y), SOLDIER_CONFIG.step_up + 0.02f32) {
+        return None
+    }
+    b.y += 0.35f32
+    if !world_sight(srv, world_eye(srv, pid), b) {
+        return None
+    }
+    Some(dist)
+}
+
+fn rescue_carrier(srv: MatchServer, pid: u64) -> bool noalloc {
+    world_on_foot(srv, pid)
+        && srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
+        && srv.rules.combatants.team[pid] != game_rules.TEAM_NONE_U8
+        && character_stance_to_u8(srv.peer_chars[pid].stance) == game_rules.STANCE_CROUCH
+        && on_foot_ground(srv.peer_chars[pid])
+}
+
+fn rescue_current(srv: MatchServer, state: RescueState, pid: u64) -> bool noalloc {
+    state.generation[pid] == srv.peer_generation[pid]
+        && state.life[pid] == srv.rules.combatants.life_sequence[pid]
+}
+
+// Supply the consumed flags in player order before stepping carriers. Release
+// clears the pair before normal revive arbitration. Never write revive_held.
+pub fn rescue_claims(srv: MatchServer, mut state: RescueState, flags: Inline[u16, 254]) noalloc {
+    let mut next = new_rescue_state()
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if flags[pid] & game_rules.WAVE_DRAG == 0u16 || !rescue_carrier(srv, pid) {
+            continue
+        }
+        let mut target = game_rules.WAVE_NONE
+        if state.carrier[pid] {
+            let other: u64 = int.widen(state.partner[pid])
+            if rescue_current(srv, state, pid)
+                && rescue_current(srv, state, other)
+                && next.partner[other] == game_rules.WAVE_NONE
+                && option.is_some(rescue_candidate(srv, pid, other)) {
+                target = state.partner[pid]
+            }
+        } else {
+            let mut best = 5.0f32
+            for other in 0u64 .. SERVER_MAX_PLAYERS {
+                if next.partner[other] != game_rules.WAVE_NONE {
+                    continue
+                }
+                if let Some(distance) = rescue_candidate(srv, pid, other) {
+                    if float.lt(distance, best) {
+                        best = distance
+                        target = int.narrow(other)
+                    }
+                }
+            }
+        }
+        if target == game_rules.WAVE_NONE {
+            continue
+        }
+        next.carrier[pid] = true
+        next.partner[pid] = target
+        next.partner[target] = int.narrow(pid)
+        for i in [pid, (int.widen(target) : u64)] {
+            next.generation[i] = srv.peer_generation[i]
+            next.life[i] = srv.rules.combatants.life_sequence[i]
+        }
+    }
+    state = next
+}
+
+// Other players are separate from the physics body store. Conservatively
+// sweep their standing envelopes over this tick's proposed displacement.
+fn player_path_free(
+    srv: MatchServer,
+    pid: u64,
+    start: math3d.Vec3,
+    end: math3d.Vec3,
+) -> bool noalloc {
+    let r = srv.peer_chars[pid].radius
+    let area = math3d.Aabb(
+        min: physics.math.v3_sub(physics.math.v3_min(start, end), physics.math.v3(r, 0.0f32, r)),
+        max: physics.math.v3_add(
+            physics.math.v3_max(start, end),
+            physics.math.v3(r, physics.character.CHAR_STAND_HEIGHT, r),
+        ),
+    )
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if i == pid
+            || !player_present(srv, i)
+            || srv.rules.combatants.life_state[i] == game_rules.LIFE_DEAD {
+            continue
+        }
+        let ch = srv.peer_chars[i]
+        let box = math3d.Aabb(
+            min: physics.math.v3_sub(ch.position, physics.math.v3(ch.radius, 0.0f32, ch.radius)),
+            max: physics.math.v3_add(
+                ch.position,
+                physics.math.v3(ch.radius, physics.character.CHAR_STAND_HEIGHT, ch.radius),
+            ),
+        )
+        if physics.math.aabb_overlaps(area, box) {
+            return false
+        }
+    }
+    true
+}
+
+fn rescue_pull(
+    srv: MatchServer,
+    pid: u64,
+    other: u64,
+) -> Option[physics.character.Character] noalloc {
+    let ch = srv.peer_chars[other]
+    let mut delta = physics.math.v3_sub(srv.peer_chars[pid].position, ch.position)
+    delta.y = 0.0f32
+    let (dist, dir) = physics.math.v3_get_length_and_normalize(delta)
+    let step = float.min_f32(float.max_f32(0.0f32, dist - 1.0f32), 2.0f32 * srv.rules.dt)
+    let end = physics.math.v3_mul_add(ch.position, step, dir)
+    let moved = physics.voxel_collide.with_static_world(
+        srv.map.world,
+        conquest_map.VOXEL_SIZE_M,
+        fn(world: physics.shape.StaticWorld) -> Option[physics.character.Character] noalloc {
+            let rise = SOLDIER_CONFIG.step_up + 0.02f32
+            let Some(top) = probe_top(world, end, ch.position.y + rise, 2.0f32 * rise) else {
+                return None
+            }
+            let mut corner = ch.position
+            let mut landing = top
+            corner.y = float.max_f32(top.y, ch.position.y)
+            landing.y = corner.y
+            if !clear_segment(
+                ch.position,
+                corner,
+                ch.radius,
+                Prone,
+                0.01f32,
+                world,
+                srv.battlefield.world.bodies,
+            )
+                || !clear_segment(
+                    corner,
+                    landing,
+                    ch.radius,
+                    Prone,
+                    0.01f32,
+                    world,
+                    srv.battlefield.world.bodies,
+                )
+                || !clear_segment(
+                    landing,
+                    top,
+                    ch.radius,
+                    Prone,
+                    0.01f32,
+                    world,
+                    srv.battlefield.world.bodies,
+                ) {
+                return None
+            }
+            let mut next = ch
+            next.stance = Prone
+            next.position = top
+            next.ground_state = OnGround
+            next.velocity = physics.math.VEC3_ZERO
+            Some(next)
+        },
+    )
+    let Some(next) = moved else {
+        return None
+    }
+    if !player_path_free(srv, other, ch.position, next.position) {
+        return None
+    }
+    Some(next)
+}
+
+// After worker merge, before combat history and snapshot publication.
+pub fn rescue_merge(mut srv: MatchServer, mut state: RescueState) {
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if !state.carrier[pid] {
+            continue
+        }
+        let other: u64 = int.widen(state.partner[pid])
+        if rescue_current(srv, state, pid)
+            && rescue_current(srv, state, other)
+            && rescue_carrier(srv, pid)
+            && option.is_some(rescue_candidate(srv, pid, other)) {
+            if let Some(next) = rescue_pull(srv, pid, other) {
+                merge_capsule(mut srv, other, next, TRAVERSAL_ZERO)
+                continue
+            }
+        }
+        state.carrier[pid] = false
+        state.partner[pid] = game_rules.WAVE_NONE
+        state.partner[other] = game_rules.WAVE_NONE
+    }
+}

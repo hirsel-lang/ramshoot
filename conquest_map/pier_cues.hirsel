@@ -1,1 +1,163 @@
-// Wave 4 — reserved for pier_cues.
+// Half-open map-authored boxes. A bit per pier in each map chunk keeps
+// edits independent of solver internals. No predicted support levels.
+pub type PierIndex: cross {
+    count: u8,
+    boxes: Inline[CellBox, 32],
+    chunks: Inline[u32, 128],
+    revision: Inline[Option[u32], 32],
+    last_tick: Inline[Option[u32], 32],
+}
+
+pub fn new_pier_index() -> PierIndex noalloc {
+    let blank = CellBox(x0: 0i32, y0: 0i32, z0: 0i32, x1: 0i32, y1: 0i32, z1: 0i32)
+    PierIndex(
+        count: 0u8,
+        boxes: [blank; 32],
+        chunks: [0u32; 128],
+        revision: [None; 32],
+        last_tick: [None; 32],
+    )
+}
+
+fn pier_chunk(x: i32, y: i32, z: i32) -> u64 noalloc {
+    int.narrow(x + 8i32 * (z + 8i32 * y))
+}
+
+pub fn add_pier(mut index: PierIndex, b: CellBox) -> bool noalloc {
+    if index.count >= game_rules.PIER_CAPACITY
+        || b.x0 < 0i32
+        || b.y0 < 0i32
+        || b.z0 < 0i32
+        || b.x1 > MAP_SIZE_X
+        || b.y1 > MAP_SIZE_Y
+        || b.z1 > MAP_SIZE_Z
+        || b.x0 >= b.x1
+        || b.y0 >= b.y1
+        || b.z0 >= b.z1 {
+        return false
+    }
+    let lo = voxel.voxel_to_chunk(b.x0, b.y0, b.z0)
+    let hi = voxel.voxel_to_chunk(b.x1 - 1i32, b.y1 - 1i32, b.z1 - 1i32)
+    let bit = 1u32 << int.widen(index.count)
+    for y in lo.y ..= hi.y {
+        for z in lo.z ..= hi.z {
+            for x in lo.x ..= hi.x {
+                let n = pier_chunk(x, y, z)
+                index.chunks[n] = index.chunks[n] | bit
+            }
+        }
+    }
+    index.boxes[index.count] = b
+    index.count += 1u8
+    true
+}
+
+// Dust and creak share this mask. Consume a committed carve once, even
+// when its cue was suppressed by the half-second per-pier cooldown.
+pub fn pier_edit_cues(
+    mut index: PierIndex,
+    cmd: voxel.VoxelCarveCmd,
+    revision: u32,
+    tick: u32,
+    hz: u32,
+) -> u32 noalloc {
+    if index.count == 0u8 {
+        return 0u32
+    }
+    let b = if cmd.op == voxel.CMD_BOX_CARVE
+        || cmd.op == voxel.CMD_SPHERE_CARVE
+        || (cmd.op == voxel.CMD_VOXEL_SET && cmd.param == voxel.MAT_AIR) {
+        direct_edit_bounds(cmd)
+    } else if cmd.op == voxel.CMD_BRICK_CLEAR || cmd.op == voxel.CMD_BRICK_MASK_CLEAR {
+        brick_clear_bounds(cmd)
+    } else {
+        return 0u32
+    }
+    if b.x0 >= b.x1 || b.y0 >= b.y1 || b.z0 >= b.z1 {
+        return 0u32
+    }
+    let lo = voxel.voxel_to_chunk(
+        order.max(0i32, b.x0 - 1i32),
+        order.max(0i32, b.y0 - 1i32),
+        order.max(0i32, b.z0 - 1i32),
+    )
+    let hi = voxel.voxel_to_chunk(
+        order.min(MAP_SIZE_X - 1i32, b.x1),
+        order.min(MAP_SIZE_Y - 1i32, b.y1),
+        order.min(MAP_SIZE_Z - 1i32, b.z1),
+    )
+    let mut candidates = 0u32
+    for y in lo.y ..= hi.y {
+        for z in lo.z ..= hi.z {
+            for x in lo.x ..= hi.x {
+                candidates = candidates | index.chunks[pier_chunk(x, y, z)]
+            }
+        }
+    }
+    let mut cues = 0u32
+    for i in 0u32 .. (int.widen(index.count) : u32) {
+        let bit = 1u32 << i
+        if candidates & bit == 0u32 {
+            continue
+        }
+        let p = index.boxes[i]
+        if b.x1 < p.x0 || b.x0 > p.x1 || b.y1 < p.y0 || b.y0 > p.y1 || b.z1 < p.z0 || b.z0 > p.z1 {
+            continue
+        }
+        if let Some(old) = index.revision[i] {
+            let age = int.wrapping_sub(revision, old)
+            if age == 0u32 || age >= 0x80000000u32 {
+                continue
+            }
+        }
+        index.revision[i] = Some(revision)
+        if let Some(last) = index.last_tick[i] {
+            if int.wrapping_sub(tick, last) < hz / 2u32 {
+                continue
+            }
+        }
+        index.last_tick[i] = Some(tick)
+        cues = cues | bit
+    }
+    cues
+}
+
+// Feed the forward stencil pass directly, leaving voxel materials intact.
+pub fn pier_hazard_band(
+    index: PierIndex,
+    pier: u8,
+    face: u8,
+) -> Option[StencilDecalAnchor] noalloc {
+    if pier >= index.count || face >= 4u8 {
+        return None
+    }
+    let b = index.boxes[pier]
+    let lo = voxel_to_meters(b.x0, b.y0, b.z0)
+    let hi = voxel_to_meters(b.x1, b.y1, b.z1)
+    let mut pos = math3d.vec3.scale(math3d.vec3.add(lo, hi), 0.5f32)
+    pos.y = float.min_f32(pos.y, lo.y + 1.25f32)
+    let normal = if face == 0u8 {
+        pos.x = lo.x
+        math3d.vec3.new(-1.0f32, 0.0f32, 0.0f32)
+    } else if face == 1u8 {
+        pos.x = hi.x
+        math3d.vec3.unit_x()
+    } else if face == 2u8 {
+        pos.z = lo.z
+        math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
+    } else {
+        pos.z = hi.z
+        math3d.vec3.unit_z()
+    }
+    Some(StencilDecalAnchor(
+        pos: pos,
+        normal: normal,
+        code: StencilHazardBand,
+        color_id: COLOR_SAFETY_OCHRE,
+        scale_m: if face < 2u8 {
+            hi.z - lo.z
+        } else {
+            hi.x - lo.x
+        },
+    ))
+}
