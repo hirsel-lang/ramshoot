@@ -2270,6 +2270,14 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(
         ),
         "mic settings rejected",
     )?
+    let voice = client_core.VoicePrefs(
+        death_send: false,
+        death_receive: true,
+        open_near: true,
+        hear_near: false,
+        hear_squad: true,
+    )
+    require(client_core.edit_settings(mut settings, SetVoice(voice)), "voice settings rejected")?
     require(client_core.edit_settings(mut settings, SetInterfaceScale(1.5f32)), "scale rejected")?
     require(client_core.edit_settings(mut settings, SetCrosshairColour(3u8)), "colour rejected")?
     require(
@@ -2362,6 +2370,7 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(
             && loaded.mic.mode == OpenMic
             && loaded.mic.level == 70u8
             && loaded.mic.threshold == 9u8
+            && loaded.voice == voice
             && !loaded.msaa
             && loaded.shadow_px == 4096u16
             && loaded.render_scale_pct == 155u8
@@ -2393,6 +2402,12 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(
         option.is_none(client_core.decode_settings(reserved)),
         "settings accepted an unknown flag bit",
     )?
+    let mut loud: Bytes = clone(saved)
+    loud[client_core.SETTINGS_BYTES - 1u64] |= 0x20u8
+    require(
+        option.is_none(client_core.decode_settings(loud)),
+        "settings accepted an unknown voice bit",
+    )?
     // A record from before the chase camera (version 13) is refused, not read.
     let mut older: Bytes = clone(saved)
     older[3u64] = 0x0du8
@@ -2420,6 +2435,7 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(
     require(client_core.edit_settings(mut reset, ResetTab(AudioTab)), "audio reset refused")?
     require(
         reset.volumes.music == client_core.default_mixer_volumes().music
+            && reset.voice == client_core.default_voice_prefs()
             && reset.frame_cap_hz == 144u16
             && reset.colour_safe,
         "resetting one tab must leave the others",
@@ -3086,7 +3102,7 @@ fn law_desktop_capture_requires_fresh_buttons() -> Result[(), String] {
     )?
     input.game.captured = true
     desktop_key(mut input, gfx.BACKEND_METAL, 6u32, true, true)
-    desktop_key(mut input, gfx.BACKEND_METAL, 11u32, true, true)
+    desktop_key(mut input, gfx.BACKEND_METAL, 4u32, true, true)
     let posture = law_desktop_tick(mut input.game)
     require(
         posture.buttons & netcode.types.BTN_PRONE != 0u16
@@ -5129,8 +5145,8 @@ fn law_native_squad_voice_gates_and_preserves_mic_level(
         "increasing just mic gain must scale the received Opus signal",
     )?
     input.settings.mic.mode = PushToTalk
-    // Rebind away from Caps Lock, then exercise the newly bound physical key.
-    let slot: u8 = int.narrow(2u64 * client_core.ACT_PTT)
+    // Rebind squad talk's Caps Lock slot, then exercise the newly bound physical key.
+    let slot: u8 = int.narrow(2u64 * client_core.ACT_SQUAD_TALK + 1u64)
     require(client_core.edit_settings(mut input.settings, Bind(slot, 33u16)), "rebind PTT")?
     client_core.input_key(mut input, 58u32, true)
     require(!client_core.input_ptt(input), "Caps Lock must release its action after rebinding PTT")?
@@ -5244,6 +5260,239 @@ fn law_lazy_mic_stays_closed_on_match_entry_under_default_ptt(
         "leaving match capture (pause/lobby) must stop and close OpenMic capture",
     )?
     close_audio_bridge(take bridge)
+    Ok(())
+}
+
+// The held key picks who hears the player. Squad talk without a squad, nearby talk while downed,
+// a dead player and a window without focus never open the microphone; open mic follows its saved
+// channel and still needs a squad for squad voice.
+@test
+fn law_voice_audience_opens_the_mic_only_for_a_reachable_channel(
+    audio: Foreign[miniaudio.Audio],
+    opus: Foreign[opus_dnn.Opus],
+    stereo: Foreign[opus_native.Opus],
+    cwd: Dir,
+) -> Result[(), String] waits {
+    let options = Options(
+        lobby: true,
+        remote: None,
+        bots: 0u16,
+        frames: None,
+        headless: false,
+        null_audio: true,
+        capture_dir: None,
+        capture_ui: false,
+        capture_bleed: false,
+    )
+    let (take opened, _) = prepare_audio(audio, opus, stereo, cwd, options)
+    let Some(take bridge_val) = take opened else {
+        return Error("prepare_audio must open null playback")
+    }
+    let mut bridge = take bridge_val
+    let (
+        take requests,
+        take _rx,
+    ): (Sender[SessionRequest], Receiver[SessionRequest]) = channel.new(8u64)
+    let alive = game_rules.LIFE_ALIVE
+    let none = game_rules.UNASSIGNED_SQUAD
+    let squad = 2u8
+    let mut input = client_core.new_controls()
+    let mut now = 1000000000u64
+    // B is squad talk: without a squad it reaches nobody, so the mic stays shut.
+    client_core.input_key(mut input, 48u32, true)
+    let shown = desktop_voice_tick(mut bridge, audio, requests, input, alive, none, true, now)
+    require(
+        option.is_none(bridge.mic) && shown == client_hud.SelfNoSquad,
+        "squad talk without a squad must keep the mic closed and say so",
+    )?
+    // V is nearby talk and reaches anyone close, squad or not.
+    client_core.input_key(mut input, 48u32, false)
+    client_core.input_key(mut input, 47u32, true)
+    now += 20000000u64
+    let _ = desktop_voice_tick(mut bridge, audio, requests, input, alive, none, true, now)
+    require(
+        option.is_some(bridge.mic)
+            && desktop_voice_intent(input, alive, none, true).route == Some(game_rules.VoiceNear),
+        "nearby talk must open the mic on the nearby channel",
+    )?
+    // Both held: squad wins, never the wider audience.
+    client_core.input_key(mut input, 48u32, true)
+    require(
+        desktop_voice_intent(input, alive, squad, true).route == Some(game_rules.VoiceSquad),
+        "holding squad and nearby talk together must pick squad",
+    )?
+    // Downed players may only reach their squad.
+    client_core.input_key(mut input, 48u32, false)
+    now += 20000000u64
+    let shown = desktop_voice_tick(
+        mut bridge,
+        audio,
+        requests,
+        input,
+        game_rules.LIFE_DOWNED,
+        squad,
+        true,
+        now,
+    )
+    require(
+        option.is_none(bridge.mic) && shown == client_hud.SelfSquadOnly,
+        "nearby talk while downed must close the mic and point to squad talk",
+    )?
+    // The dead and an unfocused window send nothing on any key.
+    client_core.input_key(mut input, 48u32, true)
+    now += 20000000u64
+    let shown = desktop_voice_tick(
+        mut bridge,
+        audio,
+        requests,
+        input,
+        game_rules.LIFE_DEAD,
+        squad,
+        true,
+        now,
+    )
+    require(
+        option.is_none(bridge.mic) && shown == client_hud.SelfQuiet,
+        "a dead player's talk keys must not open the mic",
+    )?
+    now += 20000000u64
+    let _ = desktop_voice_tick(mut bridge, audio, requests, input, alive, squad, false, now)
+    require(option.is_none(bridge.mic), "talk keys without window focus must not open the mic")?
+    // Open mic uses its saved channel: squad by default, which needs a squad.
+    client_core.reset_game_buttons(mut input)
+    input.settings.mic.mode = OpenMic
+    now += 20000000u64
+    let shown = desktop_voice_tick(mut bridge, audio, requests, input, alive, none, true, now)
+    require(
+        option.is_none(bridge.mic) && shown == client_hud.SelfNoSquad,
+        "open mic without a squad must not fall back to nearby voice",
+    )?
+    now += 20000000u64
+    let _ = desktop_voice_tick(mut bridge, audio, requests, input, alive, squad, true, now)
+    require(
+        option.is_some(bridge.mic)
+            && desktop_voice_intent(input, alive, squad, true).route == Some(game_rules.VoiceSquad),
+        "open mic in a squad must send to the squad",
+    )?
+    input.settings.voice.open_near = true
+    require(
+        desktop_voice_intent(input, alive, none, true).route == Some(game_rules.VoiceNear),
+        "open mic saved to nearby must send nearby",
+    )?
+    close_audio_bridge(take bridge)
+    Ok(())
+}
+
+fn law_voip_frame(speaker: u16, squad: bool) -> client_core.VoipFrame noalloc {
+    let mut f = client_core.empty_voip_frame()
+    f.speaker_id = speaker
+    f.squad = squad
+    f.len = 1u16
+    f
+}
+
+// Muting a channel drops its queued voice and its talker plates at once, keeps the other
+// channel's frames in order, and refuses that channel until it is heard again.
+@test
+fn law_muting_a_voice_channel_purges_its_queue_and_talkers() -> Result[(), String] {
+    let mut v = client_core.new_voip_hook_state(1u16)
+    let _ = client_core.voip_ingest_inbound(mut v, law_voip_frame(3u16, true), 10u32)
+    let _ = client_core.voip_ingest_inbound(mut v, law_voip_frame(4u16, false), 10u32)
+    let _ = client_core.voip_ingest_inbound(mut v, law_voip_frame(3u16, true), 11u32)
+    let _ = client_core.voip_ingest_inbound(mut v, law_voip_frame(5u16, false), 11u32)
+    client_core.voip_set_listening(mut v, false, true)
+    for t in v.talkers {
+        require(!(t.active && t.squad), "muting squad voice must clear squad talkers")?
+    }
+    require(
+        !client_core.voip_ingest_inbound(mut v, law_voip_frame(3u16, true), 12u32),
+        "a muted squad channel must refuse new frames",
+    )?
+    let mut order: List[u16] = list.new()
+    while let Some(f) = client_core.voip_pop_inbound(mut v) {
+        list.push(mut order, f.speaker_id)
+    }
+    require(
+        list.len(order) == 2u64 && order[0] == 4u16 && order[1] == 5u16,
+        "muting squad voice must drop its queued frames and keep nearby frames in order",
+    )?
+    client_core.voip_set_listening(mut v, true, false)
+    require(
+        client_core.voip_ingest_inbound(mut v, law_voip_frame(3u16, true), 13u32)
+            && !client_core.voip_ingest_inbound(mut v, law_voip_frame(4u16, false), 13u32),
+        "hearing squad again must admit squad frames while nearby stays muted",
+    )?
+    Ok(())
+}
+
+// Each default key holds exactly its own action, including the actions whose slots sit past the
+// first 64; a second key bound there joins the same action, and releases clear it.
+@test
+fn law_every_action_holds_its_own_binding_slots() -> Result[(), String] {
+    let defaults = client_core.default_bindings()
+    for action in 0u64 .. client_core.ACTION_COUNT {
+        let code = client_core.action_primary_binding(defaults, action)
+        require(code != 0u16, "every action must ship a default binding")?
+        let mut input = client_core.new_controls()
+        let _ = client_core.input_bound(mut input, code, true)
+        for other in 0u64 .. client_core.ACTION_COUNT {
+            require(
+                client_core.action_held(input, other) == (other == action),
+                "a default binding must hold its own action and no other",
+            )?
+        }
+        let _ = client_core.input_bound(mut input, code, false)
+        require(
+            !client_core.action_held(input, action),
+            "releasing a binding must clear its action",
+        )?
+    }
+    // The Wave 4 keyboard layout.
+    let keys: Inline[
+        (u32, u64),
+        11,
+    ] = [
+        (48u32, client_core.ACT_SQUAD_TALK),
+        (58u32, client_core.ACT_SQUAD_TALK),
+        (47u32, client_core.ACT_NEAR_TALK),
+        (33u32, client_core.ACT_CONTEXT),
+        (36u32, client_core.ACT_BRACE),
+        (104u32, client_core.ACT_PRESET_UP),
+        (109u32, client_core.ACT_PRESET_DOWN),
+        (38u32, client_core.ACT_LIGHT),
+        (8u32, client_core.ACT_UTILITY),
+        (35u32, client_core.ACT_BANDAGE),
+        (21u32, client_core.ACT_CAMERA),
+    ]
+    for (key, action) in keys {
+        let mut input = client_core.new_controls()
+        client_core.input_key(mut input, key, true)
+        for other in 0u64 .. client_core.ACTION_COUNT {
+            require(
+                client_core.action_held(input, other) == (other == action),
+                "a Wave 4 default key must hold its documented action alone",
+            )?
+        }
+    }
+    // A secondary key on the last slot shares the utility action with its primary.
+    let mut input = client_core.new_controls()
+    require(
+        client_core.edit_settings(mut input.settings, Bind(71u8, 37u16)),
+        "the last binding slot must accept a key",
+    )?
+    client_core.input_key(mut input, 8u32, true)
+    client_core.input_key(mut input, 37u32, true)
+    client_core.input_key(mut input, 8u32, false)
+    require(
+        client_core.action_held(input, client_core.ACT_UTILITY)
+            && !client_core.action_held(input, client_core.ACT_LIGHT),
+        "the second utility key must keep utility held alone",
+    )?
+    client_core.input_key(mut input, 37u32, false)
+    require(
+        !client_core.action_held(input, client_core.ACT_UTILITY),
+        "releasing both utility keys must clear utility",
+    )?
     Ok(())
 }
 

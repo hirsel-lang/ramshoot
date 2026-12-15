@@ -758,6 +758,86 @@ fn hud_eye(camera: client_render.CameraParams) -> client_core.HudEye noalloc {
     client_render.hud_eye_for_camera(camera)
 }
 
+// The held talk key picks the audience. Squad talk and open mic without a squad send nothing,
+// and death voice needs the server's live window, which this transport does not carry.
+fn desktop_voice_intent(
+    input: client_core.ControlState,
+    life: u8,
+    squad: u8,
+    captured: bool,
+) -> client_core.VoiceChannelIntent noalloc {
+    client_core.voice_channel_intent(
+        input.settings.mic,
+        captured,
+        captured,
+        life,
+        squad != game_rules.UNASSIGNED_SQUAD,
+        client_core.input_squad_talk(input),
+        client_core.input_near_talk(input),
+        input.settings.voice.open_near,
+        false,
+        client_core.voice_route_prefs(input.settings.voice),
+    )
+}
+
+// What the player's own voice plate shows: the audience reached, or why nothing is sent.
+fn desktop_self_voice(
+    input: client_core.ControlState,
+    life: u8,
+    squad: u8,
+    intent: client_core.VoiceChannelIntent,
+    sending: bool,
+    captured: bool,
+) -> client_hud.SelfVoice noalloc {
+    if let Some(route) = intent.route {
+        if !sending {
+            return client_hud.SelfQuiet
+        }
+        return if route == game_rules.VoiceSquad {
+            client_hud.SelfSquad
+        } else {
+            client_hud.SelfNear
+        }
+    }
+    let wants = intent.held || input.settings.mic.mode == OpenMic
+    if !captured
+        || !wants
+        || input.settings.mic.level == 0u8
+        || (life != game_rules.LIFE_ALIVE && life != game_rules.LIFE_DOWNED) {
+        return client_hud.SelfQuiet
+    }
+    if squad == game_rules.UNASSIGNED_SQUAD {
+        client_hud.SelfNoSquad
+    } else {
+        client_hud.SelfSquadOnly
+    }
+}
+
+// Opens capture only for a chosen audience and sends on that channel alone; returns what the
+// player's own voice plate shows.
+fn desktop_voice_tick(
+    mut bridge: AudioBridge,
+    audio_grant: Foreign[miniaudio.Audio],
+    requests: Sender[SessionRequest],
+    input: client_core.ControlState,
+    life: u8,
+    squad: u8,
+    captured: bool,
+    now: u64,
+) -> client_hud.SelfVoice waits {
+    let intent = desktop_voice_intent(input, life, squad, captured)
+    tick_bridge_voice(
+        mut bridge,
+        audio_grant,
+        requests,
+        input,
+        option.is_some(intent.route),
+        intent.route == Some(game_rules.VoiceSquad),
+        now,
+    )
+    desktop_self_voice(input, life, squad, intent, now < bridge.talking_until, captured)
+}
+
 fn live_audio(
     mut bridge: AudioBridge,
     audio_grant: Foreign[miniaudio.Audio],
@@ -767,14 +847,17 @@ fn live_audio(
     input: client_core.ControlState,
     capture: bool,
     now: u64,
-) -> Result[(), String] waits {
-    tick_bridge_voice(
+) -> Result[client_hud.SelfVoice, String] waits {
+    let voice = input.settings.voice
+    client_core.voip_set_listening(mut game.shown.view.voip, voice.hear_squad, voice.hear_near)
+    let shown = desktop_voice_tick(
         mut bridge,
         audio_grant,
         game.session.requests,
         input,
+        game.shown.view.own.life_state,
+        game.shown.view.vm.local_squad,
         capture,
-        game.shown.view.vm.local_squad != game_rules.UNASSIGNED_SQUAD,
         now,
     )
     shown_audio(
@@ -785,7 +868,8 @@ fn live_audio(
         mode,
         input.settings.volumes,
         now,
-    )
+    )?
+    Ok(shown)
 }
 
 fn shown_audio(
@@ -898,7 +982,7 @@ fn run_match(
                 let _ = stdout.write(out, "\n")
             }
             match result {
-                Ok(()) => start_primed_bridge(mut bridge),
+                Ok(_) => start_primed_bridge(mut bridge),
                 Error(_) => Error("MUTED (PLAYBACK ERROR)"),
             }
         } else {
@@ -2074,7 +2158,7 @@ fn run_desktop_lobby(
         let sound = if let Some(mut bridge) = audio {
             let result = if let Some(mut game) = lobby.game {
                 let camera = live_camera(mut game.shown, input.game, gpu, now)
-                live_audio(
+                match live_audio(
                     mut bridge,
                     audio_grant,
                     mut game,
@@ -2083,15 +2167,21 @@ fn run_desktop_lobby(
                     input.game,
                     locked && input.game.captured,
                     now,
-                )
+                ) {
+                    Ok(voice) => {
+                        hud.self_voice = voice
+                        Ok(())
+                    },
+                    Error(take message) => Error(take message),
+                }
             } else {
                 if option.is_some(bridge.mic) || bridge.mic_started {
                     close_bridge_mic(mut bridge)
                 }
+                hud.self_voice = client_hud.SelfQuiet
                 tick_menu_audio_bridge(mut bridge, mode, input.game.settings.volumes, now)
             }
             lobby.flow.model.audio_underruns = bridge.underruns
-            hud.self_talking = now < bridge.talking_until
             if client_audio.engine_take_music_failure(mut bridge.engine) {
                 lobby.flow.model.audio_notice = MUSIC_FAILURE_NOTICE
             } else if bridge.mic_failed {
@@ -2106,7 +2196,7 @@ fn run_desktop_lobby(
         }
         if let Error(take message) = take sound {
             disable_audio(mut audio)
-            hud.self_talking = false
+            hud.self_voice = client_hud.SelfQuiet
             lobby.flow.model.audio_notice = take message
         }
         let mut action: client_hud.LobbyAction = LobbyIdle
