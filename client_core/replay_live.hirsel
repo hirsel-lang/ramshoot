@@ -1,0 +1,446 @@
+// The session owns history. A publication carries just the sampled endpoint and camera.
+pub type ReplayCamera {
+    pose: ReplayPose,
+    follow: bool,
+    death_tick: u32,
+}
+
+type ReplayCapture {
+    history: Replay,
+    camera: ViewCamera,
+    generations: Inline[u16, 254],
+    retired: Inline[Option[i64], 254],
+    pending: bool,
+    death: Option[(u32, u16)],
+    started_ns: u64,
+    now_ns: u64,
+}
+
+fn new_replay_capture(hz: u32) -> ReplayCapture {
+    ReplayCapture(
+        history: new_replay(hz),
+        camera: new_view_camera(),
+        generations: [0u16; 254],
+        retired: [None; 254],
+        pending: false,
+        death: None,
+        started_ns: 0u64,
+        now_ns: 0u64,
+    )
+}
+
+fn reset_replay(mut c: ReplayCapture) noalloc {
+    replay_cancel(mut c.history)
+    c.history.count = 0u64
+    c.history.next = 0u64
+    c.camera = new_view_camera()
+    c.death = None
+    c.pending = false
+}
+
+pub fn session_skip_replay(mut s: SessionCore, death_tick: u32) noalloc {
+    if s.replay.history.frozen_count != 0u64 && s.replay.history.death_tick == death_tick {
+        replay_cancel(mut s.replay.history)
+    }
+}
+
+pub fn match_round_ended(vm: HudViewModel, tick: u32) -> bool noalloc {
+    if vm.spec.mode == game_rules.MODE_BREAKTHROUGH {
+        return vm.tickets_a <= 0i32 || vm.active_flags == 0u8
+    }
+    tick >= game_rules.DEFAULT_ROUND_TICKS || vm.tickets_a <= 0i32 || vm.tickets_b <= 0i32
+}
+
+// The HUD retains the down report through bleed-out. The kill event dates final death.
+fn replay_control(mut s: SessionCore, ev: netcode.types.ControlEvent) noalloc {
+    if ev.kind == server.CH0_EV_KILL && ev.target_id == s.client_id {
+        s.replay.death = Some((ev.param_b, ev.actor_id))
+    }
+    let i: u64 = int.widen(ev.actor_id & 255u16)
+    if i >= MAX_REMOTE_ENTITIES {
+        return
+    }
+    if ev.kind == server.CH0_EV_PLAYER_NAME {
+        let (_, name) = server.decode_player_name(ev)
+        let old = s.hud.vm.names[i]
+        if (old.lo != 0u64 || old.hi != 0u32) && (old.lo != name.lo || old.hi != name.hi) {
+            s.replay.generations[i] = int.wrapping_add(s.replay.generations[i], 1u16)
+        }
+    } else if ev.kind == server.CH0_EV_SCORE_DELTA && ev.flags & 3u8 == game_rules.TEAM_NONE_U8 {
+        s.replay.generations[i] = int.wrapping_add(s.replay.generations[i], 1u16)
+    }
+}
+
+fn replay_snapshot(mut s: SessionCore, prior_life: u8) noalloc {
+    let life = s.hud.vm.life_state
+    if match_round_ended(s.hud.vm, s.clock_est.newest_tick) {
+        reset_replay(mut s.replay)
+        return
+    }
+    if life == game_rules.LIFE_ALIVE && prior_life != game_rules.LIFE_ALIVE {
+        reset_replay(mut s.replay)
+    }
+    // A removal can be followed by a new sample before the next presentation.
+    for i in 0u64 .. order.min(MAX_REMOTE_ENTITIES, list.len(s.net.remotes)) {
+        let retired = s.net.remotes[i].retired_through
+        if retired != s.replay.retired[i] {
+            s.replay.retired[i] = retired
+            s.replay.generations[i] = int.wrapping_add(s.replay.generations[i], 1u16)
+        }
+    }
+    s
+        .replay
+        .pending = life != game_rules.LIFE_DEAD
+        || prior_life != game_rules.LIFE_DEAD
+        || option.is_some(s.replay.death)
+}
+
+fn replay_mm(m: f32) -> i32 noalloc {
+    result.unwrap_or(float.to_int(float.round(m * 1000.0f32)), 0i32)
+}
+
+fn replay_pose(x: f32, y: f32, z: f32, lo: u16, hi: u16) -> ReplayPose noalloc {
+    ReplayPose(
+        x_mm: replay_mm(x),
+        y_mm: replay_mm(y),
+        z_mm: replay_mm(z),
+        orientation: int.widen(lo) | (int.widen(hi) << 16u32),
+    )
+}
+
+fn record_soldier(mut frame: ReplayEndpoint, e: RemoteRender, generation: u16) noalloc {
+    if e.life_state == game_rules.LIFE_DEAD {
+        return
+    }
+    // Four bits each for weapon and seat, two for optic, four for vehicle (0 on foot).
+    let vehicle = if e.vehicle_id >= server.SERVER_VEHICLE_ENTITY_BASE {
+        1u16 + e.vehicle_id - server.SERVER_VEHICLE_ENTITY_BASE
+    } else {
+        0u16
+    }
+    let mut gear: u16 = (int.widen(e.weapon_id & 15u8) << 10u16)
+        | (vehicle << 6u16)
+        | (int.widen(e.optic & 3u8) << 4u16)
+        | int.widen(e.seat_idx & 15u8)
+    if e.reloading {
+        gear |= 16384u16
+    }
+    if e.vaulting {
+        gear |= 32768u16
+    }
+    replay_set_pose(
+        mut frame,
+        int.widen(e.entity_id),
+        ReplayTarget(entity_id: e.entity_id, generation: generation),
+        replay_pose(e.x, e.y, e.z, e.yaw_q16, int.truncate(e.pitch_q16)),
+        server.pack_player_ash(e.health, e.stance, e.life_state, e.team, e.class_id),
+        gear,
+    )
+}
+
+fn record_replay_bodies(mut frame: ReplayEndpoint, s: SessionCore) noalloc {
+    for i in 0u64 .. int.widen(s.iv.count) {
+        let e = s.iv.entities[i]
+        if e.entity_id >= server.SERVER_VEHICLE_ENTITY_BASE
+            || rider_hidden(rider_seat(s.iv, e.vehicle_id, e.seat_idx)) {
+            continue
+        }
+        record_soldier(mut frame, e, s.replay.generations[int.widen(e.entity_id)])
+    }
+    for i in 0u64 .. MAX_REPLICATED_VEHICLES {
+        let v = s.iv.vehicles[i]
+        let w = s.lifetimes.vehicles[i]
+        if !v.active || !w.live {
+            continue
+        }
+        let (lo, hi) = server.pack_driver_rotation(v.rotation)
+        let gear = if v.kind == 2u8 {
+            server.pack_rotor(v.rotor_angle_rad, v.rotor_step_rad)
+        } else {
+            server.pack_turret_angles(v.turret_yaw_rad, v.turret_pitch_rad)
+        }
+        let slot = MAX_REMOTE_ENTITIES + i
+        replay_set_pose(
+            mut frame,
+            slot,
+            ReplayTarget(entity_id: int.narrow(slot), generation: int.truncate(w.first_tick)),
+            replay_pose(v.x, v.y, v.z, lo, hi),
+            server.pack_vehicle_status(v.hp, v.kind, v.team, v.destroyed),
+            gear,
+        )
+    }
+    for i in 0u64 .. MAX_REPLICATED_RUBBLE {
+        let b = s.iv.rubble[i]
+        let w = s.lifetimes.rubble[i]
+        if !b.live || !w.live {
+            continue
+        }
+        let (lo, hi) = server.pack_driver_rotation(b.rotation)
+        let slot = MAX_REMOTE_ENTITIES + MAX_REPLICATED_VEHICLES + i
+        replay_set_pose(
+            mut frame,
+            slot,
+            ReplayTarget(entity_id: int.narrow(slot), generation: int.truncate(w.first_tick)),
+            replay_pose(b.x, b.y, b.z, lo, hi),
+            int.widen(b.material),
+            0u16,
+        )
+    }
+    for i in 0u64 .. server.PLUME_SLOTS {
+        frame.plumes[
+            i
+        ] = server
+            .encode_plume_wire_record_inline(server.plume_slot_to_wire_record(
+            s.iv.plumes,
+            i,
+            frame.header.sample_tick,
+        ))
+    }
+}
+
+fn record_replay_view(mut s: SessionCore, now: u64) noalloc {
+    let tick = s.clock_est.newest_tick
+    let sample = result.unwrap_or(float.to_int(float.floor(s.iv.server_est_tick)), tick)
+    let me = s.predictor.current
+    let mut camera: Option[ReplayPose] = None
+    if me.vehicle_id == 0u16 && s.hud.vm.life_state != game_rules.LIFE_DEAD {
+        let eye = camera_eye_at(mut s.replay.camera, s.replica.map.world, me, s.hud.vm.stance, now)
+        let (
+            yaw,
+            pitch,
+        ) = view_aim(me, s.tick_hz, me.cmd.yaw_q16, me.cmd.pitch_q16, death_focus(s.hud.vm))
+        camera = Some(replay_pose(
+            eye.x,
+            eye.y,
+            eye.z,
+            netcode.predict.rad_to_yaw_q16(yaw),
+            int.truncate(netcode.predict.rad_to_pitch_q16(pitch)),
+        ))
+    }
+    let mut frame = empty_replay_endpoint(ReplayHeader(
+        epoch: s.match_epoch,
+        life: s.aim_baseline.life,
+        local_id: s.client_id,
+        camera: camera,
+        sample_tick: sample,
+        server_tick: tick,
+        terrain_rev: s.terrain.revision,
+        plumes_ver: sample,
+    ))
+    record_replay_bodies(mut frame, s)
+    if option.is_some(camera) {
+        let mut local = empty_remote_render()
+        local.entity_id = s.client_id
+        local.x = me.capsule.position.x
+        local.y = me.capsule.position.y
+        local.z = me.capsule.position.z
+        local.yaw_q16 = me.cmd.yaw_q16
+        local.pitch_q16 = me.cmd.pitch_q16
+        local.health = s.hud.vm.health
+        local.stance = s.hud.vm.stance
+        local.life_state = s.hud.vm.life_state
+        local.team = s.hud.vm.local_team
+        local.class_id = s.hud.vm.class_id
+        local.weapon_id = weapon_row_active_id(me.weapon)
+        local.optic = game_rules.row_active_optic(me.weapon)
+        local.seat_idx = me.air.state
+        record_soldier(mut frame, local, 0u16)
+    }
+    let _ = replay_record_sample(mut s.replay.history, frame)
+}
+
+fn advance_replay(mut s: SessionCore, now: u64) noalloc {
+    s.replay.now_ns = now
+    if !s.replay.pending {
+        return
+    }
+    s.replay.pending = false
+    if terrain_revision_at(s.terrain, s.clock_est.newest_tick) != Some(s.terrain.revision) {
+        reset_replay(mut s.replay)
+        return
+    }
+    if s.hud.vm.life_state != game_rules.LIFE_DEAD {
+        record_replay_view(mut s, now)
+        return
+    }
+    let Some((tick, id)) = replace(mut s.replay.death, None) else {
+        return
+    }
+    if id >= server.SERVER_VEHICLE_ENTITY_BASE
+        || id == s.client_id
+        || tick > s.clock_est.newest_tick {
+        return
+    }
+    if tick == s.clock_est.newest_tick {
+        record_replay_view(mut s, now)
+    }
+    let slot: u64 = int.widen(id)
+    let target = ReplayTarget(entity_id: id, generation: s.replay.generations[slot])
+    if !replay_freeze_for_death(mut s.replay.history, s.hud.vm.life_state, tick, Some(target)) {
+        return
+    }
+    // Never start a clip on the strength of a name or the bearing in a death report.
+    for i in 0u64 .. s.replay.history.frozen_count {
+        let f = view s.replay.history.frozen[i]
+        if replay_present(f, slot) && f.generation[slot] == target.generation {
+            s.replay.started_ns = now
+            return
+        }
+    }
+    replay_cancel(mut s.replay.history)
+}
+
+fn replay_slot_pose(f: ReplayEndpoint, i: u64) -> ReplayPose noalloc {
+    ReplayPose(x_mm: f.x_mm[i], y_mm: f.y_mm[i], z_mm: f.z_mm[i], orientation: f.orientation[i])
+}
+
+pub fn replay_angles_rad(p: ReplayPose) -> (f32, f32) noalloc {
+    (
+        netcode.predict.yaw_q16_to_rad(int.truncate(p.orientation)),
+        netcode.predict.pitch_q16_to_rad(int.truncate(p.orientation >> 16u32)),
+    )
+}
+
+pub fn replay_position(p: ReplayPose) -> math3d.Vec3 noalloc {
+    math3d.vec3.new(
+        (float.from_int(p.x_mm) : f32) * 0.001f32,
+        (float.from_int(p.y_mm) : f32) * 0.001f32,
+        (float.from_int(p.z_mm) : f32) * 0.001f32,
+    )
+}
+
+// Sample by elapsed wall time, independent of input ticks, packet cadence and the spawn clock.
+fn sample_session_replay(s: SessionCore, mut out: ReplayEndpoint) -> Option[ReplayCamera] noalloc {
+    let r = view s.replay.history
+    if r.frozen_count == 0u64
+        || s.hud.vm.life_state != game_rules.LIFE_DEAD
+        || s.last_snapshot_age_ms >= SESSION_TIMEOUT_MS
+        || match_round_ended(s.hud.vm, s.clock_est.newest_tick) {
+        return None
+    }
+    let h = r.frozen[0u64].header
+    if h.epoch != s.match_epoch
+        || h.life != s.aim_baseline.life
+        || h.local_id != s.client_id
+        || h.terrain_rev != s.terrain.revision
+        || terrain_revision_at(s.terrain, s.clock_est.newest_tick) != Some(h.terrain_rev) {
+        return None
+    }
+    let elapsed = int.saturating_sub(s.replay.now_ns, s.replay.started_ns)
+    if elapsed > 6000000000u64 {
+        return None
+    }
+    let offset: u32 = int.narrow(elapsed * (int.widen(s.tick_hz) : u64) / 1000000000u64)
+    let mode = replay_sample_playback(r, int.saturating_add(h.sample_tick, offset), mut out)
+    match mode {
+        ReconstructedFollow(i) => {
+            let mut pose = replay_slot_pose(out, i)
+            let (_, stance, life, _, _) = server.unpack_player_ash(out.appearance[i])
+            pose.y_mm += replay_mm(presented_eye_height_m(life, stance))
+            Some(ReplayCamera(pose: pose, follow: true, death_tick: r.death_tick))
+        },
+        VictimView => Some(ReplayCamera(
+            pose: out.header.camera?,
+            follow: false,
+            death_tick: r.death_tick,
+        )),
+        DeathCard => None,
+    }
+}
+
+fn replay_soldier(f: ReplayEndpoint, i: u64, pos: math3d.Vec3) -> RemoteRender noalloc {
+    let mut e = empty_remote_render()
+    let (hp, stance, life, team, class_id) = server.unpack_player_ash(f.appearance[i])
+    let gear = f.seat_event[i]
+    e.entity_id = f.entity_id[i]
+    e.x = pos.x
+    e.y = pos.y
+    e.z = pos.z
+    e.yaw_q16 = int.truncate(f.orientation[i])
+    e.pitch_q16 = int.truncate(f.orientation[i] >> 16u32)
+    e.health = hp
+    e.stance = stance
+    e.life_state = life
+    e.team = team
+    e.class_id = class_id
+    e.seat_idx = int.truncate(gear & 15u16)
+    e.optic = int.truncate((gear >> 4u16) & 3u16)
+    let vehicle = (gear >> 6u16) & 15u16
+    if vehicle != 0u16 {
+        e.vehicle_id = server.SERVER_VEHICLE_ENTITY_BASE + vehicle - 1u16
+    }
+    e.weapon_id = int.truncate((gear >> 10u16) & 15u16)
+    e.reloading = gear & 16384u16 != 0u16
+    e.vaulting = gear & 32768u16 != 0u16
+    e.base_tick = f.header.sample_tick
+    e
+}
+
+// Rebuild from an empty scene. In particular no live entity, charge or smoke slot may leak in.
+fn replay_scene(mut iv: InterpView, f: ReplayEndpoint, follow: bool) noalloc {
+    iv = new_interp_view()
+    iv.server_est_tick = float.from_int(f.header.sample_tick)
+    for i in 0u64 .. server.PLUME_SLOTS {
+        if let Some(record) = server.decode_plume_wire_record_inline(f.plumes[i]) {
+            if record.kind != server.PLUME_KIND_NONE {
+                let _ = server.plumes_apply_wire_record(mut iv.plumes, record, f.header.plumes_ver)
+            }
+        }
+    }
+    for i in 0u64 .. REPLAY_SLOTS {
+        if !replay_present(f, i) {
+            continue
+        }
+        let pos = replay_position(replay_slot_pose(f, i))
+        if i < MAX_REMOTE_ENTITIES {
+            if follow || f.entity_id[i] != f.header.local_id {
+                iv.entities[int.widen(iv.count)] = replay_soldier(f, i, pos)
+                iv.count += 1u8
+            }
+            continue
+        }
+        let rotation = server.unpack_driver_rotation(
+            int.truncate(f.orientation[i]),
+            int.truncate(f.orientation[i] >> 16u32),
+        )
+        let slot = i - MAX_REMOTE_ENTITIES
+        if slot < MAX_REPLICATED_VEHICLES {
+            let (hp, kind, team, destroyed) = server.unpack_vehicle_status(f.appearance[i])
+            let mut v = empty_vehicle_render()
+            v.active = true
+            v.slot = int.narrow(slot)
+            v.x = pos.x
+            v.y = pos.y
+            v.z = pos.z
+            v.rotation = rotation
+            v.kind = kind
+            v.team = team
+            v.destroyed = destroyed
+            v.hp = hp
+            v.max_hp = server.vehicle_max_hp(kind)
+            v.seats = server.vehicle_seats(kind)
+            v.sample_tick = f.header.sample_tick
+            if kind == 1u8 {
+                let (yaw, pitch) = server.unpack_turret_angles(f.seat_event[i])
+                v.turret_yaw_rad = yaw
+                v.turret_pitch_rad = pitch
+            } else if kind == 2u8 {
+                let (angle, rate) = server.unpack_rotor(f.seat_event[i])
+                v.rotor_angle_rad = angle
+                v.rotor_step_rad = rate
+            }
+            iv.vehicles[slot] = v
+            iv.vehicle_count += 1u8
+        } else {
+            let mut b = empty_rubble_render()
+            b.live = true
+            b.x = pos.x
+            b.y = pos.y
+            b.z = pos.z
+            b.rotation = rotation
+            b.material = int.truncate(f.appearance[i])
+            iv.rubble[slot - MAX_REPLICATED_VEHICLES] = b
+            iv.rubble_count += 1u8
+        }
+    }
+}

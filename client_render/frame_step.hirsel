@@ -15,6 +15,29 @@ pub fn match_camera(
     viewport_h: u16,
     now_ns: u64,
 ) -> CameraParams noalloc {
+    if let Some(replay) = shown.view.vm.replay {
+        let pivot = client_core.replay_position(replay.pose)
+        let (yaw, pitch) = client_core.replay_angles_rad(replay.pose)
+        let eye = if replay.follow {
+            let mut arm = math3d.vec3.scale(client_core.view_direction(yaw, pitch), -2.6f32)
+            arm.y += 0.55f32
+            client_core.clip_presentation_eye(shown.presented.replica.map.world, pivot, arm)
+        } else {
+            pivot
+        }
+        let w: f32 = float.from_int(order.max(viewport_w, 1u16))
+        let h: f32 = float.from_int(order.max(viewport_h, 1u16))
+        return CameraParams(
+            pos_m: eye,
+            yaw_rad: yaw,
+            pitch_rad: pitch,
+            fov_y_deg: input.settings.hip_fov_y_deg,
+            aspect: w / h,
+            z_near: 0.1f32,
+            z_far: 256.0f32,
+            cull_widen_rad: 0.20f32,
+        )
+    }
     let (
         yaw,
         pitch,
@@ -138,10 +161,16 @@ pub fn step_match_frame(
     } else {
         prediction.seat_idx
     }
-    encoder.local_body = Some(body)
+    let replaying = option.is_some(vm.replay)
+    encoder.local_body = if replaying {
+        None
+    } else {
+        Some(body)
+    }
     encoder.scene_time = float.narrow(iv.server_est_tick) / (float.from_int(hz) : f32)
     encoder
         .draw_viewmodel = draw_viewmodel
+        && !replaying
         && option.is_none(vm.build_ghost)
         && prediction.life_state == game_rules.LIFE_ALIVE
         && (
@@ -158,17 +187,23 @@ pub fn step_match_frame(
     // Both GPU camera passes add the stance offset to the supplied base height.
     let standing_eye = client_core.player_eye_height_m()
     let mut base_cam = cam
-    base_cam
-        .pos_m
-        .y -= client_core.presented_eye_height_m(body.life_state, body.stance) - standing_eye
-    let eye_delta_m = if body.vehicle_id == 0u16 {
+    if !replaying {
+        base_cam
+            .pos_m
+            .y -= client_core.presented_eye_height_m(body.life_state, body.stance) - standing_eye
+    }
+    let eye_delta_m = if !replaying && body.vehicle_id == 0u16 {
         client_core.presented_eye_height_m(body.life_state, body.stance) - standing_eye
     } else {
         0.0f32
     }
     let encode_cam = offset_camera(base_cam, eye_delta_m, 0.0f32, 0.0f32)
     let prepared = prepare_scene(mut encoder, pool, mut scene, encode_cam, iv, prediction.weapon)
-    let (fx_solid, fx_alpha, light_count) = prepare_fx(pool, encode_cam, scene, encoder.scene_time)
+    let (fx_solid, fx_alpha, light_count) = if replaying {
+        (0u32, 0u32, 0u32)
+    } else {
+        prepare_fx(pool, encode_cam, scene, encoder.scene_time)
+    }
     encoder.fx_solid_count = fx_solid
     encoder.fx_alpha_count = fx_alpha
     encoder.light_count = light_count
@@ -763,6 +798,8 @@ fn run_browser_session_step(
             cli.controls.settings = decoded
         }
     }
+    let replaying = option.is_some(cli.shown.view.vm.replay)
+    let mut skip = cli.locked && !locked
     if locked != cli.locked {
         client_core.reset_capture(mut cli.controls)
         cli.locked = locked
@@ -778,16 +815,31 @@ fn run_browser_session_step(
     )
     cli.controls.captured = cli.locked
     for kev in key_events {
-        client_core.capture_key(mut cli.controls, kev.key, kev.down, cli.locked)
+        let dismiss = kev.down
+            && (kev.key == 57u32 || kev.key == 1u32)
+            && !cli.controls.held_keys[int.widen(kev.key)]
+        skip = skip || dismiss
+        client_core.capture_key(
+            mut cli.controls,
+            kev.key,
+            kev.down,
+            cli.locked && !(replaying && dismiss),
+        )
     }
     for bev in button_events {
+        skip = skip || bev.down
         client_core.capture_button(
             mut cli.controls,
             bev.code,
             bev.down,
-            cli.locked,
+            cli.locked && !(replaying && bev.down),
             bev.host_time_ns,
         )
+    }
+    if skip {
+        if let Some(camera) = cli.shown.view.vm.replay {
+            client_core.session_skip_replay(mut cli.session, camera.death_tick)
+        }
     }
     if cli.locked && (pointer_dx_fp16 != 0i64 || pointer_dy_fp16 != 0i64) {
         client_core.input_mouse(mut cli.controls, pointer_dx_fp16, pointer_dy_fp16)
@@ -1059,7 +1111,11 @@ fn step_browser_match_frame(mut cli: BrowserMatch, step: FrameStepInput) -> Fram
         mut cli.shown.presented.replica,
         cli.shown.view.own,
         cli.shown.view.vm,
-        cli.shown.view.iv,
+        if option.is_some(cli.shown.view.vm.replay) {
+            view cli.shown.replay_iv
+        } else {
+            view cli.shown.view.iv
+        },
         cli.shown.view.client_id,
         cli.shown.view.tick_hz,
         cli.hud.ctx.draw_list,
@@ -1132,7 +1188,9 @@ pub fn browser_client_latch_view(
     match client.match_state {
         Some(mut cli) => {
             let eye = math3d.vec3.new(pos.x, pos.y + cli.last_eye_delta_m, pos.z)
-            latch_late_view(mut cli.encoder, yaw_rad, pitch_rad, eye)
+            if option.is_none(cli.shown.view.vm.replay) {
+                latch_late_view(mut cli.encoder, yaw_rad, pitch_rad, eye)
+            }
             clone(cli.encoder.camera_ubo_bytes)
         },
         None => fail("BrowserClient has no match admission"),
@@ -1272,4 +1330,95 @@ fn law_match_camera_projects_build_ghost() -> Result[(), String] {
     } else {
         Error("the projected wall was missing or survived cancellation")
     }
+}
+
+fn replay_deploy_deadline(vm: client_core.HudViewModel, now: u64) -> Result[u64, String] {
+    let mut deploy = client_hud.new_deploy_state()
+    deploy.previous_life = game_rules.LIFE_DOWNED
+    let mut model = client_hud.empty_lobby_model()
+    let mut screen: client_hud.LobbyScreen = Playing
+    let choice = client_hud.initial_deploy_choice()
+    client_hud.update_deploy_state(
+        mut deploy,
+        mut screen,
+        mut model,
+        choice,
+        game_rules.LIFE_DEAD,
+        1u8,
+        false,
+        client_core.death_camera_holds(vm),
+        now,
+    )
+    if option.is_some(vm.replay) {
+        let Playing = screen else {
+            return Error("active replay did not hold match view")
+        }
+    }
+    // Skip one second into the clip. Both paths must already have dated the same death.
+    client_hud.update_deploy_state(
+        mut deploy,
+        mut screen,
+        mut model,
+        choice,
+        game_rules.LIFE_DEAD,
+        1u8,
+        false,
+        false,
+        now + 1000000000u64,
+    )
+    let DeploySelect(_) = screen else {
+        return Error("skip did not release deploy screen")
+    }
+    Ok(deploy.respawn_at)
+}
+
+@test
+fn law_replay_camera_badge_and_death_based_respawn() -> Result[(), String] {
+    let now = 1000000000u64
+    let mut shown = law_camera_fixture(now)
+    let input = client_core.new_controls()
+    let mut hud = client_hud.new_hud_renderer()
+    shown.view.vm.life_state = game_rules.LIFE_DEAD
+    let off = replay_deploy_deadline(shown.view.vm, now)?
+    for follow in [true, false] {
+        let pose = client_core.ReplayPose(
+            x_mm: 10000i32,
+            y_mm: 40000i32,
+            z_mm: 20000i32,
+            orientation: 16384u32,
+        )
+        shown
+            .view
+            .vm
+            .replay = Some(client_core.ReplayCamera(pose: pose, follow: follow, death_tick: 910u32))
+        let proof = bound bytes 0 {
+            let camera = match_camera(mut shown, input, 1280u16, 720u16, now)
+            let rendered = client_hud.compose_match_hud(
+                mut hud,
+                shown.view.vm,
+                shown.presented.replica.map.layout,
+                input,
+                16000000u64,
+                1280.0f32,
+                720.0f32,
+            )
+            let z = if follow {
+                17.4f32
+            } else {
+                20.0f32
+            }
+            result.is_ok(rendered)
+                && hud.ctx.draw_list.vertex_count > 0u32
+                && float.lt(float.abs(camera.pos_m.z - z), 0.001f32)
+                && float.lt(float.abs(camera.yaw_rad - math3d.FRAC_PI_2), 0.001f32)
+        }
+        let Ok(true) = proof else {
+            return Error("replay camera or badge did not use sampled view")
+        }
+        let skipped = replay_deploy_deadline(shown.view.vm, now)?
+        if off != now + client_hud.RESPAWN_DELAY_NS || skipped != off {
+            return Error("replay skip changed the death-based respawn deadline")
+        }
+    }
+    Ok(())
 }

@@ -558,6 +558,7 @@ type LiveMatch {
     last_controls: client_core.ControlCommand,
     /// The controls changed while the session worker's hand-off queue was full.
     controls_pending: bool,
+    skipped_replay: Option[u32],
     score_deploy_seq: Option[u8],
 }
 
@@ -573,6 +574,7 @@ fn new_live_match(
         shown: client_core.new_shown_match(take picture),
         last_controls: client_core.neutral_control_command(),
         controls_pending: false,
+        skipped_replay: None,
         score_deploy_seq: None,
     )
 }
@@ -790,7 +792,11 @@ fn render_live_match(
         mut shown.presented.replica,
         shown.view.own,
         shown.view.vm,
-        shown.view.iv,
+        if option.is_some(shown.view.vm.replay) {
+            view shown.replay_iv
+        } else {
+            view shown.view.iv
+        },
         shown.view.client_id,
         shown.view.tick_hz,
         draw,
@@ -897,6 +903,7 @@ type DesktopInput {
     ui: ui_im.InputState,
     keys: client_hud.LobbyTabKeys,
     escape_down: bool,
+    replay_skip: bool,
     pointer_epoch: u64,
     pointer_dropped: u64,
     pointer_samples: Bytes,
@@ -924,6 +931,7 @@ fn new_desktop_input() -> DesktopInput {
         ui: take ui,
         keys: client_hud.empty_lobby_keys(),
         escape_down: false,
+        replay_skip: false,
         pointer_epoch: 0u64,
         pointer_dropped: 0u64,
         pointer_samples: client_audio.alloc_zero_bytes(POINTER_CAPACITY * gfx.POINTER_SAMPLE_BYTES),
@@ -970,6 +978,9 @@ fn desktop_key(mut input: DesktopInput, backend: u32, code: u32, down: bool, loc
             input.keys.bind = 0u16
         }
         return
+    }
+    if locked && down && key == 57u32 && !input.game.held_keys[57u64] {
+        input.replay_skip = true
     }
     client_core.capture_key(mut input.game, key, down, locked)
     if key == 1u32 {
@@ -1054,6 +1065,9 @@ fn desktop_pointer_sample(
             client_core.input_mouse(mut input.game, sample.dx_fp16, sample.dy_fp16)
         }
     } else if sample.kind == gfx.POINTER_BUTTON {
+        if active && sample.value != 0u32 {
+            input.replay_skip = true
+        }
         // Wayland and browser timestamps have no established mapping to the session clock.
         let host_time_ns = match gfx.pointer_clock(sample) {
             UnspecifiedClock => Some(sample.time_ns),
@@ -1722,6 +1736,14 @@ fn request_desktop_loadout(mut lobby: DesktopLobby, request: server.LoadoutReque
 fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, now: u64) -> Result[(), String] waits {
     let state = if let Some(mut game) = lobby.game {
         refresh_live_match(mut game, mut gpu)?
+        // A picture already in flight must not reopen a skipped clip.
+        if let Some(camera) = game.shown.view.vm.replay {
+            if game.skipped_replay == Some(camera.death_tick) {
+                // If the queue is full, the next replay picture retries this request.
+                let _ = channel.try_send(game.session.requests, SkipReplay(camera.death_tick))
+                game.shown.view.vm.replay = None
+            }
+        }
         client_hud.lobby_deploy_targets(
             mut lobby.flow.model,
             game.shown.view.vm,
@@ -1729,9 +1751,7 @@ fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, now: u64) -> Result[(
         )
         if game.shown.view.clock_est.valid {
             let vm = view game.shown.view.vm
-            let ended = game.shown.view.clock_est.newest_tick >= game_rules.DEFAULT_ROUND_TICKS
-                || vm.tickets_a <= 0i32
-                || vm.tickets_b <= 0i32
+            let ended = client_core.match_round_ended(vm, game.shown.view.clock_est.newest_tick)
             Some((
                 vm.life_state,
                 game.shown.view.deploy_seq,
@@ -1875,6 +1895,16 @@ fn run_desktop_lobby(
         if input.closed {
             break
         }
+        let skip = replace(mut input.replay_skip, false)
+        if locked && (skip || input.ui.key_escape) {
+            if let Some(mut game) = lobby.game {
+                if let Some(camera) = game.shown.view.vm.replay {
+                    game.skipped_replay = Some(camera.death_tick)
+                    client_core.reset_capture(mut input.game)
+                    input.ui.key_escape = false
+                }
+            }
+        }
         if locked && (input.focus_lost || input.ui.key_escape) {
             lobby.flow.screen = Pause
             let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
@@ -1988,6 +2018,7 @@ fn run_desktop_lobby(
                 let frame = game.shown.view.own
                 let hz = game.shown.view.tick_hz
                 let focus = client_core.death_focus(game.shown.view.vm)
+                let replaying = option.is_some(game.shown.view.vm.replay)
                 render_live_match(
                     mut gpu,
                     mut game.shown,
@@ -1999,6 +2030,7 @@ fn run_desktop_lobby(
                     now,
                     scoped fn(mut ctx: gfx.Context) -> Result[Option[(f32, f32)], String] waits {
                         if locked
+                            && !replaying
                             && input.game.captured
                             && client_core.view_follows_aim(input.game) {
                             let peek = prefetch_desktop_pointer(
