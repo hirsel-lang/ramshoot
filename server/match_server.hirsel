@@ -217,6 +217,7 @@ pub type MatchServer {
     extra_shards: u64,
     movement: Inline[Option[CapsuleStep], 254],
     movement_carves: u64,
+    tick_carve_start: u64,
     snapshot: SnapshotFrame,
     feedback: List[ViewerFeedback],
     feedback_data: Bytes,
@@ -627,6 +628,7 @@ fn build_match(
         extra_shards: extra_shards,
         movement: [None; 254],
         movement_carves: 0u64,
+        tick_carve_start: 0u64,
         snapshot: SnapshotFrame(
             tick: 0u32,
             now_ns: 0u64,
@@ -3232,6 +3234,12 @@ fn record_explosion(
         return
     }
     record_carve(mut srv, outcome.cmd)
+    let n_glass = list.len(srv.destruction.glass_carves)
+    for gi in 0u64 .. n_glass {
+        let gcmd = srv.destruction.glass_carves[gi]
+        record_carve(mut srv, gcmd)
+    }
+    list.clear(mut srv.destruction.glass_carves)
     match impact {
         RpgImpact(
             point,
@@ -4335,7 +4343,207 @@ fn player_seat(bf: vehicles.Battlefield, player: u16, occupied: bool) -> (u32, u
     }
 }
 
+// Probes from `origin` along unit horizontal `dir` up to `max_dist_m`. Stops at the first solid
+// voxel; returns its cell coordinates only if that first solid voxel is `MAT_GLASS` above the floor.
+fn probe_first_glass(
+    w: voxel.World,
+    origin: math3d.Vec3,
+    dir: math3d.Vec3,
+    max_dist_m: f32,
+) -> Option[(i32, i32, i32)] noalloc {
+    let step_m = 0.25f32
+    let mut d = step_m
+    while float.lt(d, max_dist_m) {
+        let p = math3d.vec3.add(origin, math3d.vec3.scale(dir, d))
+        let vx = conquest_map.meters_to_voxel_floor(p.x)
+        let vy = conquest_map.meters_to_voxel_floor(p.y)
+        let vz = conquest_map.meters_to_voxel_floor(p.z)
+        let mat = voxel.world_material(w, vx, vy, vz)
+        if mat != voxel.MAT_AIR {
+            if mat == conquest_map.MAT_GLASS && vy >= 1i32 {
+                return Some((vx, vy, vz))
+            }
+            return None
+        }
+        d += step_m
+    }
+    let end_p = math3d.vec3.add(origin, math3d.vec3.scale(dir, max_dist_m))
+    let evx = conquest_map.meters_to_voxel_floor(end_p.x)
+    let evy = conquest_map.meters_to_voxel_floor(end_p.y)
+    let evz = conquest_map.meters_to_voxel_floor(end_p.z)
+    if voxel.world_material(w, evx, evy, evz) == conquest_map.MAT_GLASS && evy >= 1i32 {
+        Some((evx, evy, evz))
+    } else {
+        None
+    }
+}
+
+fn probe_any_solid(
+    w: voxel.World,
+    origin: math3d.Vec3,
+    dir: math3d.Vec3,
+    max_dist_m: f32,
+) -> bool noalloc {
+    let step_m = 0.25f32
+    let mut d = step_m
+    while float.lt(d, max_dist_m) {
+        let p = math3d.vec3.add(origin, math3d.vec3.scale(dir, d))
+        if voxel.world_is_solid(
+            w,
+            conquest_map.meters_to_voxel_floor(p.x),
+            conquest_map.meters_to_voxel_floor(p.y),
+            conquest_map.meters_to_voxel_floor(p.z),
+        ) {
+            return true
+        }
+        d += step_m
+    }
+    let end_p = math3d.vec3.add(origin, math3d.vec3.scale(dir, max_dist_m))
+    voxel.world_is_solid(
+        w,
+        conquest_map.meters_to_voxel_floor(end_p.x),
+        conquest_map.meters_to_voxel_floor(end_p.y),
+        conquest_map.meters_to_voxel_floor(end_p.z),
+    )
+}
+
+// Shatters an intact `MAT_GLASS` window pane directly ahead of a soldier who is vaulting, jumping
+// or sprinting into it, BEFORE the movement step so they crash cleanly through on the same tick.
+fn shatter_window_ahead(
+    mut srv: MatchServer,
+    ch: physics.character.Character,
+    motion: TraversalMotion,
+    intent: TraversalIntent,
+) {
+    if !ch.active
+        || !intent.alive
+        || intent.air != AIR_NONE
+        || ch.seated_body_id != physics.contact.BODY_INDEX_STATIC {
+        return
+    }
+    let upright = character_stance_to_u8(ch.stance) != game_rules.STANCE_PRONE
+        && character_stance_to_u8(intent.input.desired_stance) != game_rules.STANCE_PRONE
+    if !upright {
+        return
+    }
+    let grounded = match ch.ground_state {
+        OnGround => true,
+        _ => false,
+    }
+    let vaulting = soldier_vaulting(ch)
+    let stick_x: f32 = float.from_int(intent.input.move_x)
+    let stick_y: f32 = float.from_int(intent.input.move_y)
+    let stick_mag = float.sqrt(stick_x * stick_x + stick_y * stick_y)
+    let pushing_forward = float.gt(stick_y, 0.3f32 * stick_mag) && float.gt(stick_mag, 32.0f32)
+    let fresh_jump = intent.input.jump && !motion.previous_jump
+    let wants_jump = fresh_jump || float.gt(ch.buffered_jump_time, 0.0f32)
+    let holding_reach = intent.input.jump && pushing_forward
+    let jumping_or_vaulting = wants_jump || holding_reach || !grounded || vaulting
+    let sprinting_into = intent.input.sprint && pushing_forward
+    if !jumping_or_vaulting && !sprinting_into {
+        return
+    }
+    let dir_opt: Option[math3d.Vec3] = if vaulting {
+        let across = math3d.vec3.new(
+            ch.vault_end.x - ch.vault_start.x,
+            0.0f32,
+            ch.vault_end.z - ch.vault_start.z,
+        )
+        let len = math3d.vec3.length(across)
+        if float.gt(len, 0.001f32) {
+            Some(math3d.vec3.scale(across, 1.0f32 / len))
+        } else {
+            None
+        }
+    } else if let Some(push) = vault_push_dir(intent.input) {
+        if pushing_forward || wants_jump || !grounded {
+            Some(math3d.vec3.new(push.x, 0.0f32, push.z))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    let Some(dir) = dir_opt else {
+        return
+    }
+    let right = math3d.vec3.new(dir.z, 0.0f32, -dir.x)
+    let base = math3d.vec3.new(ch.position.x, ch.position.y, ch.position.z)
+    let mut hit: Option[(i32, i32, i32)] = None
+    // 1. Direct body crash into glass (floor-height glass, flush interior windows, or airborne hit).
+    let direct_reach = ch.radius + 0.55f32
+    let direct_ys: Inline[f32, 3] = [0.45f32, 1.05f32, 1.55f32]
+    let sides: Inline[f32, 3] = [0.0f32, 0.20f32, -0.20f32]
+    for si in 0u64 .. 3u64 {
+        if option.is_some(hit) {
+            break
+        }
+        let side = sides[si]
+        for yi in 0u64 .. 3u64 {
+            let probe_origin = math3d.vec3.add(
+                math3d.vec3.new(base.x, base.y + direct_ys[yi], base.z),
+                math3d.vec3.scale(right, side),
+            )
+            if let Some(cell) = probe_first_glass(srv.map.world, probe_origin, dir, direct_reach) {
+                hit = Some(cell)
+                break
+            }
+        }
+    }
+    // 2. Vaulting or jumping over a window sill into recessed glass (outer layer open, glass inset).
+    if option.is_none(hit) && jumping_or_vaulting {
+        let sill_y = if grounded {
+            0.55f32
+        } else {
+            0.15f32
+        }
+        let sill_reach = ch.radius + 0.78f32
+        let window_reach = sill_reach + 0.65f32
+        let win_ys: Inline[f32, 2] = if grounded {
+            [1.25f32, 1.75f32]
+        } else {
+            [0.75f32, 1.25f32]
+        }
+        for si in 0u64 .. 3u64 {
+            if option.is_some(hit) {
+                break
+            }
+            let side = sides[si]
+            let sill_origin = math3d.vec3.add(
+                math3d.vec3.new(base.x, base.y + sill_y, base.z),
+                math3d.vec3.scale(right, side),
+            )
+            if probe_any_solid(srv.map.world, sill_origin, dir, sill_reach) {
+                for yi in 0u64 .. 2u64 {
+                    let win_origin = math3d.vec3.add(
+                        math3d.vec3.new(base.x, base.y + win_ys[yi], base.z),
+                        math3d.vec3.scale(right, side),
+                    )
+                    if let Some(
+                        cell,
+                    ) = probe_first_glass(srv.map.world, win_origin, dir, window_reach) {
+                        hit = Some(cell)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if let Some((gx, gy, gz)) = hit {
+        let outcome = conquest_map.shatter_glass_cell(
+            mut srv.map.world,
+            mut srv.destruction,
+            srv.map.mats,
+            gx,
+            gy,
+            gz,
+        )
+        record_explosion(mut srv, outcome, NoImpactRubble)
+    }
+}
+
 fn prepare_movement(mut srv: MatchServer) {
+    srv.tick_carve_start = list.len(srv.carve_journal)
     // Bots read the world as it stands and deliver next tick's input like any client.
     drive_bots(mut srv)
     srv.server_tick = int.wrapping_add(srv.server_tick, 1u32)
@@ -4588,13 +4796,12 @@ fn prepare_movement(mut srv: MatchServer) {
                 srv.rules.dt,
             )
             srv.peer_air[pid] = air
+            let intent = traversal_intent_from_cmd(bail_input, cmd, true, air.state)
+            let peer_motion = srv.peer_motion[pid]
+            shatter_window_ahead(mut srv, bail_ch, peer_motion, intent)
             srv.movement[
                 pid
-            ] = Some(CapsuleStep(
-                character: bail_ch,
-                motion: srv.peer_motion[pid],
-                intent: traversal_intent_from_cmd(bail_input, cmd, true, air.state),
-            ))
+            ] = Some(CapsuleStep(character: bail_ch, motion: peer_motion, intent: intent))
             let sw_slot = if cmd.weapon_slot <= game_rules.SLOT_REPAIR {
                 cmd.weapon_slot
             } else {
@@ -5113,7 +5320,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     // 4. Resolve Tank HE cannon shots + infantry explosive/ballistic shots against rewound PoseRing
     //    and `SWISS WORKS` voxels.
     let mut explosions_triggered: u32 = 0u32
-    let carve_start = list.len(srv.carve_journal)
+    let carve_start = srv.tick_carve_start
     let carve_refusal_start = srv.stats.carve_admission_refusals
     replay_deferred_explosions(mut srv)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {

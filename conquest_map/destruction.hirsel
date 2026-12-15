@@ -35,6 +35,12 @@ pub const MAX_PENDING_TERRAIN_EDITS: u64 = 256u64
 // other destructible material on the fourth. Grounded materials are protected.
 pub const CHIP_CONTACTS_TO_REMOVE: u8 = 4u8
 
+// Maximum 6-connected `MAT_GLASS` voxels shattered together in one pane break (`bound bytes 0`).
+pub const GLASS_SHATTER_MAX_VOXELS: u64 = 48u64
+
+// Maximum carve footprint volume scanned for adjacent glass seeds on a sphere/box carve.
+const GLASS_SEED_SCAN_MAX_VOXELS: i64 = 4096i64
+
 pub const DEFAULT_COLLAPSE_STEP_BUDGET: u64 = 200000u64
 
 // Descriptor for a detached structural collapse island, ready for lane 14002c (Box3D falling
@@ -94,6 +100,9 @@ pub type DestructionState: send {
     collapse_spawns: List[CollapseSpawn],
     out_carves: List[voxel.VoxelCarveCmd],
     out_debris: List[voxel.DebrisSpawnCmd],
+    // Follow-up Ch 1 carve commands emitted by connected glass-pane shattering during the
+    // most recent `apply_terrain_edit` / `apply_weapon_explosion` / `chip_cell`.
+    glass_carves: List[voxel.VoxelCarveCmd],
     air_scratch: voxel.AirFloodScratch,
     mesher_scratch: voxel.MesherScratch,
     pending_edits: List[CellBox],
@@ -155,6 +164,7 @@ pub fn new_destruction_state_with_nodes(
         collapse_spawns: list.with_capacity(collapse_spawn_capacity(max_nodes) + 1u64),
         out_carves: collapse_carve_list(max_nodes),
         out_debris: collapse_debris_list(max_nodes),
+        glass_carves: list.with_capacity(GLASS_SHATTER_MAX_VOXELS),
         air_scratch: voxel.air_flood_scratch_new(),
         mesher_scratch: voxel.mesher_scratch_new(),
         pending_edits: list.with_capacity(MAX_PENDING_TERRAIN_EDITS),
@@ -471,9 +481,427 @@ pub fn apply_map_carve(mut w: voxel.World, cmd: voxel.VoxelCarveCmd) -> u32 {
     removed
 }
 
-// The one admission path for direct terrain edits (explosions, shells and bullet chips): applies
-// the 12-byte command, refreshes A3 air_vis, marks touched chunks dirty, notifies the A2 support
-// solver, clears chip counts of removed cells and records the bounds for the rigid-body world.
+type GlassCell: cross {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+fn zero_glass_cell() -> GlassCell noalloc {
+    GlassCell(x: 0i32, y: 0i32, z: 0i32)
+}
+
+type GlassPane: cross {
+    cells: Inline[GlassCell, 48],
+    count: u64,
+}
+
+fn empty_glass_pane() -> GlassPane noalloc {
+    GlassPane(cells: [zero_glass_cell(); 48], count: 0u64)
+}
+
+type GlassCmdBatch: cross {
+    cmds: Inline[voxel.VoxelCarveCmd, 48],
+    count: u64,
+}
+
+fn empty_glass_cmd_batch() -> GlassCmdBatch noalloc {
+    GlassCmdBatch(cmds: [no_edit_cmd(); 48], count: 0u64)
+}
+
+fn glass_pane_contains(pane: GlassPane, x: i32, y: i32, z: i32) -> bool noalloc {
+    for i in 0u64 .. pane.count {
+        let c = pane.cells[i]
+        if c.x == x && c.y == y && c.z == z {
+            return true
+        }
+    }
+    false
+}
+
+fn glass_pane_try_push(mut pane: GlassPane, x: i32, y: i32, z: i32) noalloc {
+    if pane.count >= GLASS_SHATTER_MAX_VOXELS {
+        return
+    }
+    if x < 0i32 || y < 1i32 || z < 0i32 || x >= MAP_SIZE_X || y >= MAP_SIZE_Y || z >= MAP_SIZE_Z {
+        return
+    }
+    if glass_pane_contains(pane, x, y, z) {
+        return
+    }
+    pane.cells[pane.count] = GlassCell(x: x, y: y, z: z)
+    pane.count += 1u64
+}
+
+// Deterministic 6-connected BFS over `MAT_GLASS` cells above the indestructible floor, capped at
+// `GLASS_SHATTER_MAX_VOXELS` using only fixed-size inline storage (`bound bytes 0`).
+fn flood_connected_glass(w: voxel.World, mut pane: GlassPane) -> GlassPane noalloc {
+    let mut head: u64 = 0u64
+    while head < pane.count && pane.count < GLASS_SHATTER_MAX_VOXELS {
+        let c = pane.cells[head]
+        head += 1u64
+        let neighbors: Inline[
+            GlassCell,
+            6,
+        ] = [
+            GlassCell(x: c.x + 1i32, y: c.y, z: c.z),
+            GlassCell(x: c.x - 1i32, y: c.y, z: c.z),
+            GlassCell(x: c.x, y: c.y + 1i32, z: c.z),
+            GlassCell(x: c.x, y: c.y - 1i32, z: c.z),
+            GlassCell(x: c.x, y: c.y, z: c.z + 1i32),
+            GlassCell(x: c.x, y: c.y, z: c.z - 1i32),
+        ]
+        for ni in 0u64 .. 6u64 {
+            if pane.count >= GLASS_SHATTER_MAX_VOXELS {
+                break
+            }
+            let n = neighbors[ni]
+            if n.x < 0i32
+                || n.y < 1i32
+                || n.z < 0i32
+                || n.x >= MAP_SIZE_X
+                || n.y >= MAP_SIZE_Y
+                || n.z >= MAP_SIZE_Z {
+                continue
+            }
+            if voxel.world_material(w, n.x, n.y, n.z) == MAT_GLASS {
+                glass_pane_try_push(mut pane, n.x, n.y, n.z)
+            }
+        }
+    }
+    pane
+}
+
+fn glass_cell_before(a: GlassCell, b: GlassCell) -> bool noalloc {
+    a.y < b.y || (a.y == b.y && (a.z < b.z || (a.z == b.z && a.x < b.x)))
+}
+
+fn sort_glass_pane(mut pane: GlassPane) noalloc {
+    for i in 1u64 .. pane.count {
+        let c = pane.cells[i]
+        let mut j = i
+        while j > 0u64 && glass_cell_before(c, pane.cells[j - 1u64]) {
+            pane.cells[j] = pane.cells[j - 1u64]
+            j -= 1u64
+        }
+        pane.cells[j] = c
+    }
+}
+
+fn glass_pane_uncovered_index(
+    pane: GlassPane,
+    covered: Inline[bool, 48],
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option[u64] noalloc {
+    for i in 0u64 .. pane.count {
+        if !covered[i] {
+            let c = pane.cells[i]
+            if c.x == x && c.y == y && c.z == z {
+                return Some(i)
+            }
+        }
+    }
+    None
+}
+
+// Encodes `pane` (whose cells are all currently solid `MAT_GLASS` at y >= 1) into minimal Ch 1
+// carve commands that clear every cell in `pane` and never touch any solid cell outside `pane`.
+// A clean rectangular pane collapses to a single 12-byte `CMD_BOX_CARVE`.
+fn encode_glass_pane_cmds(
+    w: voxel.World,
+    mut pane: GlassPane,
+    first_seq: u16,
+    mut d: DestructionState,
+) -> GlassCmdBatch noalloc {
+    let mut out = empty_glass_cmd_batch()
+    if pane.count == 0u64 {
+        return out
+    }
+    if pane.count == 1u64 {
+        let c = pane.cells[0u64]
+        out.cmds[
+            0u64
+        ] = voxel.make_voxel_set_cmd(
+            int.truncate(c.x),
+            int.truncate(c.y),
+            int.truncate(c.z),
+            voxel.MAT_AIR,
+            first_seq,
+        )
+        out.count = 1u64
+        return out
+    }
+    let first = pane.cells[0u64]
+    let mut x0 = first.x
+    let mut y0 = first.y
+    let mut z0 = first.z
+    let mut x1 = first.x
+    let mut y1 = first.y
+    let mut z1 = first.z
+    for i in 1u64 .. pane.count {
+        let c = pane.cells[i]
+        x0 = order.min(x0, c.x)
+        y0 = order.min(y0, c.y)
+        z0 = order.min(z0, c.z)
+        x1 = order.max(x1, c.x)
+        y1 = order.max(y1, c.y)
+        z1 = order.max(z1, c.z)
+    }
+    let sx = x1 - x0 + 1i32
+    let sy = y1 - y0 + 1i32
+    let sz = z1 - z0 + 1i32
+    let vol: i64 = int.widen(sx) * int.widen(sy) * int.widen(sz)
+    if y0 >= 1i32
+        && sx <= 255i32
+        && sy <= 255i32
+        && sz <= 255i32
+        && vol <= GLASS_SEED_SCAN_MAX_VOXELS {
+        let mut solid_in_box: u64 = 0u64
+        for y in y0 ..= y1 {
+            for z in z0 ..= z1 {
+                for x in x0 ..= x1 {
+                    if voxel.world_is_solid(w, x, y, z) {
+                        solid_in_box += 1u64
+                    }
+                }
+            }
+        }
+        if solid_in_box == pane.count {
+            out.cmds[
+                0u64
+            ] = voxel.make_box_carve_cmd(
+                int.truncate(x0),
+                int.truncate(y0),
+                int.truncate(z0),
+                int.truncate(sx),
+                int.truncate(sy),
+                int.truncate(sz),
+                first_seq,
+            )
+            out.count = 1u64
+            return out
+        }
+    }
+    // Irregular or cap-bounded pane: partition strictly into disjoint axis-aligned boxes of cells
+    // belonging to `pane`, so solid mullions and glass beyond the cap remain untouched.
+    sort_glass_pane(mut pane)
+    let mut covered: Inline[bool, 48] = [false; 48]
+    for i in 0u64 .. pane.count {
+        if covered[i] {
+            continue
+        }
+        let c = pane.cells[i]
+        let mut bsx = 1i32
+        while bsx < 255i32
+            && option.is_some(glass_pane_uncovered_index(pane, covered, c.x + bsx, c.y, c.z)) {
+            bsx += 1i32
+        }
+        let mut bsz = 1i32
+        while bsz < 255i32 {
+            let mut row_ok = true
+            for dx in 0i32 .. bsx {
+                if option
+                    .is_none(glass_pane_uncovered_index(pane, covered, c.x + dx, c.y, c.z + bsz)) {
+                    row_ok = false
+                    break
+                }
+            }
+            if !row_ok {
+                break
+            }
+            bsz += 1i32
+        }
+        let mut bsy = 1i32
+        while bsy < 255i32 {
+            let mut plane_ok = true
+            for dz in 0i32 .. bsz {
+                for dx in 0i32 .. bsx {
+                    if option
+                        .is_none(glass_pane_uncovered_index(
+                        pane,
+                        covered,
+                        c.x + dx,
+                        c.y + bsy,
+                        c.z + dz,
+                    )) {
+                        plane_ok = false
+                        break
+                    }
+                }
+                if !plane_ok {
+                    break
+                }
+            }
+            if !plane_ok {
+                break
+            }
+            bsy += 1i32
+        }
+        for dy in 0i32 .. bsy {
+            for dz in 0i32 .. bsz {
+                for dx in 0i32 .. bsx {
+                    if let Some(
+                        idx,
+                    ) = glass_pane_uncovered_index(pane, covered, c.x + dx, c.y + dy, c.z + dz) {
+                        covered[idx] = true
+                    }
+                }
+            }
+        }
+        let seq = if out.count == 0u64 {
+            first_seq
+        } else {
+            let s = d.next_seq
+            d.next_seq = int.wrapping_add(d.next_seq, 1u16)
+            s
+        }
+        let cmd = if bsx == 1i32 && bsy == 1i32 && bsz == 1i32 {
+            voxel.make_voxel_set_cmd(
+                int.truncate(c.x),
+                int.truncate(c.y),
+                int.truncate(c.z),
+                voxel.MAT_AIR,
+                seq,
+            )
+        } else {
+            voxel.make_box_carve_cmd(
+                int.truncate(c.x),
+                int.truncate(c.y),
+                int.truncate(c.z),
+                int.truncate(bsx),
+                int.truncate(bsy),
+                int.truncate(bsz),
+                seq,
+            )
+        }
+        out.cmds[out.count] = cmd
+        out.count += 1u64
+    }
+    out
+}
+
+fn cmd_carves_cell(cmd: voxel.VoxelCarveCmd, x: i32, y: i32, z: i32) -> bool noalloc {
+    if y < 1i32 {
+        return false
+    }
+    let cx: i32 = int.widen(cmd.x)
+    let cy: i32 = int.widen(cmd.y)
+    let cz: i32 = int.widen(cmd.z)
+    if cmd.op == voxel.CMD_SPHERE_CARVE {
+        let r: i32 = int.widen(cmd.param)
+        let dx = x - cx
+        let dy = y - cy
+        let dz = z - cz
+        return dx * dx + dy * dy + dz * dz <= r * r
+    }
+    if cmd.op == voxel.CMD_BOX_CARVE {
+        let sx: i32 = int.widen(cmd.param)
+        let sy: i32 = int.widen(cmd.flags & 0xFFu16)
+        let sz: i32 = int.widen((cmd.flags >> 8u16) & 0xFFu16)
+        return x >= cx && x < cx + sx && y >= cy && y < cy + sy && z >= cz && z < cz + sz
+    }
+    false
+}
+
+// Finds surviving `MAT_GLASS` cells immediately adjacent to `MAT_GLASS` cells that a sphere or box
+// carve is about to remove, so the rest of any clipped window pane shatters in the same tick.
+fn collect_carve_adjacent_glass_seeds(
+    w: voxel.World,
+    cmd: voxel.VoxelCarveCmd,
+    b: CellBox,
+) -> GlassPane noalloc {
+    let mut seeds = empty_glass_pane()
+    let vol: i64 = int.widen(b.x1 - b.x0) * int.widen(b.y1 - b.y0) * int.widen(b.z1 - b.z0)
+    if vol <= 0i64 || vol > GLASS_SEED_SCAN_MAX_VOXELS {
+        return seeds
+    }
+    let y_start = order.max(b.y0, 1i32)
+    let mut y = y_start
+    while y < b.y1 && seeds.count < GLASS_SHATTER_MAX_VOXELS {
+        let mut z = b.z0
+        while z < b.z1 && seeds.count < GLASS_SHATTER_MAX_VOXELS {
+            let mut x = b.x0
+            while x < b.x1 && seeds.count < GLASS_SHATTER_MAX_VOXELS {
+                if voxel.world_material(w, x, y, z) == MAT_GLASS && cmd_carves_cell(cmd, x, y, z) {
+                    let neighbors: Inline[
+                        GlassCell,
+                        6,
+                    ] = [
+                        GlassCell(x: x + 1i32, y: y, z: z),
+                        GlassCell(x: x - 1i32, y: y, z: z),
+                        GlassCell(x: x, y: y + 1i32, z: z),
+                        GlassCell(x: x, y: y - 1i32, z: z),
+                        GlassCell(x: x, y: y, z: z + 1i32),
+                        GlassCell(x: x, y: y, z: z - 1i32),
+                    ]
+                    for ni in 0u64 .. 6u64 {
+                        if seeds.count >= GLASS_SHATTER_MAX_VOXELS {
+                            break
+                        }
+                        let n = neighbors[ni]
+                        if n.x < 0i32
+                            || n.y < 1i32
+                            || n.z < 0i32
+                            || n.x >= MAP_SIZE_X
+                            || n.y >= MAP_SIZE_Y
+                            || n.z >= MAP_SIZE_Z {
+                            continue
+                        }
+                        if voxel.world_material(w, n.x, n.y, n.z) == MAT_GLASS
+                            && !cmd_carves_cell(cmd, n.x, n.y, n.z) {
+                            glass_pane_try_push(mut seeds, n.x, n.y, n.z)
+                        }
+                    }
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+    seeds
+}
+
+fn apply_single_carve(
+    mut w: voxel.World,
+    mut d: DestructionState,
+    mats: voxel.MaterialTable,
+    cmd: voxel.VoxelCarveCmd,
+    fill: bool,
+) -> (u32, u8) {
+    let b = direct_edit_bounds(cmd)
+    if b.x0 >= b.x1 || b.y0 >= b.y1 || b.z0 >= b.z1 {
+        return (0u32, 0u8)
+    }
+    let before = box_nodes(w, b)
+    let changed = apply_map_carve(mut w, cmd)
+    if changed == 0u32 {
+        return (0u32, 0u8)
+    }
+    let removed = if fill {
+        0u32
+    } else {
+        changed
+    }
+    d.node_bound = d.node_bound - before + box_nodes(w, b)
+    d.support_converged = false
+    if b.y0 <= GROUND_ANCHOR_Y && removed > 0u32 {
+        d.check_low_support = true
+    }
+    let dirty_added = mark_box_chunks_dirty_and_refresh_air(mut w, mut d, b)
+    voxel.collapse_notify_box_carved(mut d.solver, w, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1, mats)
+    terrain_changed(w, mut d, b)
+    d.total_carved_voxels += int.widen(removed)
+    (changed, dirty_added)
+}
+
+// The one admission path for direct terrain edits (explosions, shells, bullet chips and window
+// crashes): applies the 12-byte command (upgrading or extending it to shatter any 6-connected
+// `MAT_GLASS` pane up to `GLASS_SHATTER_MAX_VOXELS`), refreshes A3 air_vis, marks touched chunks
+// dirty, notifies the A2 support solver, clears chip counts of removed cells and records the
+// bounds for the rigid-body world. Any follow-up glass pane commands are stored in `d.glass_carves`.
 // A deferred outcome leaves terrain and the solver untouched. The caller retains the command
 // in admission order while the solver finalizes. Occurrence exhaustion refuses further edits.
 pub fn apply_terrain_edit(
@@ -482,6 +910,7 @@ pub fn apply_terrain_edit(
     mats: voxel.MaterialTable,
     cmd: voxel.VoxelCarveCmd,
 ) -> TerrainEditOutcome {
+    list.clear(mut d.glass_carves)
     // Replica replay uses apply_map_carve. Authority must reserve every air-to-solid
     // transition through the arbiter. Preserve explicit floor material replacements.
     let fill = cmd.op == voxel.CMD_VOXEL_SET && cmd.param != voxel.MAT_AIR
@@ -513,26 +942,79 @@ pub fn apply_terrain_edit(
     if b.x0 >= b.x1 || b.y0 >= b.y1 || b.z0 >= b.z1 {
         return no_edit(cmd)
     }
-    let before = box_nodes(w, b)
-    let changed = apply_map_carve(mut w, cmd)
+    // Single-cell glass removal (bullet hit or player window crash): flood-fill the 6-connected
+    // pane up to `GLASS_SHATTER_MAX_VOXELS` and emit minimal Ch 1 box/voxel carves.
+    if !fill && cmd.op == voxel.CMD_VOXEL_SET {
+        let vx: i32 = int.widen(cmd.x)
+        let vy: i32 = int.widen(cmd.y)
+        let vz: i32 = int.widen(cmd.z)
+        if vy >= 1i32 && voxel.world_material(w, vx, vy, vz) == MAT_GLASS {
+            let mut seed_pane = empty_glass_pane()
+            glass_pane_try_push(mut seed_pane, vx, vy, vz)
+            let mut pane = flood_connected_glass(w, mut seed_pane)
+            let batch = encode_glass_pane_cmds(w, mut pane, cmd.seq, mut d)
+            let primary = batch.cmds[0u64]
+            let (
+                total_removed0,
+                dirty_added0,
+            ) = apply_single_carve(mut w, mut d, mats, primary, false)
+            let mut total_removed = total_removed0
+            let mut dirty_added = dirty_added0
+            d.total_edits += 1u64
+            for i in 1u64 .. batch.count {
+                let extra = batch.cmds[i]
+                let (rem, dirty) = apply_single_carve(mut w, mut d, mats, extra, false)
+                total_removed += rem
+                dirty_added += dirty
+                assert(list.push_within(mut d.glass_carves, extra))
+            }
+            return TerrainEditOutcome(
+                deferred: false,
+                refused: false,
+                carved: total_removed > 0u32,
+                voxels_removed: total_removed,
+                dirty_chunks_added: dirty_added,
+                cmd: primary,
+            )
+        }
+    }
+    let mut follow_seeds = empty_glass_pane()
+    if !fill && (cmd.op == voxel.CMD_SPHERE_CARVE || cmd.op == voxel.CMD_BOX_CARVE) {
+        follow_seeds = collect_carve_adjacent_glass_seeds(w, cmd, b)
+    }
+    let (changed, dirty_added0) = apply_single_carve(mut w, mut d, mats, cmd, fill)
+    let mut dirty_added = dirty_added0
     d.total_edits += 1u64
     if changed == 0u32 {
         return no_edit(cmd)
     }
-    let removed = if fill {
+    let mut removed = if fill {
         0u32
     } else {
         changed
     }
-    d.node_bound = d.node_bound - before + box_nodes(w, b)
-    d.support_converged = false
-    if b.y0 <= GROUND_ANCHOR_Y && removed > 0u32 {
-        d.check_low_support = true
+    if !fill && follow_seeds.count > 0u64 {
+        let mut live_seeds = empty_glass_pane()
+        for i in 0u64 .. follow_seeds.count {
+            let s = follow_seeds.cells[i]
+            if voxel.world_material(w, s.x, s.y, s.z) == MAT_GLASS {
+                glass_pane_try_push(mut live_seeds, s.x, s.y, s.z)
+            }
+        }
+        if live_seeds.count > 0u64 {
+            let mut pane = flood_connected_glass(w, mut live_seeds)
+            let first_seq = d.next_seq
+            d.next_seq = int.wrapping_add(d.next_seq, 1u16)
+            let batch = encode_glass_pane_cmds(w, mut pane, first_seq, mut d)
+            for i in 0u64 .. batch.count {
+                let extra = batch.cmds[i]
+                let (rem, dirty) = apply_single_carve(mut w, mut d, mats, extra, false)
+                removed += rem
+                dirty_added += dirty
+                assert(list.push_within(mut d.glass_carves, extra))
+            }
+        }
     }
-    let dirty_added = mark_box_chunks_dirty_and_refresh_air(mut w, mut d, b)
-    voxel.collapse_notify_box_carved(mut d.solver, w, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1, mats)
-    terrain_changed(w, mut d, b)
-    d.total_carved_voxels += int.widen(removed)
     TerrainEditOutcome(
         deferred: false,
         refused: false,
@@ -541,6 +1023,37 @@ pub fn apply_terrain_edit(
         dirty_chunks_added: dirty_added,
         cmd: cmd,
     )
+}
+
+// Shatters the 6-connected `MAT_GLASS` pane containing cell (x, y, z) through `apply_terrain_edit`.
+// Returns a no-edit outcome when (x, y, z) is not `MAT_GLASS` or outside the playable layers.
+pub fn shatter_glass_cell(
+    mut w: voxel.World,
+    mut d: DestructionState,
+    mats: voxel.MaterialTable,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> TerrainEditOutcome {
+    if x < 0i32
+        || y < 1i32
+        || z < 0i32
+        || x >= MAP_SIZE_X
+        || y >= MAP_SIZE_Y
+        || z >= MAP_SIZE_Z
+        || voxel.world_material(w, x, y, z) != MAT_GLASS {
+        list.clear(mut d.glass_carves)
+        return no_edit(no_edit_cmd())
+    }
+    let cmd = voxel.make_voxel_set_cmd(
+        int.truncate(x),
+        int.truncate(y),
+        int.truncate(z),
+        voxel.MAT_AIR,
+        d.next_seq,
+    )
+    d.next_seq = int.wrapping_add(d.next_seq, 1u16)
+    apply_terrain_edit(mut w, mut d, mats, cmd)
 }
 
 pub type ChipOutcome: cross =

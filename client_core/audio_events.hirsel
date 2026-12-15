@@ -312,6 +312,118 @@ pub fn new_audio_event_ring() -> AudioEventRing noalloc {
     AudioEventRing(slots: [None; 64], head: 0u64, count: 0u64, dropped: 0u64)
 }
 
+fn empty_glass_break() -> GlassBreak noalloc {
+    let zero = math3d.vec3.zero()
+    GlassBreak(origin: zero, lo: zero, hi: zero, cells: 0u32, seed: 0u32)
+}
+
+fn glass_break_from_carve(glass: GlassLoss, cmd: voxel.VoxelCarveCmd) -> GlassBreak noalloc {
+    let lo = conquest_map.voxel_to_meters(glass.lo.x, glass.lo.y, glass.lo.z)
+    let hi = conquest_map.voxel_to_meters(glass.hi.x + 1i32, glass.hi.y + 1i32, glass.hi.z + 1i32)
+    let origin = if cmd.op == voxel.CMD_SPHERE_CARVE {
+        conquest_map.voxel_to_meters(int.widen(cmd.x), int.widen(cmd.y), int.widen(cmd.z))
+    } else {
+        math3d.vec3.scale(math3d.vec3.add(lo, hi), 0.5f32)
+    }
+    let seq: u32 = int.widen(cmd.seq)
+    let x: u32 = int.truncate((int.widen(cmd.x) : i32))
+    let y: u32 = int.truncate((int.widen(cmd.y) : i32))
+    let z: u32 = int.truncate((int.widen(cmd.z) : i32))
+    let seed = int.wrapping_mul(seq, 0x9E3779B1u32)
+        ^ int.wrapping_mul(x, 73856093u32)
+        ^ int.wrapping_mul(y, 19349663u32)
+        ^ int.wrapping_mul(z, 83492791u32)
+    GlassBreak(origin: origin, lo: lo, hi: hi, cells: glass.cells, seed: seed)
+}
+
+fn glass_breaks_touch(a: GlassBreak, b: GlassBreak) -> bool noalloc {
+    let pad = conquest_map.VOXEL_SIZE_M + 0.05f32
+    float.le(a.lo.x, b.hi.x + pad)
+        && float.le(b.lo.x, a.hi.x + pad)
+        && float.le(a.lo.y, b.hi.y + pad)
+        && float.le(b.lo.y, a.hi.y + pad)
+        && float.le(a.lo.z, b.hi.z + pad)
+        && float.le(b.lo.z, a.hi.z + pad)
+}
+
+fn merge_glass_break(a: GlassBreak, b: GlassBreak) -> GlassBreak noalloc {
+    let lo = math3d.vec3.new(
+        std.float.min_f32(a.lo.x, b.lo.x),
+        std.float.min_f32(a.lo.y, b.lo.y),
+        std.float.min_f32(a.lo.z, b.lo.z),
+    )
+    let hi = math3d.vec3.new(
+        std.float.max_f32(a.hi.x, b.hi.x),
+        std.float.max_f32(a.hi.y, b.hi.y),
+        std.float.max_f32(a.hi.z, b.hi.z),
+    )
+    GlassBreak(
+        origin: math3d.vec3.scale(math3d.vec3.add(lo, hi), 0.5f32),
+        lo: lo,
+        hi: hi,
+        cells: a.cells + b.cells,
+        seed: a.seed ^ b.seed,
+    )
+}
+
+pub type GlassBreakBatch: cross {
+    items: Inline[GlassBreak, 8],
+    count: u64,
+}
+
+pub fn new_glass_break_batch() -> GlassBreakBatch noalloc {
+    GlassBreakBatch(items: [empty_glass_break(); 8], count: 0u64)
+}
+
+// Records one carve's collapse event immediately and merges its removed glass into `batch` so a
+// multi-command pane shatter (explosion + follow-up pane or L-pane) emits one rich burst per pane.
+pub fn carve_batch_audio_events(
+    mut ring: AudioEventRing,
+    mut batch: GlassBreakBatch,
+    r: VoxelReplica,
+    cmd: voxel.VoxelCarveCmd,
+    removed: u32,
+) noalloc {
+    if removed == 0u32 {
+        return
+    }
+    let glass = r.last_glass
+    if glass.cells > 0u32 {
+        let mut merged = glass_break_from_carve(glass, cmd)
+        let mut i: u64 = 0u64
+        while i < batch.count {
+            if glass_breaks_touch(batch.items[i], merged) {
+                merged = merge_glass_break(batch.items[i], merged)
+                batch.count -= 1u64
+                batch.items[i] = batch.items[batch.count]
+            } else {
+                i += 1u64
+            }
+        }
+        if batch.count < 8u64 {
+            batch.items[batch.count] = merged
+            batch.count += 1u64
+        } else {
+            audio_event_push(mut ring, EvGlassBreak(merged))
+        }
+    }
+    if removed > glass.cells {
+        let origin = conquest_map.voxel_to_meters(
+            int.widen(cmd.x),
+            int.widen(cmd.y),
+            int.widen(cmd.z),
+        )
+        audio_event_push(mut ring, EvVoxelCollapse(origin, removed - glass.cells))
+    }
+}
+
+pub fn flush_glass_break_batch(mut ring: AudioEventRing, mut batch: GlassBreakBatch) noalloc {
+    for i in 0u64 .. batch.count {
+        audio_event_push(mut ring, EvGlassBreak(batch.items[i]))
+    }
+    batch.count = 0u64
+}
+
 // Events for one carve the replica just applied: at most one glass break for the glass it removed
 // and one collapse for the rest.
 pub fn carve_audio_events(
@@ -326,28 +438,7 @@ pub fn carve_audio_events(
     let origin = conquest_map.voxel_to_meters(int.widen(cmd.x), int.widen(cmd.y), int.widen(cmd.z))
     let glass = r.last_glass
     if glass.cells > 0u32 {
-        let seq: u32 = int.widen(cmd.seq)
-        let x: u32 = int.truncate((int.widen(cmd.x) : i32))
-        let y: u32 = int.truncate((int.widen(cmd.y) : i32))
-        let z: u32 = int.truncate((int.widen(cmd.z) : i32))
-        let seed = int.wrapping_mul(seq, 0x9E3779B1u32)
-            ^ int.wrapping_mul(x, 73856093u32)
-            ^ int.wrapping_mul(y, 19349663u32)
-            ^ int.wrapping_mul(z, 83492791u32)
-        audio_event_push(
-            mut ring,
-            EvGlassBreak(GlassBreak(
-                origin: origin,
-                lo: conquest_map.voxel_to_meters(glass.lo.x, glass.lo.y, glass.lo.z),
-                hi: conquest_map.voxel_to_meters(
-                    glass.hi.x + 1i32,
-                    glass.hi.y + 1i32,
-                    glass.hi.z + 1i32,
-                ),
-                cells: glass.cells,
-                seed: seed,
-            )),
-        )
+        audio_event_push(mut ring, EvGlassBreak(glass_break_from_carve(glass, cmd)))
     }
     if removed > glass.cells {
         audio_event_push(mut ring, EvVoxelCollapse(origin, removed - glass.cells))

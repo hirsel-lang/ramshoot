@@ -12875,3 +12875,180 @@ fn check_rolling_exit_grace(mut srv: MatchServer) -> Result[(), String] {
         "a different vehicle hull must still roadkill during self-exit grace",
     )
 }
+
+fn server_count_glass(w: voxel.World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> u32 {
+    let mut n = 0u32
+    for y in y0 .. y1 {
+        for z in z0 .. z1 {
+            for x in x0 .. x1 {
+                if voxel.world_material(w, x, y, z) == conquest_map.MAT_GLASS {
+                    n += 1u32
+                }
+            }
+        }
+    }
+    n
+}
+
+fn place_test_soldier(mut srv: MatchServer, pid: u64, pos: math3d.Vec3, yaw_q16: u16) {
+    srv.peers[pid].active = true
+    srv.peer_generation[pid] = 11u64
+    srv.rules.combatants.life_state[pid] = game_rules.LIFE_ALIVE
+    srv.rules.combatants.life_sequence[pid] = 1u32
+    srv.rules.combatants.team[pid] = game_rules.TEAM_A_U8
+    srv.rules.combatants.class_id[pid] = game_rules.CLASS_ASSAULT
+    srv.rules.combatants.stance[pid] = game_rules.STANCE_STAND
+    srv.rules.combatants.px[pid] = pos.x
+    srv.rules.combatants.py[pid] = pos.y
+    srv.rules.combatants.pz[pid] = pos.z
+    srv.peer_yaw[pid] = yaw_q16
+    srv.peer_pitch[pid] = 0i16
+    srv.peer_chars[pid] = default_player_capsule(pos, capsule_yaw(yaw_q16))
+    srv.peer_last_px[pid] = pos.x
+    srv.peer_last_py[pid] = pos.y
+    srv.peer_last_pz[pid] = pos.z
+    srv.peer_motion[pid] = TRAVERSAL_ZERO
+    srv.peer_air[pid] = AIR_STATE_NONE
+}
+
+// Law: connected glass shattering in live MatchServer ticks (`bound bytes 0`):
+// (a) firing 1 bullet into a 3x3 SWISS WORKS hall window shatters the entire 9-voxel pane as one
+//     Ch 1 box carve while keeping the adjacent mullion-separated window intact,
+// (b) walking slowly beside an intact window leaves it unbroken, while pressing Jump+Forward at
+//     the window sill shatters the full 9-voxel pane and vaults cleanly into the hall,
+// (c) sprinting directly into a floor-level glass pane shatters it on contact and carries the
+//     soldier straight through without snagging.
+@test
+fn law_server_bullet_and_vault_shatter_connected_glass_panes() -> Result[(), String] {
+    let seed: u64 = 0x52414d53484f4f54u64
+    let mut srv = result
+        .unwrap(new_match_core(default_test_server_cfg(14156u64, seed, false), 0u64))
+    let mut replica: voxel.World = clone(srv.map.world)
+    // Hall 2 ground-floor north windows (`z0 = 64` outer reveal, `z = 65` inner glass):
+    //   Window A: x 37..40, y 10..13, z 65 (m: x 18.5..20.0, y 5.0..6.5, z 32.5..33.0)
+    //   Window B: x 43..46, y 10..13, z 65 (m: x 21.5..23.0, y 5.0..6.5, z 32.5..33.0)
+    //   Exterior ground is z < 32.0 m; interior hall floor is z >= 33.0 m.
+    require(
+        server_count_glass(srv.map.world, 37i32, 10i32, 65i32, 40i32, 13i32, 66i32) == 9u32
+            && server_count_glass(srv.map.world, 43i32, 10i32, 65i32, 46i32, 13i32, 66i32) == 9u32,
+        "SWISS WORKS hall must begin with intact 3x3 north windows A and B",
+    )?
+    // (a) Place soldier facing South (+Z, yaw_q16 = 16384) outside window A and fire 1 rifle round.
+    let south_yaw: u16 = 16384u16
+    place_test_soldier(mut srv, 0u64, math3d.vec3.new(19.25f32, 4.0f32, 30.0f32), south_yaw)
+    let mut seq: u32 = 1u32
+    let mut fire_cmd = netcode.types.empty_input_cmd(seq)
+    fire_cmd.yaw_q16 = south_yaw
+    fire_cmd.pitch_q16 = 0i16
+    fire_cmd.buttons = netcode.types.BTN_FIRE | BTN_FIRE_PRESS
+    let (bundle, aim) = bot_input_packet(srv, 0u64, fire_cmd, seq)
+    require(deliver_input(mut srv, 0u64, bundle, aim), "rifle fire input refused")?
+    let mut shot_shattered = false
+    for _ in 0u32 .. 8u32 {
+        let rep = step_core_tick_plain(mut srv, 0u64)
+        require(rep.bound_zero_ok, "glass bullet shatter tick allocated")?
+        if server_count_glass(srv.map.world, 37i32, 10i32, 65i32, 40i32, 13i32, 66i32) == 0u32 {
+            shot_shattered = true
+            break
+        }
+    }
+    require(shot_shattered, "1 rifle shot must shatter all 9 voxels of window A")?
+    require(
+        server_count_glass(srv.map.world, 43i32, 10i32, 65i32, 46i32, 13i32, 66i32) == 9u32,
+        "solid mullion must protect adjacent window B when window A is shot",
+    )?
+    let mut journal_cursor: u64 = 0u64
+    while journal_cursor < list.len(srv.carve_journal) {
+        let _ = conquest_map.apply_map_carve(mut replica, srv.carve_journal[journal_cursor])
+        journal_cursor += 1u64
+    }
+    require(
+        journal_cursor == 1u64
+            && srv.carve_journal[0u64].op == voxel.CMD_BOX_CARVE
+            && server_count_glass(replica, 37i32, 10i32, 65i32, 40i32, 13i32, 66i32) == 0u32,
+        "shot window shatter must replicate the whole 3x3 pane via one Ch 1 box carve",
+    )?
+    // (b) Move soldier right outside intact window B (z = 31.55 m, 0.45 m from outer sill z = 32.0).
+    //     First stand still for 4 ticks: window B must stay intact.
+    place_test_soldier(mut srv, 0u64, math3d.vec3.new(22.25f32, 4.0f32, 31.55f32), south_yaw)
+    for _ in 0u32 .. 4u32 {
+        seq += 1u32
+        let mut idle = netcode.types.empty_input_cmd(seq)
+        idle.yaw_q16 = south_yaw
+        let (b, a) = bot_input_packet(srv, 0u64, idle, seq)
+        require(deliver_input(mut srv, 0u64, b, a), "idle input refused")?
+        let rep = step_core_tick_plain(mut srv, 0u64)
+        require(rep.bound_zero_ok, "idle tick allocated")?
+    }
+    require(
+        server_count_glass(srv.map.world, 43i32, 10i32, 65i32, 46i32, 13i32, 66i32) == 9u32,
+        "standing beside an intact window must not shatter it",
+    )?
+    //     Now press Jump + Forward into window B: must shatter all 9 voxels on the jump tick and
+    //     vault cleanly over the 1.0 m sill into the hall (pz > 33.2 m).
+    seq += 1u32
+    let mut jump_cmd = netcode.types.empty_input_cmd(seq)
+    jump_cmd.yaw_q16 = south_yaw
+    jump_cmd.move_y = 127i8
+    jump_cmd.buttons = netcode.types.BTN_JUMP
+    let (jb, ja) = bot_input_packet(srv, 0u64, jump_cmd, seq)
+    require(deliver_input(mut srv, 0u64, jb, ja), "vault jump input refused")?
+    let jump_rep = step_core_tick_plain(mut srv, 0u64)
+    require(
+        jump_rep.bound_zero_ok && jump_rep.carves_emitted == 1u32,
+        "vaulting into window B must shatter the pane inside bound bytes 0 and emit 1 carve",
+    )?
+    require(
+        server_count_glass(srv.map.world, 43i32, 10i32, 65i32, 46i32, 13i32, 66i32) == 0u32,
+        "vaulting into window B must shatter all 9 connected glass voxels immediately",
+    )?
+    require(
+        soldier_vaulting(srv.peer_chars[0u64]),
+        "soldier must commit a vault through window B on the same tick the glass shatters",
+    )?
+    for _ in 0u32 .. 45u32 {
+        seq += 1u32
+        let mut hold = netcode.types.empty_input_cmd(seq)
+        hold.yaw_q16 = south_yaw
+        hold.move_y = 127i8
+        let (hb, ha) = bot_input_packet(srv, 0u64, hold, seq)
+        require(deliver_input(mut srv, 0u64, hb, ha), "vault follow-through input refused")?
+        let rep = step_core_tick_plain(mut srv, 0u64)
+        require(rep.bound_zero_ok, "vault follow-through tick allocated")?
+    }
+    require(
+        float.gt(srv.rules.combatants.pz[0u64], 33.2f32),
+        "vaulting through the shattered window must carry the soldier inside the hall",
+    )?
+    // (c) Floor-level 3x3 glass door in an open lane: sprinting into it shatters all 9 voxels
+    //     and lets the soldier run straight through without stopping.
+    let mut flat = movement_flat_world()
+    for y in 8i32 .. 11i32 {
+        for x in 38i32 .. 41i32 {
+            let _ = voxel.world_set_voxel(mut flat, x, y, 76i32, conquest_map.MAT_GLASS)
+        }
+    }
+    srv.destruction = conquest_map.new_destruction_state_with_nodes(flat, srv.map.mats, 8192u64)
+    srv.map.world = take flat
+    // Facing South (+Z, yaw_q16 = 16384), starting at z = 36.5 m running into glass at z = 38.0 m.
+    place_test_soldier(mut srv, 0u64, math3d.vec3.new(19.75f32, 4.0f32, 36.5f32), south_yaw)
+    for _ in 0u32 .. 45u32 {
+        seq += 1u32
+        let mut sprint_cmd = netcode.types.empty_input_cmd(seq)
+        sprint_cmd.yaw_q16 = south_yaw
+        sprint_cmd.move_y = 127i8
+        sprint_cmd.buttons = netcode.types.BTN_SPRINT
+        let (sb, sa) = bot_input_packet(srv, 0u64, sprint_cmd, seq)
+        require(deliver_input(mut srv, 0u64, sb, sa), "sprint glass input refused")?
+        let rep = step_core_tick_plain(mut srv, 0u64)
+        require(rep.bound_zero_ok, "sprint glass crash tick allocated")?
+    }
+    require(
+        server_count_glass(srv.map.world, 38i32, 8i32, 76i32, 41i32, 11i32, 77i32) == 0u32,
+        "sprinting into a floor-level glass pane must shatter all 9 connected voxels",
+    )?
+    require(
+        float.gt(srv.rules.combatants.pz[0u64], 39.0f32),
+        "soldier must sprint cleanly through the shattered floor-level glass pane",
+    )
+}
