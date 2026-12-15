@@ -721,6 +721,13 @@ fn connect_session(
                 string.push(mut m, "\(reason)")
                 return Error(m)
             },
+            RevisionRefused(revision) => {
+                let _ = take pc
+                let mut m = string.from("server of revision ")
+                string.push(mut m, "\(revision)")
+                string.push(mut m, " rejected the client revision")
+                return Error(m)
+            },
             AwaitChallenge => {},
             AwaitConnect => {}
         }
@@ -2199,6 +2206,207 @@ fn law_udp_challenge_connect_and_deploy_recover_from_loss(
     )?
     close_session(take session)
     server.close_match_server(take srv)
+    Ok(())
+}
+
+// The unsupported-revision reject a match server sends, as a server of revision `revision`
+// sends it; `flaw` 1..5 spoils one field: nonce, accepted, reason, length, conn id.
+fn law_revision_reject(nonce: u64, revision: u16, flaw: u8) -> Result[Bytes, String] {
+    let mut out: Bytes = list.with_capacity(128u64)
+    let _ = server.encode_connect_response(
+        mut out,
+        server.ConnectResponse(
+            match_epoch: 0u64,
+            tick_hz: 0u32,
+            life_sequence: 0u32,
+            accepted: false,
+            reject_reason: server.REJECT_UNSUPPORTED_REVISION,
+            client_nonce: if flaw == 1u8 {
+                nonce ^ 1u64
+            } else {
+                nonce
+            },
+            server_nonce: 0u64,
+            client_id: 0u16,
+            conn_id: 0u16,
+            server_tick: 77u32,
+            spec: game_rules.default_match_spec(0u64),
+            team: game_rules.TEAM_NONE_U8,
+            class_id: game_rules.CLASS_ASSAULT,
+        ),
+    )?
+    out[37u64] = int.truncate(revision % 256u16)
+    out[38u64] = int.truncate(revision / 256u16)
+    if flaw == 2u8 {
+        out[1u64] = 1u8
+    } else if flaw == 3u8 {
+        out[2u64] = server.REJECT_MATCH_FULL
+    } else if flaw == 4u8 {
+        list.push(mut out, 0u8)
+    } else if flaw == 5u8 {
+        out[21u64] = 1u8
+    }
+    Ok(take out)
+}
+
+// A loopback match host that answers the challenge and then refuses every connect at `revision`.
+// `spoiled` sends instead each spoiled reject from the host and the intact one from another port.
+// Returns the client's outcome and how long it took to reach it.
+fn law_join_revision_stub(
+    network: Net,
+    clk: Clock,
+    revision: u16,
+    spoiled: bool,
+    nonce: u64,
+) -> Result[(String, u64), String] waits {
+    let opts = UdpOptions(
+        slots: 8u32,
+        slot_bytes: 1536u32,
+        recv_bytes: 32768u32,
+        send_bytes: 32768u32,
+        busy_poll_us: 0u32,
+        stamps: None,
+    )
+    let Ok(
+        (take host_r, host_addr),
+    ) = host.udp_bind(network, Addr(ip: net.LOCALHOST_V4, port: 0u16), opts) else {
+        return Error("stub bind failed")
+    }
+    let Ok(
+        (take other_r, _),
+    ) = host.udp_bind(network, Addr(ip: net.LOCALHOST_V4, port: 0u16), opts) else {
+        return Error("stub bind failed")
+    }
+    let mut stub = take host_r
+    let mut other = take other_r
+    let grant = fleet_control.grant_join_ticket(
+        b"ramshoot-client-core-law-ticket-key",
+        9u64,
+        1u64,
+        "stub-client",
+        "Tester",
+        20000u64,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_grant_context(1u64, 1u8),
+    )
+    let mut pc = begin_connection(
+        network,
+        host_addr,
+        fleet_control.practice_grant(take grant)?,
+        nonce,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+    )?
+    let mut rx: Bytes = list.with_capacity(8u64 * 1536u64)
+    let mut pkts: List[UdpPacket] = list.with_capacity(8u64)
+    let mut pkt: Bytes = list.with_capacity(1536u64)
+    let mut tx: Bytes = list.with_capacity(1536u64)
+    let mut meta: List[UdpTx] = list.with_capacity(1u64)
+    let start = host.mono_ns(clk)
+    let mut outcome = string.from("pending")
+    while host.mono_ns(clk) - start < 7000000000u64 {
+        if let Ok(got) = receive_datagrams(mut stub, mut rx, mut pkts, clk, 5000000u64) {
+            for k in 0u64 .. got {
+                let UdpPacket(peer: from, at: a, len: l, ..) = pkts[k]
+                copy_packet(rx, a, l, mut pkt)
+                if l == 0u64 {
+                    continue
+                }
+                if pkt[0] == netcode.types.PKT_CHALLENGE_REQ {
+                    let _ = netcode.wire.encode_challenge_response(mut tx, nonce, 0x77u64)
+                    send_datagram(mut stub, from, tx, mut meta)?
+                } else if pkt[0] == netcode.types.PKT_CONNECT_REQ && spoiled {
+                    for flaw in 1u8 ..= 5u8 {
+                        send_datagram(
+                            mut stub,
+                            from,
+                            law_revision_reject(nonce, revision, flaw)?,
+                            mut meta,
+                        )?
+                    }
+                    send_datagram(
+                        mut other,
+                        from,
+                        law_revision_reject(nonce, revision, 0u8)?,
+                        mut meta,
+                    )?
+                } else if pkt[0] == netcode.types.PKT_CONNECT_REQ {
+                    send_datagram(
+                        mut stub,
+                        from,
+                        law_revision_reject(nonce, revision, 0u8)?,
+                        mut meta,
+                    )?
+                }
+            }
+        }
+        match pending_poll(mut pc, clk, 5000000u64) {
+            Ok(AwaitChallenge) => {},
+            Ok(AwaitConnect) => {},
+            Ok(Connected) => {
+                outcome = string.from("Connected")
+                break
+            },
+            Ok(Rejected(r)) => {
+                outcome = string.from("Rejected ")
+                string.push(mut outcome, "\(r)")
+                break
+            },
+            Ok(RevisionRefused(r)) => {
+                outcome = string.from("RevisionRefused ")
+                string.push(mut outcome, "\(r)")
+                break
+            },
+            Error(take why) => {
+                outcome = take why
+                break
+            },
+        }
+    }
+    let elapsed = host.mono_ns(clk) - start
+    let _ = take pc
+    let _ = take stub
+    let _ = take other
+    Ok((take outcome, elapsed))
+}
+
+// A join used to drop a match host's refusal of another revision and report a 5 s timeout. The
+// refusal from the expected host now ends the join at once with the host's revision; a reject at
+// this revision keeps its reason, and every spoiled or foreign-port reply leaves the normal
+// timeout.
+@test
+fn law_join_names_a_match_host_of_another_revision_and_ignores_spoiled_refusals(
+    clk: Clock,
+    network: Net,
+) -> Result[(), String] waits {
+    let ours = server.MATCH_WIRE_REVISION
+    let mut seen = string.new()
+    for k in 0u64 .. 4u64 {
+        let (revision, spoiled, want) = if k == 0u64 {
+            (ours - 1u16, false, "RevisionRefused \(ours - 1u16)")
+        } else if k == 1u64 {
+            (ours + 1u16, false, "RevisionRefused \(ours + 1u16)")
+        } else if k == 2u64 {
+            (ours, false, "Rejected \(server.REJECT_UNSUPPORTED_REVISION)")
+        } else {
+            (ours + 1u16, true, "UDP handshake timed out")
+        }
+        let (
+            outcome,
+            ns,
+        ) = law_join_revision_stub(network, clk, revision, spoiled, 0x14242000u64 + k)?
+        string.push(mut seen, " \(revision)/\(spoiled)->")
+        string.push(mut seen, outcome)
+        string.push(mut seen, " in_ms=\(ns / 1000000u64)")
+        let in_time = if spoiled {
+            ns >= 5000000000u64
+        } else {
+            ns < 1000000000u64
+        }
+        if outcome != want || !in_time {
+            return Error(seen)
+        }
+    }
     Ok(())
 }
 
