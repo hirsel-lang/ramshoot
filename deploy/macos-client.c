@@ -6,6 +6,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "client-update.h"
+
 static int launch_error(const char *message) {
     fprintf(stderr, "ramshoot-client: %s\n", message);
     return 127;
@@ -49,7 +51,17 @@ int main(int argc, char **argv) {
         return launch_error("installation path is too long");
     }
 
-    char **arguments = calloc((size_t)argc + 6, sizeof *arguments);
+    char bundle[PATH_MAX];
+    memcpy(bundle, executable, strlen(executable) + 1);
+    char *bundle_slash = strrchr(bundle, '/');
+    char token[RAMSHOOT_UPDATE_TOKEN_LEN + 1];
+    int updater = 0;
+    if (bundle_slash && bundle_slash != bundle) {
+        *bundle_slash = '\0';
+        updater = ramshoot_update_start(bundle, argc, argv, token);
+    }
+
+    char **arguments = calloc((size_t)argc + 8, sizeof *arguments);
     if (!arguments) {
         return launch_error("could not allocate launcher arguments");
     }
@@ -65,6 +77,10 @@ int main(int argc, char **argv) {
             continue;
         }
         arguments[out++] = argv[i];
+    }
+    if (updater) {
+        arguments[out++] = "--update-channel";
+        arguments[out++] = token;
     }
     arguments[out] = NULL;
 

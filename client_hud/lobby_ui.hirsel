@@ -131,6 +131,65 @@ pub type LobbyTabKeys: cross {
 /// What the last clipboard request did, shown for a moment on the button or field that made it.
 pub type ClipboardNote: key = NoClipboardNote | Copied | CopyFailed | NothingToPaste | PasteFailed
 
+/// Where the packaged launcher's updater stands. `UpdateUnsupported` is a copy started without it.
+pub type UpdateStage: key =
+    UpdateUnsupported
+    | UpdateIdle
+    | UpdateChecking
+    | UpdateCurrent
+    | UpdateAvailable
+    | UpdateDownloading
+    | UpdateVerifying
+    | UpdateReady
+    | UpdateRestarting
+    | UpdateFailed
+
+/// Whether the updater may replace this install: only a writable copy in the installer's place
+/// whose files are as released.
+pub type UpdateInstall: key = ManagedInstall | ProtectedInstall | PortableInstall | DevInstall
+
+pub type UpdateProblem: key =
+    NoUpdateProblem
+    | UpdateOffline
+    | UpdateServerFailed
+    | UpdateToolMissing
+    | UpdateNoAsset
+    | UpdateChecksum
+    | UpdateBadRelease
+    | UpdateModified
+    | UpdateChanged
+    | UpdateDisk
+    | UpdateAhead
+    | UpdateNotManaged
+    | UpdaterGone
+
+pub type UpdateView {
+    stage: UpdateStage,
+    install: UpdateInstall,
+    /// Release tags, empty when unknown.
+    installed: String,
+    available: String,
+    done: u64,
+    /// Download size in bytes, 0 when the server did not say.
+    total: u64,
+    problem: UpdateProblem,
+}
+
+pub fn unsupported_update_view() -> UpdateView {
+    UpdateView(
+        stage: UpdateUnsupported,
+        install: DevInstall,
+        installed: "",
+        available: "",
+        done: 0u64,
+        total: 0u64,
+        problem: NoUpdateProblem,
+    )
+}
+
+/// Where the manual update and its instructions live.
+pub const RELEASES_URL: String = "https://github.com/hirsel-lang/ramshoot/releases/latest"
+
 pub type LobbyAction: cross =
     LobbyIdle
     | OpenTab(LobbyTab)
@@ -171,6 +230,12 @@ pub type LobbyAction: cross =
     // Open a custom server with these settings and join it.
     | CreateServer(RoomForm)
     | JoinServerByCode(InviteInput)
+    | CheckForUpdates
+    /// Update & restart: download the offered release and restart into it once it is ready.
+    | StartUpdate
+    | CancelUpdate
+    | RestartToUpdate
+    | CopyReleaseLink
 
 /// A new custom server as the Create server sheet sets it up: its name, whether the server list
 /// shows it, the players it seats, and the player count its bots fill up to (0 for none).
@@ -272,6 +337,7 @@ pub type LobbyOverlayModel {
     /// The installed release tag or the source-build label, shown beside the lobby wordmark; empty
     /// shows nothing.
     build_label: String,
+    update: UpdateView,
 }
 
 type ServerSort: key = SortPlayers | SortTickRate | SortPing
@@ -345,6 +411,8 @@ pub type LobbyOverlay {
     vote_pick: Option[u8],
     /// The Squads sheet is open over the Pause screen.
     squads_open: bool,
+    /// The Updates sheet is open over the lobby.
+    updates_open: bool,
     /// The Squads sheet button pressed and not yet taken by the shell.
     squad_pick: SquadPanelAction,
     /// The enabled Deploy spawn under the pointer or keyboard focus, as (spawn kind, target).
@@ -388,6 +456,7 @@ pub fn empty_lobby_model() -> LobbyOverlayModel {
         career_notice: "",
         unlock_toast: None,
         build_label: "",
+        update: unsupported_update_view(),
     )
 }
 
@@ -474,6 +543,7 @@ pub fn new_lobby_overlay() -> LobbyOverlay {
         paste_target: PasteNone,
         vote_pick: None,
         squads_open: false,
+        updates_open: false,
         squad_pick: SquadPanelNone,
         deploy_peek: None,
         deploy_open: None,
@@ -3534,8 +3604,7 @@ pub fn join_failure_heading(cause: JoinFailure) -> String noalloc {
 /// What happened and what the player can do about it, in plain words.
 pub fn join_failure_text(cause: JoinFailure) -> String noalloc {
     match cause {
-        ClientOutdated =>
-            "This server runs a newer Ramshoot. Download the latest release, then retry.",
+        ClientOutdated => "This server runs a newer Ramshoot. Update, then join again.",
         ServerOutdated => "This server runs an older Ramshoot. Pick another server or retry later.",
         ServerUnreachable => "The server did not answer. Check your connection, then retry.",
         MatchFull => "Every seat in this match is taken. Retry in a moment or pick another server.",
@@ -3606,16 +3675,415 @@ fn menu_failure(
     flow_gap(mut f, us(u, 24.0f32))
     let row = flow_row(mut f, us(u, BUTTON_H))
     let gap = us(u, 8.0f32)
-    let back = menu_button(mut ui, menu_column(row, 0u64, 2u64, gap), "Back", Secondary, true)
-    let retry = menu_button(mut ui, menu_column(row, 1u64, 2u64, gap), "Retry", Primary, true)
+    let outdated = match cause {
+        ClientOutdated => true,
+        _ => false,
+    }
+    let n = if outdated {
+        3u64
+    } else {
+        2u64
+    }
+    let back = menu_button(mut ui, menu_column(row, 0u64, n, gap), "Back", Secondary, true)
+    let retry = menu_button(
+        mut ui,
+        menu_column(row, 1u64, n, gap),
+        "Retry",
+        if outdated {
+            Secondary
+        } else {
+            Primary
+        },
+        true,
+    )
+    let update = outdated
+        && menu_button(mut ui, menu_column(row, 2u64, 3u64, gap), "Update", Primary, true)
     menu_close_sheet(mut ui, f, fill, vh)
-    if retry || menu_enter(ui) {
+    if update || (outdated && menu_enter(ui)) {
+        ui.updates_open = true
+        ui.focus = 0u64
+        DismissFailed
+    } else if retry || menu_enter(ui) {
         RetryFailed
     } else if back || ui.ctx.input.key_escape {
         DismissFailed
     } else {
         LobbyIdle
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Updates
+// ---------------------------------------------------------------------------------------------
+pub fn updates_sheet_open(ui: LobbyOverlay) -> bool noalloc {
+    ui.updates_open
+}
+
+fn update_percent(state: UpdateView) -> Option[u64] noalloc {
+    if state.total == 0u64 {
+        return None
+    }
+    let done = if state.done > state.total {
+        state.total
+    } else {
+        state.done
+    }
+    Some(done * 100u64 / state.total)
+}
+
+/// The lobby's update line into `out`, and its colour.
+fn update_link_text(mut out: Bytes, state: UpdateView) -> ui_im.Color {
+    list.clear(mut out)
+    match state.stage {
+        UpdateChecking => {
+            menu_append(mut out, "Checking for updates…")
+            col_ink_muted()
+        },
+        UpdateCurrent => {
+            menu_append(mut out, "Up to date")
+            col_ink_muted()
+        },
+        UpdateAvailable => {
+            menu_append(mut out, "Update available: ")
+            menu_append(mut out, state.available)
+            col_ink()
+        },
+        UpdateDownloading => {
+            menu_append(mut out, "Downloading update")
+            if let Some(percent) = update_percent(state) {
+                menu_append(mut out, " ")
+                menu_number(mut out, percent)
+                menu_append(mut out, "%")
+            }
+            col_ink_muted()
+        },
+        UpdateVerifying => {
+            menu_append(mut out, "Verifying update…")
+            col_ink_muted()
+        },
+        UpdateReady => {
+            menu_append(mut out, "Restart to update")
+            col_ink()
+        },
+        UpdateRestarting => {
+            menu_append(mut out, "Restarting…")
+            col_ink_muted()
+        },
+        UpdateFailed => {
+            menu_append(mut out, "Update failed")
+            col_red_deep()
+        },
+        UpdateUnsupported | UpdateIdle => {
+            menu_append(mut out, "Check for updates")
+            col_ink_muted()
+        },
+    }
+}
+
+/// A small text control holding `ui.text`, right-aligned in `r`, underlined under the pointer.
+fn menu_link(mut ui: LobbyOverlay, r: ui_im.Rect, probe: String, color: ui_im.Color) -> bool {
+    let u = ui.u
+    let st = ts_small(u)
+    let w = std.float.min_f32(px(text_width(ui.face, st, ui.text)), r.w)
+    let hit_r = snap_rect(ui_im.rect(r.x + r.w - w, r.y, w, r.h))
+    let id = menu_next_control(mut ui)
+    menu_probe(mut ui, probe, hit_r)
+    let hit = menu_activate(mut ui, id, hit_r, true)
+    let hover = menu_hovered(ui, hit_r)
+    let fg = if hover {
+        col_ink()
+    } else {
+        color
+    }
+    menu_text(mut ui, st, r, ALIGN_RIGHT, fg, true)
+    if hover {
+        let t = rule_px(u)
+        let base = baseline_in(r.y, r.h, st)
+        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(hit_r.x, base + 2.0f32 * t, w, t), fg)
+    }
+    menu_focus_ring(mut ui, id, hit_r)
+    hit
+}
+
+fn update_heading(state: UpdateView) -> String noalloc {
+    match state.stage {
+        UpdateUnsupported => "Update by hand",
+        UpdateIdle | UpdateChecking => "Checking for updates",
+        UpdateCurrent => "Ramshoot is up to date",
+        UpdateAvailable => "Update available",
+        UpdateDownloading => "Downloading update",
+        UpdateVerifying => "Verifying update",
+        UpdateReady => "Update ready",
+        UpdateRestarting => "Restarting",
+        UpdateFailed => "Update failed",
+    }
+}
+
+fn update_install_text(install: UpdateInstall) -> String noalloc {
+    match install {
+        ProtectedInstall =>
+            "Ramshoot cannot write to the folder it is installed in, and it never asks for admin rights to update.",
+        PortableInstall =>
+            "This copy is not where the installer puts Ramshoot, so it is not replaced automatically.",
+        _ => "This is a development build without a release version, so it does not update itself.",
+    }
+}
+
+fn update_problem_text(state: UpdateView) -> String noalloc {
+    match state.problem {
+        UpdateOffline => "Could not reach GitHub. Check your connection, then try again.",
+        UpdateServerFailed => "GitHub did not answer as expected. Try again in a while.",
+        UpdateToolMissing => "Built-in updates need curl and tar on this system.",
+        UpdateNoAsset => "The latest release has no download for this platform yet.",
+        UpdateChecksum =>
+            "The download did not match the release checksums, so it was thrown away. Your install is unchanged.",
+        UpdateBadRelease =>
+            "The download is not a complete Ramshoot release, so it was thrown away. Your install is unchanged.",
+        UpdateModified =>
+            "Files in this install were changed or added, so it is not replaced automatically. Your install is unchanged.",
+        UpdateDisk => "There was no room to unpack the update next to the install.",
+        UpdateNotManaged => update_install_text(state.install),
+        UpdaterGone => "The updater stopped answering. Restart Ramshoot to try again.",
+        _ => "The update stopped before it finished. Your install is unchanged.",
+    }
+}
+
+/// What the sheet says under its heading.
+fn update_body(state: UpdateView) -> String noalloc {
+    match state.stage {
+        UpdateUnsupported =>
+            "This copy was not started by the Ramshoot launcher, so it cannot update itself.",
+        UpdateIdle | UpdateChecking => "Asking GitHub for the latest Ramshoot release.",
+        UpdateCurrent => if state.problem == UpdateAhead {
+            "This build is newer than the latest release."
+        } else {
+            "You have the latest release."
+        },
+        UpdateAvailable => if state.install != ManagedInstall {
+            update_install_text(state.install)
+        } else if state.problem == UpdateChanged {
+            "A newer release came out while this was open. Check the version, then update."
+        } else {
+            "Ramshoot downloads the release, checks it against the published checksums and restarts into it. Your settings stay as they are."
+        },
+        UpdateDownloading
+            | UpdateVerifying =>
+            "Close this and keep playing if you like. A match is never interrupted; the update waits for you in the lobby.",
+        UpdateReady => "The update is downloaded and verified. Restart to install it.",
+        UpdateRestarting => "Ramshoot closes and opens again on the new version.",
+        UpdateFailed => update_problem_text(state),
+    }
+}
+
+/// Whether the sheet points to the manual update.
+fn update_manual(state: UpdateView) -> bool noalloc {
+    match state.stage {
+        UpdateUnsupported | UpdateFailed => true,
+        UpdateAvailable => state.install != ManagedInstall,
+        _ => false,
+    }
+}
+
+const UPDATE_MANUAL_TEXT: String =
+    "To update by hand, download the latest release from GitHub or run ramshoot --update in a terminal."
+
+const UPDATE_BODY_LINES: u64 = 4u64
+
+/// Wide enough for three buttons in a row.
+const UPDATE_SHEET_W: f32 = 440.0f32
+
+const UPDATE_MANUAL_LINES: u64 = 3u64
+
+/// "Installed v0.6.0 · Latest v0.7.0", or what of it is known.
+fn update_versions_text(mut out: Bytes, state: UpdateView) {
+    list.clear(mut out)
+    menu_append(mut out, "Installed ")
+    if state.installed == "" {
+        menu_append(mut out, "development build")
+    } else {
+        menu_append(mut out, state.installed)
+    }
+    if state.available != "" {
+        menu_append(mut out, " · Latest ")
+        menu_append(mut out, state.available)
+    }
+}
+
+/// The Updates sheet over the lobby: installed against latest, progress, and an explicit choice.
+/// Later and Escape close it; a download keeps going and its restart waits for the player.
+fn menu_updates(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) -> LobbyAction {
+    let state = view model.update
+    menu_scrim(mut ui, vw, vh)
+    let u = ui.u
+    let inner = std.float.min_f32(us(u, UPDATE_SHEET_W), vw - 2.0f32 * us(u, 16.0f32)) -
+        2.0f32 * us(u, 24.0f32)
+    let body = update_body(state)
+    let body_lines = menu_paragraph_lines(mut ui, ts_body(u), body, inner, UPDATE_BODY_LINES)
+    let manual = update_manual(state)
+    let manual_lines = if manual {
+        menu_paragraph_lines(mut ui, ts_small(u), UPDATE_MANUAL_TEXT, inner, UPDATE_MANUAL_LINES)
+    } else {
+        0u64
+    }
+    let progress = match state.stage {
+        UpdateDownloading | UpdateVerifying => true,
+        _ => false,
+    }
+    let mut content = MODAL_HEAD_H
+        + 12.0f32
+        + ui_im.f32_of(body_lines) * LINE_BODY
+        + 24.0f32
+        + BUTTON_H
+    if progress {
+        content = content + 12.0f32 + 8.0f32 + 4.0f32 + LINE_SMALL
+    }
+    if manual_lines > 0u64 {
+        content = content + 8.0f32 + ui_im.f32_of(manual_lines) * LINE_SMALL
+    }
+    let (f0, fill) = menu_modal_w(mut ui, vw, vh, content, UPDATE_SHEET_W)
+    let mut f = f0
+    menu_modal_head(mut ui, mut f, "UPDATES", update_heading(state), "")
+    update_versions_text(mut ui.text, state)
+    let versions = flow_row(mut f, us(u, LINE_SMALL))
+    menu_probe(mut ui, "Versions", versions)
+    menu_text(mut ui, ts_small(u), versions, ALIGN_LEFT, col_ink_muted(), true)
+    flow_gap(mut f, us(u, 12.0f32))
+    menu_paragraph(mut ui, mut f, ts_body(u), body, us(u, LINE_BODY), UPDATE_BODY_LINES, col_ink())
+    if progress {
+        flow_gap(mut f, us(u, 12.0f32))
+        let bar = flow_row(mut f, us(u, 8.0f32))
+        let t = rule_px(u)
+        draw_frame(mut ui.ctx, snap_rect(bar), t, col_ink())
+        let fraction = match update_percent(state) {
+            Some(percent) => ui_im.f32_of(percent) / 100.0f32,
+            None => 0.0f32,
+        }
+        let run = px(bar.w * fraction)
+        if float.gt(run, 0.0f32) {
+            ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(bar.x, bar.y, run, bar.h), col_ink())
+        }
+        flow_gap(mut f, us(u, 4.0f32))
+        list.clear(mut ui.text)
+        if state.stage == UpdateVerifying {
+            menu_append(mut ui.text, "Checking the download")
+        } else if let Some(percent) = update_percent(state) {
+            menu_number(mut ui.text, percent)
+            menu_append(mut ui.text, "%")
+        } else {
+            menu_number(mut ui.text, state.done / 1048576u64)
+            menu_append(mut ui.text, " MB")
+        }
+        menu_text(
+            mut ui,
+            ts_small(u),
+            flow_row(mut f, us(u, LINE_SMALL)),
+            ALIGN_LEFT,
+            col_ink_muted(),
+            false,
+        )
+    }
+    if manual_lines > 0u64 {
+        flow_gap(mut f, us(u, 8.0f32))
+        menu_paragraph(
+            mut ui,
+            mut f,
+            ts_small(u),
+            UPDATE_MANUAL_TEXT,
+            us(u, LINE_SMALL),
+            UPDATE_MANUAL_LINES,
+            col_ink_muted(),
+        )
+    }
+    flow_gap(mut f, us(u, 24.0f32))
+    let row = flow_row(mut f, us(u, BUTTON_H))
+    let gap = us(u, 8.0f32)
+    let copy_label = if model.clipboard_link {
+        menu_copy_label(model.clipboard, true)
+    } else {
+        "Copy link"
+    }
+    let managed = state.install == ManagedInstall
+    let retryable = match state.problem {
+        UpdateOffline | UpdateServerFailed | UpdateChecksum | UpdateBadRelease | UpdateDisk => true,
+        _ => false,
+    }
+    let mut labels: Inline[String, 3] = ["Later", "", ""]
+    let mut looks: Inline[Look, 3] = [Secondary, Primary, Primary]
+    let mut enabled: Inline[bool, 3] = [true, true, true]
+    let mut actions: Inline[LobbyAction, 3] = [LobbyIdle, LobbyIdle, LobbyIdle]
+    let mut n = 2u64
+    match state.stage {
+        UpdateUnsupported => {
+            labels[0] = "Close"
+            labels[1] = copy_label
+            actions[1] = CopyReleaseLink
+        },
+        UpdateIdle | UpdateChecking => {
+            labels[0] = "Close"
+            labels[1] = "Checking…"
+            enabled[1] = false
+        },
+        UpdateCurrent => {
+            labels[0] = "Close"
+            labels[1] = "Check again"
+            looks[1] = Secondary
+            actions[1] = CheckForUpdates
+        },
+        UpdateAvailable => if managed {
+            labels[1] = "Update & restart"
+            looks[1] = Signal
+            actions[1] = StartUpdate
+        } else {
+            labels[1] = copy_label
+            actions[1] = CopyReleaseLink
+        },
+        UpdateDownloading | UpdateVerifying => {
+            labels[1] = "Cancel update"
+            looks[1] = Secondary
+            actions[1] = CancelUpdate
+        },
+        UpdateReady => {
+            labels[1] = "Restart now"
+            actions[1] = RestartToUpdate
+        },
+        UpdateRestarting => {
+            labels[0] = "Restarting…"
+            enabled[0] = false
+            n = 1u64
+        },
+        UpdateFailed => {
+            labels[0] = "Close"
+            labels[1] = copy_label
+            looks[1] = Secondary
+            actions[1] = CopyReleaseLink
+            if retryable {
+                labels[2] = "Try again"
+                actions[2] = CheckForUpdates
+                n = 3u64
+            }
+        },
+    }
+    let mut picked: LobbyAction = LobbyIdle
+    let mut close = false
+    for i in 0u64 .. n {
+        let cell = menu_column(row, i, n, gap)
+        if menu_button(mut ui, cell, labels[i], looks[i], enabled[i]) {
+            if i == 0u64 {
+                close = true
+            } else {
+                picked = actions[i]
+            }
+        }
+    }
+    menu_close_sheet(mut ui, f, fill, vh)
+    if n > 1u64 && enabled[n - 1u64] && menu_enter(ui) && !menu_acted(picked) {
+        picked = actions[n - 1u64]
+    }
+    if (close || ui.ctx.input.key_escape) && state.stage != UpdateRestarting {
+        ui.updates_open = false
+        ui.focus = 0u64
+    }
+    picked
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5440,20 +5908,24 @@ fn menu_lobby(
     menu_label(mut ui, ts_display(u), wordmark, "Ramshoot", ALIGN_LEFT, col_ink())
     menu_build_label(mut ui, wordmark, model.build_label)
     let me = model.desktop_settings.name
+    let status = flow_row(mut f, us(u, LINE_SMALL))
+    let link_color = update_link_text(mut ui.text, model.update)
+    let link_w = px(text_width(ui.face, ts_small(u), ui.text))
+    let (
+        who,
+        update_at,
+    ) = menu_split_right(status, std.float.min_f32(link_w, status.w), us(u, 16.0f32))
+    if menu_link(mut ui, update_at, "Updates", link_color) {
+        ui.updates_open = true
+        ui.focus = 0u64
+    }
     if me.len > 0u8 {
         list.clear(mut ui.text)
         menu_append(mut ui.text, "Playing as ")
         for i in 0u64 .. int.widen(me.len) {
             let _ = list.push_within(mut ui.text, me.chars[i])
         }
-        menu_text(
-            mut ui,
-            ts_small(u),
-            flow_row(mut f, us(u, LINE_SMALL)),
-            ALIGN_LEFT,
-            col_ink_muted(),
-            true,
-        )
+        menu_text(mut ui, ts_small(u), who, ALIGN_LEFT, col_ink_muted(), true)
     }
     flow_gap(mut f, us(u, 16.0f32))
     let tab_h = us(u, 40.0f32)
@@ -6714,6 +7186,10 @@ fn menu_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
         ui.settings_open = false
         ui.controls_query = no_controls_query()
         ui.squads_open = false
+        // A failure's Update button opens the sheet over the lobby it returns to.
+        if key > 3u8 {
+            ui.updates_open = false
+        }
         ui.deploy_peek = None
         ui.deploy_open = None
         ui.dragging_setting = None
@@ -6802,6 +7278,8 @@ pub fn menu_frame(
         menu_practice_setup(mut ui, width, height)
     } else if ui.room_sheet == CreatingRoom && in_lobby {
         menu_create_server(mut ui, width, height)
+    } else if ui.updates_open && in_lobby {
+        menu_updates(mut ui, model, width, height)
     } else {
         match screen {
             Lobby(

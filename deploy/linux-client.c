@@ -6,6 +6,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "client-update.h"
+
 static int launch_error(const char *message) {
     fprintf(stderr, "ramshoot-client: %s\n", message);
     return 127;
@@ -33,7 +35,10 @@ int main(int argc, char **argv) {
         return launch_error("installation path is too long");
     }
 
-    char **arguments = calloc((size_t)argc + 5, sizeof *arguments);
+    char token[RAMSHOOT_UPDATE_TOKEN_LEN + 1];
+    int updater = ramshoot_update_start(executable, argc, argv, token);
+
+    char **arguments = calloc((size_t)argc + 7, sizeof *arguments);
     if (!arguments) {
         return launch_error("could not allocate launcher arguments");
     }
@@ -44,6 +49,10 @@ int main(int argc, char **argv) {
     arguments[4] = "--";
     for (int i = 1; i < argc; ++i) {
         arguments[i + 4] = argv[i];
+    }
+    if (updater) {
+        arguments[argc + 4] = "--update-channel";
+        arguments[argc + 5] = token;
     }
     // Hirsel resolves the game's Dir(".") grant at launch.
     if (chdir(*executable ? executable : "/") != 0) {

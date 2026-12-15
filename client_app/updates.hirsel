@@ -1,0 +1,366 @@
+// The packaged launcher starts an updater beside the game and names its private channel directory
+// under /tmp with `--update-channel`. The updater does every download, check and swap; the game
+// only writes one request line and reads one status line there, through a worker so the frame
+// never touches files.
+
+const UPDATE_TOKEN_LEN: u64 = 32u64
+
+const UPDATE_LINE_MAX: u64 = 256u64
+
+const UPDATE_POLL_NS: u64 = 200000000u64
+
+/// How long the updater has to answer a request before the lobby says it stopped.
+const UPDATE_ANSWER_NS: u64 = 5000000000u64
+
+fn valid_update_token(token: String) -> bool noalloc {
+    let raw = string.as_bytes(token)
+    if list.len(raw) != UPDATE_TOKEN_LEN {
+        return false
+    }
+    for ch in raw {
+        if !((ch >= b'0' && ch <= b'9') || (ch >= b'a' && ch <= b'f')) {
+            return false
+        }
+    }
+    true
+}
+
+type UpdateWorker {
+    requests: Sender[Bytes],
+    statuses: Receiver[Bytes],
+    worker: Task[()],
+}
+
+type UpdateLink {
+    worker: Option[UpdateWorker],
+    seq: u64,
+    /// The newest request the updater has not answered, and when it went out; 0 for none.
+    waiting: u64,
+    waiting_since_ns: u64,
+    /// Update & restart was pressed and the sheet is still open: restart once the update is ready.
+    restart_wanted: bool,
+    /// The restart request sent, 0 for none. The game exits once the updater answers it ready.
+    restart_seq: u64,
+    sheet_open: bool,
+}
+
+fn update_link_job(take args: (Dir, Clock, Receiver[Bytes], Sender[Bytes])) waits {
+    let (dir, clk, take inbox, take outbox) = take args
+    let mut seen: Bytes = list.new()
+    loop {
+        let mut raw: Bytes = list.with_capacity(UPDATE_LINE_MAX)
+        if let Ok(()) = std.file.read_bounded(dir, mut raw, "status", UPDATE_LINE_MAX) {
+            if raw != seen {
+                let line = clone(raw)
+                match channel.try_send(outbox, take line) {
+                    Ok(()) => {
+                        seen = take raw
+                    },
+                    Error(Full(_)) => {},
+                    Error(Closed(_)) => return,
+                }
+            }
+        }
+        match channel.receive_until(inbox, At(clk, host.mono_ns(clk) + UPDATE_POLL_NS)) {
+            Ok(request) => {
+                let _ = std.file.replace(dir, "request", request)
+            },
+            Error(Empty) => {},
+            Error(Closed) => return,
+        }
+    }
+}
+
+/// The link to the updater named on the command line, or none for a copy started without one.
+fn open_update_link(
+    tasks: Tasks,
+    clk: Clock,
+    temporary: Dir,
+    token: Option[String],
+) -> UpdateLink waits {
+    let mut link = UpdateLink(
+        worker: None,
+        seq: 0u64,
+        waiting: 0u64,
+        waiting_since_ns: 0u64,
+        restart_wanted: false,
+        restart_seq: 0u64,
+        sheet_open: false,
+    )
+    let Some(token) = token else {
+        return link
+    }
+    let mut name = string.from("ramshoot-update-")
+    string.push(mut name, token)
+    let Ok(dir) = std.dir.narrow(temporary, name) else {
+        return link
+    }
+    let (take requests, take inbox): (Sender[Bytes], Receiver[Bytes]) = channel.new(4u64)
+    let (take outbox, take statuses): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
+    let take worker = task.spawn(
+        tasks,
+        bytes 262144u64,
+        (dir, clk, take inbox, take outbox),
+        update_link_job,
+    )
+    link
+        .worker = Some(UpdateWorker(
+        requests: take requests,
+        statuses: take statuses,
+        worker: take worker,
+    ))
+    link
+}
+
+fn close_update_link(take link: UpdateLink) waits {
+    let UpdateLink(worker: take worker, ..) = take link
+    if let Some(take running) = take worker {
+        let UpdateWorker(requests: take requests, worker: take task_handle, ..) = take running
+        drop(take requests)
+        let _ = std.task.cancel_join(take task_handle)
+    }
+}
+
+fn update_stage(word: String) -> Option[client_hud.UpdateStage] noalloc {
+    match word {
+        "idle" => Some(UpdateIdle),
+        "checking" => Some(UpdateChecking),
+        "current" => Some(UpdateCurrent),
+        "available" => Some(UpdateAvailable),
+        "downloading" => Some(UpdateDownloading),
+        "verifying" => Some(UpdateVerifying),
+        "ready" => Some(UpdateReady),
+        "failed" => Some(UpdateFailed),
+        _ => None,
+    }
+}
+
+fn update_install(word: String) -> Option[client_hud.UpdateInstall] noalloc {
+    match word {
+        "managed" => Some(ManagedInstall),
+        "protected" => Some(ProtectedInstall),
+        "portable" => Some(PortableInstall),
+        "dev" => Some(DevInstall),
+        _ => None,
+    }
+}
+
+fn update_problem(word: String) -> Option[client_hud.UpdateProblem] noalloc {
+    match word {
+        "-" => Some(NoUpdateProblem),
+        "offline" => Some(UpdateOffline),
+        "http" | "reply" | "network" => Some(UpdateServerFailed),
+        "tool" => Some(UpdateToolMissing),
+        "no-asset" => Some(UpdateNoAsset),
+        "checksum" => Some(UpdateChecksum),
+        "extract" | "layout" => Some(UpdateBadRelease),
+        "modified" => Some(UpdateModified),
+        "changed" => Some(UpdateChanged),
+        "disk" => Some(UpdateDisk),
+        "ahead" => Some(UpdateAhead),
+        "protected" | "portable" | "dev" => Some(UpdateNotManaged),
+        _ => None,
+    }
+}
+
+fn update_tag(word: String) -> Option[String] {
+    if word == "-" {
+        return Some(string.from(""))
+    }
+    let raw = string.as_bytes(word)
+    if list.len(raw) == 0u64 || list.len(raw) > 32u64 || raw[0] != b'v' {
+        return None
+    }
+    Some(clone(word))
+}
+
+fn update_count(word: String) -> Option[u64] noalloc {
+    match (int.parse(word) : Result[u64, ParseError]) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+/// One status line, `<seq> <state> <kind> <installed|-> <available|-> <done> <total> <reason|->`,
+/// as the answered request and what the lobby shows; None for anything else.
+fn parse_update_status(line: String) -> Option[(u64, client_hud.UpdateView)] {
+    let text = string.trim_ascii(line)
+    let mut seq: Option[u64] = None
+    let mut stage: Option[client_hud.UpdateStage] = None
+    let mut install: Option[client_hud.UpdateInstall] = None
+    let mut installed: Option[String] = None
+    let mut available: Option[String] = None
+    let mut done: Option[u64] = None
+    let mut total: Option[u64] = None
+    let mut problem: Option[client_hud.UpdateProblem] = None
+    let mut count = 0u64
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(text, at, " ") {
+        match count {
+            0u64 => {
+                seq = update_count(word)
+            },
+            1u64 => {
+                stage = update_stage(word)
+            },
+            2u64 => {
+                install = update_install(word)
+            },
+            3u64 => {
+                installed = update_tag(word)
+            },
+            4u64 => {
+                available = update_tag(word)
+            },
+            5u64 => {
+                done = update_count(word)
+            },
+            6u64 => {
+                total = update_count(word)
+            },
+            7u64 => {
+                problem = update_problem(word)
+            },
+            _ => return None,
+        }
+        count += 1u64
+        at = next
+    }
+    Some((
+        seq?,
+        client_hud.UpdateView(
+            stage: stage?,
+            install: install?,
+            installed: installed?,
+            available: available?,
+            done: done?,
+            total: total?,
+            problem: problem?,
+        ),
+    ))
+}
+
+fn send_update_request(mut link: UpdateLink, verb: String, tag: String, now: u64) -> u64 {
+    let seq = link.seq + 1u64
+    let mut line = string.with_capacity(64u64)
+    string.push(mut line, "\(seq) ")
+    string.push(mut line, verb)
+    if tag != "" {
+        string.push(mut line, " ")
+        string.push(mut line, tag)
+    }
+    string.push(mut line, "\n")
+    let request: Bytes = clone(string.as_bytes(line))
+    let sent = match link.worker {
+        Some(worker) => match channel.try_send(worker.requests, take request) {
+            Ok(()) => true,
+            Error(_) => false,
+        },
+        None => false,
+    }
+    if !sent {
+        return 0u64
+    }
+    link.seq = seq
+    if link.waiting == 0u64 {
+        link.waiting_since_ns = now
+    }
+    link.waiting = seq
+    seq
+}
+
+/// The sheet's buttons. The rest of the lobby ignores these actions.
+fn update_action(
+    mut link: UpdateLink,
+    state: client_hud.UpdateView,
+    action: client_hud.LobbyAction,
+    now: u64,
+) {
+    match action {
+        CheckForUpdates => {
+            let _ = send_update_request(mut link, "check", "", now)
+        },
+        StartUpdate => if state.stage == UpdateAvailable && state.install == ManagedInstall {
+            if send_update_request(mut link, "update", state.available, now) != 0u64 {
+                link.restart_wanted = true
+            }
+        },
+        CancelUpdate => {
+            link.restart_wanted = false
+            let _ = send_update_request(mut link, "cancel", "", now)
+        },
+        RestartToUpdate => if state.stage == UpdateReady {
+            link.restart_wanted = true
+        },
+        _ => {},
+    }
+}
+
+/// Takes the updater's newest status into the lobby and returns true once a restart it agreed to
+/// is due: the update is ready, the player asked for it from the open sheet, and they are in the
+/// lobby with no match.
+fn tick_update_link(
+    mut link: UpdateLink,
+    mut state: client_hud.UpdateView,
+    sheet_open: bool,
+    in_lobby: bool,
+    now: u64,
+) -> bool {
+    if option.is_none(link.worker) {
+        return false
+    }
+    if sheet_open && !link.sheet_open {
+        let _ = send_update_request(mut link, "check", "", now)
+    }
+    if !sheet_open {
+        link.restart_wanted = false
+    }
+    link.sheet_open = sheet_open
+    let mut answered = 0u64
+    if let Some(worker) = link.worker {
+        while let Ok(take raw) = channel.try_receive(worker.statuses) {
+            if let Ok(take line) = string.from_utf8(take raw) {
+                if let Some((seq, take shown)) = parse_update_status(line) {
+                    answered = seq
+                    state = take shown
+                }
+            }
+        }
+    }
+    if answered >= link.waiting {
+        link.waiting = 0u64
+    }
+    if link.restart_seq != 0u64 && answered >= link.restart_seq {
+        let agreed = state.stage == UpdateReady && answered == link.restart_seq
+        link.restart_seq = 0u64
+        link.restart_wanted = false
+        if agreed {
+            if in_lobby {
+                state.stage = UpdateRestarting
+                return true
+            }
+            // The player left the lobby before the updater agreed: disarm it, so quitting later
+            // stays a quit.
+            let _ = send_update_request(mut link, "cancel", "", now)
+        }
+    }
+    if link.waiting != 0u64 && now - link.waiting_since_ns > UPDATE_ANSWER_NS {
+        link.waiting = 0u64
+        link.restart_seq = 0u64
+        link.restart_wanted = false
+        state.stage = UpdateFailed
+        state.problem = UpdaterGone
+        return false
+    }
+    if link.restart_seq != 0u64 {
+        state.stage = UpdateRestarting
+    } else if link.restart_wanted && state.stage == UpdateReady && in_lobby && sheet_open {
+        let tag = clone(state.available)
+        let seq = send_update_request(mut link, "restart", tag, now)
+        if seq != 0u64 {
+            link.restart_seq = seq
+            state.stage = UpdateRestarting
+        }
+    }
+    false
+}
