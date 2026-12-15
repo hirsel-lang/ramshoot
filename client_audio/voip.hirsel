@@ -20,6 +20,10 @@ pub const VOIP_DRED_MAX_RECOVER_FRAMES: u64 = 10u64
 
 pub const VOIP_DECODER_COMPLEXITY: i32 = opus_dnn.DECODER_COMPLEXITY_LACE
 
+/// Lost frames conceal with classic PLC: in the contained codec neural PLC costs longer than the
+/// 20 ms it hides, which stalls the presenter that mixes the block.
+pub const VOIP_CONCEAL_COMPLEXITY: i32 = opus_dnn.DECODER_COMPLEXITY_DEEP_PLC - 1i32
+
 pub const VOIP_MAX_TALKERS: u64 = 6u64
 
 /// A talker starts once this many frames wait, or after `VOICE_START_BLOCKS` playback blocks.
@@ -38,6 +42,15 @@ pub const VOICE_TRIM_FRAMES: u64 = 8u64
 /// An idle talker this long (500 ms) starts its next frame as a new stream.
 pub const VOICE_STREAM_IDLE_BLOCKS: u64 = 25u64
 
+/// Frames a playing talker never dipped below over this many blocks (500 ms), beyond its start
+/// cushion, are latency the jitter did not need; the next window skips that many quiet frames.
+pub const VOICE_DRAIN_WINDOW_BLOCKS: u64 = 25u64
+
+/// A frame is quiet when its level sits this far below the talker's decaying peak (24 dB).
+const VOICE_QUIET_RATIO: f32 = 16.0f32
+
+const VOICE_PEAK_DECAY: f32 = 0.99f32
+
 const VOICE_SEQ_WINDOW: u16 = 64u16
 
 /// One remote talker's playout queue, ordered by sequence number from `next`.
@@ -53,6 +66,10 @@ pub type LiveVoice {
     idle: u64,
     // The playback block that last placed a received frame from this talker, 0 for none.
     heard: u64,
+    window: u64,
+    floor: u64,
+    surplus: u64,
+    peak: f32,
 }
 
 pub fn idle_live_voice() -> LiveVoice noalloc {
@@ -67,6 +84,10 @@ pub fn idle_live_voice() -> LiveVoice noalloc {
         dry: 0u64,
         idle: 0u64,
         heard: 0u64,
+        window: 0u64,
+        floor: 0u64,
+        surplus: 0u64,
+        peak: 0.0f32,
     )
 }
 
@@ -93,6 +114,7 @@ pub type VoipPipeline {
     heard_near_epoch: u32,
     live_late: u64,
     live_dropped: u64,
+    live_drained: u64,
     speaker_positions: Inline[Option[math3d.Vec3], 254],
     enc_scratch: Bytes,
     dec_pcm_scratch: Bytes,
@@ -170,6 +192,7 @@ pub fn create_voip_pipeline(
         heard_near_epoch: 0u32,
         live_late: 0u64,
         live_dropped: 0u64,
+        live_drained: 0u64,
         speaker_positions: [None; 254],
         enc_scratch: alloc_zero_bytes(client_core.VOIP_FRAME_MAX_BYTES),
         dec_pcm_scratch: alloc_zero_bytes(VOIP_FRAME_SAMPLES * 4u64),
@@ -706,7 +729,10 @@ pub fn voip_drain_and_mix(
             vp.live[slot].playing = true
             vp.live[slot].dry = 0u64
             vp.live[slot].next = vp.live[slot].frames[0].seq
+            vp.live[slot].window = 0u64
+            vp.live[slot].surplus = 0u64
         }
+        track_live_floor(mut vp, slot)
         if vp.live[slot].count > VOICE_TRIM_FRAMES {
             shift_live_frames(mut vp, slot)
             vp.live[slot].next = vp.live[slot].frames[0].seq
@@ -741,6 +767,27 @@ pub fn voip_drain_and_mix(
                 vp.spatial_speaker_ids[slot] = game_rules.INVALID_PLAYER_ID
             }
         }
+        let mut ready = false
+        if let Some(f) = frame {
+            if vp.live[slot].surplus > 0u64
+                && vp.live[slot].count > 0u64
+                && vp.live[slot].frames[0].seq == vp.live[slot].next
+                && vp.live[slot].frames[0].squad == f.squad {
+                if !decode_live_frame(mut vp, slot, Some(f)) {
+                    continue
+                }
+                if float.lt(pcm_rms(vp.dec_pcm_scratch) * VOICE_QUIET_RATIO, vp.live[slot].peak) {
+                    let after = vp.live[slot].frames[0]
+                    shift_live_frames(mut vp, slot)
+                    vp.live[slot].next = int.wrapping_add(after.seq, 1u16)
+                    vp.live[slot].surplus -= 1u64
+                    vp.live_drained += 1u64
+                    frame = Some(after)
+                } else {
+                    ready = true
+                }
+            }
+        }
         if play_live_block(
             mut vp,
             mut eng,
@@ -748,6 +795,7 @@ pub fn voip_drain_and_mix(
             mats,
             slot,
             frame,
+            ready,
             mut spatial_accum,
             mut radio_accum,
         )? {
@@ -757,6 +805,55 @@ pub fn voip_drain_and_mix(
     Ok(mixed)
 }
 
+fn track_live_floor(mut vp: VoipPipeline, slot: u64) noalloc {
+    let waiting = vp.live[slot].count
+    if vp.live[slot].window == 0u64 || waiting < vp.live[slot].floor {
+        vp.live[slot].floor = waiting
+    }
+    vp.live[slot].window += 1u64
+    if vp.live[slot].window == VOICE_DRAIN_WINDOW_BLOCKS {
+        let floor = vp.live[slot].floor
+        vp.live[slot].surplus = floor - order.min(floor, VOICE_START_FRAMES)
+        vp.live[slot].window = 0u64
+    }
+}
+
+fn pcm_rms(mono: Bytes) -> f32 {
+    let mut power = 0.0f32
+    for i in 0u64 .. VOIP_FRAME_SAMPLES {
+        let sample = read_f32_le(mono, i)
+        power += sample * sample
+    }
+    float.sqrt(power / (float.from_int(VOIP_FRAME_SAMPLES) : f32))
+}
+
+fn decode_live_frame(
+    mut vp: VoipPipeline,
+    slot: u64,
+    frame: Option[client_core.VoipFrame],
+) -> bool {
+    let decoded = if let Some(f) = frame {
+        list.clear(mut vp.pkt_scratch)
+        for i in 0u64 .. int.widen(f.len) {
+            let _ = list.push_within(mut vp.pkt_scratch, f.payload[i])
+        }
+        decode_voice_packet(mut vp.decoders[slot], vp.pkt_scratch, mut vp.dec_pcm_scratch)
+    } else {
+        conceal_voice_frame(mut vp.decoders[slot], mut vp.dec_pcm_scratch)
+    }
+    let Ok(VOIP_FRAME_SAMPLES) = decoded else {
+        vp.live[slot].stream = false
+        vp.live[slot].playing = false
+        vp.live[slot].waited = 0u64
+        return false
+    }
+    if option.is_some(frame) {
+        let level = pcm_rms(vp.dec_pcm_scratch)
+        vp.live[slot].peak = std.float.max_f32(level, vp.live[slot].peak * VOICE_PEAK_DECAY)
+    }
+    true
+}
+
 fn play_live_block(
     mut vp: VoipPipeline,
     mut eng: AudioEngine,
@@ -764,26 +861,11 @@ fn play_live_block(
     mats: voxel.MaterialTable,
     slot: u64,
     frame: Option[client_core.VoipFrame],
+    decoded: bool,
     mut spatial_accum: Bytes,
     mut radio_accum: Bytes,
 ) -> Result[bool, String] {
-    let decoded = if let Some(f) = frame {
-        list.clear(mut vp.pkt_scratch)
-        for i in 0u64 .. int.widen(f.len) {
-            let _ = list.push_within(mut vp.pkt_scratch, f.payload[i])
-        }
-        opus_dnn.decode_view_f32(
-            mut vp.decoders[slot],
-            Some(view vp.pkt_scratch),
-            mut vp.dec_pcm_scratch,
-        )
-    } else {
-        opus_dnn.decode_view_f32(mut vp.decoders[slot], None, mut vp.dec_pcm_scratch)
-    }
-    let Ok(VOIP_FRAME_SAMPLES) = decoded else {
-        vp.live[slot].stream = false
-        vp.live[slot].playing = false
-        vp.live[slot].waited = 0u64
+    if !decoded && !decode_live_frame(mut vp, slot, frame) {
         return Ok(false)
     }
     let speaker = vp.slot_speaker_ids[slot]
@@ -821,6 +903,28 @@ fn play_live_block(
     }
     vp.frames_decoded += 1u64
     Ok(true)
+}
+
+pub fn conceal_voice_frame(
+    mut dec: opus_dnn.Decoder,
+    mut pcm: Bytes,
+) -> Result[u64, opus_dnn.Error] {
+    opus_dnn.set_decoder_complexity(mut dec, VOIP_CONCEAL_COMPLEXITY)?
+    let samples = opus_dnn.decode_view_f32(mut dec, None, mut pcm)
+    opus_dnn.set_decoder_complexity(mut dec, VOIP_DECODER_COMPLEXITY)?
+    samples
+}
+
+/// A DTX packet (one byte) carries no audio and decodes as a lost frame, so it conceals the same way.
+pub fn decode_voice_packet(
+    mut dec: opus_dnn.Decoder,
+    packet: Bytes,
+    mut pcm: Bytes,
+) -> Result[u64, opus_dnn.Error] {
+    if list.len(packet) <= 1u64 {
+        return conceal_voice_frame(mut dec, mut pcm)
+    }
+    opus_dnn.decode_view_f32(mut dec, Some(view packet), mut pcm)
 }
 
 fn mix_decoded_voice(
