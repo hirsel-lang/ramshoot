@@ -28,6 +28,52 @@ SkyVsOut vs_sky(uint vertex_id : SV_VertexID) {
     return o;
 }
 
+// Periodic, piecewise-linear profiles keep the ridgelines sharp across the azimuth seam.
+float ridge_hash(float k) {
+    float x = frac(k * .1031);
+    x *= x + 33.33;
+    return frac(x * (x + x));
+}
+
+float ridge(float azimuth, float peaks) {
+    float u = frac(azimuth) * peaks;
+    float cell = floor(u);
+    return lerp(ridge_hash(cell), ridge_hash(cell + 1.0 >= peaks ? 0.0 : cell + 1.0), frac(u));
+}
+
+float3 horizon(float3 sky, float3 ray, FrameUbo160 frame) {
+    float y = ray.y;
+    float aa = max(fwidth(y), .00025);
+    if (y < -.04 || y > .14) return sky;
+    float a = atan2(ray.z, ray.x) / 6.2831853;
+    float high = ridge(a, 21) * .069 + ridge(a + .27, 57) * .027 + ridge(a, 173) * .012;
+    float low = ridge(a + .61, 31) * .041 + ridge(a, 101) * .014;
+    bool quarry = (frame.counts_and_buf_ids1.x & 256u) != 0u;
+    float far_h = .024 + high;
+    float near_h = .002 + low;
+    float3 rock = float3(.105, .159, .218);
+    if (quarry) {
+        // Flat caps, terraced escarpments, and a second, lower bench.
+        far_h = .028 + floor(min(.09, high * 1.25) * 70) / 70;
+        near_h = .004 + floor(low * 90) / 90;
+        rock = float3(.442, .286, .133);
+    } else {
+        // Occasional stepped sheds and paired stacks on the valley floor.
+        float block = frac(a * 24);
+        float site = ridge_hash(floor(frac(a) * 24));
+        if (site > .43 && block < .68) {
+            float roof = .019 + site * .016 + (block < .37 ? .008 : 0);
+            if (abs(block - .18) < .014 || abs(block - .24) < .012) roof += .026;
+            near_h = max(near_h, roof);
+        }
+    }
+    float3 stone = rock * sky_tint(frame);
+    float3 mist = sky_horizon_linear() * sky_tint(frame);
+    float3 layers = lerp(sky, lerp(stone, mist, .61), 1 - smoothstep(far_h-aa, far_h+aa, y));
+    layers = lerp(layers, lerp(stone, mist, .34), 1 - smoothstep(near_h-aa, near_h+aa, y));
+    return lerp(sky, layers, smoothstep(-.04, .002, y));
+}
+
 [shader("fragment")]
 float4 fs_sky(SkyVsOut i) : SV_Target0 {
     CameraUbo256 cam = g_heap.buffers[NonUniformResourceIndex(g_pc.camera_buf_id)].Load<CameraUbo256>(0u);
@@ -37,7 +83,7 @@ float4 fs_sky(SkyVsOut i) : SV_Target0 {
     float3 world_near = wp.xyz / wp.w;
     float3 ray = normalize(world_near - cam.cam_eye.xyz);
 
-    float3 sky = eval_sky_gradient(ray, frame);
+    float3 sky = horizon(eval_sky_gradient(ray, frame), ray, frame) + .13 * sun_haze(ray, frame);
 
     float3 L = frame.sun_dir_and_span.xyz;
     float angle = atan2(length(cross(ray, L)), dot(ray, L));

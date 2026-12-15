@@ -78,6 +78,8 @@ FxVertex vs_fx(uint vertex : SV_VertexID, uint inst : SV_VulkanInstanceID) {
     }
     FxVertex o;
     o.clip=mul(cam.view_proj,float4(pos,1)); o.uv=uv; o.pos=pos;
+    // The eye lies in an occupied plume cell. Use the existing alpha draw and depth test.
+    if (kind == 13) o.clip = float4(uv, .999, 1);
     o.color=unpack_srgb_rgba8(tags.x); o.kind=kind; o.age=age; o.roll=roll;
     return o;
 }
@@ -89,7 +91,15 @@ float4 fs_fx(FxVertex i) : SV_Target0 {
     float radius = length(i.uv);
     float alpha=i.color.a;
     float3 rgb=i.color.rgb;
-    if(i.kind==6) {
+    if (i.kind==2) {
+        rgb *= 1.8;
+    } else if (i.kind==13) {
+        alpha *= smoothstep(0,.045,i.age) * (1-smoothstep(.78,1,i.age));
+        rgb *= .78 + .22 * sky_tint(f);
+    } else if (i.kind==14) {
+        alpha *= (1-smoothstep(.12,1,radius)) * smoothstep(0,.22,i.age) * (1-smoothstep(.68,1,i.age));
+        rgb *= f.sun_color_and_intensity.rgb * f.sun_color_and_intensity.w;
+    } else if(i.kind==6) {
         alpha *= (1-smoothstep(.94,1,radius))*(.16+.5*radius+.25*cos(4*atan2(i.uv.y,i.uv.x)+i.roll));
     } else if (i.kind==0) {
         alpha *= (1-smoothstep(.55,1,abs(i.uv.x)))*(1-i.age);
@@ -128,10 +138,13 @@ float4 fs_fx(FxVertex i) : SV_Target0 {
         alpha *= (1.0 - smoothstep(.18, .98, r)) * fade;
         rgb *= .45 + .55 * smoothstep(.15, .85, r);
     } else if (i.kind==3 || i.kind==4) {
-        float edge = radius + .08*cos(6*atan2(i.uv.y,i.uv.x)+i.roll);
-        alpha *= (1-smoothstep(.62,1,edge))*(1-i.age);
+        float phase = i.roll + 3.2*i.age;
+        float2 swirl = sin(i.uv.yx * 5.2 + float2(phase, -phase));
+        float edge = length(i.uv + .085 * swirl);
+        float fade = smoothstep(0,.045,i.age) * (1-smoothstep(.78,1,i.age));
+        alpha *= (1-smoothstep(.19,.89,edge)) * fade;
         float3 n = normalize(-cam.cam_forward.xyz+cam.cam_right.xyz*i.uv.x+cam.cam_up.xyz*i.uv.y);
-        rgb *= .7+.3*saturate(dot(n,f.sun_dir_and_span.xyz)) +
+        rgb *= .63 + .37*f.sun_color_and_intensity.rgb*f.sun_color_and_intensity.w*saturate(dot(n,f.sun_dir_and_span.xyz)) +
             combat_light(g_heap.buffers[NonUniformResourceIndex(f.tex_and_buf_ids0.y)],f.counts_and_buf_ids1.x,i.pos,n,.35);
     } else {
         rgb *= .6+.4*abs(dot(normalize(cross(ddx(i.pos),ddy(i.pos))),f.sun_dir_and_span.xyz));

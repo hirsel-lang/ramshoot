@@ -40,7 +40,7 @@ public struct FrameUbo160 {
     public float4   sun_color_and_intensity; // offset 96:  warm sun linear RGB, scalar intensity
     public float4   map_and_fog;             // offset 112: canal_width_m, inv_shadow_res, voxel_size_m, fog_density
     public uint4    tex_and_buf_ids0;        // offset 128: shadow_tex, light_buf, material_buf, sign_atlas_tex
-    public uint4    counts_and_buf_ids1;     // offset 144: active_lights, occupancy_buf, roof_buf, sign_table_buf
+    public uint4    counts_and_buf_ids1;     // offset 144: lights[0:7] + quarry[8], occupancy_buf, roof_buf, sign_table_buf
 };
 
 // 16 B per-material palette entry (16 slots = 256 B).
@@ -201,10 +201,22 @@ public float3 eval_sky_gradient(float3 ray, FrameUbo160 frame) {
 }
 
 [ForceInline]
-public float3 apply_aerial_fog(float3 rgb, float dist_m, FrameUbo160 frame) {
+public float3 sun_haze(float3 ray, FrameUbo160 frame) {
+    // Henyey-Greenstein phase function, normalized to one looking into the sun.
+    const float g = 0.72;
+    float mu = clamp(dot(ray, frame.sun_dir_and_span.xyz), -1.0, 1.0);
+    float ratio = (1.0 - g) * (1.0 - g) / (1.0 + g*g - 2.0*g*mu);
+    float strength = smoothstep(0.65, 1.10, frame.sun_color_and_intensity.w);
+    return frame.sun_color_and_intensity.rgb * (strength * ratio * sqrt(ratio));
+}
+
+[ForceInline]
+public float3 apply_aerial_fog(float3 rgb, float3 from_eye, FrameUbo160 frame) {
+    float dist_m = length(from_eye);
+    float3 ray = from_eye / max(dist_m, 1e-4);
     float fog_density = frame.map_and_fog.w;
     float f = min(0.22, 1.0 - exp(-fog_density * max(dist_m - 20.0, 0.0)));
-    return lerp(rgb, sky_horizon_linear() * sky_tint(frame), f);
+    return lerp(rgb, sky_horizon_linear() * sky_tint(frame) + 0.48 * sun_haze(ray, frame), f);
 }
 
 // Dense 512 KiB L0 occupancy lookup (8 x 2 x 8 chunks, chunk = cx + 8*(cy + 2*cz), word = (ly<<5)|lx, bit lz).
@@ -347,7 +359,7 @@ public Trixel surface_trixel(float2 uv) {
 [ForceInline]
 public float3 combat_light(RWByteAddressBuffer lights, uint count, float3 p, float3 n, float wrap) {
     float3 sum = 0;
-    for (uint j = 0; j < min(count,8u); ++j) {
+    for (uint j = 0; j < min(count & 255u,8u); ++j) {
         float4 center = lights.Load<float4>(j * 32);
         float3 delta = center.xyz - p;
         float d2 = dot(delta,delta), u = d2 / (center.w * center.w);

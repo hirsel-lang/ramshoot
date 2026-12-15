@@ -148,7 +148,6 @@ float4 fs_water(WaterVsOut i) : SV_Target0 {
         rgb = lerp(rgb, foam_col, 0.42 * foam);
     }
 
-    float dist = length(p_rel - cam.cam_eye.xyz);
-    rgb = apply_aerial_fog(rgb, dist, frame);
+    rgb = apply_aerial_fog(rgb, p_rel - cam.cam_eye.xyz, frame);
     return float4(finish_opaque_srgb(rgb, i.clip_pos.xy), 1.0);
 }

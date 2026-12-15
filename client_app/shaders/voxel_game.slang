@@ -313,11 +313,16 @@ float4 fs_voxel_main(VoxelMainVsOut i) : SV_Target0 {
     // Enclosure bounce from 64 KiB packed roof heights + corner AO.
     RWByteAddressBuffer roof_buf = g_heap.buffers[NonUniformResourceIndex(frame.counts_and_buf_ids1.z)];
     float openness = eval_enclosure_openness(roof_buf, p_abs, n_geo);
-    float3 bounce = lerp(float3(0.105, 0.075, 0.058), float3(0.42, 0.36, 0.30), openness)
-                  * lerp(0.60, 1.0, i.corner_ao);
-    if (n_geo.y < -0.5) {
-        bounce *= 0.65;
-    }
+    // Packed AO levels decode to .25..1. Renormalize before squaring.
+    float corner = saturate((i.corner_ao - .25) / .75);
+    float ao = lerp(.40, 1.0, corner * corner);
+    float sky_share = openness * saturate(.62 + .38 * n_geo.y);
+    float3 concrete = srgb_decode(float3(214,199,178) / 255.0);
+    float3 skylight = srgb_decode(float3(116,150,189) / 255.0);
+    // Keep enclosed surfaces legible and preserve open-sky luminance.
+    float3 bounce = lerp(concrete * .19, skylight * 1.16, sky_share);
+    bounce *= ao * (1.0 + .04 * (abs(n_geo.x) - abs(n_geo.z)));
+    if (n_geo.y < -0.5) bounce *= .65;
 
     // Direct sun with world-locked 2048^2 receiver-plane PCF shadow (geometric N facing test).
     Texture2D<float4> shadow_tex = g_heap.textures[NonUniformResourceIndex(frame.tex_and_buf_ids0.x)];
@@ -337,7 +342,6 @@ float4 fs_voxel_main(VoxelMainVsOut i) : SV_Target0 {
         lit_rgb += float3(0.75, 1.0, 0.85) * (0.04 * ca * band * sun_vis);
     }
 
-    float dist = length(p_rel - cam.cam_eye.xyz);
-    lit_rgb = apply_aerial_fog(lit_rgb, dist, frame);
+    lit_rgb = apply_aerial_fog(lit_rgb, p_rel - cam.cam_eye.xyz, frame);
     return float4(finish_opaque_srgb(lit_rgb, i.clip_pos.xy), 1.0);
 }

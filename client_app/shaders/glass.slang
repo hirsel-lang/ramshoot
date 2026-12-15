@@ -88,6 +88,6 @@ float4 fs_glass(GlassVsOut i) : SV_Target0 {
     float3 spec = frame.sun_color_and_intensity.rgb * (0.9 * sun_vis * pow(saturate(dot(N, H)), 240.0));
 
     float3 premul = haze * (0.28 * (1.0 - fresnel)) + env * fresnel + spec;
-    float3 rgb = apply_aerial_fog(premul / max(alpha, 1e-3), dist, frame);
+    float3 rgb = apply_aerial_fog(premul / max(alpha, 1e-3), p_rel - cam.cam_eye.xyz, frame);
     return float4(finish_opaque_srgb(rgb, i.clip_pos.xy), alpha);
 }
