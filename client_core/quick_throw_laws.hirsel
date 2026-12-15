@@ -11,6 +11,7 @@ type ThrowRig {
     prior: ControlCommand,
     pending: ControlCommand,
     own: PredictedFrame,
+    witness: ShotWitness,
     vm: HudViewModel,
     now: u64,
 }
@@ -28,6 +29,7 @@ fn throw_rig(gadget_id: u8, mag: u16, reserve: u16) -> ThrowRig {
         prior: neutral_control_command(),
         pending: neutral_control_command(),
         own: own,
+        witness: ShotWitness(shot_tick: None, server_tick: None),
         vm: new_hud_model(1u16, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, 60u32, layout).vm,
         now: 0u64,
     )
@@ -38,13 +40,17 @@ fn throw_rig(gadget_id: u8, mag: u16, reserve: u16) -> ThrowRig {
 /// One rendered frame followed by one tick, as the desktop and browser shells run them.
 fn throw_frame(mut rig: ThrowRig) -> (netcode.types.InputCmd, Option[server.FireSample]) {
     rig.now += FRAME_NS
-    track_quick_throw(mut rig.input, rig.own, rig.now)
+    track_quick_throw(mut rig.input, rig.own, rig.witness, rig.now)
     let cmd = control_command(rig.input, true)
     if take_control_command(mut rig.input, mut rig.prior, cmd) {
         let _ = merge_control_command(mut rig.pending, cmd)
     }
     rig.own.tick += 1u32
-    tick_command(mut rig.pending, rig.vm, rig.now - FRAME_NS, rig.now, rig.now)
+    let (sent, press) = tick_command(mut rig.pending, rig.vm, rig.now - FRAME_NS, rig.now, rig.now)
+    if option.is_some(press) {
+        rig.witness.shot_tick = Some(rig.own.tick)
+    }
+    (sent, press)
 }
 
 /// The predicted soldier with the frag up and ready.
@@ -220,4 +226,333 @@ fn law_the_throw_follows_its_custom_binding() -> Result[(), String] {
     frag_up(mut rig)
     let (_, press) = throw_frame(mut rig)
     require(option.is_some(press), "the rebound key's throw must fire the frag")
+}
+
+// The live path, as the desktop and browser shells run it: the published picture, the frame and
+// tick hand-off, the session's input datagram, the server's tick and its snapshot back. The
+// server's frags are the oracle for whether a throw landed.
+type LiveHand {
+    a_addr: Addr,
+    b_addr: Addr,
+    a_id: u64,
+    input: ControlState,
+    prior: ControlCommand,
+    pending: ControlCommand,
+    revisions: List[u32],
+    tick: u64,
+    press_tick: u32,
+    presses: u64,
+    // From the tick of the next press on: datagrams to the server lost, snapshots to the
+    // thrower held back (delivered newest first when `reverse`), ticks the worker misses.
+    lose: u64,
+    hold: u64,
+    reverse: bool,
+    stall: u64,
+    losing: u64,
+    holding: u64,
+    stalling: u64,
+    held: List[Bytes],
+}
+
+type LiveCase {
+    lose: u64,
+    hold: u64,
+    reverse: bool,
+    stall: u64,
+    // The throw key stays down, repeating, for the whole case.
+    held_key: bool,
+    // 0: nothing, 1: choose the first weapon, 2: take a seat, 3: go down, in the frame after
+    // the press while its outcome is unknown.
+    reset: u8,
+}
+
+type LiveOutcome {
+    landed: u16,
+    refusals: u16,
+    presses: u64,
+    slot: u8,
+    // A refusal counted before the server's state reached the press.
+    early: bool,
+}
+
+fn live_case(lose: u64, hold: u64, reverse: bool) -> LiveCase {
+    LiveCase(lose: lose, hold: hold, reverse: reverse, stall: 0u64, held_key: false, reset: 0u8)
+}
+
+fn live_deliver(mut a: SessionCore, data: Bytes, now: u64) -> Result[(), String] {
+    let _ = session_core_ingest_local_datagram(mut a, data, now)?
+    Ok(())
+}
+
+fn live_frame(
+    mut host: server.MatchCore,
+    mut a: SessionCore,
+    mut b: SessionCore,
+    mut hand: LiveHand,
+) -> Result[(), String] {
+    hand.tick += 1u64
+    let now = e2e_now(hand.tick)
+    let picture = publish_client_view_core(mut a, new_view_camera(), mut hand.revisions, now)
+    track_quick_throw(mut hand.input, picture.own, shot_witness(picture), now)
+    let cmd = control_command(hand.input, true)
+    if take_control_command(mut hand.input, mut hand.prior, cmd) {
+        merge_control_command(mut hand.pending, cmd)?
+    }
+    let (raw, press) = tick_command(mut hand.pending, a.hud.vm, now - E2E_DT_NS, now, now)
+    if option.is_some(press) && hand.press_tick == 0u32 {
+        hand.losing = hand.lose
+        hand.holding = hand.hold + hand.stall
+        hand.stalling = hand.stall
+    }
+    if hand.stalling != 0u64 {
+        hand.stalling -= 1u64
+        if hand.stalling == 0u64 {
+            session_core_resume_after_stall(mut a, now)
+        }
+    } else {
+        let mut out: Bytes = list.new()
+        let (_, sent) = session_core_build_local_input(mut a, now, raw, press, mut out)?
+        if option.is_some(press) {
+            hand.press_tick = sent.tick
+            hand.presses += 1u64
+        }
+        let lost = hand.losing != 0u64
+        if lost {
+            hand.losing -= 1u64
+        } else {
+            let _ = server.match_core_ingest_plain(mut host, hand.a_addr, out, now)
+        }
+    }
+    e2e_send(mut host, mut b, hand.b_addr, now, true)?
+    let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+    let out = server.match_core_step_tick(mut host, now)
+    let holding = hand.holding != 0u64
+    if holding {
+        hand.holding -= 1u64
+    } else {
+        let n = list.len(hand.held)
+        for k in 0u64 .. n {
+            let at = if hand.reverse {
+                n - 1u64 - k
+            } else {
+                k
+            }
+            live_deliver(mut a, hand.held[at], now)?
+        }
+        list.clear(mut hand.held)
+    }
+    for packet in out.packets {
+        if packet.to == hand.a_addr {
+            if holding {
+                list.push(mut hand.held, clone(packet.data))
+            } else {
+                live_deliver(mut a, packet.data, now)?
+            }
+        } else if packet.to == hand.b_addr {
+            let _ = session_core_ingest_local_datagram(mut b, packet.data, now)?
+        }
+    }
+    session_core_render(mut a, now)
+    session_core_render(mut b, now)
+    Ok(())
+}
+
+fn live_frags(host: server.MatchCore, pid: u64) -> u16 {
+    host.srv.rules.weapons.gadget_mag[pid] + host.srv.rules.weapons.gadget_reserve[pid]
+}
+
+// One quick throw from the rifle, run until every held snapshot is in and the outcome settled.
+fn live_throw(case: LiveCase, port: u16) -> Result[LiveOutcome, String] {
+    let mut host = server.match_core_open(e2e_cfg(73200000u64 + int.widen(port)), 0u64)
+    let a_addr = Addr(ip: net.LOCALHOST_V4, port: port)
+    let b_addr = Addr(ip: net.LOCALHOST_V4, port: port + 1u16)
+    let (ra, rb) = e2e_pair(mut host, a_addr, b_addr, int.widen(port))?
+    let a_id: u64 = int.widen(ra.client_id)
+    let b_id: u64 = int.widen(rb.client_id)
+    let mut a = new_session_core(admission_from_connect_response(ra), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(rb), 0u64)?
+    let mut input = new_controls()
+    input.captured = true
+    let mut hand = LiveHand(
+        a_addr: a_addr,
+        b_addr: b_addr,
+        a_id: a_id,
+        input: input,
+        prior: neutral_control_command(),
+        pending: neutral_control_command(),
+        revisions: published_revisions_core(a),
+        tick: 0u64,
+        press_tick: 0u32,
+        presses: 0u64,
+        lose: case.lose,
+        hold: case.hold,
+        reverse: case.reverse,
+        stall: case.stall,
+        losing: 0u64,
+        holding: 0u64,
+        stalling: 0u64,
+        held: list.new(),
+    )
+    for _ in 0u64 .. 90u64 {
+        live_frame(mut host, mut a, mut b, mut hand)?
+    }
+    let before = live_frags(host, a_id)
+    require(
+        before == 2u16
+            && a.predictor.current.weapon.active_slot
+                == game_rules
+                    .SLOT_PRIMARY, "setup: the thrower must hold the rifle with two frags (frags=\(before))",
+    )?
+    input_key(mut hand.input, G, true)
+    let mut early = false
+    let mut reset_done = false
+    for _ in 0u64 .. 240u64 {
+        let refusals = hand.input.throw_refusals
+        live_frame(mut host, mut a, mut b, mut hand)?
+        if hand.input.throw_refusals != refusals
+            && (
+                hand.press_tick == 0u32
+                    || int.wrapping_sub(a.clock_est.newest_tick, hand.press_tick) >= 0x80000000u32
+            ) {
+            early = true
+        }
+        if case.held_key {
+            input_key(mut hand.input, G, true)
+        } else {
+            input_key(mut hand.input, G, false)
+        }
+        if hand.press_tick != 0u32 && !reset_done {
+            reset_done = true
+            match case.reset {
+                1u8 => input_key(mut hand.input, 2u32, true),
+                2u8 => {
+                    let _ = e2e_seat_pilot(mut host, a_id)?
+                },
+                3u8 => {
+                    host.srv.rules.combatants.hp[a_id] = 5i32
+                    let _ = game_rules.apply_damage(
+                        mut host.srv.rules,
+                        int.truncate(b_id),
+                        int.truncate(a_id),
+                        game_rules.WPN_ASSAULT_RIFLE,
+                        6.0f32,
+                        game_rules.HitTorso,
+                    )
+                },
+                _ => {},
+            }
+        }
+    }
+    require(list.len(hand.held) == 0u64, "setup: snapshots were still held at the end")?
+    Ok(LiveOutcome(
+        landed: before - order.min(before, live_frags(host, a_id)),
+        refusals: hand.input.throw_refusals,
+        presses: hand.presses,
+        slot: hand.prior.levels.weapon_slot,
+        early: early,
+    ))
+}
+
+fn live_text(o: LiveOutcome) -> String {
+    "landed=\(o.landed) refusals=\(o.refusals) presses=\(o.presses) slot=\(o.slot) early=\(o.early)"
+}
+
+@test
+fn law_a_live_throw_lands_once_or_counts_one_refusal() -> Result[(), String] {
+    let landed = live_throw(live_case(0u64, 0u64, false), 42110u16)?
+    require(
+        landed.landed == 1u16
+            && landed.refusals == 0u16
+            && landed.presses == 1u64
+            && landed.slot
+                == game_rules
+                    .SLOT_PRIMARY, "a landed throw must cost one frag, count no refusal and bring the rifle back: \(live_text(landed))",
+    )?
+    // The press's tick starves at the server: it repeats the last command without the press.
+    for lose in [1u64, 6u64] {
+        let lost = live_throw(live_case(lose, 0u64, false), 42112u16 + int.truncate(lose) * 2u16)?
+        require(
+            lost.landed == 0u16
+                && lost.refusals == 1u16
+                && lost.presses == 1u64
+                && !lost.early
+                && lost.slot
+                    == game_rules
+                        .SLOT_PRIMARY, "a throw the server never made must count one refusal once its tick is in, with no second press: lose=\(lose) \(live_text(lost))",
+        )?
+    }
+    Ok(())
+}
+
+@test
+fn law_a_late_or_reordered_snapshot_settles_the_throw_it_shows() -> Result[(), String] {
+    for reverse in [false, true] {
+        let port: u16 = if reverse {
+            42122u16
+        } else {
+            42124u16
+        }
+        let late = live_throw(live_case(0u64, 30u64, reverse), port)?
+        require(
+            late.landed == 1u16
+                && late.refusals == 0u16
+                && late.presses
+                    == 1u64, "a landed throw whose snapshots come late must count no refusal: reverse=\(reverse) \(live_text(late))",
+        )?
+        let lost = live_throw(live_case(1u64, 30u64, reverse), port + 4u16)?
+        require(
+            lost.landed == 0u16
+                && lost.refusals == 1u16
+                && !lost
+                    .early, "a lost throw whose snapshots come late must count one refusal once they are in: reverse=\(reverse) \(live_text(lost))",
+        )?
+    }
+    Ok(())
+}
+
+@test
+fn law_a_held_key_or_a_stalled_tick_never_throws_again_by_itself() -> Result[(), String] {
+    let mut held = live_case(0u64, 0u64, false)
+    held.held_key = true
+    let landed = live_throw(held, 42130u16)?
+    require(
+        landed.landed == 1u16
+            && landed.presses == 1u64
+            && landed.refusals == 0u16, "a held throw key must throw once: \(live_text(landed))",
+    )?
+    held.lose = 1u64
+    let lost = live_throw(held, 42132u16)?
+    require(
+        lost.landed == 0u16
+            && lost.presses == 1u64
+            && lost.refusals
+                == 1u16, "a held key must not throw again after a lost throw: \(live_text(lost))",
+    )?
+    // The worker misses the press's tick and the half second after it, as in a stall.
+    let mut stalled = live_case(0u64, 0u64, false)
+    stalled.stall = 40u64
+    let dropped = live_throw(stalled, 42134u16)?
+    require(
+        dropped.landed == 0u16
+            && dropped.presses == 0u64
+            && dropped.refusals == 0u16
+            && dropped.slot
+                == game_rules
+                    .SLOT_PRIMARY, "a press the worker dropped must throw nothing and bring the rifle back: \(live_text(dropped))",
+    )
+}
+
+@test
+fn law_a_chosen_weapon_a_seat_or_a_new_life_forgets_an_unsettled_throw() -> Result[(), String] {
+    for reset in [1u8, 2u8, 3u8] {
+        let mut case = live_case(1u64, 30u64, false)
+        case.reset = reset
+        let o = live_throw(case, 42140u16 + int.widen(reset) * 2u16)?
+        require(
+            o.landed == 0u16
+                && o.refusals
+                    == 0u16, "a lost throw left behind before its outcome was known must count no refusal: reset=\(reset) \(live_text(o))",
+        )?
+    }
+    Ok(())
 }
