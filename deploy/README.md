@@ -65,7 +65,9 @@ with the `VERSION` file inside the installed bundle to skip a current install.
    projected from earlier runs' job timings rather than measured on a run with
    this layout, and shard compile times vary between runs. The shards and builds
    share one fail-fast matrix, so the first failed job cancels every running and
-   queued job and the run fails within minutes. If a shard gets HTTP 429 from
+   queued job and the run fails within minutes. Within a shard each member's
+   laws run with `--fail-fast`: after the first failed law no further law of that
+   member starts, and the log names each one left unstarted as `NOT RUN`. If a shard gets HTTP 429 from
    `pkg.hirsel.ai` while listing its laws, before any law has run, it lists once
    more after a short pause (or after the registry's own delay, when that is at
    most 60 seconds). Nothing else is retried. The bundles upload before
@@ -81,6 +83,6 @@ with the `VERSION` file inside the installed bundle to skip a current install.
    disk image, and creates the release as latest.
 
 `bash deploy/test-release-helpers.sh` checks the qualify matrix guard, the
-publish gate, the fail-fast job matrix with and without macOS, and the listing
-retry, against stub `gh`, `git` and `hirsel` commands, without reaching GitHub
+publish gate, the fail-fast job matrix with and without macOS, the law run's
+release flags and unstarted-law report, and the listing retry, against stub `gh`, `git` and `hirsel` commands, without reaching GitHub
 or the registry.

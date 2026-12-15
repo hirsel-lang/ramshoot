@@ -216,6 +216,7 @@ cat > "$qbin/hirsel" <<'SH'
 #!/usr/bin/env bash
 if [[ " $* " == *" --list "* ]]; then kind=list; else kind=run; fi
 printf '%s\n' "$kind" >> "$STUB_CALLS"
+[[ $kind == run ]] && printf '%s\n' "$*" >> "$STUB_CALLS.argv"
 n=$(grep -cx "$kind" "$STUB_CALLS")
 [[ -e $STUB_REPLIES/$kind.$n ]] || { printf 'unexpected %s call %s\n' "$kind" "$n" >&2; exit 98; }
 cat "$STUB_REPLIES/$kind.$n"
@@ -231,6 +232,8 @@ chmod +x "$qbin/hirsel" "$qbin/sleep"
 rate_limited='{"v":2,"command":"test","contract":"execute","exit":2,"exit_class":"invalid","outcome":{"kind":"Invalid","effect":"none"},"result":null,"diagnostics":[{"severity":"error","kind":"input","code":"invalid_input","message":"fetching https://pkg.hirsel.ai/c/77037e65b0bf095eeb855b3bfd626804955f98942ec193c8ba220acd574753b3.zst: HTTP 429","field":"arguments"}],"error":{"code":"invalid_input","exit_class":"invalid","message":"fetching https://pkg.hirsel.ai/c/77037e65b0bf095eeb855b3bfd626804955f98942ec193c8ba220acd574753b3.zst: HTTP 429","retry":{"kind":"none"},"field":"arguments"},"next":[]}'
 listed='{"v":2,"exit":0,"outcome":{"kind":"Listed"},"result":{"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a"}]}}'
 passed='{"v":2,"exit":0,"outcome":{"kind":"Passed"},"result":{"passed":true,"summary":{"passed":1,"failed":0,"timed_out":0,"cached":0,"not_run":0},"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a","passed":true,"source":"executed"}]}}'
+# The --fail-fast report shape 19b2b163 prints when the first law fails and the second never starts.
+fail_fast='{"v":2,"exit":1,"outcome":{"kind":"Refused"},"result":{"passed":false,"summary":{"passed":0,"failed":1,"timed_out":0,"cached":0,"not_run":1},"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a","passed":false,"source":"executed"},{"definition":"ramshoot.ai/client_core@0/client_core/law_b","engine":"vm","passed":false,"not_run":true,"source":null}]}}'
 law_failed='{"v":2,"exit":1,"outcome":{"kind":"Failed"},"result":{"passed":false,"summary":{"passed":0,"failed":1,"timed_out":0,"cached":0,"not_run":0},"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a","passed":false,"source":"executed"}]}}'
 with_message() { jq -c --arg m "$2" '.error.message = $m | .diagnostics[0].message = $m' <<< "$1"; }
 rate_message=$(jq -r .error.message <<< "$rate_limited")
@@ -299,6 +302,21 @@ if ! qualify law-failed list "$listed" 0 run "$law_failed" 1 && [[ $(calls law-f
     pass 'a failing law fails qualification after one run'
 else
     fail 'a failing law fails qualification after one run'
+fi
+law_flags=" $(cat "$work/q-law-failed/calls.argv") "
+if [[ $law_flags == *' --release '* && $law_flags == *' --locked '* &&
+      $law_flags == *' --rerun '* && $law_flags == *' --fail-fast '* ]]; then
+    pass 'laws run released, locked, rerun and fail-fast'
+else
+    fail 'laws run released, locked, rerun and fail-fast'; printf '%s\n' "$law_flags" >&2
+fi
+if ! qualify fail-fast list "$listed" 0 run "$fail_fast" 1 && [[ $(calls fail-fast) == 'list run' ]] &&
+   grep -qx 'NOT RUN ramshoot.ai/client_core@0/client_core/law_b: --fail-fast after an earlier failure' \
+       "$work/q-fail-fast/out"; then
+    pass 'a law left unstarted by --fail-fast is named and fails qualification after one run'
+else
+    fail 'a law left unstarted by --fail-fast is named and fails qualification after one run'
+    cat "$work/q-fail-fast/out" >&2
 fi
 
 if (( failures )); then

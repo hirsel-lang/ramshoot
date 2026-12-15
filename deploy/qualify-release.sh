@@ -290,7 +290,7 @@ run_member_laws() {
 
     local report result=0
     report=$("$HIRSEL" test "$member" "${COMMON_ARGS[@]}" "${exact_args[@]}" \
-        --release --locked --rerun -j "$JOBS" --test-timeout "$TEST_TIMEOUT" --json) || result=$?
+        --release --locked --rerun --fail-fast -j "$JOBS" --test-timeout "$TEST_TIMEOUT" --json) || result=$?
     elapsed=$(( SECONDS - start_ts ))
 
     local summary_line
@@ -318,7 +318,9 @@ run_member_laws() {
             jq -r '
                 .result.tests[] |
                 select(.passed != true or .source != "executed") |
-                "FAIL \(.definition) passed=\(.passed) source=\(.source) timed_out=\(.timed_out // false)"
+                if .not_run == true then "NOT RUN \(.definition): --fail-fast after an earlier failure"
+                else "FAIL \(.definition) passed=\(.passed) source=\(.source) timed_out=\(.timed_out // false)"
+                end
             ' <<< "$report" >&2
         fi
         printf '%s\n' "$report" >&2
