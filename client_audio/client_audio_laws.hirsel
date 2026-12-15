@@ -2647,7 +2647,7 @@ fn law_soft_knee_is_continuous_bounded_and_recovers() -> Result[(), String] {
     for i in 2u64 .. 1920u64 {
         write_f32_le(mut dry, i, 64.0f32)
     }
-    master_mix(mut hdr, dry, silent, silent, silent, silent, mut out)
+    master_mix(mut hdr, dry, silent, silent, silent, silent, silent, mut out)
     for i in 0u64 .. 1920u64 {
         let sample = float.widen(read_f32_le(out, i))
         require(
@@ -2730,5 +2730,304 @@ fn law_live_faders_and_pressure_are_continuous() -> Result[(), String] {
         float.gt(read_f32_le(eng.dsp.bus_spatial, 0u64), 0.99f32)
             && float.lt(read_f32_le(eng.dsp.bus_spatial, 1919u64), 0.6f32),
         "a blast must duck ambience progressively",
+    )
+}
+
+fn law_setting_spec(map_id: u8) -> game_rules.MatchSpec noalloc {
+    let mut spec = game_rules.default_match_spec(0x14200u64)
+    spec.map_id = map_id
+    if map_id == game_rules.MAP_NIGHT_YARD {
+        spec.mode = game_rules.MODE_BREAKTHROUGH
+        spec.atmosphere = game_rules.ATMOS_NIGHT
+    }
+    spec
+}
+
+type LawLiveAudio {
+    engine: AudioEngine,
+    game: GameAudio,
+    voice: VoipPipeline,
+    inbound: client_core.VoipHookState,
+    events: client_core.AudioEventRing,
+    output: Bytes,
+}
+
+fn law_live_audio(opus: Foreign[opus_dnn.Opus]) -> Result[LawLiveAudio, String] waits {
+    let Ok(take engine) = create_audio_engine() else {
+        return Error("open a null engine")
+    }
+    let Ok(take voice) = create_voip_pipeline(opus) else {
+        return Error("open the voice pipeline")
+    }
+    Ok(LawLiveAudio(
+        engine: take engine,
+        game: new_game_audio(),
+        voice: take voice,
+        inbound: client_core.new_voip_hook_state(1u16),
+        events: client_core.new_audio_event_ring(),
+        output: alloc_zero_bytes(STEREO_BLOCK_BYTES),
+    ))
+}
+
+/// One client tick as the audio bridge runs it: observe the match (or the lobby menu), then
+/// render a block, all inside `bound bytes 0`.
+fn law_live_tick(
+    mut live: LawLiveAudio,
+    map: conquest_map.GeneratedMap,
+    vm: client_core.HudViewModel,
+    at: math3d.Vec3,
+    mode: AudioMode,
+    levels: MixLevels,
+    block: u64,
+) -> Result[(), String] {
+    let listener = AudioListener(
+        pos_m: at,
+        yaw_rad: 0.0f32,
+        pitch_rad: 0.0f32,
+        vel_mps: math3d.vec3.zero(),
+    )
+    let work = bound bytes 0 {
+        if mode == LobbyMusic {
+            observe_menu_audio(mut live.game, mut live.engine, LobbyMusic)
+            render_menu_audio(mut live.game, mut live.engine, 100u8, 0u8, mut live.output)
+        } else {
+            match observe_match_audio(
+                mut live.game,
+                mut live.engine,
+                map,
+                1u16,
+                vm,
+                mut live.events,
+                listener,
+                mode,
+                levels,
+                block * 20000000u64,
+                600u64,
+            ) {
+                Ok(
+                    _,
+                ) => render_match_audio(
+                    mut live.game,
+                    mut live.engine,
+                    mut live.voice,
+                    mut live.inbound,
+                    map.world,
+                    map.mats,
+                    100u8,
+                    0u8,
+                    100u8,
+                    mut live.output,
+                ),
+                Error(problem) => Error(problem),
+            }
+        }
+    }
+    match take work {
+        Ok(take result) => take result,
+        Error(_) => Error("a live audio tick exceeded its zero-byte budget"),
+    }
+}
+
+/// Setting ambience: at the first spawn of each map with nothing happening, the live
+/// tick fills the silence with that setting's bed. From the second second on, every second sits
+/// between -58 and -40 dBFS with no sample above -24 dBFS (20 dB under a footstep) while the
+/// far-battle bus stays exactly silent. Quarry's breeze swings 2 dB or more, Alpine's high wind
+/// plays 3 dB or more over the Night Yard, Swiss Works machinery holds twice Quarry's share under
+/// 150 Hz, and neither the machinery nor the night insects hold a line 15 dB over its neighbours.
+@test
+fn law_each_setting_fills_the_quiet_field_with_its_own_bed(
+    opus: Foreign[opus_dnn.Opus],
+) -> Result[(), String] waits {
+    let maps: Inline[
+        u8,
+        4,
+    ] = [
+        game_rules.MAP_SWISS_WORKS,
+        game_rules.MAP_QUARRY,
+        game_rules.MAP_ALPINE_VIADUCT,
+        game_rules.MAP_NIGHT_YARD,
+    ]
+    let levels = mix_levels(client_core.default_mixer_volumes())
+    let frames = 500u64 * AUDIO_BLOCK_FRAMES
+    let cut = pole(150.0)
+    let mut mean_db: Inline[f64, 4] = [0.0; 4]
+    let mut swing_db: Inline[f64, 4] = [0.0; 4]
+    let mut low_share: Inline[f64, 4] = [0.0; 4]
+    for m in 0u64 .. 4u64 {
+        let map = conquest_map.generate_map_for_spec(law_setting_spec(maps[m]))
+        let spawn = map.layout.team_a_spawns[0u64]
+        let at = math3d.vec3.add(spawn.pos, math3d.vec3.new(0.0f32, 1.6f32, 0.0f32))
+        let hud = client_core.new_hud_model(
+            1u16,
+            game_rules.TEAM_A_U8,
+            game_rules.CLASS_MEDIC,
+            60u32,
+            map.layout,
+        )
+        let mut live = law_live_audio(opus)?
+        let mut mono = alloc_zero_bytes(frames * 4u64)
+        let mut low: Inline[f64, 2] = [0.0; 2]
+        let mut total: f64 = 0.0
+        let mut mono_energy: f64 = 0.0
+        let mut low_energy: f64 = 0.0
+        let mut second: f64 = 0.0
+        let mut quietest: f64 = 0.0
+        let mut loudest: f64 = -400.0
+        for block in 0u64 .. 600u64 {
+            law_live_tick(mut live, map, hud.vm, at, MatchMusic, levels, block)?
+            require(
+                float.eq(law_peak(live.engine.dsp.bus_distant), 0.0),
+                "the far-battle bus must stay silent with no combat under the setting bed",
+            )?
+            if block >= 100u64 {
+                require(
+                    float.lt(law_peak(live.output), 0.063),
+                    "the setting bed must stay 20 dB under a footstep",
+                )?
+                for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+                    let s = 0.5 * float.widen(read_f32_le(live.output, i * 2u64))
+                        + 0.5 * float.widen(read_f32_le(live.output, i * 2u64 + 1u64))
+                    write_f32_le(
+                        mut mono,
+                        (block - 100u64) * AUDIO_BLOCK_FRAMES + i,
+                        float.narrow(s),
+                    )
+                    let once = lowpass(mut low[0u64], s, cut)
+                    let twice = lowpass(mut low[1u64], once, cut)
+                    mono_energy += s * s
+                    low_energy += twice * twice
+                }
+                let energy = law_block_energy(live.output)
+                total += energy
+                second += energy
+                if (block + 1u64) % 50u64 == 0u64 {
+                    let level = 10.0 * std.float.log10(std.float.max(second / 96000.0, 1.0e-30))
+                    quietest = std.float.min(quietest, level)
+                    loudest = std.float.max(loudest, level)
+                    second = 0.0
+                }
+            }
+        }
+        if float.lt(quietest, -58.0) || float.gt(loudest, -40.0) {
+            let mut detail = "a quiet second must sit between -58 and -40 dBFS on map "
+            std.float.push_f64(mut detail, float.from_int(maps[m]))
+            string.push(mut detail, ", seconds spanned ")
+            std.float.push_f64(mut detail, quietest)
+            string.push(mut detail, " to ")
+            std.float.push_f64(mut detail, loudest)
+            return Error(take detail)
+        }
+        mean_db[m] = 10.0 * std.float.log10(total / float.from_int(frames * 2u64))
+        swing_db[m] = loudest - quietest
+        low_share[m] = low_energy / mono_energy
+        if m == 0u64 || m == 3u64 {
+            let prominence = law_tone_prominence_db(mono, frames)
+            if float.gt(prominence, 15.0) {
+                let mut detail = "the setting bed holds a line this many dB over its neighbours: "
+                std.float.push_f64(mut detail, prominence)
+                return Error(take detail)
+            }
+        }
+    }
+    require(float.ge(swing_db[1u64], 2.0), "the quarry breeze must rise and fall")?
+    require(
+        float.ge(mean_db[2u64] - mean_db[3u64], 3.0),
+        "the high alpine wind must play over the hushed night air",
+    )?
+    require(
+        float.ge(low_share[0u64], 1.8 * low_share[1u64]),
+        "the works machinery must carry more low rumble than the quarry breeze",
+    )
+}
+
+/// Ambience fader and lifecycle: on Swiss Works the bed follows the Ambience slider
+/// exactly (half at 50, exact silence at 0), plays at 0.4 under the pause menu, leaves for the
+/// deploy map and returns with the match, and the lobby (where a disconnect lands) silences it
+/// within a second.
+@test
+fn law_ambience_follows_its_slider_the_pause_menu_and_the_match(
+    opus: Foreign[opus_dnn.Opus],
+) -> Result[(), String] waits {
+    let map = conquest_map.generate_map_for_spec(law_setting_spec(game_rules.MAP_SWISS_WORKS))
+    let spawn = map.layout.team_a_spawns[0u64]
+    let at = math3d.vec3.add(spawn.pos, math3d.vec3.new(0.0f32, 1.6f32, 0.0f32))
+    let hud = client_core.new_hud_model(
+        1u16,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_MEDIC,
+        60u32,
+        map.layout,
+    )
+    let volumes = client_core.default_mixer_volumes()
+    let mut half_volumes = volumes
+    half_volumes.ambience = 50u8
+    let mut muted_volumes = volumes
+    muted_volumes.ambience = 0u8
+    let mut full = law_live_audio(opus)?
+    let mut half = law_live_audio(opus)?
+    let mut muted = law_live_audio(opus)?
+    let mut life = law_live_audio(opus)?
+    let mut half_error: f64 = 0.0
+    let mut half_energy: f64 = 0.0
+    let mut pause_error: f64 = 0.0
+    let mut pause_energy: f64 = 0.0
+    let mut match_energy: f64 = 0.0
+    let mut return_energy: f64 = 0.0
+    for block in 0u64 .. 700u64 {
+        let mode = if block < 300u64 || (block >= 500u64 && block < 600u64) {
+            MatchMusic
+        } else if block < 400u64 {
+            PausedMusic
+        } else if block < 500u64 {
+            DeployMusic
+        } else {
+            LobbyMusic
+        }
+        law_live_tick(mut full, map, hud.vm, at, MatchMusic, mix_levels(volumes), block)?
+        law_live_tick(mut half, map, hud.vm, at, MatchMusic, mix_levels(half_volumes), block)?
+        law_live_tick(mut muted, map, hud.vm, at, MatchMusic, mix_levels(muted_volumes), block)?
+        law_live_tick(mut life, map, hud.vm, at, mode, mix_levels(volumes), block)?
+        require(
+            float.eq(law_peak(muted.output), 0.0),
+            "an Ambience slider at zero must leave the quiet field exactly silent",
+        )?
+        for i in 0u64 .. AUDIO_BLOCK_FRAMES * 2u64 {
+            let reference = float.widen(read_f32_le(full.output, i))
+            if block >= 100u64 && block < 300u64 {
+                let miss = float.widen(read_f32_le(half.output, i)) - 0.5 * reference
+                half_error += miss * miss
+                half_energy += reference * reference
+            }
+            if block >= 340u64 && block < 400u64 {
+                let miss = float.widen(read_f32_le(life.output, i)) - 0.4 * reference
+                pause_error += miss * miss
+                pause_energy += reference * reference
+            }
+        }
+        if block >= 250u64 && block < 300u64 {
+            match_energy += law_block_energy(life.output)
+        }
+        if block >= 550u64 && block < 600u64 {
+            return_energy += law_block_energy(life.output)
+        }
+        if (block >= 425u64 && block < 500u64) || block >= 650u64 {
+            require(
+                float.lt(law_peak(life.output), 1.0e-7),
+                "the deploy map and the lobby must silence the setting bed",
+            )?
+        }
+    }
+    require(
+        float.gt(half_energy, 0.0) && float.lt(std.float.sqrt(half_error / half_energy), 0.01),
+        "an Ambience slider at 50 must play the bed at exactly half",
+    )?
+    require(
+        float.gt(pause_energy, 0.0) && float.lt(std.float.sqrt(pause_error / pause_energy), 0.02),
+        "the pause menu must hold the bed at 0.4 of its match level",
+    )?
+    let back = std.float.sqrt(return_energy / match_energy)
+    require(
+        float.ge(back, 0.5) && float.le(back, 2.0),
+        "the bed must return with the match after the deploy map",
     )
 }
