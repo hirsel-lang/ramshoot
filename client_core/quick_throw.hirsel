@@ -1,0 +1,139 @@
+// Quick throw: one press of the throw key brings the frag up, readies one from the pouch if the
+// hand is empty, throws it with an ordinary fire press and goes back to the weapon held before.
+// Every step waits on the predicted weapon row, so the server sees the same switch, reload and
+// press a player would make by hand.
+
+/// Idle, a press waiting for the frame's predicted state, the frag coming up (the slot to return
+/// to, when it started, the predicted tick of the last reload tap), or the press sent (the slot to
+/// return to, when it was sent, and whether another press asked for a second throw).
+pub type QuickThrow: cross =
+    ThrowIdle
+    | ThrowAsked
+    | ThrowReadying(u8, u64, Option[u32])
+    | ThrowSent(u8, u64, bool)
+
+/// Longest a frag may take to come up and be readied before the throw is given up.
+pub const THROW_READY_NS: u64 = 3000000000u64
+
+/// Longest the predicted state may take to show a sent throw before the old weapon comes back.
+pub const THROW_CONFIRM_NS: u64 = 500000000u64
+
+/// A throw key press. A press while the frag is still coming up is the same throw; one after the
+/// press went out asks for another.
+pub fn request_quick_throw(mut input: ControlState) noalloc {
+    input.quick_throw = match input.quick_throw {
+        ThrowIdle => ThrowAsked,
+        ThrowSent(prior, since, _) => ThrowSent(prior, since, true),
+        other => other,
+    }
+}
+
+/// Drops a pending throw without touching the selected slot: the player chose a weapon.
+pub fn cancel_quick_throw(mut input: ControlState) noalloc {
+    input.quick_throw = ThrowIdle
+}
+
+/// Drops a pending throw and brings back the weapon held before it.
+pub fn abandon_quick_throw(mut input: ControlState) noalloc {
+    match input.quick_throw {
+        ThrowReadying(prior, _, _) => restore_slot(mut input, prior),
+        ThrowSent(prior, _, _) => restore_slot(mut input, prior),
+        _ => {},
+    }
+    input.quick_throw = ThrowIdle
+}
+
+fn restore_slot(mut input: ControlState, prior: u8) noalloc {
+    if input.weapon_slot == game_rules.SLOT_GADGET {
+        input.weapon_slot = prior
+    }
+}
+
+/// A pending throw, from the press until the old weapon is back.
+pub fn quick_throw_pending(input: ControlState) -> bool noalloc {
+    match input.quick_throw {
+        ThrowIdle => false,
+        _ => true,
+    }
+}
+
+fn refuse_quick_throw(mut input: ControlState) noalloc {
+    input.throw_refusals = int.wrapping_add(input.throw_refusals, 1u16)
+}
+
+/// Advances a quick throw against the frame's predicted soldier, before the frame's command is
+/// taken. Only a living soldier on foot whose gadget is a frag throws; a press with no frag left
+/// counts a refusal for the HUD. Leaving the ground rules (death, a seat, another class) or a
+/// deadline brings the old weapon back.
+pub fn track_quick_throw(mut input: ControlState, own: PredictedFrame, now: u64) noalloc {
+    let row = own.weapon
+    input.frag_class = row.gadget_id == game_rules.WPN_FRAG_GRENADE
+    let afoot = own.life_state == game_rules.LIFE_ALIVE && own.vehicle_id == 0u16
+    match input.quick_throw {
+        ThrowIdle => {},
+        ThrowAsked => {
+            input.quick_throw = ThrowIdle
+            if !afoot || !input.frag_class {
+                return
+            }
+            if row.gadget_mag + row.gadget_reserve == 0u16 {
+                refuse_quick_throw(mut input)
+                return
+            }
+            input.quick_throw = ThrowReadying(input.weapon_slot, now, None)
+            input.weapon_slot = game_rules.SLOT_GADGET
+        },
+        ThrowReadying(prior, since, reload_tick) => {
+            if !afoot || !input.frag_class || now - order.min(now, since) > THROW_READY_NS {
+                abandon_quick_throw(mut input)
+                return
+            }
+            if row.active_slot != game_rules.SLOT_GADGET
+                || row.switch_cooldown_ticks > 0u16
+                || row.reload_ticks_remaining > 0u16 {
+                return
+            }
+            if row.gadget_mag == 0u16 {
+                if row.gadget_reserve == 0u16 {
+                    refuse_quick_throw(mut input)
+                    abandon_quick_throw(mut input)
+                    return
+                }
+                // A tap goes out on the next tick; retry only once its tick is predicted and
+                // shows no reload.
+                let due = if let Some(tick) = reload_tick {
+                    let age = int.wrapping_sub(own.tick, tick)
+                    age >= 2u32 && age < 0x80000000u32
+                } else {
+                    true
+                }
+                if due {
+                    input.taps |= netcode.types.BTN_RELOAD
+                    input.wave_taps |= game_rules.WAVE_RELOAD_EDGE
+                    input.quick_throw = ThrowReadying(prior, since, Some(own.tick))
+                }
+                return
+            }
+            if row.fire_cooldown_ticks > 0u16 || input.fires.count == FIRE_QUEUE_CAPACITY {
+                return
+            }
+            enqueue_fire(
+                mut input.fires,
+                Some(FirePress(
+                    host_time_ns: None,
+                    yaw_q16: int.narrow(input.look.yaw),
+                    pitch_q16: int.narrow(input.look.pitch),
+                )),
+            )
+            input.quick_throw = ThrowSent(prior, now, false)
+        },
+        ThrowSent(prior, since, again) => {
+            let thrown = row.active_slot == game_rules.SLOT_GADGET && row.fire_cooldown_ticks > 0u16
+            if thrown && again && afoot && input.frag_class {
+                input.quick_throw = ThrowReadying(prior, now, None)
+            } else if thrown || !afoot || now - order.min(now, since) > THROW_CONFIRM_NS {
+                abandon_quick_throw(mut input)
+            }
+        },
+    }
+}

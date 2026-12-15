@@ -1,0 +1,223 @@
+// A quick throw goes through the same frame and tick hand-off as hand-made input: one key press
+// selects the gadget slot, waits for the predicted frag to come up, sends exactly one dated fire
+// press, and then selects the weapon held before.
+
+const G: u32 = 34u32
+
+const FRAME_NS: u64 = 16666666u64
+
+type ThrowRig {
+    input: ControlState,
+    prior: ControlCommand,
+    pending: ControlCommand,
+    own: PredictedFrame,
+    vm: HudViewModel,
+    now: u64,
+}
+
+fn throw_rig(gadget_id: u8, mag: u16, reserve: u16) -> ThrowRig {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let mut input = new_controls()
+    input.captured = true
+    let mut own = empty_predicted_frame()
+    own.weapon.gadget_id = gadget_id
+    own.weapon.gadget_mag = mag
+    own.weapon.gadget_reserve = reserve
+    let mut rig = ThrowRig(
+        input: input,
+        prior: neutral_control_command(),
+        pending: neutral_control_command(),
+        own: own,
+        vm: new_hud_model(1u16, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, 60u32, layout).vm,
+        now: 0u64,
+    )
+    let _ = throw_frame(mut rig)
+    rig
+}
+
+/// One rendered frame followed by one tick, as the desktop and browser shells run them.
+fn throw_frame(mut rig: ThrowRig) -> (netcode.types.InputCmd, Option[server.FireSample]) {
+    rig.now += FRAME_NS
+    track_quick_throw(mut rig.input, rig.own, rig.now)
+    let cmd = control_command(rig.input, true)
+    if take_control_command(mut rig.input, mut rig.prior, cmd) {
+        let _ = merge_control_command(mut rig.pending, cmd)
+    }
+    rig.own.tick += 1u32
+    tick_command(mut rig.pending, rig.vm, rig.now - FRAME_NS, rig.now, rig.now)
+}
+
+/// The predicted soldier with the frag up and ready.
+fn frag_up(mut rig: ThrowRig) {
+    rig.own.weapon.active_slot = game_rules.SLOT_GADGET
+    rig.own.weapon.switch_cooldown_ticks = 0u16
+}
+
+/// The predicted soldier after the throw left the hand.
+fn frag_thrown(mut rig: ThrowRig) {
+    rig.own.weapon.gadget_mag = 0u16
+    rig.own.weapon.fire_cooldown_ticks = 90u16
+}
+
+@test
+fn law_one_throw_press_throws_once_and_brings_the_old_weapon_back() -> Result[(), String] {
+    let mut rig = throw_rig(game_rules.WPN_FRAG_GRENADE, 1u16, 1u16)
+    rig.input.weapon_slot = game_rules.SLOT_SECONDARY
+    rig.own.weapon.active_slot = game_rules.SLOT_SECONDARY
+    // Held down with the OS repeating the key the whole time.
+    input_key(mut rig.input, G, true)
+    let (up, early) = throw_frame(mut rig)
+    require(
+        up.weapon_slot == game_rules.SLOT_GADGET
+            && option.is_none(early)
+            && up.buttons & server.BTN_AMMO_BOX == 0u16,
+        "a throw press must bring the gadget slot up and neither fire yet nor ask for a box",
+    )?
+    rig.own.weapon.active_slot = game_rules.SLOT_GADGET
+    rig.own.weapon.switch_cooldown_ticks = 15u16
+    input_key(mut rig.input, G, true)
+    let (_, switching) = throw_frame(mut rig)
+    require(option.is_none(switching), "no press may go out while the frag is still coming up")?
+    frag_up(mut rig)
+    input_key(mut rig.input, G, true)
+    let (throw, press) = throw_frame(mut rig)
+    require(
+        throw.weapon_slot == game_rules.SLOT_GADGET && option.is_some(press),
+        "a ready frag must be thrown with a fire press on the gadget slot",
+    )?
+    frag_thrown(mut rig)
+    let mut presses = 0u64
+    let mut back = game_rules.SLOT_GADGET
+    for _ in 0u64 .. 30u64 {
+        input_key(mut rig.input, G, true)
+        let (cmd, sample) = throw_frame(mut rig)
+        if option.is_some(sample) {
+            presses += 1u64
+        }
+        back = cmd.weapon_slot
+    }
+    require(
+        presses == 0u64 && back == game_rules.SLOT_SECONDARY && !quick_throw_pending(rig.input),
+        "a held throw key must throw once and go back to the weapon held before",
+    )
+}
+
+@test
+fn law_a_tap_between_frames_and_an_empty_hand_still_throw() -> Result[(), String] {
+    let mut rig = throw_rig(game_rules.WPN_FRAG_GRENADE, 0u16, 1u16)
+    input_key(mut rig.input, G, true)
+    input_key(mut rig.input, G, false)
+    let (up, _) = throw_frame(mut rig)
+    require(up.weapon_slot == game_rules.SLOT_GADGET, "a tap shorter than a frame was dropped")?
+    frag_up(mut rig)
+    let (tap, none) = throw_frame(mut rig)
+    let (again, _) = throw_frame(mut rig)
+    require(
+        tap.buttons & netcode.types.BTN_RELOAD != 0u16
+            && again.buttons & netcode.types.BTN_RELOAD == 0u16
+            && option.is_none(none),
+        "an empty hand with a frag in the pouch must ask for one reload, not hold the key",
+    )?
+    rig.own.weapon.reload_ticks_remaining = 72u16
+    let (_, reloading) = throw_frame(mut rig)
+    rig.own.weapon.reload_ticks_remaining = 0u16
+    rig.own.weapon.gadget_mag = 1u16
+    rig.own.weapon.gadget_reserve = 0u16
+    let (_, press) = throw_frame(mut rig)
+    require(
+        option.is_none(reloading) && option.is_some(press),
+        "the readied frag must be thrown once the reload ends",
+    )
+}
+
+@test
+fn law_no_frag_or_no_frag_class_never_fires_a_gadget() -> Result[(), String] {
+    let mut empty = throw_rig(game_rules.WPN_FRAG_GRENADE, 0u16, 0u16)
+    input_key(mut empty.input, G, true)
+    let (cmd, press) = throw_frame(mut empty)
+    require(
+        cmd.weapon_slot == game_rules.SLOT_PRIMARY
+            && option.is_none(press)
+            && empty.input.throw_refusals == 1u16
+            && !quick_throw_pending(empty.input),
+        "a throw with no frag left must keep the weapon in hand and count a refusal",
+    )?
+    // The engineer's gadget is a launcher: the same key sets the ammo box down.
+    let mut engineer = throw_rig(game_rules.WPN_RPG7, 1u16, 1u16)
+    input_key(mut engineer.input, G, true)
+    let mut box = false
+    for _ in 0u64 .. 10u64 {
+        let (cmd, press) = throw_frame(mut engineer)
+        require(
+            cmd.weapon_slot == game_rules.SLOT_PRIMARY && option.is_none(press),
+            "the throw key must never bring up or fire a launcher",
+        )?
+        box = box || cmd.buttons & server.BTN_AMMO_BOX != 0u16
+    }
+    require(box, "an engineer's throw key must set the ammo box down")
+}
+
+@test
+fn law_a_chosen_weapon_or_a_lost_soldier_drops_the_pending_throw() -> Result[(), String] {
+    // 1 and Q choose a weapon: the choice stands and no press follows.
+    for key in [2u32, 16u32] {
+        let mut rig = throw_rig(game_rules.WPN_FRAG_GRENADE, 1u16, 1u16)
+        input_key(mut rig.input, G, true)
+        let _ = throw_frame(mut rig)
+        input_key(mut rig.input, key, true)
+        frag_up(mut rig)
+        for _ in 0u64 .. 4u64 {
+            let (cmd, press) = throw_frame(mut rig)
+            require(
+                cmd.weapon_slot != game_rules.SLOT_GADGET && option.is_none(press),
+                "choosing a weapon must drop the throw and keep the chosen weapon",
+            )?
+        }
+    }
+    // A seat, death or the menu: the old weapon comes back and no press leaks to the next life.
+    for leave in [0u8, 1u8, 2u8] {
+        let mut rig = throw_rig(game_rules.WPN_FRAG_GRENADE, 1u16, 1u16)
+        input_key(mut rig.input, G, true)
+        let _ = throw_frame(mut rig)
+        rig.own.weapon.active_slot = game_rules.SLOT_GADGET
+        rig.own.weapon.switch_cooldown_ticks = 15u16
+        let _ = throw_frame(mut rig)
+        match leave {
+            0u8 => {
+                rig.own.vehicle_id = server.SERVER_VEHICLE_ENTITY_BASE
+            },
+            1u8 => {
+                rig.own.life_state = game_rules.LIFE_DOWNED
+            },
+            _ => reset_capture(mut rig.input),
+        }
+        let _ = throw_frame(mut rig)
+        rig.own.vehicle_id = 0u16
+        rig.own.life_state = game_rules.LIFE_ALIVE
+        rig.input.captured = true
+        frag_up(mut rig)
+        for _ in 0u64 .. 4u64 {
+            let (cmd, press) = throw_frame(mut rig)
+            require(
+                cmd.weapon_slot == game_rules.SLOT_PRIMARY && option.is_none(press),
+                "leaving the ground rules must bring the old weapon back with no throw pending",
+            )?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_the_throw_follows_its_custom_binding() -> Result[(), String] {
+    let mut rig = throw_rig(game_rules.WPN_FRAG_GRENADE, 1u16, 1u16)
+    rig.input.settings.bindings[2u64 * ACT_THROW] = 24u16
+    input_key(mut rig.input, G, true)
+    let (unbound, _) = throw_frame(mut rig)
+    require(unbound.weapon_slot == game_rules.SLOT_PRIMARY, "G must do nothing once rebound")?
+    input_key(mut rig.input, 24u32, true)
+    let (bound, _) = throw_frame(mut rig)
+    require(bound.weapon_slot == game_rules.SLOT_GADGET, "the rebound key must start the throw")?
+    frag_up(mut rig)
+    let (_, press) = throw_frame(mut rig)
+    require(option.is_some(press), "the rebound key's throw must fire the frag")
+}
