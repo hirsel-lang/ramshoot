@@ -1,4 +1,40 @@
-# Ramshoot 254-bot match server benchmark
+# Live combat profiling
+
+Run the release server locally from the repository root on Linux. Start with
+`deploy/prof.sh --soak /tmp/ramshoot-combat` to check the workload without
+profiling. For CPU comparisons, use a host with perf access.
+Choose a fresh output directory for each capture. Set `HIRSEL` to the pinned binary
+if it is outside `PATH`. The script needs Bash, awk and jq.
+
+```bash
+deploy/prof.sh /tmp/ramshoot-before
+# Repeat on the change with the same toolchain, host and CPU placement.
+deploy/prof.sh /tmp/ramshoot-after
+hirsel prof diff /tmp/ramshoot-before/server.hprof /tmp/ramshoot-after/server.hprof
+```
+
+The manual run drives 253 AI players for 2,400 ticks at 120 Hz with eight shards,
+fog of war and a fixed map seed. It binds an ephemeral loopback port. The script
+checks the 20 one-second status windows for the full population, continuous ticks
+and actual terrain edits. Profile mode also rejects degraded captures. On
+`19b2b163`, the maximum 65,408-byte stack sample can still truncate deep stacks.
+Keep the workload result separate from the CPU verdict. The separate release
+loopback law still checks real UDP clients and their datagrams.
+
+Read `workload.txt` for total overruns and worst lateness against scheduled ticks.
+Each p99 in `run.log` covers only that second. Use the phase maxima there to
+locate stalls and `inclusive.txt` for CPU costs. This recipe omits task tracing.
+On Hirsel `19b2b163`, enabling `--tasks` triggered a runtime panic in
+`hirsel-rt-kernel/src/prof.rs:188` during this workload.
+`summary.json` records sample quality and `context.txt` records the build,
+machine and CPU affinity. Set `SHIELD` to the actual isolation setup when using
+shielded CPUs. This label does not enforce isolation. Treat shared-host runs as
+diagnostics and keep wall-clock comparisons off CI.
+
+## Historical simulation benchmark
+
+The measurements below describe the older simulation kernel and its separate
+loopback workload. They do not establish current combat performance.
 
 Measured on 2026-12-02 on Linux x86-64, AMD Ryzen 9 5950X, with Hirsel `d3704d2902216f7b729720c39765a98a5bbaa1f1` and LLVM `--release`.
 The workspace pins `bitpack@0d14540a`, `math3d@33879685`, `voxel@a513615f`,

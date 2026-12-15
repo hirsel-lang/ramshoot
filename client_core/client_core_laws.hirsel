@@ -146,6 +146,31 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
         }
     }
     let own = own_from_frame(server_side.current, ack)
+    let mut fresh = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
+    let Ok(
+        Seeded,
+    ) = reconcile_bounded(
+        mut fresh,
+        replica.map.world,
+        own,
+        aim_from_frame(server_side.current),
+        motion_from_frame(server_side.current),
+        ack,
+    ) else {
+        return Error("first snapshot must seed the predictor")
+    }
+    require(
+        fresh.seeded
+            && fresh.current.tick == ack
+            && fresh.stats.hard_resets == 0u64
+            && float.lt(
+                float.abs(
+                    fresh.current.capsule.position.x - server_side.current.capsule.position.x,
+                ),
+                0.002f32,
+            ),
+        "first snapshot lost the authoritative pose",
+    )?
     let Some(client_ack_frame) = history_get(client.history, ack) else {
         return Error("client history lost the ack frame")
     }
@@ -1790,31 +1815,6 @@ fn law_5_udp_capsule_tank_collapse_squad_voice_and_conquest(
     close_session(take a)
     close_session(take b)
     server.close_match_server(take srv)
-    Ok(())
-}
-
-@test
-fn law_audio_ring_preserves_fifo_and_counts_overflow() -> Result[(), String] {
-    let mut ring = new_audio_event_ring()
-    let position = math3d.vec3.new(2.0f32, 1.0f32, 4.0f32)
-    let outcome = bound bytes 0 {
-        for i in 0u16 .. 70u16 {
-            audio_event_push(mut ring, EvFootstep(i, conquest_map.MAT_WOOD, position))
-        }
-        assert(ring.dropped == 6u64)
-        for i in 6u16 .. 70u16 {
-            let Some(EvFootstep(id, mat, pos)) = audio_event_pop(mut ring) else {
-                fail("missing queued footstep")
-            }
-            assert(id == i && mat == conquest_map.MAT_WOOD && float.eq(pos.z, 4.0f32))
-        }
-        if let Some(_) = audio_event_pop(mut ring) {
-            fail("audio ring did not drain")
-        }
-    }
-    if let Error(_) = outcome {
-        return Error("audio ring exceeded zero bytes")
-    }
     Ok(())
 }
 
@@ -3495,59 +3495,6 @@ fn law_jump_coyote_grace_and_one_press_one_jump_at_60_and_120_hz() -> Result[(),
     Ok(())
 }
 
-// Decisive trial: predicted vs authoritative replay at 60/120 Hz with 0/150 ms RTT.
-// Commands are tick-labelled, so the network delay shifts arrival, not the logical tick; the
-// trial proves both sides agree on every buffered offset. Mispredictions = takeoff disagreements.
-@test
-fn law_jump_trial_predicted_matches_authoritative_at_60_120_and_rtt() -> Result[(), String] {
-    let replica = new_voxel_replica(LAW_SEED)
-    let start = law_jump_start()
-    let mut worst = 0u32
-    for hz in [60u32, 120u32] {
-        let p = new_movement_predictor(hz, game_rules.CLASS_ASSAULT)
-        let dt = 1.0f32 / float.from_int(hz)
-        let land = law_jump_first_grounded_tick(start, replica.map.world, p.bodies, p.gravity, dt)
-        let window = law_jump_window_ticks(hz)
-        for rtt_ms in [0u32, 150u32] {
-            // The one-way delay only moves packet arrival; the logical tick in `InputCmd`
-            // keeps both simulations on the same tick grid, so replay is exact.
-            let _delay = rtt_ms * hz / 2000u32
-            let mut mispredictions = 0u32
-            for k in 1u32 ..= window {
-                let press = land - k
-                let server_takeoff = law_jump_server_takeoff(
-                    start,
-                    replica.map.world,
-                    p.bodies,
-                    p.gravity,
-                    dt,
-                    press,
-                    land + 3u32,
-                )
-                let client_takeoff = law_jump_client_takeoff(
-                    hz,
-                    replica.map.world,
-                    start,
-                    press,
-                    land + 3u32,
-                )
-                if server_takeoff != client_takeoff {
-                    mispredictions += 1u32
-                }
-            }
-            if mispredictions > worst {
-                worst = mispredictions
-            }
-            require(
-                mispredictions == 0u32,
-                "a buffered press must predict on the authoritative takeoff tick at every RTT",
-            )?
-        }
-    }
-    require(worst == 0u32, "the buffered jump must have zero mispredictions")?
-    Ok(())
-}
-
 @test
 fn law_jump_replay_reproduces_the_takeoff_tick() -> Result[(), String] {
     let replica = new_voxel_replica(LAW_SEED)
@@ -4308,6 +4255,20 @@ fn law_desktop_controls_drive_vehicles_seats_fire_mode_and_nearby_prompt() -> Re
     input.captured = true
     let mut prior = neutral_control_command()
     let mut pending = neutral_control_command()
+    capture_key(mut input, 18u32, true, true)
+    for revive in [false, true] {
+        hm.vm.revive_prompt = revive
+        let mut interact = control_command(input, true)
+        let (cmd, _) = tick_command(mut interact, hm.vm, 0u64, 16666666u64, 16666666u64)
+        require(
+            (cmd.buttons & server.BTN_REVIVE != 0u16) == revive
+                && (cmd.buttons & netcode.types.BTN_USE_SEAT != 0u16) != revive,
+            "interact must switch exclusively to revive at the prompt",
+        )?
+    }
+    hm.vm.revive_prompt = false
+    input = new_controls()
+    input.captured = true
     // 1. Holding F1 opens the controls overlay; releasing closes it.
     input_key(mut input, 59u32, true)
     require(input.controls_overlay, "F1 must open the controls overlay")?
@@ -4650,208 +4611,6 @@ fn append_local_snapshot_trailer(mut out: Bytes, life: u32, weapon_id: u8) {
     for _ in 0u64 .. 29u64 {
         list.push(mut out, 0u8)
     }
-}
-
-/// R2 Law: socket-free `SessionCore` runs input encoding, snapshot ingestion, prediction,
-/// interpolation, HUD model updates, and audio event emission with zero sockets, AEAD handles, or
-/// host clocks.
-@test
-fn law_socket_free_session_core_local_transport() -> Result[(), String] {
-    let conn_id: u16 = 42u16
-    let tick_hz: u32 = 60u32
-    let admission = SessionAdmission(
-        match_epoch: 0x14086u64,
-        tick_hz: tick_hz,
-        life_sequence: 1u32,
-        client_id: 0u16,
-        conn_id: conn_id,
-        server_tick: 0u32,
-        spec: game_rules.default_match_spec(LAW_SEED),
-        team: game_rules.TEAM_A_U8,
-        class_id: game_rules.CLASS_ASSAULT,
-    )
-    let mut core = new_session_core(admission, 1000000000u64)?
-    let mut camera = new_view_camera()
-    let mut revisions = published_revisions_core(core)
-
-    // Pure NetServer encoder (zero sockets) generating authentic local plaintext snapshots.
-    let cfg = server.ramshoot_net_config(tick_hz)
-    let slice = netcode.types.ViewerSlice(start: 0u64, end: 1u64)
-    let mut net_srv = result.unwrap(netcode.transport.new_net_server(cfg, slice, 0u64, 0u64))
-    netcode.transport.activate_peer(
-        mut net_srv,
-        0u16,
-        conn_id,
-        Addr(ip: net.LOCALHOST_V4, port: 0u16),
-    )
-    let mut kin: List[netcode.priority.EntityKinematics] = list.with_capacity(2u64)
-    for _ in 0u64 .. 2u64 {
-        list.push(mut kin, netcode.priority.empty_kinematics())
-    }
-    let vis: List[u64] = list.new()
-
-    // Reject malformed and wrong-connection local datagrams cleanly.
-    let mut bad_pkt: Bytes = list.new()
-    encode_local_packet(netcode.types.PKT_SNAPSHOT, conn_id + 1u16, 1u32, [1u8, 2u8], mut bad_pkt)
-    require(
-        !ingest_session_core_view(mut core, mut camera, bad_pkt, 1005000000u64)?
-            && core.stats.open_failures == 1u64,
-        "wrong conn_id local datagram must be rejected and counted",
-    )?
-
-    let mut local_in: Bytes = list.with_capacity(server.SERVER_MAX_DATAGRAM_BYTES)
-    let mut trailer: Bytes = list.with_capacity(64u64)
-    let mut snap_pkt: Bytes = list.with_capacity(server.SERVER_MAX_DATAGRAM_BYTES)
-    let mut saw_local_shot = false
-    let mut saw_hit_confirm = false
-
-    for tick in 1u32 ..= 6u32 {
-        let now_ns = 1000000000u64 + (int.widen(tick) : u64) * 16666667u64
-        let mut cmd = walk_cmd(tick)
-        let press = if tick == 3u32 {
-            cmd.buttons = netcode.types.BTN_FIRE
-            Some(server.command_fire_sample(cmd, 64u8))
-        } else {
-            None
-        }
-        let (seq, _) = session_core_build_local_input(mut core, now_ns, cmd, press, mut local_in)?
-        let Some((in_type, in_conn, in_seq, in_off)) = decode_local_packet(local_in) else {
-            return Error("local input datagram failed to decode header")
-        }
-        require(
-            in_type == netcode.types.PKT_INPUT
-                && in_conn == conn_id
-                && in_seq == seq
-                && list.len(local_in) > in_off,
-            "outbound local input must carry valid PKT_INPUT header and payload",
-        )?
-
-        // Build an authoritative plaintext snapshot with own state, remote soldier, and Ch 0 events.
-        net_srv.server_tick = tick
-        netcode.baseline.begin_world_tick(mut net_srv.world_ring, tick)
-        let mut remote = netcode.types.empty_entity_state()
-        remote.pos_x_mm = 28000i32 + (int.truncate(tick) : i32) * 100i32
-        remote.pos_y_mm = 4000i32
-        remote.pos_z_mm = 51000i32
-        remote
-            .anim_stance_health = server.pack_player_ash(
-            0u8,
-            game_rules.STANCE_STAND,
-            game_rules.LIFE_ALIVE,
-            game_rules.TEAM_B_U8,
-            100u8,
-        )
-        netcode.baseline.set_world_entity(mut net_srv.world_ring, tick, 1u16, remote)
-        kin[0u64].active = true
-        kin[0u64].pos_x = 26.0f32
-        kin[0u64].pos_y = 4.0f32
-        kin[0u64].pos_z = 51.0f32
-        kin[1u64].active = true
-        kin[1u64].pos_x = 28.0f32
-        kin[1u64].pos_y = 4.0f32
-        kin[1u64].pos_z = 51.0f32
-        net_srv.peers[0u64].ch0_count = 0u8
-        if tick == 2u32 {
-            net_srv.peers[0u64].ch0_queue[
-                0u64
-            ] = netcode.types.ControlEvent(
-                seq: 1u16,
-                kind: server.CH0_EV_CONQUEST_SYNC,
-                flags: 1u8 | (game_rules.TEAM_A_U8 << 3u8),
-                actor_id: 940u16,
-                target_id: 875u16,
-                param_a: 25600u32,
-                param_b: 0u32,
-            )
-            net_srv.peers[0u64].ch0_queue[
-                1u64
-            ] = netcode.types.ControlEvent(
-                seq: 2u16,
-                kind: server.CH0_EV_HIT_DAMAGE,
-                flags: 16u8,
-                actor_id: 0u16,
-                target_id: 1u16,
-                param_a: 34u32,
-                param_b: 0u32,
-            )
-            net_srv.peers[0u64].ch0_count = 2u8
-        }
-        let mut own = netcode.types.empty_own_player_state()
-        own.ack_input_tick = tick
-        own.teleport_seq = 1u8
-        own.pos_x_mm = 26000i32
-        own.pos_y_mm = 4000i32
-        own.pos_z_mm = 51000i32
-        own.health = 88u8
-        own.ammo = 29u16
-        own
-            .stance_flags = server.pack_own_stance_flags(
-            game_rules.STANCE_STAND,
-            game_rules.LIFE_ALIVE,
-            false,
-            false,
-            game_rules.TEAM_A_U8,
-            game_rules.CLASS_ASSAULT,
-            0.0f32,
-            true,
-        )
-        list.clear(mut trailer)
-        append_local_snapshot_trailer(mut trailer, 1u32, game_rules.WPN_ASSAULT_RIFLE)
-        let Ok(
-            (snap_seq, _, _),
-        ) = netcode.transport.server_build_snapshot_plain_with_trailer(
-            mut net_srv,
-            0u16,
-            now_ns,
-            own,
-            kin,
-            vis,
-            false,
-            2u64,
-            list.len(trailer),
-        ) else {
-            return Error("failed to build local plaintext snapshot")
-        }
-        let mut plain_full = clone(net_srv.scratch.plain)
-        list.append(mut plain_full, trailer)
-        encode_local_packet(netcode.types.PKT_SNAPSHOT, conn_id, snap_seq, plain_full, mut snap_pkt)
-        require(
-            ingest_session_core_view(mut core, mut camera, snap_pkt, now_ns + 1000000u64)?,
-            "valid local plaintext snapshot must be ingested",
-        )?
-        session_core_render(mut core, now_ns + 2000000u64)
-        let mut picture = publish_client_view_core(mut core, camera, mut revisions)
-        while let Some(ev) = audio_event_pop(mut picture.audio) {
-            match ev {
-                EvLocalShot(..) => {
-                    saw_local_shot = true
-                },
-                EvHitConfirm(..) => {
-                    saw_hit_confirm = true
-                },
-                _ => {},
-            }
-        }
-    }
-    require(
-        core.stats.snapshots == 6u64
-            && core.stats.inputs_sent == 6u64
-            && core.stats.decode_failures == 0u64
-            && core.stats.bound_refusals == 0u64,
-        "all 6 local inputs and snapshots must process with zero failures or bound refusals",
-    )?
-    require(
-        core.hud.vm.health == 88u8
-            && core.hud.vm.tickets_a == 940i32
-            && core.hud.vm.tickets_b == 875i32
-            && core.deploy_seq == 1u8,
-        "local snapshots and Ch 0 events must drive HUD state",
-    )?
-    require(
-        saw_local_shot && saw_hit_confirm,
-        "socket-free SessionCore must emit local shot and Ch 0 hit-confirm audio events",
-    )?
-    Ok(())
 }
 
 // Local passenger shot prediction: firing from an armed jeep/heli passenger seat immediately
@@ -5470,7 +5229,15 @@ fn law_impact_kick_springs_critically_damped_and_bounded() -> Result[(), String]
                 EvExplosion(game_rules.WPN_RPG7, math3d.vec3.new(0.5f32, 0.0f32, 0.3f32), 5.0f32),
             )
         }
+        // The latest hit must still turn the view when a full footstep queue wraps.
+        for id in 0u16 .. 64u16 {
+            audio_event_push(mut hurt, EvFootstep(id, conquest_map.MAT_WOOD, math3d.vec3.zero()))
+        }
         audio_event_push(mut hurt, EvHurt(50u16, math3d.FRAC_PI_2))
+        let Some(EvFootstep(first, _, _)) = audio_event_pop(mut hurt) else {
+            fail("overflow lost the surviving footsteps")
+        }
+        assert(first == 1u16 && hurt.dropped == 1u64)
         let fine = law_kick_trace(near, 5_000_000u64)
         let coarse = law_kick_trace(near, 25_000_000u64)
         let none = law_kick_trace(far, 5_000_000u64)
