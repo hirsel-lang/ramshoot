@@ -1706,6 +1706,9 @@ pub type HeldAnimInput: cross {
     // The local accepted-discharge edge. It also starts a grenade throw, a charge placement or a
     // detonator click, so a tap plays its whole action and a held trigger plays it once.
     shot_sequence: Option[u32],
+    // Rounds ready in the weapon in hand (its predicted magazine). A frag hand with none, and none
+    // coming up from the pouch, is empty: it rests below the view and holds no frag.
+    in_hand: u16,
     // How hard a held tool is in use, 0 to 1: the repair tool against a hull.
     equipment_action: f32,
     // Lower the model when the caller's camera-to-wall query reports an obstruction.
@@ -1764,6 +1767,10 @@ pub opaque type HeldAnimState {
     hold_w: f32,
     // Rises while a reload, throw, placement or tool use owns the hands; it keeps sprint carry off.
     busy: f32,
+    // How far an empty frag hand is lowered, 0 (frag in hand) to 1 (below the view).
+    stow: f32,
+    // The longest remaining tick count seen in the reload readying a frag, for its progress.
+    ready_total: u16,
 }
 
 pub type AnimatedHeldPose: cross {
@@ -1813,6 +1820,8 @@ pub fn new_held_anim_state() -> HeldAnimState noalloc {
         action_s: 0.0f32,
         hold_w: 0.0f32,
         busy: 0.0f32,
+        stow: 0.0f32,
+        ready_total: 0u16,
     )
 }
 
@@ -1829,6 +1838,18 @@ const HELD_ACTION_CLICK: u8 = 3u8
 pub const HELD_THROW_HANDOFF_S: f32 = 0.34f32
 
 pub const HELD_THROW_END_S: f32 = 0.86f32
+
+// An empty frag hand lowers, or a frag handed in by other means rises, over this long.
+const HELD_STOW_S: f32 = 0.25f32
+
+// How far the frag body and lever slide on their joints when the hand holds none: well outside
+// the view. Held models cast no shadow, so nothing of them shows.
+const HELD_FRAG_AWAY_M: f32 = 3.0f32
+
+/// Whether the drawn frag body has left the hand in `pose` (a grenade pose only).
+pub fn held_frag_out_of_hand(pose: AnimatedRigPose) -> bool noalloc {
+    float.ge(pose.joints[3].slide, HELD_FRAG_AWAY_M)
+}
 
 const HELD_CLICK_END_S: f32 = 0.16f32
 
@@ -1864,22 +1885,41 @@ fn held_throw_pose(t: f32) -> HeldThrowPose noalloc {
     let cock = anim_ramp(t, 0.0f32, 0.05f32)
     let whip = anim_ramp(t, 0.04f32, 0.13f32)
     let follow = anim_ramp(t, 0.10f32, HELD_THROW_HANDOFF_S)
-    let back = anim_ramp(t, 0.52f32, HELD_THROW_END_S)
+    let back = held_throw_back(t)
     let cocked = point(0.035f32, 0.10f32, 0.12f32)
     let released = point(-0.02f32, 0.07f32, -0.17f32)
-    let lowered = point(-0.10f32, -0.36f32, -0.05f32)
+    let low = held_throw_lowered()
+    let lowered = low.offset
     HeldThrowPose(
         offset: point(
             held_throw_key(cocked.x, released.x, lowered.x, cock, whip, follow, back),
             held_throw_key(cocked.y, released.y, lowered.y, cock, whip, follow, back),
             held_throw_key(cocked.z, released.z, lowered.z, cock, whip, follow, back),
         ),
-        pitch: held_throw_key(0.62f32, -0.42f32, -0.95f32, cock, whip, follow, back),
-        roll: held_throw_key(0.34f32, -0.08f32, -0.30f32, cock, whip, follow, back),
-        yaw: held_throw_key(-0.10f32, 0.08f32, 0.16f32, cock, whip, follow, back),
+        pitch: held_throw_key(0.62f32, -0.42f32, low.pitch, cock, whip, follow, back),
+        roll: held_throw_key(0.34f32, -0.08f32, low.roll, cock, whip, follow, back),
+        yaw: held_throw_key(-0.10f32, 0.08f32, low.yaw, cock, whip, follow, back),
         pin: anim_ramp(t, 0.0f32, 0.03f32) * (1.0f32 - anim_ramp(t, 0.04f32, 0.09f32)),
         clear: anim_ramp(t, 0.02f32, 0.09f32) * (1.0f32 - back),
         lever: anim_ramp(t, 0.08f32, 0.13f32) * (1.0f32 - back),
+    )
+}
+
+// How far the throw has risen back from its follow-through, 0 to 1.
+fn held_throw_back(t: f32) -> f32 noalloc {
+    anim_ramp(t, 0.52f32, HELD_THROW_END_S)
+}
+
+// The follow-through below the view, where an empty hand also rests.
+fn held_throw_lowered() -> HeldThrowPose noalloc {
+    HeldThrowPose(
+        offset: point(-0.10f32, -0.36f32, -0.05f32),
+        pitch: -0.95f32,
+        roll: -0.30f32,
+        yaw: 0.16f32,
+        pin: 0.0f32,
+        clear: 0.0f32,
+        lever: 0.0f32,
     )
 }
 
@@ -2315,6 +2355,8 @@ fn held_pose_rules(
         input.weapon_id = game_rules.WPN_FRAG_GRENADE
         input.optic = game_rules.OPTIC_STOCK
         input.remaining_reload_ticks = 0u16
+        // The row is the next slot's; this hand's frag is the one in flight.
+        input.in_hand = 0u16
         input.ads_blend = 0.0f32
         duration_ticks = None
         scope_w = 0.0f32
@@ -2381,6 +2423,30 @@ fn held_pose_rules(
             state.action_s = 0.0f32
         }
     }
+    // A frag hand is empty once its frag has gone and none is coming up. It rests where the
+    // throw's follow-through leaves it, and rises with the frag as a reload readies one.
+    let readying = mesh == RIG_GRENADE && input.remaining_reload_ticks > 0u16
+    state.ready_total = if readying {
+        order.max(state.ready_total, input.remaining_reload_ticks)
+    } else {
+        0u16
+    }
+    let stow_target = if mesh != RIG_GRENADE || input.in_hand > 0u16 {
+        0.0f32
+    } else if readying {
+        let total: f32 = float.from_int(state.ready_total)
+        let left: f32 = float.from_int(input.remaining_reload_ticks)
+        1.0f32 - anim_ramp((total - left) / total, 0.35f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+    state.stow = if switched {
+        stow_target
+    } else if float.gt(stow_target, state.stow) {
+        std.float.min_f32(stow_target, state.stow + dt / HELD_STOW_S)
+    } else {
+        std.float.max_f32(stow_target, state.stow - dt / HELD_STOW_S)
+    }
     let hold_target = if mesh == RIG_C4 {
         anim_saturate(input.equipment_action)
     } else {
@@ -2392,6 +2458,7 @@ fn held_pose_rules(
         std.float.max_f32(hold_target, state.hold_w - dt / 0.16f32)
     }
     let hands_busy = reloading
+        || readying
         || state.action == HELD_ACTION_THROW
         || state.action == HELD_ACTION_PLACE
         || float.gt(state.hold_w, 0.0f32)
@@ -2701,13 +2768,26 @@ fn held_pose_rules(
             0.0f32
         },
     )
-    pitch += throw.pitch
-    roll += throw.roll
-    position = math3d.vec3.add(position, throw.offset)
+    // An empty hand holds the follow-through instead of rising back; mid-throw it only takes over
+    // as the throw would rise.
+    let low = held_throw_lowered()
+    let stow = anim_smooth(state.stow)
+        * if state.action == HELD_ACTION_THROW {
+            held_throw_back(state.action_s)
+        } else {
+            1.0f32
+        }
+    pitch += throw.pitch + low.pitch * stow
+    roll += throw.roll + low.roll * stow
+    position = math3d.vec3.add(
+        position,
+        math3d.vec3.add(throw.offset, math3d.vec3.scale(low.offset, stow)),
+    )
     let yaw = (input.base_yaw + state.sway_yaw) * hip_weight
         + reload.yaw
         + sprint_yaw * sprint
         + throw.yaw
+        + low.yaw * stow
     position = math3d.vec3.add(
         position,
         math3d.vec3.add(
@@ -2787,6 +2867,21 @@ fn held_pose_rules(
     pose.joints[3].rotation = reload.mag.rotation
     pose.joints[3].slide = reload.mag.slide
     pose.joints[12] = action_joint
+    if mesh == RIG_GRENADE {
+        // The accepted throw puts the frag in flight on its own tick, so the hand is empty from
+        // the edge on and the arm carries the motion; after the throw it stays empty until a
+        // frag is readied.
+        let gone = if state.action == HELD_ACTION_THROW
+            && float.lt(state.action_s, HELD_THROW_HANDOFF_S) {
+            true
+        } else {
+            input.in_hand == 0u16 && !readying
+        }
+        if gone {
+            pose.joints[3].slide = HELD_FRAG_AWAY_M
+            pose.joints[12].slide = HELD_FRAG_AWAY_M
+        }
+    }
     pose.joints[13].rotation = anim_rot_x(-0.28f32 * state.trigger_pull)
     let left_reach = std.float.max_f32(reload.left_to_mag, reload.left_to_action)
     pose.joints[8]
