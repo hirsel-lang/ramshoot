@@ -147,6 +147,10 @@ pub type Effects {
     tick_hz: u32,
     // Switchable player flashlight cone state (clipped via 1 CPU DDA query per frame).
     flashlight_on: bool,
+    // The newest predicted frag's flight (its legs' seed and the shot's time), and the throws the
+    // server did not keep that were already taken back.
+    local_frag: Option[(u32, f32)],
+    rollbacks: u16,
 }
 
 pub fn fx_particle(
@@ -230,6 +234,8 @@ pub fn new_effects() -> Effects {
         dropped: 0u64,
         tick_hz: 120u32,
         flashlight_on: false,
+        local_frag: None,
+        rollbacks: 0u16,
     )
 }
 
@@ -610,6 +616,34 @@ fn fx_spawn_rocket(
     }
 }
 
+const FX_FRAG_COLOR: u32 = 0xff2c3238u32
+
+// The longest frag flight `tracer_path` draws: 16 legs of 1/8 s.
+const FX_FRAG_FLIGHT_S: f32 = 2.0f32
+
+/// Takes the newest predicted frag's flight off screen once for each throw the server did not
+/// keep, so it never flies on beside the frag back in hand.
+pub fn fx_take_throw_rollbacks(mut fx: Effects, rollbacks: u16) noalloc {
+    if rollbacks == fx.rollbacks {
+        return
+    }
+    fx.rollbacks = rollbacks
+    let Some((seed, shot_s)) = fx.local_frag else {
+        return
+    }
+    fx.local_frag = None
+    for i in 0u64 .. FX_COMBAT {
+        let p = fx.particles[i]
+        if p.kind == FX_TRACER
+            && p.color == FX_FRAG_COLOR
+            && p.seed == seed
+            && float.ge(p.birth, shot_s)
+            && float.le(p.birth, shot_s + FX_FRAG_FLIGHT_S) {
+            fx.particles[i].life = 0.0f32
+        }
+    }
+}
+
 // A thrown frag on its server flight: a small dark body along each leg of `tracer_path`.
 fn fx_spawn_frag(mut fx: Effects, e: FxEvent, solid: scoped[view] fn(math3d.Vec3) -> bool noalloc) {
     let path = tracer_path(e.pos, e.dir, game_rules.WPN_FRAG_GRENADE, fx.tick_hz, solid)
@@ -626,7 +660,7 @@ fn fx_spawn_frag(mut fx: Effects, e: FxEvent, solid: scoped[view] fn(math3d.Vec3
                 leg.life_s,
                 leg.accel,
                 0.05f32,
-                0xff2c3238u32,
+                FX_FRAG_COLOR,
                 seed,
                 0.05f32,
             ),
@@ -1680,6 +1714,14 @@ fn fx_prepare(
                 ),
             )
             event.kind = FX_FLASH
+            if event.weapon_id == game_rules.WPN_FRAG_GRENADE {
+                // A seed no other spawn shares tags our frag's legs.
+                let _ = fx_rand(mut fx)
+                fx.local_frag = Some((fx.seed, event.time_s))
+                fx_spawn_from_pool(mut fx, event, pool, cam.pos_m)
+                let _ = fx_rand(mut fx)
+                continue
+            }
         }
         fx_spawn_from_pool(mut fx, event, pool, cam.pos_m)
     }
@@ -2033,6 +2075,68 @@ fn law_weapon_fx_emit_distinct_particles() -> Result[(), String] {
         } else if brass != 0u64 || smoke != 0u64 || streak != 0u64 {
             return Error("a placed charge must not emit firearm effects")
         }
+    }
+    Ok(())
+}
+
+fn live_frag_legs(fx: Effects) -> u64 noalloc {
+    let mut legs = 0u64
+    for i in 0u64 .. FX_COMBAT {
+        let p = fx.particles[i]
+        if p.kind == FX_TRACER && p.color == FX_FRAG_COLOR && float.gt(p.life, 0.0f32) {
+            legs += 1u64
+        }
+    }
+    legs
+}
+
+// Our frag the server never threw leaves the sky once, at its rollback. A remote frag thrown in
+// the same frame keeps flying, and so does a later frag of ours until its own rollback.
+@test
+fn law_a_rolled_back_frag_leaves_the_sky_and_others_keep_flying() -> Result[(), String] {
+    let mut fx = new_effects()
+    let mut scene = client_render.new_scene_buffers()
+    scene.tick_hz = 60u32
+    let pool = client_render.new_chunk_page_pool(16u32, 4u64)
+    let iv = client_core.new_interp_view()
+    let eye = math3d.vec3.new(2.25f32, 2.25f32, 2.25f32)
+    let cam = client_render.CameraParams(
+        pos_m: eye,
+        yaw_rad: 0.0f32,
+        pitch_rad: 0.0f32,
+        fov_y_deg: 75.0f32,
+        aspect: 1.6f32,
+        z_near: 0.1f32,
+        z_far: 200.0f32,
+        cull_widen_rad: 0.0f32,
+    )
+    let dir = math3d.vec3.unit_x()
+    let away = math3d.vec3.new(6.0f32, 2.25f32, 2.25f32)
+    fx_queue_weapon(mut fx, FX_FLASH, away, dir, 1.0f32, game_rules.WPN_FRAG_GRENADE)
+    fx_prepare_view(mut fx, pool, cam, scene, iv, 1.0f32)
+    let remote = live_frag_legs(fx)
+    fx_queue_weapon(mut fx, FX_FLASH, away, dir, 1.0f32, game_rules.WPN_FRAG_GRENADE)
+    fx_queue_weapon(mut fx, FX_LOCAL_FIRE, eye, dir, 1.0f32, game_rules.WPN_FRAG_GRENADE)
+    fx_prepare_view(mut fx, pool, cam, scene, iv, 1.0f32)
+    let thrown = live_frag_legs(fx)
+    fx_take_throw_rollbacks(mut fx, 1u16)
+    let kept = live_frag_legs(fx)
+    if remote == 0u64 || thrown <= 2u64 * remote || kept != 2u64 * remote {
+        return Error(
+            "a rollback must take back only our frag: remote=\(remote) thrown=\(thrown) kept=\(kept)",
+        )
+    }
+    fx_queue_weapon(mut fx, FX_LOCAL_FIRE, eye, dir, 1.0f32, game_rules.WPN_FRAG_GRENADE)
+    fx_prepare_view(mut fx, pool, cam, scene, iv, 1.0f32)
+    let again = live_frag_legs(fx)
+    fx_take_throw_rollbacks(mut fx, 1u16)
+    let once = live_frag_legs(fx)
+    fx_take_throw_rollbacks(mut fx, 2u16)
+    let second = live_frag_legs(fx)
+    if again != thrown || once != thrown || second != kept {
+        return Error(
+            "each rollback must take back one frag once: again=\(again) once=\(once) second=\(second)",
+        )
     }
     Ok(())
 }
