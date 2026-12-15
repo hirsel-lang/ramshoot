@@ -1,0 +1,751 @@
+const E2E_DT_NS: u64 = 16666667u64
+
+fn e2e_now(tick: u64) -> u64 {
+    tick * E2E_DT_NS
+}
+
+fn e2e_cfg(match_id: u64) -> server.MatchServerConfig {
+    server.MatchServerConfig(
+        match_id: match_id,
+        spec: game_rules.default_match_spec(LAW_SEED),
+        zone: "eu-central",
+        tick_hz: 60u32,
+        shards: 1u64,
+        bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+        cookie_k0: 0x7300000000000001u64,
+        cookie_k1: 0x7300000000000002u64,
+        ticket_key: b"ramshoot-wave-e2e-law-ticket-key",
+        enable_fow: true,
+        max_slots_per_source: 254u16,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+}
+
+fn e2e_idle_cmd() -> netcode.types.InputCmd {
+    netcode.types.InputCmd(
+        tick: 0u32,
+        yaw_q16: 0u16,
+        pitch_q16: 0i16,
+        move_x: 0i8,
+        move_y: 0i8,
+        buttons: 0u16,
+        weapon_slot: game_rules.SLOT_PRIMARY,
+        subtick_fire: 0u8,
+    )
+}
+
+fn e2e_controls(light: bool, taps: u16) -> WaveControls {
+    WaveControls(held: 0u16, taps: taps, preset_up: false, preset_down: false, light: light)
+}
+
+// send: the session builds this tick's input (false is a starved tick at the server).
+// deliver: the built datagram reaches the server. receive: the server's snapshot reaches the
+// session.
+type E2ELink {
+    send: bool,
+    deliver: bool,
+    receive: bool,
+}
+
+fn e2e_up() -> E2ELink {
+    E2ELink(send: true, deliver: true, receive: true)
+}
+
+fn e2e_place(mut srv: server.MatchServer, pid: u64, x: f32, y: f32, z: f32) {
+    let ch = server.default_player_capsule(math3d.vec3.new(x, y, z), 0.0f32)
+    game_rules.set_player_position(mut srv.rules, pid, x, y, z)
+    srv.peer_chars[pid] = ch
+    srv.peer_last_px[pid] = x
+    srv.peer_last_py[pid] = y
+    srv.peer_last_pz[pid] = z
+    srv.peer_air[pid] = server.AIR_STATE_NONE
+}
+
+fn e2e_line(srv: server.MatchServer) -> Result[(f32, f32, f32, f32), String] {
+    let half = conquest_map.VOXEL_SIZE_M
+    let ground = conquest_map.GROUND_TOP_Y
+    for x in 236i32 ..= 248i32 {
+        for y in ground .. ground + 5i32 {
+            require(!voxel.world_is_solid(srv.map.world, x, y, 96i32), "e2e line is not open air")?
+        }
+    }
+    let y = float.from_int(ground) * half
+    let z = (float.from_int(96i32) + 0.5f32) * half
+    Ok((236.5f32 * half, 248.5f32 * half, y, z))
+}
+
+fn e2e_smoke_between(mut host: server.MatchCore) -> bool {
+    let cell = server.PlumeCell(x: 242i32, y: conquest_map.GROUND_TOP_Y + 2i32, z: 96i32)
+    option
+        .is_some(server.plumes_spawn_smoke(
+        mut host.srv.plumes,
+        host.srv.map.world,
+        cell,
+        host.srv.server_tick,
+        host.srv.tick_hz,
+    ))
+}
+
+fn e2e_send(
+    mut host: server.MatchCore,
+    mut s: SessionCore,
+    addr: Addr,
+    now: u64,
+    deliver: bool,
+) -> Result[(), String] {
+    let mut out: Bytes = list.new()
+    let _ = session_core_build_local_input(mut s, now, e2e_idle_cmd(), None, mut out)?
+    if deliver {
+        let _ = server.match_core_ingest_plain(mut host, addr, out, now)
+    }
+    Ok(())
+}
+
+fn e2e_tick(
+    mut host: server.MatchCore,
+    tick: u64,
+    mut a: SessionCore,
+    a_addr: Addr,
+    la: E2ELink,
+    mut b: SessionCore,
+    b_addr: Addr,
+    lb: E2ELink,
+) -> Result[(), String] {
+    let now = e2e_now(tick)
+    if la.send {
+        e2e_send(mut host, mut a, a_addr, now, la.deliver)?
+    }
+    if lb.send {
+        e2e_send(mut host, mut b, b_addr, now, lb.deliver)?
+    }
+    let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+    let out = server.match_core_step_tick(mut host, now)
+    require(out.report.bound_zero_ok, "an e2e tick allocated")?
+    for packet in out.packets {
+        if packet.to == a_addr {
+            if la.receive {
+                let _ = session_core_ingest_local_datagram(mut a, packet.data, now)?
+            }
+        } else if packet.to == b_addr {
+            if lb.receive {
+                let _ = session_core_ingest_local_datagram(mut b, packet.data, now)?
+            }
+        }
+    }
+    session_core_render(mut a, now)
+    session_core_render(mut b, now)
+    Ok(())
+}
+
+fn e2e_run(
+    mut host: server.MatchCore,
+    start: u64,
+    n: u64,
+    mut a: SessionCore,
+    a_addr: Addr,
+    mut b: SessionCore,
+    b_addr: Addr,
+) -> Result[u64, String] {
+    let mut tick = start
+    for _ in 0u64 .. n {
+        tick += 1u64
+        e2e_tick(mut host, tick, mut a, a_addr, e2e_up(), mut b, b_addr, e2e_up())?
+    }
+    Ok(tick)
+}
+
+fn e2e_row(s: SessionCore, id: u64) -> Option[game_rules.VisibleActor] {
+    let v = session_core_visible_actors(s)
+    for i in 0u64 .. int.widen(v.count) {
+        let p: u64 = int.widen(v.rows[i].player)
+        if p == id {
+            return Some(v.rows[i])
+        }
+    }
+    None
+}
+
+fn e2e_lit(r: Option[game_rules.VisibleActor]) -> bool {
+    match r {
+        Some(v) => v.flags & game_rules.ACTOR_FLASHLIGHT != 0u8,
+        None => false,
+    }
+}
+
+fn e2e_server_light(host: server.MatchCore, id: u64) -> bool {
+    host.srv.wave[0].rows[id].flags & game_rules.WAVE_FLASHLIGHT != 0u16
+}
+
+fn e2e_in_view(s: SessionCore, id: u64) -> bool {
+    for i in 0u64 .. int.widen(s.iv.count) {
+        let e: u64 = int.widen(s.iv.entities[i].entity_id)
+        if e == id {
+            return true
+        }
+    }
+    false
+}
+
+fn e2e_pair(
+    mut host: server.MatchCore,
+    a_addr: Addr,
+    b_addr: Addr,
+    nonce: u64,
+) -> Result[(server.ConnectResponse, server.ConnectResponse), String] {
+    let ra = server.match_core_admit_local(
+        mut host,
+        a_addr,
+        nonce,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Ash",
+        0u64,
+    )
+    let rb = server.match_core_admit_local(
+        mut host,
+        b_addr,
+        nonce + 1u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        "Elm",
+        0u64,
+    )
+    require(
+        ra.accepted
+            && rb.accepted
+            && ra.team == game_rules.TEAM_A_U8
+            && rb.team == game_rules.TEAM_B_U8,
+        "e2e setup: one soldier per team was not admitted",
+    )?
+    let (xa, xb, y, z) = e2e_line(host.srv)?
+    e2e_place(mut host.srv, int.widen(ra.client_id), xa, y, z)
+    e2e_place(mut host.srv, int.widen(rb.client_id), xb, y, z)
+    Ok((ra, rb))
+}
+
+@test
+fn law_e2e_flashlight_reaches_owner_and_seeing_enemy_only() -> Result[(), String] {
+    let mut host = server.match_core_open(e2e_cfg(73000001u64), 0u64)
+    let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41801u16)
+    let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41802u16)
+    let (ra, rb) = e2e_pair(mut host, a_addr, b_addr, 1801u64)?
+    let a_id: u64 = int.widen(ra.client_id)
+    let mut a = new_session_core(admission_from_connect_response(ra), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(rb), 0u64)?
+    let mut tick = e2e_run(mut host, 0u64, 90u64, mut a, a_addr, mut b, b_addr)?
+    require(
+        host.srv.rules.combatants.life_state[a_id] == game_rules.LIFE_ALIVE,
+        "e2e setup: A is not alive",
+    )?
+    let lv0 = session_core_light(a, e2e_now(tick))
+    require(
+        option.is_some(session_core_wave_owner(a, e2e_now(tick))) && !lv0.requested && !lv0.granted,
+        "baseline: A must hold a current owner record with no light asked or granted",
+    )?
+    let r0 = e2e_row(b, a_id)
+    require(
+        option.is_some(r0)
+            && !e2e_lit(r0)
+            && e2e_in_view(
+                b,
+                a_id,
+            ), "baseline: B must see A's actor row unlit (row=\(option.is_some(r0)) inview=\(e2e_in_view(b, a_id)))",
+    )?
+    require(option.is_none(e2e_row(a, a_id)), "a viewer must never get its own actor row")?
+    session_core_set_wave_controls(mut a, e2e_controls(true, 0u16), NoInteract)
+    let mut srv_on: u64 = 0u64
+    let mut own_on: u64 = 0u64
+    let mut b_on: u64 = 0u64
+    for k in 1u64 ..= 30u64 {
+        tick += 1u64
+        e2e_tick(mut host, tick, mut a, a_addr, e2e_up(), mut b, b_addr, e2e_up())?
+        if srv_on == 0u64 && e2e_server_light(host, a_id) {
+            srv_on = k
+        }
+        if own_on == 0u64 && session_core_light(a, e2e_now(tick)).granted {
+            own_on = k
+        }
+        if b_on == 0u64 && e2e_lit(e2e_row(b, a_id)) {
+            b_on = k
+        }
+    }
+    let lv1 = session_core_light(a, e2e_now(tick))
+    require(
+        srv_on != 0u64
+            && own_on != 0u64
+            && b_on != 0u64
+            && lv1.requested
+            && lv1
+                .granted, "on: server=\(srv_on) own=\(own_on) enemy=\(b_on) requested=\(lv1.requested) granted=\(lv1.granted)",
+    )?
+    session_core_set_wave_controls(mut a, e2e_controls(false, 0u16), NoInteract)
+    let mut own_off: u64 = 0u64
+    let mut b_off: u64 = 0u64
+    for k in 1u64 ..= 30u64 {
+        tick += 1u64
+        e2e_tick(mut host, tick, mut a, a_addr, e2e_up(), mut b, b_addr, e2e_up())?
+        if own_off == 0u64 && !session_core_light(a, e2e_now(tick)).granted {
+            own_off = k
+        }
+        let r = e2e_row(b, a_id)
+        if b_off == 0u64 && option.is_some(r) && !e2e_lit(r) {
+            b_off = k
+        }
+    }
+    require(
+        own_off != 0u64
+            && b_off != 0u64
+            && !e2e_server_light(host, a_id)
+            && !session_core_light(a, e2e_now(tick))
+                .requested, "off: own=\(own_off) enemy=\(b_off)",
+    )?
+    // Hidden: light on, B sees it lit, then smoke between them.
+    session_core_set_wave_controls(mut a, e2e_controls(true, 0u16), NoInteract)
+    tick = e2e_run(mut host, tick, 20u64, mut a, a_addr, mut b, b_addr)?
+    require(e2e_lit(e2e_row(b, a_id)), "hide setup: B does not see A lit")?
+    require(e2e_smoke_between(mut host), "hide setup: smoke did not spawn")?
+    let mut gone: u64 = 0u64
+    let mut lit_hidden_ticks: u64 = 0u64
+    let mut raw_tick: u32 = 0u32
+    let mut raw_updates: u64 = 0u64
+    for k in 1u64 ..= 60u64 {
+        tick += 1u64
+        e2e_tick(mut host, tick, mut a, a_addr, e2e_up(), mut b, b_addr, e2e_up())?
+        let r = e2e_row(b, a_id)
+        if gone == 0u64 && option.is_none(r) {
+            gone = k
+            raw_tick = b.wave[0].actor_ticks[a_id]
+        }
+        if gone != 0u64 && option.is_some(r) {
+            lit_hidden_ticks += 1u64
+        }
+        // Received on the wire, whatever the getter filters: nothing about A while hidden.
+        if gone != 0u64 && k > gone + 2u64 && b.wave[0].actor_ticks[a_id] != raw_tick {
+            raw_updates += 1u64
+            raw_tick = b.wave[0].actor_ticks[a_id]
+        }
+    }
+    require(
+        gone != 0u64
+            && lit_hidden_ticks == 0u64
+            && raw_updates == 0u64
+            && session_core_light(a, e2e_now(tick))
+                .granted, "hidden: B lost A's row at k=\(gone), row back while hidden \(lit_hidden_ticks) ticks, rows received while hidden \(raw_updates), A granted=\(session_core_light(a, e2e_now(tick)).granted) inview=\(e2e_in_view(b, a_id))",
+    )?
+    // Switched off while hidden; the row B gets back must be unlit.
+    session_core_set_wave_controls(mut a, e2e_controls(false, 0u16), NoInteract)
+    let mut back: u64 = 0u64
+    let mut stale_lit: u64 = 0u64
+    for k in 1u64 ..= 600u64 {
+        tick += 1u64
+        e2e_tick(mut host, tick, mut a, a_addr, e2e_up(), mut b, b_addr, e2e_up())?
+        let r = e2e_row(b, a_id)
+        if option.is_some(r) {
+            if back == 0u64 {
+                back = k
+            }
+            if e2e_lit(r) {
+                stale_lit += 1u64
+            }
+        }
+        if back != 0u64 && k > back + 10u64 {
+            break
+        }
+    }
+    require(
+        back != 0u64
+            && stale_lit
+                == 0u64, "reappear: row back at k=\(back), lit while off \(stale_lit) ticks",
+    )
+}
+
+@test
+fn law_e2e_downed_light_request_is_refused_and_shown_as_refused() -> Result[(), String] {
+    let mut host = server.match_core_open(e2e_cfg(73000002u64), 0u64)
+    let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41803u16)
+    let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41804u16)
+    let (ra, rb) = e2e_pair(mut host, a_addr, b_addr, 1803u64)?
+    let a_id: u64 = int.widen(ra.client_id)
+    let b_id: u64 = int.widen(rb.client_id)
+    let mut a = new_session_core(admission_from_connect_response(ra), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(rb), 0u64)?
+    let mut tick = e2e_run(mut host, 0u64, 90u64, mut a, a_addr, mut b, b_addr)?
+    session_core_set_wave_controls(mut a, e2e_controls(true, 0u16), NoInteract)
+    tick = e2e_run(mut host, tick, 20u64, mut a, a_addr, mut b, b_addr)?
+    require(session_core_light(a, e2e_now(tick)).granted, "setup: A's light was never granted")?
+    host.srv.rules.combatants.hp[a_id] = 5i32
+    let _ = game_rules.apply_damage(
+        mut host.srv.rules,
+        int.truncate(b_id),
+        int.truncate(a_id),
+        game_rules.WPN_ASSAULT_RIFLE,
+        6.0f32,
+        game_rules.HitTorso,
+    )
+    tick = e2e_run(mut host, tick, 2u64, mut a, a_addr, mut b, b_addr)?
+    let life = host.srv.rules.combatants.life_state[a_id]
+    require(life == game_rules.LIFE_DOWNED, "setup: A is not downed (life=\(life))")?
+    // Ask again while downed: release and press the switch.
+    session_core_set_wave_controls(mut a, e2e_controls(false, 0u16), NoInteract)
+    tick = e2e_run(mut host, tick, 3u64, mut a, a_addr, mut b, b_addr)?
+    session_core_set_wave_controls(mut a, e2e_controls(true, 0u16), NoInteract)
+    let mut granted_ticks: u64 = 0u64
+    let mut refused_ticks: u64 = 0u64
+    let mut b_lit: u64 = 0u64
+    let mut b_casualty: u64 = 0u64
+    for _ in 0u64 .. 30u64 {
+        tick += 1u64
+        e2e_tick(mut host, tick, mut a, a_addr, e2e_up(), mut b, b_addr, e2e_up())?
+        if host.srv.rules.combatants.life_state[a_id] != game_rules.LIFE_DOWNED {
+            break
+        }
+        let lv = session_core_light(a, e2e_now(tick))
+        if lv.granted {
+            granted_ticks += 1u64
+        }
+        if lv.requested
+            && !lv.granted
+            && option.is_some(session_core_wave_owner(a, e2e_now(tick))) {
+            refused_ticks += 1u64
+        }
+        let r = e2e_row(b, a_id)
+        if e2e_lit(r) {
+            b_lit += 1u64
+        }
+        if let Some(v) = r {
+            if v.flags & game_rules.ACTOR_CASUALTY != 0u8 {
+                b_casualty += 1u64
+            }
+        }
+    }
+    require(
+        granted_ticks == 0u64
+            && refused_ticks >= 25u64
+            && b_lit == 0u64
+            && b_casualty
+                >= 25u64, "granted=\(granted_ticks) refused=\(refused_ticks) enemy_lit=\(b_lit) enemy_casualty=\(b_casualty) server_row_light=\(e2e_server_light(host, a_id))",
+    )
+}
+
+@test
+fn law_e2e_departed_light_never_reaches_the_reused_slot() -> Result[(), String] {
+    let mut host = server.match_core_open(e2e_cfg(73000003u64), 0u64)
+    let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41805u16)
+    let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41806u16)
+    let r_addr = Addr(ip: net.LOCALHOST_V4, port: 41807u16)
+    let (ra, rb) = e2e_pair(mut host, a_addr, b_addr, 1805u64)?
+    let a_id: u64 = int.widen(ra.client_id)
+    let mut a = new_session_core(admission_from_connect_response(ra), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(rb), 0u64)?
+    let mut tick = e2e_run(mut host, 0u64, 90u64, mut a, a_addr, mut b, b_addr)?
+    session_core_set_wave_controls(mut a, e2e_controls(true, 0u16), NoInteract)
+    tick = e2e_run(mut host, tick, 20u64, mut a, a_addr, mut b, b_addr)?
+    let Some(old) = e2e_row(b, a_id) else {
+        return Error("setup: B has no row for A")
+    }
+    require(e2e_lit(Some(old)), "setup: B does not see A lit")?
+    let a_pos = (
+        host.srv.rules.combatants.px[a_id],
+        host.srv.rules.combatants.py[a_id],
+        host.srv.rules.combatants.pz[a_id],
+    )
+    let now = e2e_now(tick)
+    wave_send_raw(mut host, mut a, a_addr, netcode.types.PKT_DISCONNECT, list.new(), now)
+    let rr = server.match_core_admit_local(
+        mut host,
+        r_addr,
+        1899u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Yew",
+        now,
+    )
+    let r_id: u64 = int.widen(rr.client_id)
+    require(rr.accepted && r_id == a_id, "setup: the newcomer did not take A's slot")?
+    let (px, py, pz) = a_pos
+    e2e_place(mut host.srv, r_id, px, py, pz)
+    let mut r = new_session_core(admission_from_connect_response(rr), now)?
+    let mut stale_lit: u64 = 0u64
+    let mut stale_gen: u64 = 0u64
+    let mut first_new: u64 = 0u64
+    let mut own_gen_ok: u64 = 0u64
+    let mut own_seen: u64 = 0u64
+    for k in 1u64 ..= 120u64 {
+        tick += 1u64
+        e2e_tick(mut host, tick, mut r, r_addr, e2e_up(), mut b, b_addr, e2e_up())?
+        let occ = host.srv.round[0].occupant[r_id]
+        if let Some(v) = e2e_row(b, r_id) {
+            if v.generation == occ && first_new == 0u64 {
+                first_new = k
+            }
+            if v.generation != occ {
+                stale_gen += 1u64
+            }
+            if e2e_lit(Some(v)) {
+                stale_lit += 1u64
+            }
+        }
+        if let Some(o) = session_core_wave_owner(r, e2e_now(tick)) {
+            own_seen += 1u64
+            if o.generation == occ && o.generation != old.generation {
+                own_gen_ok += 1u64
+            }
+        }
+    }
+    require(
+        stale_lit == 0u64
+            && stale_gen == 0u64
+            && first_new != 0u64
+            && own_seen > 0u64
+            && own_gen_ok == own_seen
+            && !session_core_light(r, e2e_now(tick))
+                .granted, "lit=\(stale_lit) old_gen=\(stale_gen) first_new=\(first_new) own=\(own_gen_ok)/\(own_seen) old_gen_id=\(old.generation)",
+    )
+}
+
+fn e2e_flares(host: server.MatchCore) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. 64u64 {
+        if let Some(e) = host.srv.wave[0].pool.slots[i] {
+            if e.shape.kind == game_rules.ObjectFlare {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+fn e2e_flare_in(set: game_rules.UtilitySet, owner: u64) -> bool {
+    for i in 0u64 .. int.widen(set.count) {
+        let o: u64 = int.widen(set.rows[i].owner)
+        if set.rows[i].kind == game_rules.ObjectFlare && o == owner {
+            return true
+        }
+    }
+    false
+}
+
+fn e2e_seat_pilot(mut host: server.MatchCore, pid: u64) -> Result[u32, String] {
+    for v in 0u32 .. host.srv.battlefield.slot_count {
+        if host.srv.battlefield.slots[v].kind == conquest_map.Heli
+            && host.srv.battlefield.slots[v].active
+            && !host.srv.battlefield.slots[v].destroyed {
+            if vehicles.enter_seat(mut host.srv.battlefield, v, int.truncate(pid), 0u64)
+                == vehicles.Seated {
+                return Ok(v)
+            }
+        }
+    }
+    Error("setup: no free heli pilot seat")
+}
+
+@test
+fn law_e2e_one_ability_press_one_flare_and_its_expiry() -> Result[(), String] {
+    let mut host = server.match_core_open(e2e_cfg(73000004u64), 0u64)
+    let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41808u16)
+    let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41809u16)
+    let (ra, rb) = e2e_pair(mut host, a_addr, b_addr, 1808u64)?
+    let a_id: u64 = int.widen(ra.client_id)
+    let mut a = new_session_core(admission_from_connect_response(ra), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(rb), 0u64)?
+    let mut tick = e2e_run(mut host, 0u64, 30u64, mut a, a_addr, mut b, b_addr)?
+    let _ = e2e_seat_pilot(mut host, a_id)?
+    tick = e2e_run(mut host, tick, 60u64, mut a, a_addr, mut b, b_addr)?
+    require(
+        a.predictor.current.vehicle_id != 0u16,
+        "setup: the pilot's session never learned its seat",
+    )?
+    require(e2e_flares(host) == 0u64, "setup: a flare before the press")?
+    session_core_set_wave_controls(
+        mut a,
+        e2e_controls(false, game_rules.WAVE_ABILITY_PRESS),
+        NoInteract,
+    )
+    // Re-asserting the levels before the next input must neither drop nor double the tap.
+    session_core_set_wave_controls(mut a, e2e_controls(false, 0u16), NoInteract)
+    let mut press_ticks: u64 = 0u64
+    let lost = E2ELink(send: true, deliver: false, receive: true)
+    let starved = E2ELink(send: false, deliver: false, receive: true)
+    for k in 0u64 .. 20u64 {
+        tick += 1u64
+        let la = if k == 1u64 {
+            lost
+        } else if k >= 2u64 && k < 10u64 {
+            starved
+        } else {
+            e2e_up()
+        }
+        e2e_tick(mut host, tick, mut a, a_addr, la, mut b, b_addr, e2e_up())?
+        if host.srv.wave[0].rows[a_id].flags & game_rules.WAVE_ABILITY_PRESS != 0u16 {
+            press_ticks += 1u64
+        }
+    }
+    let flares = e2e_flares(host)
+    require(
+        press_ticks == 1u64
+            && flares == 1u64, "press: server press ticks=\(press_ticks) flares=\(flares)",
+    )?
+    let mut seen_at: u64 = 0u64
+    for k in 1u64 ..= 10u64 {
+        tick += 1u64
+        e2e_tick(mut host, tick, mut a, a_addr, e2e_up(), mut b, b_addr, e2e_up())?
+        if seen_at == 0u64
+            && e2e_flare_in(session_core_utility_snapshot(a, e2e_now(tick)).objects, a_id) {
+            seen_at = k
+        }
+    }
+    require(seen_at != 0u64, "appear: the pilot never saw its own flare")?
+    // 400 ms with every snapshot to the pilot lost.
+    let deaf = E2ELink(send: true, deliver: true, receive: false)
+    let mut still: u64 = 0u64
+    for _ in 0u64 .. 24u64 {
+        tick += 1u64
+        e2e_tick(mut host, tick, mut a, a_addr, deaf, mut b, b_addr, e2e_up())?
+    }
+    let snap = session_core_utility_snapshot(a, e2e_now(tick))
+    if e2e_flare_in(snap.objects, a_id) {
+        still = 1u64
+    }
+    let owner_after_loss = option.is_some(session_core_wave_owner(a, e2e_now(tick)))
+    let light_owner = option.is_some(snap.owner)
+    let granted_after_loss = session_core_light(a, e2e_now(tick)).granted
+    // Refresh brings it back; the flare ends three seconds after it was placed.
+    tick = e2e_run(mut host, tick, 3u64, mut a, a_addr, mut b, b_addr)?
+    let back = e2e_flare_in(session_core_utility_snapshot(a, e2e_now(tick)).objects, a_id)
+    let mut client_gone: u64 = 0u64
+    let mut server_gone: u64 = 0u64
+    for k in 1u64 ..= 240u64 {
+        tick += 1u64
+        e2e_tick(mut host, tick, mut a, a_addr, e2e_up(), mut b, b_addr, e2e_up())?
+        if client_gone == 0u64
+            && !e2e_flare_in(session_core_utility_snapshot(a, e2e_now(tick)).objects, a_id) {
+            client_gone = k
+        }
+        if server_gone == 0u64 && e2e_flares(host) == 0u64 {
+            server_gone = k
+        }
+    }
+    require(
+        still == 0u64
+            && !owner_after_loss
+            && !light_owner
+            && !granted_after_loss
+            && back
+            && client_gone != 0u64
+            && server_gone
+                != 0u64, "expiry: shown after 400 ms of loss=\(still) owner_after_loss=\(owner_after_loss) snapshot_owner_after_loss=\(light_owner) granted_after_loss=\(granted_after_loss) back=\(back) client_gone=\(client_gone) server_gone=\(server_gone)",
+    )
+}
+
+@test
+fn law_e2e_udp_light_on_and_off(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let now_ms: u64 = 20000u64
+    let match_id: u64 = 73000005u64
+    let key = b"ramshoot-wave-e2e-law-ticket-key"
+    let Ok(take srv_r) = server.new_match_server(network, clk, tasks, e2e_cfg(match_id)) else {
+        return Error("failed to bind MatchServer")
+    }
+    let mut srv = take srv_r
+    let t0 = fleet_control.grant_join_ticket(
+        key,
+        match_id,
+        1u64,
+        "e2e-alpha",
+        "Tester",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_grant_context(srv.match_epoch, 1u8),
+    )
+    let mut s0 = connect_session(
+        network,
+        clk,
+        mut srv,
+        take t0,
+        0xE801u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    let t1 = fleet_control.grant_join_ticket(
+        key,
+        match_id,
+        2u64,
+        "e2e-bravo",
+        "Tester",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_grant_context(srv.match_epoch, 2u8),
+    )
+    let mut s1 = connect_session(
+        network,
+        clk,
+        mut srv,
+        take t1,
+        0xE802u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    let a_id: u64 = int.widen(s0.core.client_id)
+    let b_id: u64 = int.widen(s1.core.client_id)
+    let (xa, xb, y, z) = e2e_line(srv)?
+    e2e_place(mut srv, a_id, xa, y, z)
+    e2e_place(mut srv, b_id, xb, y, z)
+    let mut on_own: u32 = 0u32
+    let mut on_enemy: u32 = 0u32
+    let mut off_own: u32 = 0u32
+    let mut off_enemy: u32 = 0u32
+    for t in 1u32 ..= 150u32 {
+        if t == 60u32 {
+            session_core_set_wave_controls(mut s0.core, e2e_controls(true, 0u16), NoInteract)
+        }
+        if t == 105u32 {
+            session_core_set_wave_controls(mut s0.core, e2e_controls(false, 0u16), NoInteract)
+        }
+        let _ = session_send_ordered_input(mut s0, clk, e2e_idle_cmd(), None)?
+        let _ = session_send_ordered_input(mut s1, clk, e2e_idle_cmd(), None)?
+        let _ = server.server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
+        let _ = server.server_step_fow(mut srv, now_ms + int.widen(t) * 16u64)
+        let rep = server.server_step_and_send_scheduled_tick(mut srv)
+        require(rep.bound_zero_ok, "tick allocated")?
+        let _ = session_poll(mut s0, clk, 2000000u64)?
+        let _ = session_poll(mut s1, clk, 2000000u64)?
+        session_render(mut s0, clk)
+        session_render(mut s1, clk)
+        let granted = session_core_light(s0.core, host.mono_ns(clk)).granted
+        let lit = e2e_lit(e2e_row(s1.core, a_id))
+        if t >= 60u32 && t < 105u32 {
+            if granted && on_own == 0u32 {
+                on_own = t - 59u32
+            }
+            if lit && on_enemy == 0u32 {
+                on_enemy = t - 59u32
+            }
+        }
+        if t >= 105u32 {
+            if !granted && off_own == 0u32 {
+                off_own = t - 104u32
+            }
+            if !lit && option.is_some(e2e_row(s1.core, a_id)) && off_enemy == 0u32 {
+                off_enemy = t - 104u32
+            }
+        }
+    }
+    let snaps0 = s0.core.stats.snapshots
+    let snaps1 = s1.core.stats.snapshots
+    close_session(take s0)
+    close_session(take s1)
+    server.close_match_server(take srv)
+    require(
+        on_own != 0u32
+            && on_enemy != 0u32
+            && off_own != 0u32
+            && off_enemy
+                != 0u32, "udp: on own=\(on_own) enemy=\(on_enemy) off own=\(off_own) enemy=\(off_enemy) snaps=\(snaps0)/\(snaps1)",
+    )
+}

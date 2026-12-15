@@ -38,6 +38,11 @@ pub type SquadActionsState: cross {
     /// consumed by Voice/HUD relay to purge departed-member radio & marker state.
     radio_invalidated_gen: Inline[u32, 254],
     marker_invalidated_gen: Inline[u32, 254],
+    /// Bumped whenever a slot changes occupant, so a seat refilled in place still changes the roster.
+    seat_gen: Inline[u32, 254],
+    /// The squad rows and member seat generations the current team versions describe.
+    published: Inline[game_rules.SquadRow, 64],
+    published_gen: Inline[Inline[u32, 5], 64],
 }
 
 fn empty_op_cache() -> SquadOpCache noalloc {
@@ -57,6 +62,17 @@ pub fn new_squad_actions_state() -> SquadActionsState noalloc {
         rate: [empty_rate_state(); 254],
         radio_invalidated_gen: [0u32; 254],
         marker_invalidated_gen: [0u32; 254],
+        seat_gen: [0u32; 254],
+        published: [empty_squad_row(); 64],
+        published_gen: [[0u32; 5]; 64],
+    )
+}
+
+fn empty_squad_row() -> game_rules.SquadRow noalloc {
+    game_rules.SquadRow(
+        leader: game_rules.WAVE_NONE,
+        locked: false,
+        members: [game_rules.WAVE_NONE; 5],
     )
 }
 
@@ -69,6 +85,7 @@ pub fn reset_player_squad_actions(mut state: SquadActionsState, pid: u64) noallo
     state.rate[pid] = empty_rate_state()
     state.radio_invalidated_gen[pid] = int.wrapping_add(state.radio_invalidated_gen[pid], 1u32)
     state.marker_invalidated_gen[pid] = int.wrapping_add(state.marker_invalidated_gen[pid], 1u32)
+    state.seat_gen[pid] = int.wrapping_add(state.seat_gen[pid], 1u32)
 }
 
 fn squad_op_slot(op: game_rules.CommandOp) -> Option[u64] noalloc {
@@ -82,35 +99,58 @@ fn squad_op_slot(op: game_rules.CommandOp) -> Option[u64] noalloc {
     }
 }
 
-fn squad_page_of(team: u8, sid: u64) -> Option[u8] noalloc {
+fn live_squad_row(srv: MatchServer, sid: u64) -> game_rules.SquadRow noalloc {
+    let sq = srv.rules.squads.squads[sid]
+    if sq.member_count == 0u8 {
+        return empty_squad_row()
+    }
+    let mut members = [game_rules.WAVE_NONE; 5]
+    let mc: u64 = order.min(int.widen(sq.member_count), game_rules.MAX_SQUAD_MEMBERS)
+    for k in 0u64 .. mc {
+        members[k] = int.truncate(sq.members[k])
+    }
+    game_rules.SquadRow(leader: int.truncate(sq.leader_id), locked: sq.locked, members: members)
+}
+
+/// Brings `team`'s roster version up to the live squads: any changed row, leader, lock or seat
+/// occupant marks its page dirty and bumps the version once. Whatever moved a squad, the next
+/// page and the next command's staleness check see it. Returns the version.
+pub fn reconcile_team_roster(
+    srv: MatchServer,
+    mut state: SquadActionsState,
+    team: u8,
+) -> u32 noalloc {
     let base = game_rules.squad_team_base(team)
-    if base >= game_rules.MAX_SQUADS || sid < base || sid >= base + game_rules.SQUADS_PER_TEAM {
-        return None
-    }
-    Some(int.truncate((sid - base) / ROSTER_ROWS_PER_PAGE))
-}
-
-fn mark_team_page_dirty(mut state: SquadActionsState, team: u8, sid: u64) noalloc {
-    if team != game_rules.TEAM_A_U8 && team != game_rules.TEAM_B_U8 {
-        return
-    }
-    if let Some(page) = squad_page_of(team, sid) {
-        let ti: u64 = int.widen(team)
-        state.dirty_pages[ti] = state.dirty_pages[ti] | (1u8 << page)
-    }
-}
-
-fn bump_team_roster_version(mut state: SquadActionsState, team: u8) noalloc {
-    if team != game_rules.TEAM_A_U8 && team != game_rules.TEAM_B_U8 {
-        return
+    if base >= game_rules.MAX_SQUADS {
+        return 0u32
     }
     let ti: u64 = int.widen(team)
-    let next = int.wrapping_add(state.team_version[ti], 1u32)
-    state.team_version[ti] = if next == 0u32 {
-        1u32
-    } else {
-        next
+    let mut changed = false
+    for sid in base .. base + game_rules.SQUADS_PER_TEAM {
+        let row = live_squad_row(srv, sid)
+        let mut gens = [0u32; 5]
+        for k in 0u64 .. game_rules.MAX_SQUAD_MEMBERS {
+            if row.members[k] != game_rules.WAVE_NONE {
+                gens[k] = state.seat_gen[int.widen(row.members[k])]
+            }
+        }
+        if row != state.published[sid] || gens != state.published_gen[sid] {
+            state.published[sid] = row
+            state.published_gen[sid] = gens
+            let page: u8 = int.truncate((sid - base) / ROSTER_ROWS_PER_PAGE)
+            state.dirty_pages[ti] = state.dirty_pages[ti] | (1u8 << page)
+            changed = true
+        }
     }
+    if changed {
+        let next = int.wrapping_add(state.team_version[ti], 1u32)
+        state.team_version[ti] = if next == 0u32 {
+            1u32
+        } else {
+            next
+        }
+    }
+    state.team_version[ti]
 }
 
 pub fn team_roster_version(state: SquadActionsState, team: u8) -> u32 noalloc {
@@ -279,7 +319,7 @@ pub fn handle_squad_command(
         }
     }
     // Atomic team roster version check: stale mutations never apply.
-    let cur_ver = state.team_version[int.widen(team)]
+    let cur_ver = reconcile_team_roster(srv, mut state, team)
     if cmd.generation != cur_ver {
         let res = game_rules.CommandResult(
             op: cmd.op,
@@ -308,6 +348,7 @@ pub fn handle_squad_command(
     if status == game_rules.CommandApplied {
         state.rate[pid] = rate_copy
     }
+    let _ = reconcile_team_roster(srv, mut state, team)
     state.op_cache[pid][op_slot] = SquadOpCache(last_request: cmd.request, last_status: status)
     game_rules.CommandResult(op: cmd.op, request: cmd.request, status: status)
 }
@@ -331,7 +372,6 @@ fn apply_squad_command_inner(
             if old_sid < game_rules.MAX_SQUADS {
                 game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, pid)
                 invalidate_departed_member(mut srv, mut state, pid)
-                mark_team_page_dirty(mut state, team, old_sid)
             }
             if !game_rules.squad_join(
                 mut srv.rules.squads,
@@ -341,8 +381,6 @@ fn apply_squad_command_inner(
             ) {
                 return game_rules.CommandFull
             }
-            mark_team_page_dirty(mut state, team, int.widen(new_sid_u8))
-            bump_team_roster_version(mut state, team)
             game_rules.CommandApplied
         },
         JoinSquad => {
@@ -357,7 +395,6 @@ fn apply_squad_command_inner(
             if old_sid < game_rules.MAX_SQUADS {
                 game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, pid)
                 invalidate_departed_member(mut srv, mut state, pid)
-                mark_team_page_dirty(mut state, team, old_sid)
             }
             if !game_rules.squad_join(
                 mut srv.rules.squads,
@@ -367,8 +404,6 @@ fn apply_squad_command_inner(
             ) {
                 return game_rules.CommandFull
             }
-            mark_team_page_dirty(mut state, team, int.widen(target_u8))
-            bump_team_roster_version(mut state, team)
             game_rules.CommandApplied
         },
         LeaveSquad => {
@@ -377,8 +412,6 @@ fn apply_squad_command_inner(
             }
             game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, pid)
             invalidate_departed_member(mut srv, mut state, pid)
-            mark_team_page_dirty(mut state, team, old_sid)
-            bump_team_roster_version(mut state, team)
             game_rules.CommandApplied
         },
         LockSquad => {
@@ -389,8 +422,6 @@ fn apply_squad_command_inner(
             if !game_rules.squad_set_locked(mut srv.rules.squads, old_sid_u8, pid16, locked) {
                 return game_rules.CommandForbidden
             }
-            mark_team_page_dirty(mut state, team, old_sid)
-            bump_team_roster_version(mut state, team)
             game_rules.CommandApplied
         },
         PromotePlayer => {
@@ -408,8 +439,6 @@ fn apply_squad_command_inner(
             if !game_rules.squad_promote_leader(mut srv.rules.squads, old_sid_u8, pid16, target16) {
                 return game_rules.CommandInvalid
             }
-            mark_team_page_dirty(mut state, team, old_sid)
-            bump_team_roster_version(mut state, team)
             game_rules.CommandApplied
         },
         _ => game_rules.CommandInvalid,
@@ -419,12 +448,7 @@ fn apply_squad_command_inner(
 /// Auto-fills a connecting player or bot into the lowest unlocked, non-party-reserved squad on
 /// `team` with an open seat, or allocates the lowest empty squad if all active ones are full or
 /// locked. Preserves 32 squads/team and 5 seats/squad.
-pub fn squad_auto_fill_open(
-    mut srv: MatchServer,
-    mut state: SquadActionsState,
-    slot: u64,
-    team: u8,
-) -> Option[u8] noalloc {
+pub fn squad_auto_fill_open(mut srv: MatchServer, slot: u64, team: u8) -> Option[u8] noalloc {
     let base = game_rules.squad_team_base(team)
     if base >= game_rules.MAX_SQUADS {
         return None
@@ -442,8 +466,6 @@ pub fn squad_auto_fill_open(
                 slot,
                 int.truncate(sid),
             ) {
-                mark_team_page_dirty(mut state, team, sid)
-                bump_team_roster_version(mut state, team)
                 return Some(int.truncate(sid))
             }
         }
@@ -453,8 +475,6 @@ pub fn squad_auto_fill_open(
         return None
     }
     if game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, slot, empty_id) {
-        mark_team_page_dirty(mut state, team, int.widen(empty_id))
-        bump_team_roster_version(mut state, team)
         Some(empty_id)
     } else {
         None
@@ -484,9 +504,9 @@ pub fn find_replaceable_bot_respecting_locks(
     None
 }
 
-/// Builds a wire-valid Tag 5 `RosterPage` (`page` in 0..3) for `team`.
+/// Builds a wire-valid Tag 5 `RosterPage` (`page` in 0..3) for `team` from the rows its version
+/// describes; `reconcile_team_roster` first to publish the live squads.
 pub fn build_team_roster_page(
-    srv: MatchServer,
     state: SquadActionsState,
     team: u8,
     page: u8,
@@ -499,31 +519,10 @@ pub fn build_team_roster_page(
     if version == 0u32 {
         return None
     }
-    let mut rows = [
-        game_rules.SquadRow(
-            leader: game_rules.WAVE_NONE,
-            locked: false,
-            members: [game_rules.WAVE_NONE; 5],
-        ); 8
-    ]
+    let mut rows = [empty_squad_row(); 8]
     let page_base = base + (int.widen(page) : u64) * ROSTER_ROWS_PER_PAGE
     for r in 0u64 .. ROSTER_ROWS_PER_PAGE {
-        let sq = srv.rules.squads.squads[page_base + r]
-        if sq.member_count == 0u8 {
-            continue
-        }
-        let mut members = [game_rules.WAVE_NONE; 5]
-        let mc: u64 = order.min(int.widen(sq.member_count), game_rules.MAX_SQUAD_MEMBERS)
-        for k in 0u64 .. mc {
-            members[k] = int.truncate(sq.members[k])
-        }
-        rows[
-            r
-        ] = game_rules.SquadRow(
-            leader: int.truncate(sq.leader_id),
-            locked: sq.locked,
-            members: members,
-        )
+        rows[r] = state.published[page_base + r]
     }
     let built = game_rules.RosterPage(version: version, page: page, squads: rows)
     if !wave_roster_valid(built) {

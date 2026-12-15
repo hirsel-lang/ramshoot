@@ -252,8 +252,6 @@ pub fn bandage_progress_from_q8(q: u8) -> f32 noalloc {
 
 const DRIVER_HULL_BYTES: u64 = 10u64
 
-const INPUT_AIM_BYTES: u64 = 9u64
-
 const INPUT_PRESS_BYTES: u64 = 9u64
 
 pub fn empty_input_fire() -> InputFire noalloc {
@@ -282,34 +280,51 @@ pub fn command_fire_sample(cmd: netcode.types.InputCmd, fraction: u8) -> FireSam
     FireSample(tick_fraction: fraction, raw_yaw_q16: cmd.yaw_q16, raw_pitch_q16: cmd.pitch_q16)
 }
 
-fn append_dated_input_trailer(
+pub type WaveRowAt: key + cross {
+    tick: u32,
+    row: game_rules.WaveInput,
+}
+
+pub fn empty_wave_row_at() -> WaveRowAt noalloc {
+    WaveRowAt(tick: 0u32, row: game_rules.empty_wave_input())
+}
+
+// Every bundled command carries its own row, and every redundant press its own dated sample.
+pub fn append_dated_input_trailer(
     mut cli: netcode.transport.NetClient,
     life: u32,
     receipt_ack: u32,
     presses: Inline[InputFire, 64],
+    rows: Inline[WaveRowAt, 64],
 ) -> bool {
     let (ncount, nids) = netcode.baseline.collect_nacks(cli.baselines)
     let bundle = netcode.input.build_input_bundle(cli.input_ring, 0u8, 0u8, ncount, nids)
-    let mut count = 0u8
+    let mut input = WaveInputs(
+        aim: InputAim(
+            life: life,
+            receipt_ack: receipt_ack,
+            count: 0u64,
+            presses: [empty_input_fire(); 16],
+        ),
+        rows: [game_rules.empty_wave_input(); 16],
+    )
     for i in 0u64 .. int.widen(bundle.cmd_count) {
         let cmd = bundle.cmds[i]
+        let at = (int.widen(cmd.tick) : u64) & 63u64
+        if rows[at].tick != cmd.tick {
+            return false
+        }
+        input.rows[i] = rows[at].row
         if cmd.buttons & BTN_FIRE_PRESS == 0u16 {
             continue
         }
-        let press = presses[(int.widen(cmd.tick) : u64) & 63u64]
-        if press.tick != cmd.tick {
+        if presses[at].tick != cmd.tick {
             return false
         }
-        push_u32_le(mut cli.scratch.plain, press.tick)
-        push_u16_le(mut cli.scratch.plain, press.sample.raw_yaw_q16)
-        push_u16_le(mut cli.scratch.plain, int.truncate(press.sample.raw_pitch_q16))
-        let _ = list.push_within(mut cli.scratch.plain, press.sample.tick_fraction)
-        count += 1u8
+        input.aim.presses[input.aim.count] = presses[at]
+        input.aim.count += 1u64
     }
-    push_u32_le(mut cli.scratch.plain, life)
-    push_u32_le(mut cli.scratch.plain, receipt_ack)
-    let _ = list.push_within(mut cli.scratch.plain, count)
-    true
+    append_wave_inputs(mut cli.scratch.plain, bundle, input)
 }
 
 // The trailer follows netcode's byte-padded payload. Every redundant press carries its command
@@ -321,8 +336,9 @@ pub fn seal_dated_input(
     life: u32,
     receipt_ack: u32,
     presses: Inline[InputFire, 64],
+    rows: Inline[WaveRowAt, 64],
 ) -> bool {
-    if !append_dated_input_trailer(mut cli, life, receipt_ack, presses) {
+    if !append_dated_input_trailer(mut cli, life, receipt_ack, presses, rows) {
         return false
     }
     result.is_ok(netcode.transport.client_seal_input(mut cli, mut sealer, seq))
@@ -336,8 +352,9 @@ pub fn pack_dated_input_plain(
     life: u32,
     receipt_ack: u32,
     presses: Inline[InputFire, 64],
+    rows: Inline[WaveRowAt, 64],
 ) -> bool {
-    if !append_dated_input_trailer(mut cli, life, receipt_ack, presses) {
+    if !append_dated_input_trailer(mut cli, life, receipt_ack, presses, rows) {
         return false
     }
     let plain_len = list.len(cli.scratch.plain)
@@ -360,42 +377,6 @@ pub fn pack_dated_input_plain(
         }
     }
     true
-}
-
-fn read_input_aim(src: Bytes) -> Option[(u64, InputAim)] noalloc {
-    let n = list.len(src)
-    if n <= INPUT_AIM_BYTES {
-        return None
-    }
-    let count: u64 = int.widen(src[n - 1u64])
-    let footer = n - INPUT_AIM_BYTES
-    if count > 16u64 || footer <= count * INPUT_PRESS_BYTES {
-        return None
-    }
-    let start = footer - count * INPUT_PRESS_BYTES
-    let mut presses: Inline[InputFire, 16] = [empty_input_fire(); 16]
-    for i in 0u64 .. count {
-        let at = start + i * INPUT_PRESS_BYTES
-        presses[
-            i
-        ] = InputFire(
-            tick: read_u32_le(src, at),
-            sample: FireSample(
-                tick_fraction: src[at + 8u64],
-                raw_yaw_q16: read_u16_le(src, at + 4u64),
-                raw_pitch_q16: int.truncate(read_u16_le(src, at + 6u64)),
-            ),
-        )
-    }
-    Some((
-        start,
-        InputAim(
-            life: read_u32_le(src, footer),
-            receipt_ack: read_u32_le(src, footer + 4u64),
-            count: count,
-            presses: presses,
-        ),
-    ))
 }
 
 // A unit normal as the wire's three signed bytes (x 127, rounded).
@@ -679,7 +660,7 @@ fn motion_bit(on: bool, bit: u8) -> u8 noalloc {
 }
 
 // The trailer `encode_snapshots` seals after the netcode payload: receipt, aim footer, remote
-// shots, world.
+// shots, world, result records.
 fn append_snapshot_trailer(
     mut out: Bytes,
     aim: AimBaseline,
@@ -688,10 +669,14 @@ fn append_snapshot_trailer(
     viewer: u64,
     sees: scoped[view] fn(u64) -> bool noalloc,
     world: SnapshotWorld,
+    wave: WaveSuffix,
 ) noalloc {
     append_snapshot_aim(mut out, aim, receipt)
     append_snapshot_shots(mut out, shots, viewer, sees)
     append_snapshot_world(mut out, world)
+    if !append_wave_suffix(mut out, wave) {
+        assert(append_wave_suffix(mut out, empty_wave_suffix()))
+    }
 }
 
 const SNAPSHOT_TRAILER_CAPACITY: u64 = SNAPSHOT_AIM_BYTES
@@ -707,6 +692,8 @@ const SNAPSHOT_TRAILER_CAPACITY: u64 = SNAPSHOT_AIM_BYTES
     + OWNER_VAULT_BYTES
     + 2u64
     + SNAPSHOT_PLUME_RECORDS_CAP * PLUME_WIRE_RECORD_BYTES
+    + WAVE_SUFFIX_CAP
+    + 1u64
 
 fn snapshot_world_bytes(src: Bytes) -> Option[u64] noalloc {
     let n = list.len(src)
@@ -763,6 +750,13 @@ pub fn empty_snapshot_world() -> SnapshotWorld noalloc {
         motion: None,
         plumes: None,
     )
+}
+
+// Removes the result records that end a snapshot, leaving the trailer the readers below expect.
+pub fn take_snapshot_wave(mut src: Bytes) -> Option[WaveSuffix] noalloc {
+    let (prefix, wave) = split_wave_suffix(src)?
+    list.truncate(mut src, prefix)
+    Some(wave)
 }
 
 // Reads the world section that ends a snapshot. Call it, and `read_snapshot_shots`, before
@@ -991,12 +985,23 @@ pub fn read_snapshot_aim(
     Some((at, aim, Some(ShotReceipt(launch: launch, impact: impact))))
 }
 
-fn read_netcode_input(
-    plain: Bytes,
-    seq: u32,
-) -> Result[(netcode.types.AckHeader, netcode.types.InputBundle), netcode.types.WireError] noalloc {
+pub type DatedInput: cross {
+    prefix: u64,
+    ack: netcode.types.AckHeader,
+    bundle: netcode.types.InputBundle,
+    input: WaveInputs,
+}
+
+// The netcode prefix ends where its reader stopped, rounded up to the writer's padding byte.
+fn read_dated_input(plain: Bytes, seq: u32) -> Option[DatedInput] noalloc {
     let mut reader = bitpack.reader(plain)
-    let ack = netcode.wire.read_ack_header(mut reader, seq)?
-    let bundle = netcode.wire.read_input_bundle(mut reader, SERVER_MAX_ENTITIES)?
-    Ok((ack, bundle))
+    let Ok(ack) = netcode.wire.read_ack_header(mut reader, seq) else {
+        return None
+    }
+    let Ok(bundle) = netcode.wire.read_input_bundle(mut reader, SERVER_MAX_ENTITIES) else {
+        return None
+    }
+    let prefix = (bitpack.bits_read(reader) + 7u64) / 8u64
+    let input = decode_wave_inputs(plain, prefix, bundle)?
+    Some(DatedInput(prefix: prefix, ack: ack, bundle: bundle, input: input))
 }

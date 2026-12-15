@@ -1,0 +1,188 @@
+fn reset_law_flare(slot: u8, x: i16, end_tick: u32) -> game_rules.UtilityObject {
+    game_rules.UtilityObject(
+        slot: slot,
+        generation: 1u16,
+        kind: game_rules.ObjectFlare,
+        owner: 7u8,
+        flags: game_rules.OBJECT_ACTIVE,
+        p0: game_rules.WavePoint(x: x, y: 60i16, z: 640i16),
+        p1: game_rules.WavePoint(x: 0i16, y: 0i16, z: 0i16),
+        end_tick: end_tick,
+    )
+}
+
+fn reset_law_draws(rig: client_render.RigFrame, mesh: u32) -> u32 {
+    match client_render.rig_draw_span(rig, mesh) {
+        Some(span) => span.bucket_count,
+        None => 0u32,
+    }
+}
+
+fn reset_law_camera() -> client_render.CameraParams {
+    client_render.CameraParams(
+        pos_m: math3d.vec3.new(64.0f32, 6.0f32, 64.0f32),
+        yaw_rad: 0.0f32,
+        pitch_rad: -0.3f32,
+        fov_y_deg: 90.0f32,
+        aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1f32,
+        z_far: 512.0f32,
+        cull_widen_rad: 0.08f32,
+    )
+}
+
+// A flare the viewer stops receiving, one past its end tick and a set that expired all go dark on
+// the next sync; none keeps shining for the rest of its burn.
+@test
+fn law_flare_lights_end_with_their_replicated_objects() -> Result[(), String] {
+    let pool = client_render.new_chunk_page_pool(64u32, 16u64)
+    let scene = client_render.new_scene_buffers()
+    let cam = reset_law_camera()
+    let mut both = client_core.new_utility_view().objects
+    both.count = 2u8
+    both.rows[0] = reset_law_flare(3u8, 700i16, 600u32)
+    both.rows[1] = reset_law_flare(5u8, 760i16, 600u32)
+    let mut one = both
+    one.count = 1u8
+    let none = client_core.new_utility_view().objects
+    let mut fx = new_effects()
+    let proof = bound bytes 0 {
+        night_lights_sync_utilities(mut fx, both, 2.0f32, 120u32, 60u32)
+        fx_prepare(mut fx, pool, cam, scene, 2.0f32)
+        let lit_both = fx.light_count
+        night_lights_sync_utilities(mut fx, one, 2.1f32, 126u32, 60u32)
+        fx_prepare(mut fx, pool, cam, scene, 2.1f32)
+        let lit_one = fx.light_count
+        night_lights_sync_utilities(mut fx, one, 2.2f32, 600u32, 60u32)
+        fx_prepare(mut fx, pool, cam, scene, 2.2f32)
+        let lit_ended = fx.light_count
+        night_lights_sync_utilities(mut fx, both, 2.3f32, 130u32, 60u32)
+        night_lights_sync_utilities(mut fx, none, 2.4f32, 131u32, 60u32)
+        fx_prepare(mut fx, pool, cam, scene, 2.4f32)
+        (lit_both, lit_one, lit_ended, fx.light_count)
+    }
+    let Ok((lit_both, lit_one, lit_ended, lit_expired)) = proof else {
+        return Error("flare light sync allocated")
+    }
+    require(lit_both == 2u32, "both replicated flares must light")?
+    require(lit_one == 1u32, "a flare the viewer no longer receives must go dark at once")?
+    require(lit_ended == 0u32, "a flare past its end tick must not light")?
+    require(lit_expired == 0u32, "an expired utility set must leave no flare light")
+}
+
+// The lobby and capture path never advances the match's time base, so whatever the last match
+// frame lit or placed would otherwise stay on screen. The frame drawn after a match must equal
+// the frame drawn before it.
+@test
+fn law_frames_outside_a_match_keep_no_match_lights_or_objects(
+    graphics: Foreign[gfx.Gfx],
+    clk: Clock,
+) -> Result[(), String] waits {
+    let spec = game_rules.MatchSpec(
+        map_id: game_rules.MAP_NIGHT_YARD,
+        generator_version: game_rules.NIGHT_YARD_GENERATOR_VERSION,
+        mode: game_rules.MODE_CONQUEST,
+        atmosphere: game_rules.ATMOS_NIGHT,
+        seed: 0x14181u64,
+    )
+    let map = conquest_map.generate_map_for_spec(spec)
+    let mut pool = client_render.new_chunk_page_pool(
+        client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED,
+    )
+    seed_pages(mut pool, map)?
+    let mut gpu = gfx_result(new_gpu_with_validation(
+        graphics,
+        LAW_WIDTH,
+        LAW_HEIGHT,
+        true,
+        true,
+        gfx.FLAG_VALIDATION | gfx.FLAG_VALIDATION_INFO,
+        pool,
+    ))?
+    let validation_before = gfx_result(gfx.validation_counts(gpu.ctx))?
+    require(validation_before.info_enabled, "Vulkan validation INFO subscription is required")?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    prepare_scene_map(mut gpu, map.layout)?
+    let cam = reset_law_camera()
+    let empty_view = client_core.new_interp_view()
+    let weapon = client_core
+        .weapon_predictor_row(client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32))
+    let hud = client_hud.new_hud_renderer()
+    let frame_bytes = (int.widen(LAW_WIDTH) : u64) * (int.widen(LAW_HEIGHT) : u64) * 4u64
+    let mut before = client_audio.alloc_zero_bytes(frame_bytes)
+    let mut after = client_audio.alloc_zero_bytes(frame_bytes)
+    capture_frame(
+        mut gpu,
+        pool,
+        cam,
+        empty_view,
+        weapon,
+        map.layout,
+        hud.ctx.draw_list,
+        clk,
+        mut before,
+    )?
+    let t = gpu.encoder.scene_time
+    let mut seen = client_core.new_interp_view()
+    seen.count = 1u8
+    seen.entities[0] = client_core.empty_remote_render()
+    seen.entities[0].entity_id = 7u16
+    seen.entities[0].life_state = game_rules.LIFE_ALIVE
+    seen.entities[0].x = 68.0f32
+    seen.entities[0].y = 4.0f32
+    seen.entities[0].z = 66.0f32
+    seen.entities[0].yaw_q16 = 32768u16
+    let mut actors = server.empty_visible_actors()
+    actors.count = 1u8
+    actors.rows[0].player = 7u8
+    actors.rows[0].generation = 1u32
+    actors.rows[0].flags = game_rules.ACTOR_FLASHLIGHT
+    let mut objects = client_core.new_utility_view().objects
+    objects.count = 2u8
+    objects.rows[0] = reset_law_flare(3u8, 700i16, 4000u32)
+    objects.rows[1] = reset_law_flare(4u8, 690i16, 0u32)
+    objects.rows[1].kind = game_rules.ObjectMine
+    objects.rows[1].p0.y = 40i16
+    // What a live frame leaves on the shared GPU state when the player leaves the match.
+    night_lights_set_flashlight(mut gpu.fx, true)
+    night_lights_sync(mut gpu.fx, pool, cam, map.layout, t)
+    night_lights_sync_visible_actors(mut gpu.fx, pool, actors, seen, t)
+    night_lights_sync_utilities(mut gpu.fx, objects, t, 0u32, 60u32)
+    gpu.scene.utilities = objects
+    require(
+        float.gt(gpu.fx.candidates[FX_LIGHT_FLASHLIGHT_BASE + 1u64].life, 0.0f32)
+            && float.gt(gpu.fx.candidates[FX_LIGHT_FLARE_BASE].life, 0.0f32),
+        "the match frame must have lit a remote cone and a flare",
+    )?
+    capture_frame(
+        mut gpu,
+        pool,
+        cam,
+        empty_view,
+        weapon,
+        map.layout,
+        hud.ctx.draw_list,
+        clk,
+        mut after,
+    )?
+    for i in 0u64 .. int.widen(gpu.fx.light_count) {
+        require(
+            !float.lt(float.from_bits32(list.word_le(gpu.fx.lights, i * 32u64 + 12u64)), 0.0f32),
+            "no flashlight cone may light a frame outside a match",
+        )?
+    }
+    require(!gpu.fx.flashlight_on, "the own flashlight must be off outside a match")?
+    require(
+        float.eq(gpu.fx.candidates[FX_LIGHT_FLARE_BASE].life, 0.0f32),
+        "no flare may light a frame outside a match",
+    )?
+    require(
+        reset_law_draws(gpu.scene.rig, client_render.RIG_PLACED_CHARGE) == 0u32
+            && reset_law_draws(gpu.scene.rig, client_render.RIG_RUBBLE) == 0u32,
+        "no utility object may be drawn outside a match",
+    )?
+    require(after == before, "the frame after a match must equal the frame before it")?
+    let _ = require_clean_vulkan_frames(gpu.ctx, validation_before)?
+    Ok(())
+}

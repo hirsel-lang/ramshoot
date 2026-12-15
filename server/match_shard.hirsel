@@ -78,6 +78,10 @@ type SnapshotFrame: shareable + cross {
     // Each viewer's own traversal state while on foot, by player id (heap, so the frame stays
     // small enough to hold by value).
     motions: List[Option[OwnerMotion]],
+    // Each viewer's result records, by player id.
+    waves: List[WaveSuffix],
+    // Every soldier's public metadata row and its version, by player id.
+    actors: List[WaveActorRow],
     // Smoke and dust occupancy at this tick, and every soldier's eye for the smoke test. Eyes are
     // filled only while a plume holds an occupied cell.
     plumes: PlumePool,
@@ -119,6 +123,17 @@ type ShardEncoder {
     feedback_plain: Bytes,
     // A viewer's copy of the frame's kinematics with its smoke-hidden enemies deactivated.
     smoke_kinematics: List[netcode.priority.EntityKinematics],
+    // Per local viewer: the actor row versions it was last sent, and where fair rotation resumes.
+    actor_sent: List[ViewerActors],
+}
+
+type ViewerActors: cross {
+    sent: Inline[u32, 254],
+    next: u64,
+}
+
+fn new_viewer_actors() -> ViewerActors noalloc {
+    ViewerActors(sent: [0u32; 254], next: 0u64)
 }
 
 type ShardRequest: cross =
@@ -219,8 +234,10 @@ fn new_shard_encoder(hz: u32, slice: netcode.types.ViewerSlice) -> ShardEncoder 
     let net = result
         .unwrap(netcode.transport.new_net_server(ramshoot_net_config(hz), slice, 0u64, 0u64))
     let mut sealers: List[Option[packet.Sealer]] = list.with_capacity(slice.end - slice.start)
+    let mut actor_sent: List[ViewerActors] = list.with_capacity(slice.end - slice.start)
     for _ in slice.start .. slice.end {
         list.push(mut sealers, None)
+        list.push(mut actor_sent, new_viewer_actors())
     }
     ShardEncoder(
         net: take net,
@@ -229,6 +246,7 @@ fn new_shard_encoder(hz: u32, slice: netcode.types.ViewerSlice) -> ShardEncoder 
         aim_trailer: list.with_capacity(SNAPSHOT_TRAILER_CAPACITY),
         feedback_plain: list.with_capacity(SERVER_MAX_DATAGRAM_BYTES),
         smoke_kinematics: new_smoke_kinematics(),
+        actor_sent: take actor_sent,
     )
 }
 
@@ -268,10 +286,118 @@ fn smoke_hidden_soldiers(frame: SnapshotFrame, id: u64) -> Inline[u64, 4] noallo
     bits
 }
 
+// What viewer `id` may learn of soldier `e`: never through smoke, and under fog of war only a
+// teammate or a soldier the visibility matrix shows it. Shots, actor rows and object owners agree.
+fn viewer_sees(
+    frame: SnapshotFrame,
+    smoke: Inline[u64, 4],
+    max_entities: u64,
+    cid: u16,
+    id: u64,
+    e: u64,
+) -> bool noalloc {
+    !smoke_bit(smoke, e)
+        && (
+            !frame.use_fow
+                || frame.kinematics[e].team == frame.kinematics[id].team
+                || netcode.priority.vis_matrix_get(
+                    frame.visibility,
+                    max_entities,
+                    cid,
+                    int.truncate(e),
+                )
+        )
+}
+
+// Changed rows first, then the rest in rotation, as many as fit beside the viewer's other records.
+// A soldier the viewer cannot see is forgotten, so its row goes out first when it reappears.
+fn viewer_actor_suffix(
+    mut seen: ViewerActors,
+    frame: SnapshotFrame,
+    smoke: Inline[u64, 4],
+    max_entities: u64,
+    cid: u16,
+    id: u64,
+    mut s: WaveSuffix,
+) noalloc {
+    let mut visible: Inline[u64, 4] = [0u64; 4]
+    for e in 0u64 .. SERVER_MAX_PLAYERS {
+        if e != id
+            && option.is_some(frame.actors[e].row)
+            && frame.kinematics[e].active
+            && viewer_sees(frame, smoke, max_entities, cid, id, e) {
+            visible[e >> 6u64] = visible[e >> 6u64] | (1u64 << (e & 63u64))
+        } else {
+            seen.sent[e] = 0u32
+        }
+    }
+    let mut actors = empty_visible_actors()
+    let start = seen.next
+    let mut rotated = start
+    let mut full = false
+    for pass in 0u64 .. 2u64 {
+        for k in 0u64 .. SERVER_MAX_PLAYERS {
+            if full || actors.count >= 6u8 {
+                break
+            }
+            let e = (start + k) % SERVER_MAX_PLAYERS
+            let entry = frame.actors[e]
+            let Some(row) = entry.row else {
+                continue
+            }
+            if !smoke_bit(visible, e) || (seen.sent[e] != entry.version) != (pass == 0u64) {
+                continue
+            }
+            let mut next = actors
+            next.rows[next.count] = row
+            next.count += 1u8
+            s.actors = Some(next)
+            if option.is_none(wave_suffix_bytes(s)) {
+                full = true
+                break
+            }
+            actors = next
+            seen.sent[e] = entry.version
+            if pass == 1u64 {
+                rotated = e + 1u64
+            }
+        }
+    }
+    s.actors = if actors.count == 0u8 {
+        None
+    } else {
+        Some(actors)
+    }
+    seen.next = rotated % SERVER_MAX_PLAYERS
+}
+
+// A hidden owner's objects stay visible, but not whose they are.
+fn viewer_object_owners(
+    frame: SnapshotFrame,
+    smoke: Inline[u64, 4],
+    max_entities: u64,
+    cid: u16,
+    id: u64,
+    mut s: WaveSuffix,
+) noalloc {
+    let Some(set) = s.objects else {
+        return
+    }
+    let mut masked = set
+    for k in 0u64 .. int.widen(set.count) {
+        let owner: u64 = int.widen(set.rows[k].owner)
+        if owner < SERVER_MAX_PLAYERS && !viewer_sees(frame, smoke, max_entities, cid, id, owner) {
+            masked.rows[k].owner = game_rules.WAVE_NONE
+        }
+    }
+    s.objects = Some(masked)
+}
+
 fn admit_plain_to_encoder(mut encoder: ShardEncoder, id: u16, conn_id: u16, addr: Addr) {
     let slot: u64 = int.widen(id)
     netcode.transport.activate_peer(mut encoder.net, id, conn_id, addr)
     encoder.sealers[slot - encoder.net.viewers.start] = None
+    encoder.actor_sent[slot - encoder.net.viewers.start] = new_viewer_actors()
 }
 
 fn admit_to_encoder(
@@ -284,6 +410,7 @@ fn admit_to_encoder(
     let slot: u64 = int.widen(id)
     netcode.transport.activate_peer(mut encoder.net, id, conn_id, addr)
     encoder.sealers[slot - encoder.net.viewers.start] = Some(take sealer)
+    encoder.actor_sent[slot - encoder.net.viewers.start] = new_viewer_actors()
 }
 
 fn remove_from_encoder(mut encoder: ShardEncoder, id: u16) {
@@ -438,6 +565,17 @@ fn build_viewer_snapshot_plain(
     world.support = viewer.support
     world.vehicle_respawn_s = viewer.vehicle_respawn_s
     let max_entities = encoder.net.scheduler.max_entities
+    let mut wave = frame.waves[id]
+    viewer_object_owners(frame, smoke, max_entities, cid, id, mut wave)
+    viewer_actor_suffix(
+        mut encoder.actor_sent[local],
+        frame,
+        smoke,
+        max_entities,
+        cid,
+        id,
+        mut wave,
+    )
     append_snapshot_trailer(
         mut encoder.aim_trailer,
         viewer.aim,
@@ -445,19 +583,10 @@ fn build_viewer_snapshot_plain(
         frame.shots,
         id,
         scoped fn(shooter: u64) -> bool noalloc {
-            !smoke_bit(smoke, shooter)
-                && (
-                    !frame.use_fow
-                        || frame.kinematics[shooter].team == frame.kinematics[id].team
-                        || netcode.priority.vis_matrix_get(
-                            frame.visibility,
-                            max_entities,
-                            cid,
-                            int.truncate(shooter),
-                        )
-                )
+            viewer_sees(frame, smoke, max_entities, cid, id, shooter)
         },
         world,
+        wave,
     )
     let trailer_bytes = list.len(encoder.aim_trailer)
     let built = if smoked {

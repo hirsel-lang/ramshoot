@@ -116,6 +116,8 @@ pub type SessionCore {
     loadout_result: Option[server.LoadoutResult],
     // When the last single squad ping went out, for the double tap; 0 after a double.
     last_ping_ns: u64,
+    // One element, so the ballot and command state stay off the caller's frame.
+    wave: List[WaveSessionState],
     connected_ns: u64,
     last_snapshot_age_ms: u64,
     next_carve_block: u16,
@@ -132,18 +134,6 @@ fn empty_snapshot_header() -> netcode.types.SnapshotHeader noalloc {
         duel_count: 0u8,
         entity_count: 0u8,
     )
-}
-
-fn push_u16_le_within(mut out: Bytes, v: u16) noalloc {
-    let _ = list.push_within(mut out, int.truncate(v & 0xFFu16))
-    let _ = list.push_within(mut out, int.truncate((v >> 8u16) & 0xFFu16))
-}
-
-fn push_u32_le_within(mut out: Bytes, v: u32) noalloc {
-    let _ = list.push_within(mut out, int.truncate(v & 0xFFu32))
-    let _ = list.push_within(mut out, int.truncate((v >> 8u32) & 0xFFu32))
-    let _ = list.push_within(mut out, int.truncate((v >> 16u32) & 0xFFu32))
-    let _ = list.push_within(mut out, int.truncate((v >> 24u32) & 0xFFu32))
 }
 
 /// Frames one plaintext local transport datagram: `[pkt_type: u8][conn_id: u16 LE][pkt_seq: u32 LE][payload]`.
@@ -195,6 +185,8 @@ pub fn new_session_core(
         tick_hz,
         replica.map.layout,
     )
+    let mut wave: List[WaveSessionState] = list.with_capacity(1u64)
+    list.push(mut wave, new_wave_session_state(admission.team))
     Ok(SessionCore(
         client_id: admission.client_id,
         conn_id: admission.conn_id,
@@ -235,6 +227,7 @@ pub fn new_session_core(
         pending_loadout: None,
         loadout_result: None,
         last_ping_ns: 0u64,
+        wave: take wave,
         connected_ns: connected_ns,
         last_snapshot_age_ms: 0u64,
         next_carve_block: 1u16,
@@ -332,38 +325,6 @@ pub fn session_core_next_audio_event(mut s: SessionCore) -> Option[AudioEvent] n
     audio_event_pop(mut s.audio)
 }
 
-/// Appends the dated-input trailer to `cli.scratch.plain`, matching `server.seal_dated_input`
-/// bit-for-bit without requiring a `packet.Sealer`.
-pub fn append_dated_input_trailer(
-    mut cli: netcode.transport.NetClient,
-    life: u32,
-    receipt_ack: u32,
-    presses: Inline[server.InputFire, 64],
-) -> bool {
-    let (ncount, nids) = netcode.baseline.collect_nacks(cli.baselines)
-    let bundle = netcode.input.build_input_bundle(cli.input_ring, 0u8, 0u8, ncount, nids)
-    let mut count = 0u8
-    for i in 0u64 .. int.widen(bundle.cmd_count) {
-        let cmd = bundle.cmds[i]
-        if cmd.buttons & server.BTN_FIRE_PRESS == 0u16 {
-            continue
-        }
-        let press = presses[(int.widen(cmd.tick) : u64) & 63u64]
-        if press.tick != cmd.tick {
-            return false
-        }
-        push_u32_le_within(mut cli.scratch.plain, press.tick)
-        push_u16_le_within(mut cli.scratch.plain, press.sample.raw_yaw_q16)
-        push_u16_le_within(mut cli.scratch.plain, int.truncate(press.sample.raw_pitch_q16))
-        let _ = list.push_within(mut cli.scratch.plain, press.sample.tick_fraction)
-        count += 1u8
-    }
-    push_u32_le_within(mut cli.scratch.plain, life)
-    push_u32_le_within(mut cli.scratch.plain, receipt_ack)
-    let _ = list.push_within(mut cli.scratch.plain, count)
-    true
-}
-
 fn step_session_input(
     mut net: netcode.transport.NetClient,
     mut predictor: MovementPredictor,
@@ -432,6 +393,19 @@ pub fn session_core_step_ordered_input(
         s.stats.bound_refusals += 1u64
     }
     let frame = s.predictor.current
+    let row = wave_input(
+        s.wave[0].controls,
+        cmd.buttons & netcode.types.BTN_USE_SEAT != 0u16,
+        frame.vehicle_id != 0u16,
+        game_rules.row_slot_weapon(frame.weapon, frame.weapon.active_slot),
+        s.wave[0].preset,
+        s.wave[0].interact,
+    )
+    s.wave[0].rows[(int.widen(cmd.tick) : u64) & 63u64] = server.WaveRowAt(tick: cmd.tick, row: row)
+    s.wave[0].preset = row.preset
+    s.wave[0].controls.taps = 0u16
+    s.wave[0].controls.preset_up = false
+    s.wave[0].controls.preset_down = false
     let sample = match press {
         Some(sample) => {
             s.fire_history[
@@ -466,6 +440,7 @@ pub fn session_core_step_ordered_input(
     }
     hud_apply_weapon(mut s.hud, frame.weapon)
     hud_tick(mut s.hud)
+    squad_view_tick_bonus(mut s.wave[0].squad)
     // Consume the same predicted discharge as EvCannon, even if the bounded
     // audio ring is full. A held press cannot restart the reload every tick.
     if let Some((id, fired_at)) = s.last_cannon_audio {
@@ -476,7 +451,13 @@ pub fn session_core_step_ordered_input(
             }
         }
     }
-    if !append_dated_input_trailer(mut s.net, s.aim_baseline.life, s.receipt_ack, s.fire_history) {
+    if !server.append_dated_input_trailer(
+        mut s.net,
+        s.aim_baseline.life,
+        s.receipt_ack,
+        s.fire_history,
+        s.wave[0].rows,
+    ) {
         return Error("could not encode dated input trailer")
     }
     Ok((seq, cmd))
@@ -564,38 +545,65 @@ pub fn session_core_prepare_loadout_bytes(mut s: SessionCore, raw: Bytes) -> Res
     Ok(counter)
 }
 
-/// Encodes the squad ping a tick's `presses` make into `s.voip_tx_plain` and returns its packet
-/// counter: where the look ray along `aim` lands and what it hits. Two presses in one tick, or a
-/// press within `server.MARK_DOUBLE_TAP_NS` of the last, ask for a danger mark. None while not
-/// alive in a squad, or when the ray reaches only sky.
+// The server pays every member of a squad whose order flag falls and announces it once, keyed by
+// the squad's leader. Shown when the committed roster puts that leader in this player's squad.
+fn note_order_bonus(mut st: SquadViewState, own: u8, ev: netcode.types.ControlEvent) noalloc {
+    if ev.kind != server.CH0_EV_SQUAD_ORDER_DONE
+        || !st.committed.current
+        || ev.flags & 15u8 != st.committed.team
+        || ev.actor_id >= 254u16 {
+        return
+    }
+    let Some(row) = squad_view_find_player_row(st.committed, own) else {
+        return
+    }
+    if squad_view_find_player_row(st.committed, int.truncate(ev.actor_id)) == Some(row) {
+        let _ = squad_view_note_order_bonus(
+            mut st,
+            int.widen(ev.seq),
+            game_rules.SCORE_SQUAD_ORDER_BONUS,
+        )
+    }
+}
+
+/// Encodes the squad mark for this tick into `s.voip_tx_plain` and returns its packet counter.
+/// With `rose`, it is that squad request: repair and ride name the friendly hull the look ray
+/// along `aim` hits, the others where it lands, and the server judges life state and cooldown.
+/// Otherwise it is the ping `presses` make, where the ray lands and what it hits; two presses in
+/// one tick, or a press within `server.MARK_DOUBLE_TAP_NS` of the last, ask for a danger mark.
+/// A rose request takes the tick's mark. None outside a squad, for a ping while not alive or
+/// with no press, and when a ping's ray reaches only sky.
 pub fn session_core_prepare_mark(
     mut s: SessionCore,
     presses: u8,
+    rose: Option[game_rules.RoseKind],
     aim: netcode.types.InputCmd,
     now_ns: u64,
 ) -> Result[Option[u64], String] {
-    if presses == 0u8
-        || s.hud.vm.life_state != game_rules.LIFE_ALIVE
-        || s.hud.vm.local_squad == game_rules.UNASSIGNED_SQUAD {
+    if s.hud.vm.local_squad == game_rules.UNASSIGNED_SQUAD {
         return Ok(None)
     }
-    let me = s.predictor.current
-    let (lx, ly, lz) = server.yaw_pitch_to_look(aim.yaw_q16, aim.pitch_q16)
-    let eye = math3d.vec3.new(
-        me.capsule.position.x,
-        me.capsule.position.y
-            + server.stance_eye_height_m(server.character_stance_to_u8(me.capsule.stance)),
-        me.capsule.position.z,
-    )
-    let Some(
-        (point, target),
-    ) = squad_ping_target(
-        s.replica.map.world,
-        s.iv,
-        s.client_id,
-        eye,
-        math3d.vec3.new(lx, ly, lz),
-    ) else {
+    if let Some(kind) = rose {
+        let own = s.predictor.current.capsule.position
+        let (
+            point,
+            hit,
+        ) = option.unwrap_or(session_ping_target(s, aim), (own, server.MARK_TARGET_NONE))
+        let hull = hit >= server.MARK_TARGET_VEHICLE && hit < server.MARK_TARGET_VEHICLE + 8u16
+        let target = if hull && (kind == game_rules.NeedRepair || kind == game_rules.NeedRide) {
+            hit
+        } else {
+            server.MARK_TARGET_NONE
+        }
+        return session_core_seal_mark(
+            mut s,
+            server.WaveMark(point: wave_point(point), target: target, double: false, rose: rose),
+        )
+    }
+    if presses == 0u8 || s.hud.vm.life_state != game_rules.LIFE_ALIVE {
+        return Ok(None)
+    }
+    let Some((point, target)) = session_ping_target(s, aim) else {
         return Ok(None)
     }
     let double = presses >= 2u8
@@ -605,19 +613,41 @@ pub fn session_core_prepare_mark(
     } else {
         now_ns
     }
-    let request = server.SquadMarkRequest(
-        x: point.x,
-        y: point.y,
-        z: point.z,
-        target: target,
-        flags: if double {
-            server.MARK_REQ_DOUBLE
-        } else {
-            0u8
-        },
+    session_core_seal_mark(
+        mut s,
+        server.WaveMark(point: wave_point(point), target: target, double: double, rose: None),
     )
-    if !server.encode_squad_mark_request(mut s.voip_tx_plain, request) {
-        return Error("squad mark exceeds packet buffer")
+}
+
+fn session_ping_target(
+    s: SessionCore,
+    aim: netcode.types.InputCmd,
+) -> Option[(math3d.Vec3, u16)] noalloc {
+    let me = s.predictor.current
+    let (lx, ly, lz) = server.yaw_pitch_to_look(aim.yaw_q16, aim.pitch_q16)
+    let eye = math3d.vec3.new(
+        me.capsule.position.x,
+        me.capsule.position.y
+            + server.stance_eye_height_m(server.character_stance_to_u8(me.capsule.stance)),
+        me.capsule.position.z,
+    )
+    squad_ping_target(s.replica.map.world, s.iv, s.client_id, eye, math3d.vec3.new(lx, ly, lz))
+}
+
+fn wave_point(p: math3d.Vec3) -> game_rules.WavePoint noalloc {
+    game_rules.WavePoint(
+        x: int.truncate(server.decimetres_i16(p.x)),
+        y: int.truncate(server.decimetres_i16(p.y)),
+        z: int.truncate(server.decimetres_i16(p.z)),
+    )
+}
+
+fn session_core_seal_mark(
+    mut s: SessionCore,
+    mark: server.WaveMark,
+) -> Result[Option[u64], String] {
+    if !server.encode_wave_mark(mut s.voip_tx_plain, mark) {
+        return Error("squad mark does not encode")
     }
     let counter = s.net.next_send_seq
     s.net.next_send_seq += 1u64
@@ -625,13 +655,163 @@ pub fn session_core_prepare_mark(
 }
 
 /// The auxiliary packets a session encodes into `s.voip_tx_plain` before it seals them.
-pub type AuxPacket = AuxLoadout | AuxSquadMark
+pub type AuxPacket = AuxLoadout | AuxSquadMark | AuxWaveCommand
 
 fn aux_packet_type(kind: AuxPacket) -> u8 noalloc {
     match kind {
         AuxLoadout => server.PKT_LOADOUT_REQ,
         AuxSquadMark => server.PKT_SQUAD_MARK,
+        AuxWaveCommand => server.PKT_WAVE_COMMAND,
     }
+}
+
+/// The Wave 4 controls for the next command: presses and zeroing steps go out once, levels hold
+/// until the next call. `interact` is the disarm or rope target E acts on.
+pub fn session_core_set_wave_controls(
+    mut s: SessionCore,
+    c: WaveControls,
+    interact: WaveInteract,
+) noalloc {
+    let taps = s.wave[0].controls.taps | c.taps
+    let up = s.wave[0].controls.preset_up || c.preset_up
+    let down = s.wave[0].controls.preset_down || c.preset_down
+    s.wave[0].controls = c
+    s.wave[0].controls.taps = taps
+    s.wave[0].controls.preset_up = up
+    s.wave[0].controls.preset_down = down
+    s.wave[0].interact = interact
+}
+
+/// The server's record of this soldier, while snapshots keep carrying it.
+pub fn session_core_wave_owner(
+    s: SessionCore,
+    now_ns: u64,
+) -> Option[game_rules.WaveOwner] noalloc {
+    wave_owner_view(s.wave[0], clock_elapsed_server_tick(s.clock_est, now_ns), s.tick_hz)
+}
+
+/// The actors the server lets this viewer see that are in the entity view, flashlights first.
+pub fn session_core_visible_actors(s: SessionCore) -> game_rules.VisibleActors noalloc {
+    wave_visible_actors(s.wave[0], s.iv)
+}
+
+/// The utility objects at the elapsed server tick: empty 300 ms after the last refresh, and
+/// without flares past their end.
+pub fn session_core_utility_snapshot(s: SessionCore, now_ns: u64) -> UtilitySnapshot noalloc {
+    let tick = clock_elapsed_server_tick(s.clock_est, now_ns)
+    UtilitySnapshot(
+        tick: tick,
+        objects: utility_frame(s.wave[0].objects, tick, s.tick_hz),
+        owner: wave_owner_view(s.wave[0], tick, s.tick_hz),
+    )
+}
+
+/// The flashlight the player asked for and the one the server shows on them.
+pub fn session_core_light(s: SessionCore, now_ns: u64) -> LightView noalloc {
+    LightView(
+        requested: s.wave[0].controls.light,
+        granted: match session_core_wave_owner(s, now_ns) {
+            Some(owner) => owner.flags & game_rules.ACTOR_FLASHLIGHT != 0u8,
+            None => false,
+        },
+    )
+}
+
+/// The ballot last received, with this session's unconfirmed choice; None before a round ends.
+pub fn session_core_ballot(s: SessionCore) -> Option[BallotView] noalloc {
+    wave_ballot_view(s.wave[0])
+}
+
+/// Queues a vote for ballot card `card` (0-2); false with no open ballot.
+pub fn session_core_cast_vote(mut s: SessionCore, card: u8) -> bool noalloc {
+    wave_cast_vote(mut s.wave[0], card)
+}
+
+/// A round's career receipt, returned once when it first arrives. Save it, then acknowledge it
+/// with `session_core_ack_receipt` so the server stops resending it.
+pub fn session_core_take_career(mut s: SessionCore) -> Option[game_rules.CareerSummary] noalloc {
+    wave_take_career(mut s.wave[0])
+}
+
+/// The newest career receipt received, for display.
+pub fn session_core_career(s: SessionCore) -> Option[game_rules.CareerSummary] noalloc {
+    s.wave[0].career
+}
+
+pub fn session_core_ack_receipt(mut s: SessionCore, round_id: u64) -> bool noalloc {
+    wave_ack_receipt(mut s.wave[0], round_id)
+}
+
+/// The team squad roster and squad command state: the last complete roster, whether a squad
+/// command may be sent now, the one in flight and the last reply.
+pub fn session_core_squads(s: SessionCore) -> SquadViewState noalloc {
+    s.wave[0].squad
+}
+
+/// Creates a squad and joins it as leader. False while no complete roster is held, a squad
+/// command is in flight or the team has no empty squad.
+pub fn session_core_squad_create(mut s: SessionCore, now_ns: u64) -> bool noalloc {
+    let cmd = squad_view_request_create(mut s.wave[0].squad, now_ns)
+    wave_queue_squad(mut s.wave[0], cmd)
+}
+
+/// Joins the squad in roster row `row` (0-31).
+pub fn session_core_squad_join(mut s: SessionCore, row: u8, now_ns: u64) -> bool noalloc {
+    let cmd = squad_view_request_join(mut s.wave[0].squad, int.truncate(s.client_id), row, now_ns)
+    wave_queue_squad(mut s.wave[0], cmd)
+}
+
+pub fn session_core_squad_leave(mut s: SessionCore, now_ns: u64) -> bool noalloc {
+    let cmd = squad_view_request_leave(mut s.wave[0].squad, int.truncate(s.client_id), now_ns)
+    wave_queue_squad(mut s.wave[0], cmd)
+}
+
+/// Locks or unlocks the caller's squad; only its leader may.
+pub fn session_core_squad_lock(mut s: SessionCore, locked: bool, now_ns: u64) -> bool noalloc {
+    let cmd = squad_view_request_lock(
+        mut s.wave[0].squad,
+        int.truncate(s.client_id),
+        locked,
+        now_ns,
+    )
+    wave_queue_squad(mut s.wave[0], cmd)
+}
+
+/// Hands the caller's squad lead to squadmate `player`.
+pub fn session_core_squad_promote(mut s: SessionCore, player: u8, now_ns: u64) -> bool noalloc {
+    let cmd = squad_view_request_promote(
+        mut s.wave[0].squad,
+        int.truncate(s.client_id),
+        player,
+        now_ns,
+    )
+    wave_queue_squad(mut s.wave[0], cmd)
+}
+
+pub fn session_core_command_result(
+    s: SessionCore,
+    op: game_rules.CommandOp,
+) -> Option[game_rules.CommandResult] noalloc {
+    wave_command_result(s.wave[0], op)
+}
+
+/// When a queued command is due, encodes it into `s.voip_tx_plain` and returns its packet counter
+/// for `AuxWaveCommand`, with the wait until the next one is due. Call until it returns None.
+pub fn session_core_poll_wave_command(
+    mut s: SessionCore,
+    now_ns: u64,
+    timeout_ns: u64,
+) -> Result[(u64, Option[u64]), String] {
+    let (wait, due) = wave_due_command(mut s.wave[0], now_ns, timeout_ns)
+    let Some(cmd) = due else {
+        return Ok((wait, None))
+    }
+    if !server.encode_wave_command(mut s.voip_tx_plain, cmd) {
+        return Error("invalid round command")
+    }
+    let counter = s.net.next_send_seq
+    s.net.next_send_seq += 1u64
+    Ok((wait, Some(counter)))
 }
 
 /// Frames the auxiliary packet in `s.voip_tx_plain` for the plaintext local wire.
@@ -862,6 +1042,10 @@ fn apply_plume_update(
 }
 
 fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), String] {
+    let Some(wave) = server.take_snapshot_wave(mut s.open_plain) else {
+        s.stats.decode_failures += 1u64
+        return Error("invalid snapshot result records")
+    }
     let Some(
         (length, baseline, receipt),
     ) = server.read_snapshot_aim(s.open_plain, s.match_epoch, s.client_id) else {
@@ -924,6 +1108,8 @@ fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), 
     if life_changed {
         s.net.input_ring.present = [false; 64]
         s.fire_history = [server.empty_input_fire(); 64]
+        s.wave[0].rows = [server.empty_wave_row_at(); 64]
+        wave_forget_owner(mut s.wave[0])
         s.receipt_ack = 0u32
         list.clear(mut s.shot_receipts)
         s.predicted_shot_axis = None
@@ -938,6 +1124,7 @@ fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), 
             s.shot_receipts_seen += 1u64
         }
     }
+    wave_apply_suffix(mut s.wave[0], wave, snap_hdr.server_tick, newest)
     clock_estimate_on_snapshot(mut s.clock_est, snap_hdr.server_tick, now_ns)
     if s.net.ch1_completed > prior_blocks
         && s.net.reassembler.active_block_id == s.next_carve_block {
@@ -1058,6 +1245,7 @@ fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), 
         }
         replay_control(mut s, ev)
         hud_apply_control_event(mut s.hud, ev)
+        note_order_bonus(mut s.wave[0].squad, int.truncate(s.client_id), ev)
         s.stats.ch0_events += 1u64
     }
     if newest {
@@ -1339,6 +1527,7 @@ pub fn session_core_render(mut s: SessionCore, now_ns: u64) {
     s.last_snapshot_age_ms = session_core_snapshot_age_ms(s, now_ns)
     let est = clock_estimate_server_tick(s.clock_est, now_ns)
     interp_render_all(mut s.iv, s.net.remotes, s.lifetimes, est, s.client_id)
+    wave_forget_absent_actors(mut s.wave[0], s.iv)
     let driven = render_driver_hull(mut s.iv, s.hull)
     pose_view_vehicle_rigs(mut s.iv, mut s.rig, s.replica.map.world, s.terrain, driven)
     if let Error(_) = bound bytes 0 {

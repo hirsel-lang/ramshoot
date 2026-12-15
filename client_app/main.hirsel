@@ -446,6 +446,27 @@ fn prepare_scene_map(
     Ok(())
 }
 
+/// What a match frame lights and shows beside the world: the utility objects and the actors whose
+/// flashlights the server lets this viewer see. Both are empty in a replay.
+type MatchLights {
+    utilities: client_core.UtilitySnapshot,
+    actors: game_rules.VisibleActors,
+}
+
+fn match_lights(shown: client_core.ClientView) -> MatchLights noalloc {
+    if option.is_some(shown.vm.replay) {
+        return MatchLights(
+            utilities: client_core.UtilitySnapshot(
+                tick: shown.utilities.tick,
+                objects: client_core.new_utility_view().objects,
+                owner: None,
+            ),
+            actors: server.empty_visible_actors(),
+        )
+    }
+    MatchLights(utilities: shown.utilities, actors: shown.actors)
+}
+
 fn present_match(
     mut gpu: Gpu,
     mut pool: client_render.ChunkPagePool,
@@ -455,6 +476,7 @@ fn present_match(
     iv: client_core.InterpView,
     client_id: u16,
     hz: u32,
+    lights: MatchLights,
     draw: ui_im.DrawList,
     locked: bool,
     clk: Clock,
@@ -473,6 +495,7 @@ fn present_match(
                 iv,
                 client_id,
                 hz,
+                lights,
                 draw,
                 locked,
                 clk,
@@ -498,6 +521,8 @@ fn step_desktop_match_frame(
     iv: client_core.InterpView,
     client_id: u16,
     hz: u32,
+    layout: conquest_map.ConquestMapLayout,
+    lights: MatchLights,
     draw: ui_im.DrawList,
     locked: bool,
     cam: client_render.CameraParams,
@@ -525,6 +550,15 @@ fn step_desktop_match_frame(
             sb: client_render.SceneBuffers,
             scene_time: f32,
         ) -> (u32, u32, u32) {
+            night_lights_sync(mut fx, p, encode_cam, layout, scene_time)
+            night_lights_sync_visible_actors(mut fx, p, lights.actors, iv, scene_time)
+            night_lights_sync_utilities(
+                mut fx,
+                lights.utilities.objects,
+                scene_time,
+                lights.utilities.tick,
+                hz,
+            )
             fx_prepare_view(mut fx, p, encode_cam, sb, iv, scene_time)
             (fx.solid_count, fx.alpha_count, fx.light_count)
         },
@@ -540,6 +574,7 @@ fn render_match_frame(
     iv: client_core.InterpView,
     client_id: u16,
     hz: u32,
+    lights: MatchLights,
     draw: ui_im.DrawList,
     locked: bool,
     clk: Clock,
@@ -547,6 +582,8 @@ fn render_match_frame(
     begin_ns: u64,
     late: scoped fn(mut gfx.Context) -> Result[Option[(f32, f32)], String] waits,
 ) -> Result[(), String] waits {
+    gpu.scene.utilities = lights.utilities.objects
+    let layout = replica.map.layout
     let step = step_desktop_match_frame(
         mut gpu.encoder,
         mut gpu.scene,
@@ -558,6 +595,8 @@ fn render_match_frame(
         iv,
         client_id,
         hz,
+        layout,
+        lights,
         draw,
         locked,
         cam,
@@ -1023,6 +1062,7 @@ fn render_live_match(
         },
         shown.view.client_id,
         shown.view.tick_hz,
+        match_lights(shown.view),
         draw,
         locked,
         clk,
@@ -1216,8 +1256,10 @@ fn desktop_key(mut input: DesktopInput, backend: u32, code: u32, down: bool, loc
         if input.keys.bind == 0u16 {
             input.keys.bind = client_core.key_binding(key)
         }
-        input.keys.tab_servers = input.keys.tab_servers || key == 2u32
-        input.keys.tab_squad = input.keys.tab_squad || key == 3u32
+        // The number row 1-9 is evdev 2-10.
+        if input.keys.number == 0u8 && key >= 2u32 && key <= 10u32 {
+            input.keys.number = int.truncate(key - 1u32)
+        }
         input.keys.space = input.keys.space || key == 57u32
         input.ui.key_tab = input.ui.key_tab || key == 15u32
         input
@@ -1547,6 +1589,10 @@ type DesktopLobby {
     display_trial: Option[DisplayTrial],
     /// When the clipboard note on the menu goes away.
     clipboard_note_until_ns: u64,
+    /// The newest career receipt between the server, the profile saver and the ack.
+    career: CareerReceiptState,
+    /// When the mastery unlock on show goes away.
+    toast_until_ns: u64,
 }
 
 const CLIPBOARD_NOTE_NS: u64 = 2000000000u64
@@ -1607,7 +1653,208 @@ fn new_desktop_lobby(take flow: LobbyFlow, take game: Option[LiveMatch]) -> Desk
         deploy: client_hud.new_deploy_state(),
         display_trial: None,
         clipboard_note_until_ns: 0u64,
+        career: new_career_receipt_state(),
+        toast_until_ns: 0u64,
     )
+}
+
+/// How long a failed career save waits before it is retried.
+const CAREER_RETRY_NS: u64 = 2000000000u64
+
+/// How long each mastery unlock stays on the menus.
+const UNLOCK_TOAST_NS: u64 = 4000000000u64
+
+/// Where the newest career receipt stands. The server resends a receipt until the client acks
+/// it, so the ack is due only once the profile holds the round: applied, or already credited.
+type CareerReceiptState: key + cross {
+    /// The round being saved or last saved, 0 for none.
+    round_id: u64,
+    /// A save of `round_id` is with the profile saver.
+    saving: bool,
+    /// When the last save of `round_id` failed.
+    failed_at_ns: Option[u64],
+    /// The save of `round_id` ended without failing, so it is never repeated.
+    settled: bool,
+    /// The newest round the profile holds, 0 for none.
+    ack_due: u64,
+    /// The newest round handed to the session to acknowledge, 0 for none.
+    acked: u64,
+}
+
+fn new_career_receipt_state() -> CareerReceiptState noalloc {
+    CareerReceiptState(
+        round_id: 0u64,
+        saving: false,
+        failed_at_ns: None,
+        settled: false,
+        ack_due: 0u64,
+        acked: 0u64,
+    )
+}
+
+/// What the profile saver answered about one save: its receipt, and whether the profile now
+/// holds the round (applied now or credited before).
+type CareerSaveOutcome: key + cross {
+    receipt: client_core.CareerReceiptView,
+    durable: bool,
+}
+
+/// One frame of the career receipt. `reply` is the saver's answer this frame and `incoming` the
+/// newest receipt the session holds. Returns the save to queue, if one is due: a receipt not yet
+/// saved, or one whose last save failed at least `CAREER_RETRY_NS` ago. A save the saver dropped
+/// without replying counts as failed.
+fn career_receipt_step(
+    mut st: CareerReceiptState,
+    reply: Option[CareerSaveOutcome],
+    incoming: Option[game_rules.CareerSummary],
+    is_practice: bool,
+    saver_idle: bool,
+    now: u64,
+) -> Option[ProfileSaveRequest] noalloc {
+    if let Some(out) = reply {
+        if st.saving && out.receipt.summary.round_id == st.round_id {
+            st.saving = false
+            if out.receipt.save_failed {
+                st.failed_at_ns = Some(now)
+            } else {
+                st.failed_at_ns = None
+                st.settled = true
+                if out.durable {
+                    st.ack_due = st.round_id
+                }
+            }
+        }
+    }
+    if st.saving && saver_idle {
+        st.saving = false
+        st.failed_at_ns = Some(now)
+    }
+    let Some(summary) = incoming else {
+        return None
+    }
+    let round = summary.round_id
+    if round == 0u64 || !saver_idle {
+        return None
+    }
+    if round == st.round_id {
+        if st.settled {
+            return None
+        }
+        if let Some(at) = st.failed_at_ns {
+            if now - order.min(now, at) < CAREER_RETRY_NS {
+                return None
+            }
+        }
+    }
+    st.round_id = round
+    st.saving = true
+    st.failed_at_ns = None
+    st.settled = false
+    // The session that carried the receipt is the server's own authenticated one, and desktop
+    // sessions are live, never replays.
+    Some(ProfileSaveRequest(
+        summary: summary,
+        authenticated_session: true,
+        session_epoch_matches: true,
+        is_replay: false,
+        is_practice: is_practice,
+    ))
+}
+
+/// Runs the career receipt for this frame and shows the profile, the receipt and the next
+/// unlock. Unlocks come only from saves the saver reports durable.
+fn tick_career(mut lobby: DesktopLobby, mut saver: ProfileSaver, now: u64) {
+    let reply = poll_profile_saver(mut saver)
+    let outcome = match reply {
+        Some(r) => Some(CareerSaveOutcome(receipt: r.receipt, durable: r.applied || r.duplicate)),
+        None => None,
+    }
+    if option.is_some(reply) {
+        lobby.flow.model.career_notice = clone(saver.notice)
+    }
+    let (incoming, practice) = match lobby.game {
+        Some(game) => (game.shown.view.career, option.is_some(game.practice_worker)),
+        None => (None, false),
+    }
+    let request = career_receipt_step(
+        mut lobby.career,
+        outcome,
+        incoming,
+        practice,
+        !saver.pending,
+        now,
+    )
+    if let Some(out) = outcome {
+        if out.receipt.summary.round_id == lobby.career.round_id {
+            lobby.flow.model.career_receipt = Some(out.receipt)
+        }
+    }
+    // The session resends the ack until the server answers, so each durable round goes once.
+    if lobby.career.ack_due != lobby.career.acked {
+        if let Some(game) = lobby.game {
+            let ack = AckCareerReceipt(lobby.career.ack_due)
+            if result.is_ok(channel.try_send(game.session.requests, ack)) {
+                lobby.career.acked = lobby.career.ack_due
+            }
+        }
+    }
+    if let Some(req) = request {
+        if request_profile_save(mut saver, req) {
+            lobby
+                .flow
+                .model
+                .career_receipt = Some(client_core.career_receipt_view(
+                req.summary,
+                false,
+                false,
+                [client_core.empty_mastery_unlock(); 20],
+                0u8,
+            ))
+        } else {
+            lobby.career.saving = false
+            lobby.career.failed_at_ns = Some(now)
+        }
+    }
+    lobby.flow.model.career = saver.profile
+    if option.is_some(lobby.flow.model.unlock_toast) {
+        if now >= lobby.toast_until_ns {
+            lobby.flow.model.unlock_toast = None
+        }
+    } else if !client_hud.lobby_pointer_locked(lobby.flow.screen) {
+        if let Some(unlock) = client_core.pop_unlock_toast(mut saver.toasts) {
+            lobby.flow.model.unlock_toast = Some(unlock)
+            lobby.toast_until_ns = now + UNLOCK_TOAST_NS
+        }
+    }
+}
+
+/// MatchResult moves on by itself once the ballot has locked and its rotation is due, or, with no
+/// ballot, when the local ceremony countdown ends.
+fn match_result_due(lobby: DesktopLobby, now: u64) -> bool noalloc {
+    match lobby.flow.model.ballot {
+        Some(ballot) => ballot.vote.winner <= 2u8 && lobby.flow.model.next_match_wait == 0u64,
+        None => client_hud.match_result_ready(lobby.deploy, now),
+    }
+}
+
+/// The practice match after `prev`: the ballot's winner, or the leading card when the player
+/// moves on before the ballot locks; the fixed rotation when there is no ballot.
+fn next_practice_spec(
+    ballot: Option[client_core.BallotView],
+    prev: game_rules.MatchSpec,
+    seed: u64,
+) -> game_rules.MatchSpec noalloc {
+    match ballot {
+        Some(b) => {
+            let card = if b.vote.winner <= 2u8 {
+                b.vote.winner
+            } else {
+                game_rules.ballot_resolve_winner(b.vote.cards)
+            }
+            b.vote.cards[int.widen(card)].spec
+        },
+        None => game_rules.next_rotation_spec(prev, seed),
+    }
 }
 
 /// Applies `input.settings` and the windowed size, which an edit changed from `before` and
@@ -1914,7 +2161,11 @@ fn lobby_host_action(
             } else {
                 lobby.overlay.practice_spec
             }
-            let next_spec = game_rules.next_rotation_spec(prev_spec, list.word_be(seed_bytes, 0u64))
+            let next_spec = next_practice_spec(
+                lobby.flow.model.ballot,
+                prev_spec,
+                list.word_be(seed_bytes, 0u64),
+            )
             let next_team = game_rules.swap_team(lobby.flow.model.match_result.local_team)
             lobby.overlay.practice_spec = next_spec
             start_practice_match(
@@ -2039,9 +2290,15 @@ fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, now: u64) -> Result[(
             game.shown.view.vm,
             game.shown.view.iv,
         )
+        lobby.flow.model.ballot = game.shown.view.ballot
+        lobby.flow.model.ballot_tick_hz = game.shown.view.tick_hz
         if game.shown.view.clock_est.valid {
             let vm = view game.shown.view.vm
             let ended = client_core.match_round_ended(vm, game.shown.view.clock_est.newest_tick)
+            if ended && !lobby.flow.model.match_result.valid {
+                // A new round's MatchResult waits for its own receipt.
+                lobby.flow.model.career_receipt = None
+            }
             if ended
                 && (
                     !lobby.flow.model.match_result.valid
@@ -2065,6 +2322,7 @@ fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, now: u64) -> Result[(
             None
         }
     } else {
+        lobby.flow.model.ballot = None
         None
     }
     if let Some((life, seq, ended, hold)) = state {
@@ -2079,6 +2337,13 @@ fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, now: u64) -> Result[(
             hold,
             now,
         )
+    }
+    // The ballot's rotation, not the local ceremony, times MatchResult while there is one.
+    if let MatchResult = lobby.flow.screen {
+        if let Some(ballot) = lobby.flow.model.ballot {
+            let hz = lobby.flow.model.ballot_tick_hz
+            client_hud.sync_match_result_from_ballot(mut lobby.flow.model, ballot, hz)
+        }
     }
     Ok(())
 }
@@ -2124,6 +2389,7 @@ fn run_desktop_lobby(
     out: Stdout,
     limit: Option[u64],
     mut saver: DesktopSettingsSaver,
+    mut career: ProfileSaver,
 ) -> Result[u64, String] waits {
     let mut layout = if let Some(game) = lobby.game {
         seed_pages(mut pool, game.shown.presented.replica.map)?
@@ -2234,6 +2500,7 @@ fn run_desktop_lobby(
                 lobby_flow_connection_failed(mut lobby.flow, ConnectionLost, take message)
             }
         }
+        tick_career(mut lobby, mut career, now)
         if locked && !client_hud.lobby_pointer_locked(lobby.flow.screen) {
             let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
             reset_desktop_pointer(mut input)
@@ -2307,16 +2574,45 @@ fn run_desktop_lobby(
         let mut action: client_hud.LobbyAction = LobbyIdle
         if gfx_result(gpu_begin(mut gpu))? {
             input.ui.pointer = desktop_ui_pointer(input.logical_pointer, gpu.surface.scale_x120)
-            action = client_hud.render_overlay(
-                mut lobby.overlay,
-                mut lobby.flow.screen,
-                lobby.flow.model,
-                input.ui,
-                input.keys,
-                float.from_int(gpu.targets.width),
-                float.from_int(gpu.targets.height),
-            )
+            let squad_sheet = client_hud.squad_sheet_showing(lobby.overlay, lobby.flow.screen)
+            action = match lobby.game {
+                Some(
+                    game,
+                ) if squad_sheet => client_hud.render_squad_sheet(
+                    mut lobby.overlay,
+                    lobby.flow.screen,
+                    lobby.flow.model,
+                    game.shown.view.squads,
+                    game.shown.view.vm,
+                    input.ui,
+                    float.from_int(gpu.targets.width),
+                    float.from_int(gpu.targets.height),
+                ),
+                _ => client_hud.render_overlay(
+                    mut lobby.overlay,
+                    mut lobby.flow.screen,
+                    lobby.flow.model,
+                    input.ui,
+                    input.keys,
+                    float.from_int(gpu.targets.width),
+                    float.from_int(gpu.targets.height),
+                ),
+            }
             clear_desktop_ui_events(mut input)
+            // As with votes: a full request queue drops the press and the player presses again.
+            let squad_press = client_hud.take_lobby_squad_action(mut lobby.overlay)
+            if squad_press != SquadPanelNone {
+                if let Some(game) = lobby.game {
+                    let _ = channel.try_send(game.session.requests, SquadCommand(squad_press))
+                }
+            }
+            // The session queues the card and resends it until the server answers; a full
+            // request queue drops the pick, and the card stays unconfirmed for another try.
+            if let Some(card) = client_hud.take_lobby_vote(mut lobby.overlay) {
+                if let Some(game) = lobby.game {
+                    let _ = channel.try_send(game.session.requests, CastBallotVote(card))
+                }
+            }
             if let Some(mut game) = lobby.game {
                 layout = game.shown.presented.replica.map.layout
                 let camera = deploy_render_camera(
@@ -2347,6 +2643,19 @@ fn run_desktop_lobby(
                 let hz = game.shown.view.tick_hz
                 let focus = client_core.death_focus(game.shown.view.vm)
                 let replaying = option.is_some(game.shown.view.vm.replay)
+                // The own cone follows the light key at once (the command row carries the same
+                // bit to the server); never in replay, behind the Deploy screen or while dead.
+                night_lights_set_flashlight(
+                    mut gpu.fx,
+                    input.game.light_on
+                        && !replaying
+                        && option
+                            .is_none(client_hud.deploy_preview_target(
+                            lobby.flow.screen,
+                            game.shown.view.vm,
+                        ))
+                        && game.shown.view.vm.life_state == game_rules.LIFE_ALIVE,
+                )
                 render_live_match(
                     mut gpu,
                     mut game.shown,
@@ -2412,7 +2721,7 @@ fn run_desktop_lobby(
         expire_clipboard_note(mut lobby, now)
         sync_display_menu(mut lobby, mut gpu, input.game.settings)
         if let MatchResult = lobby.flow.screen {
-            if auto_next_match || client_hud.match_result_ready(lobby.deploy, now) {
+            if auto_next_match || match_result_due(lobby, now) {
                 if let LobbyIdle = action {
                     action = NextMatch
                 }
@@ -2520,7 +2829,10 @@ fn run_client_mode(
     }
     let worker = start_lobby_network(network, clk, rnd, tasks, System, LIVE_LOBBY_URL)
     let mut saver = start_desktop_settings_saver(tasks, config.dir)
+    let mut career = start_profile_saver(tasks, config.dir)
     let mut lobby = new_desktop_lobby(take flow, take game)
+    lobby.flow.model.career = career.profile
+    lobby.flow.model.career_notice = clone(career.notice)
     lobby.overlay.name_draft = if client_core.player_name_valid(config.values.name) {
         config.values.name
     } else {
@@ -2540,10 +2852,18 @@ fn run_client_mode(
         out,
         options.frames,
         mut saver,
+        mut career,
     )
     if let Some(take notice) = close_desktop_settings_saver(take saver) {
         let _ = stdout.write(out, notice)
         let _ = stdout.write(out, "\n")
+    }
+    // A save still running finishes before exit; only a failure is worth saying.
+    if let Some(reply) = close_profile_saver(take career) {
+        if reply.receipt.save_failed {
+            let _ = stdout.write(out, reply.notice)
+            let _ = stdout.write(out, "\n")
+        }
     }
     close_lobby_match(mut lobby)
     stop_lobby_network(take worker)

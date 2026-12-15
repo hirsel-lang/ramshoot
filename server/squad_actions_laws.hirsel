@@ -40,8 +40,8 @@ fn law_squad_actions_create_join_leave_lock_promote_and_preflight() -> Result[()
     let proof = bound bytes 0 {
         let now = 2000000000u64
         // 1. Player 2 creates a new squad -> allocates lowest available TeamA ID (1), leaves 0,
-        //    invalidates radio & markers immediately, bumps TeamA version 1 -> 2.
-        let v1 = team_roster_version(st, game_rules.TEAM_A_U8)
+        //    invalidates radio & markers immediately, bumps the TeamA version once.
+        let v1 = reconcile_team_roster(srv, mut st, game_rules.TEAM_A_U8)
         let r_create = handle_squad_command(
             mut srv,
             mut st,
@@ -60,7 +60,7 @@ fn law_squad_actions_create_join_leave_lock_promote_and_preflight() -> Result[()
         assert(srv.rules.combatants.squad_id[2] == 1u8)
         assert(srv.rules.squads.squads[1].leader_id == 2u16)
         assert(st.radio_invalidated_gen[2] == 1u32 && st.marker_invalidated_gen[2] == 1u32)
-        assert(team_roster_version(st, game_rules.TEAM_A_U8) == 2u32)
+        assert(team_roster_version(st, game_rules.TEAM_A_U8) == v1 + 1u32)
 
         // 2. Duplicate retry echoes CommandApplied without creating another squad or bumping version.
         let r_dup = handle_squad_command(
@@ -79,7 +79,7 @@ fn law_squad_actions_create_join_leave_lock_promote_and_preflight() -> Result[()
         )
         assert(r_dup.status == game_rules.CommandApplied)
         assert(srv.rules.combatants.squad_id[2] == 1u8)
-        assert(team_roster_version(st, game_rules.TEAM_A_U8) == 2u32)
+        assert(team_roster_version(st, game_rules.TEAM_A_U8) == v1 + 1u32)
 
         // 3. Stale roster version is rejected without mutating.
         let r_stale = handle_squad_command(
@@ -265,7 +265,7 @@ fn law_squad_actions_create_join_leave_lock_promote_and_preflight() -> Result[()
 
         // 7. Build all 4 roster pages for TeamA -> every page passes wire validation.
         for p in 0u8 .. ROSTER_PAGES_PER_TEAM {
-            let page = option.unwrap(build_team_roster_page(srv, st, game_rules.TEAM_A_U8, p))
+            let page = option.unwrap(build_team_roster_page(st, game_rules.TEAM_A_U8, p))
             assert(wave_roster_valid(page))
         }
         true
@@ -301,7 +301,7 @@ fn law_squad_locks_apply_to_auto_fill_bot_replacement_and_rate_limit() -> Result
             && srv.rules.combatants.team[i] == game_rules.TEAM_A_U8
             && i != locked_bot {
             game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, i)
-            let created = squad_auto_fill_open(mut srv, mut st, i, game_rules.TEAM_A_U8)
+            let created = squad_auto_fill_open(mut srv, i, game_rules.TEAM_A_U8)
             assert(created != Some(locked_sid))
             unlocked_bot = i
             break
@@ -317,7 +317,7 @@ fn law_squad_locks_apply_to_auto_fill_bot_replacement_and_rate_limit() -> Result
     let mut accepted = 0u32
     for step in 0u16 .. 4u16 {
         let lock_arg: u8 = int.truncate(step % 2u16)
-        let ver = team_roster_version(st, game_rules.TEAM_A_U8)
+        let ver = reconcile_team_roster(srv, mut st, game_rules.TEAM_A_U8)
         let r = handle_squad_command(
             mut srv,
             mut st,
@@ -336,7 +336,7 @@ fn law_squad_locks_apply_to_auto_fill_bot_replacement_and_rate_limit() -> Result
             accepted += 1u32
         }
     }
-    let ver5 = team_roster_version(st, game_rules.TEAM_A_U8)
+    let ver5 = reconcile_team_roster(srv, mut st, game_rules.TEAM_A_U8)
     let fifth = handle_squad_command(
         mut srv,
         mut st,
@@ -356,4 +356,78 @@ fn law_squad_locks_apply_to_auto_fill_bot_replacement_and_rate_limit() -> Result
     } else {
         Error("rate limit did not allow 4 and reject 5th within 1s")
     }
+}
+
+// The roster version follows the squads, not the paths that move them: a reserved join or a seat
+// refilled in place changes the version once, a stale command writes nothing, and a page carries
+// the rows its version names.
+@test
+fn law_roster_version_follows_every_squad_change() -> Result[(), String] {
+    let mut srv = squad_law_server()
+    let mut st = replace(mut srv.squad_actions, list.new())
+    let v0 = reconcile_team_roster(srv, mut st[0], game_rules.TEAM_A_U8)
+    if reconcile_team_roster(srv, mut st[0], game_rules.TEAM_A_U8) != v0 {
+        return Error("an unchanged roster moved its version")
+    }
+    let lead_sid = srv.rules.combatants.squad_id[0]
+    let lead = srv.rules.squads.squads[int.widen(lead_sid)].leader_id
+    srv.squad_actions = take st
+    // A reserved lobby squad joins through admission, outside the squad commands.
+    place_admitted_player(
+        mut srv,
+        20u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        Some(5u64),
+    )
+    st = replace(mut srv.squad_actions, list.new())
+    let v1 = reconcile_team_roster(srv, mut st[0], game_rules.TEAM_A_U8)
+    let Some(page0) = build_team_roster_page(st[0], game_rules.TEAM_A_U8, 0u8) else {
+        return Error("page 0 refused")
+    }
+    if v1 != v0 + 1u32 || page0.version != v1 || page0.squads[5].members[0] != 20u8 {
+        return Error("the reserved join did not publish exactly once")
+    }
+    // A command written against the roster before the join is stale and changes nothing.
+    let before = srv.rules.squads.squads[int.widen(lead_sid)].locked
+    let r = handle_squad_command(
+        mut srv,
+        mut st[0],
+        int.widen(lead),
+        game_rules.WaveCommand(
+            request: 1u16,
+            op: game_rules.LockSquad,
+            argument: 1u8,
+            target: game_rules.WAVE_NONE,
+            generation: v0,
+            round_id: 0u64,
+        ),
+        2000000000u64,
+    )
+    if r.status != game_rules.CommandStale
+        || srv.rules.squads.squads[int.widen(lead_sid)].locked != before
+        || team_roster_version(st[0], game_rules.TEAM_A_U8) != v1 {
+        return Error("a stale command wrote")
+    }
+    // The same seat refilled by a new occupant in the same squad leaves the rows equal, and is
+    // still a new roster: an action aimed at the old occupant must go stale.
+    srv.squad_actions = take st
+    let seat_sid = srv.rules.combatants.squad_id[20]
+    game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, 20u64)
+    place_admitted_player(
+        mut srv,
+        20u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        Some(int.widen(seat_sid)),
+    )
+    st = replace(mut srv.squad_actions, list.new())
+    let rows_same = option.unwrap(build_team_roster_page(st[0], game_rules.TEAM_A_U8, 0u8)).squads
+        == page0.squads
+    let v2 = reconcile_team_roster(srv, mut st[0], game_rules.TEAM_A_U8)
+    srv.squad_actions = take st
+    if !rows_same || v2 != v1 + 1u32 {
+        return Error("a seat refilled in place kept the old roster version")
+    }
+    Ok(())
 }

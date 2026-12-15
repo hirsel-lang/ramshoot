@@ -1,1 +1,572 @@
-// Wave 4 — reserved for wave_tick.
+pub const WAVE_COMMAND_OPS: u64 = 9u64
+
+pub const VOTE_REPEAT_HZ: u32 = 5u32
+
+const VOTE_UNSENT: u8 = 0u8
+
+const VOTE_SENT_OPEN: u8 = 1u8
+
+const VOTE_SENT_LOCKED: u8 = 2u8
+
+pub type CommandSlot: key + cross {
+    request: u16,
+    status: game_rules.CommandStatus,
+    reply_due: bool,
+}
+
+fn empty_command_slot() -> CommandSlot noalloc {
+    CommandSlot(request: 0u16, status: game_rules.CommandInvalid, reply_due: false)
+}
+
+pub type RoundLock: key + cross + codec {
+    round_id: u64,
+    winner_spec: game_rules.MatchSpec,
+    fallback_card0: game_rules.MatchSpec,
+    locked: bool,
+}
+
+// One round ledger on the match owner. `occupant` is a fresh nonzero id per admission, so a
+// reused slot never inherits a vote, a receipt or a cached command result.
+pub type RoundResults: key + cross {
+    round_id: u64,
+    started: bool,
+    ballot: game_rules.BallotState,
+    awards: RoundAwardsState,
+    occupant: Inline[u32, 254],
+    next_occupant: u32,
+    commands: Inline[Inline[CommandSlot, 9], 254],
+    vote_sent: Inline[u8, 254],
+    vote_sent_tick: Inline[u32, 254],
+}
+
+pub fn match_round_id(match_id: u64, epoch: u64) -> u64 noalloc {
+    let id = game_rules.ballot_card_seed(match_id, epoch, 0u8)
+    if id == 0u64 {
+        1u64
+    } else {
+        id
+    }
+}
+
+pub fn new_round_results(round_id: u64) -> RoundResults noalloc {
+    RoundResults(
+        round_id: round_id,
+        started: false,
+        ballot: game_rules.empty_ballot_state(),
+        awards: new_round_awards(round_id, true),
+        occupant: [0u32; 254],
+        next_occupant: 0u32,
+        commands: [[empty_command_slot(); 9]; 254],
+        vote_sent: [VOTE_UNSENT; 254],
+        vote_sent_tick: [0u32; 254],
+    )
+}
+
+pub fn round_admit(mut r: RoundResults, slot: u64, human: bool) -> u32 noalloc {
+    if slot >= game_rules.MAX_PLAYERS {
+        return 0u32
+    }
+    r.next_occupant = if r.next_occupant == int.U32_MAX {
+        1u32
+    } else {
+        r.next_occupant + 1u32
+    }
+    let occupant = r.next_occupant
+    r.occupant[slot] = occupant
+    r.commands[slot] = [empty_command_slot(); 9]
+    r.vote_sent[slot] = VOTE_UNSENT
+    r.vote_sent_tick[slot] = 0u32
+    round_awards_bind_slot(mut r.awards, int.truncate(slot), occupant, human)
+    occupant
+}
+
+pub fn round_release(mut r: RoundResults, slot: u64) noalloc {
+    if slot >= game_rules.MAX_PLAYERS {
+        return
+    }
+    r.occupant[slot] = 0u32
+    r.commands[slot] = [empty_command_slot(); 9]
+    r.vote_sent[slot] = VOTE_UNSENT
+    round_awards_clear_slot(mut r.awards, int.truncate(slot))
+}
+
+// Freezes the receipts and opens the ballot on the first ended tick. Unrated rounds freeze
+// without receipts; the ballot runs either way.
+pub fn round_end(
+    mut r: RoundResults,
+    m: game_rules.ConquestMatch,
+    current: game_rules.MatchSpec,
+    winner_team: u8,
+    rated: bool,
+    tick: u32,
+    tick_hz: u32,
+    eligible: Inline[u32, 254],
+) -> bool noalloc {
+    if r.started {
+        return false
+    }
+    r.started = true
+    if !rated {
+        r.awards.rated = false
+    }
+    let _ = round_awards_freeze(mut r.awards, m, winner_team)
+    r
+        .ballot = game_rules.start_ballot(
+        current,
+        r.round_id,
+        current.seed ^ r.round_id,
+        tick,
+        tick_hz,
+        eligible,
+    )
+    true
+}
+
+// Credits each final death recorded since the last drain once; the caller drains right after.
+pub fn round_credit_deaths(mut r: RoundResults, m: game_rules.ConquestMatch) -> u32 noalloc {
+    let mut credited = 0u32
+    for i in 0u64 .. int.widen(m.credited_death_count) {
+        let Some(d) = columns.get(m.credited_deaths, i) else {
+            break
+        }
+        if d.mastery_eligible
+            && round_awards_on_final_elimination(
+                mut r.awards,
+                d.attacker_id,
+                d.attacker_team,
+                d.victim_id,
+                d.victim_team,
+                d.victim_life,
+                d.primary_id,
+            ) {
+            credited += 1u32
+        }
+    }
+    credited
+}
+
+pub fn round_step(mut r: RoundResults, tick: u32) -> bool noalloc {
+    r.started && game_rules.ballot_step(mut r.ballot, tick)
+}
+
+pub fn round_lock(r: RoundResults) -> Option[RoundLock] noalloc {
+    if !r.started {
+        return None
+    }
+    let card0 = game_rules.ballot_card0_fallback(r.ballot)
+    Some(RoundLock(
+        round_id: r.round_id,
+        winner_spec: option.unwrap_or(game_rules.ballot_winner_spec(r.ballot), card0),
+        fallback_card0: card0,
+        locked: r.ballot.locked,
+    ))
+}
+
+// Applies one authenticated op 13 command for `slot`. A repeated request echoes its cached
+// result without reapplying; an older request is dropped so it never undoes newer state.
+pub fn round_command(
+    mut r: RoundResults,
+    slot: u64,
+    cmd: game_rules.WaveCommand,
+    tick: u32,
+) -> Option[game_rules.CommandStatus] noalloc {
+    if slot >= game_rules.MAX_PLAYERS {
+        return None
+    }
+    let op: u64 = int.widen(game_rules.command_op_id(cmd.op) - 1u8)
+    let last = r.commands[slot][op]
+    if last.request != 0u16 {
+        if cmd.request == last.request {
+            r.commands[slot][op].reply_due = true
+            return Some(last.status)
+        }
+        if int.wrapping_sub(cmd.request, last.request) >= 32768u16 {
+            return None
+        }
+    }
+    let occupant = r.occupant[slot]
+    let status = if occupant == 0u32 {
+        game_rules.CommandForbidden
+    } else {
+        match cmd.op {
+            CastVote => game_rules.ballot_cast_vote(
+                mut r.ballot,
+                int.truncate(slot),
+                occupant,
+                cmd.round_id,
+                cmd.argument,
+                tick,
+            ),
+            AckReceipt => round_awards_ack(
+                mut r.awards,
+                int.truncate(slot),
+                occupant,
+                cmd.round_id,
+            ),
+            _ => game_rules.CommandInvalid,
+        }
+    }
+    r.commands[slot][op] = CommandSlot(request: cmd.request, status: status, reply_due: true)
+    Some(status)
+}
+
+// Queues a result decided outside the round ledger for the owner's next suffix.
+pub fn round_note_reply(mut r: RoundResults, slot: u64, result: game_rules.CommandResult) noalloc {
+    if slot >= game_rules.MAX_PLAYERS {
+        return
+    }
+    let op: u64 = int.widen(game_rules.command_op_id(result.op) - 1u8)
+    r.commands[slot][
+        op
+    ] = CommandSlot(request: result.request, status: result.status, reply_due: true)
+}
+
+// Fills the result records of one viewer's suffix: at most one reply, the ballot at 5 Hz and
+// on lock, and the owner's receipt at 2 Hz until acknowledged. 6 + 62 + 59 B fit the cap.
+pub fn round_viewer_suffix(
+    mut r: RoundResults,
+    mut s: WaveSuffix,
+    slot: u64,
+    tick: u32,
+    tick_hz: u32,
+) noalloc {
+    if slot >= game_rules.MAX_PLAYERS {
+        return
+    }
+    for op in 0u64 .. WAVE_COMMAND_OPS {
+        let c = r.commands[slot][op]
+        if c.reply_due {
+            r.commands[slot][op].reply_due = false
+            s
+                .reply = Some(game_rules.CommandResult(
+                op: option.unwrap(game_rules.command_op_from_id(int.truncate(op + 1u64))),
+                request: c.request,
+                status: c.status,
+            ))
+            break
+        }
+    }
+    let occupant = r.occupant[slot]
+    if !r.started || occupant == 0u32 {
+        return
+    }
+    let hz = if tick_hz == 0u32 {
+        60u32
+    } else {
+        tick_hz
+    }
+    let interval = order.max(1u32, hz / VOTE_REPEAT_HZ)
+    let sent = r.vote_sent[slot]
+    if sent == VOTE_UNSENT
+        || (r.ballot.locked && sent != VOTE_SENT_LOCKED)
+        || int.wrapping_sub(tick, r.vote_sent_tick[slot]) >= interval {
+        s.vote = Some(game_rules.ballot_vote_state_for(r.ballot, int.truncate(slot), occupant))
+        r.vote_sent[slot] = if r.ballot.locked {
+            VOTE_SENT_LOCKED
+        } else {
+            VOTE_SENT_OPEN
+        }
+        r.vote_sent_tick[slot] = tick
+    }
+    s.career = round_awards_due_for_owner(mut r.awards, int.truncate(slot), occupant, tick, hz)
+}
+
+// The tick's accepted command rows, the utility pool and what each viewer was last sent. One
+// element in MatchServer, so the pool can travel beside `mut srv`.
+pub type WaveLive: cross {
+    rows: Inline[game_rules.WaveInput, 254],
+    pool: UtilityPool,
+    events: UtilityEvents,
+    objects_sent: Inline[game_rules.UtilitySet, 254],
+    objects_tick: Inline[Option[u32], 254],
+    actors: Inline[Option[game_rules.VisibleActor], 254],
+    actor_versions: Inline[u32, 254],
+}
+
+pub type WaveActorRow: key + cross {
+    row: Option[game_rules.VisibleActor],
+    version: u32,
+}
+
+pub fn new_wave_live() -> WaveLive noalloc {
+    WaveLive(
+        rows: [game_rules.empty_wave_input(); 254],
+        pool: new_utility_pool(),
+        events: new_utility_events(),
+        objects_sent: [server_empty_utility_set(); 254],
+        objects_tick: [None; 254],
+        actors: [None; 254],
+        actor_versions: [0u32; 254],
+    )
+}
+
+fn server_empty_utility_set() -> game_rules.UtilitySet noalloc {
+    visible_utilities(new_utility_pool(), physics.math.VEC3_ZERO, 0u64, [false; 254], None)
+}
+
+// The row for this tick: the command's own when it arrived, otherwise the last levels with every
+// press removed, so a synthesized tick never repeats a press.
+pub fn wave_row_for_tick(
+    at: WaveRowAt,
+    previous: game_rules.WaveInput,
+    starved: bool,
+    tick: u32,
+) -> game_rules.WaveInput noalloc {
+    if !starved && at.tick == tick && at.tick != 0u32 {
+        return at.row
+    }
+    let mut held = previous
+    held.flags &= game_rules.WAVE_INPUT_MASK ^ game_rules.WAVE_PRESSED
+    held
+}
+
+// First delivery of a tick's row wins; a redundant bundle never rewrites it.
+pub fn store_wave_rows(
+    mut history: Inline[WaveRowAt, 64],
+    ring: netcode.input.ServerInputRing,
+    bundle: netcode.types.InputBundle,
+    rows: Inline[game_rules.WaveInput, 16],
+) noalloc {
+    for i in 0u64 .. int.widen(bundle.cmd_count) {
+        let tick = bundle.cmds[i].tick
+        let at = (int.widen(tick) : u64) & 63u64
+        if ring.present[at] && ring.cmds[at].tick == tick && history[at].tick != tick {
+            history[at] = WaveRowAt(tick: tick, row: rows[i])
+        }
+    }
+}
+
+fn wave_ended(srv: MatchServer) -> bool noalloc {
+    match srv.rules.conquest.phase {
+        Ended(_) => true,
+        _ => false,
+    }
+}
+
+// Seat abilities and disarm holds from the accepted rows, then one pool step. A disarm names
+// only an object the viewer was last sent.
+pub fn step_wave_utilities(mut srv: MatchServer) {
+    let mut live = replace(mut srv.wave, list.new())
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if !player_present(srv, pid) {
+            continue
+        }
+        let row = live[0].rows[pid]
+        let who = utility_owner(srv, pid)
+        let _ = vehicle_ability(mut srv, mut live[0].pool, who, row)
+        let sent = live[0].objects_sent[pid]
+        utility_disarm(srv, live[0].pool, mut live[0].events, pid, row, sent)
+    }
+    let mut events = replace(mut live[0].events, new_utility_events())
+    let _ = step_utilities(srv, mut live[0].pool, mut events)
+    srv.wave = take live
+}
+
+fn wave_actor_flags(srv: MatchServer, live: WaveLive, pid: u64) -> u8 noalloc {
+    let mut flags = 0u8
+    let life = srv.rules.combatants.life_state[pid]
+    if life == game_rules.LIFE_DOWNED {
+        flags |= game_rules.ACTOR_CASUALTY
+    }
+    if life == game_rules.LIFE_ALIVE && live.rows[pid].flags & game_rules.WAVE_FLASHLIGHT != 0u16 {
+        flags |= game_rules.ACTOR_FLASHLIGHT
+    }
+    let who = utility_owner(srv, pid)
+    for i in 0u64 .. 64u64 {
+        if let Some(e) = live.pool.slots[i] {
+            if e.disarmer == Some(who) {
+                flags |= game_rules.ACTOR_DISARMING
+            }
+        }
+    }
+    flags
+}
+
+// Every present soldier's public metadata; a changed row gets a new version so each viewer's
+// encoder resends it first.
+pub fn refresh_wave_actors(mut srv: MatchServer) {
+    let mut live = replace(mut srv.wave, list.new())
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        let occupant = srv.round[0].occupant[pid]
+        let row = if player_present(srv, pid)
+            && occupant != 0u32
+            && srv.rules.combatants.life_state[pid] != game_rules.LIFE_DEAD {
+            Some(game_rules.VisibleActor(
+                player: int.narrow(pid),
+                generation: occupant,
+                primary: srv.rules.weapons.primary_id[pid],
+                optic: srv.rules.weapons.primary_optic[pid],
+                parts: game_rules.Parts(muzzle: 0u8, grip: 0u8, extended: false),
+                flags: wave_actor_flags(srv, live[0], pid),
+                partner: game_rules.WAVE_NONE,
+                rope: game_rules.WAVE_NONE,
+            ))
+        } else {
+            None
+        }
+        let row = if let Some(v) = row {
+            let mut one = empty_visible_actors()
+            one.rows[0] = v
+            one.count = 1u8
+            let mut probe = empty_wave_suffix()
+            probe.actors = Some(one)
+            if option.is_some(wave_suffix_bytes(probe)) {
+                Some(v)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        if row != live[0].actors[pid] {
+            live[0].actors[pid] = row
+            live[0].actor_versions[
+                pid
+            ] = order.max(1u32, int.wrapping_add(live[0].actor_versions[pid], 1u32))
+        }
+    }
+    srv.wave = take live
+}
+
+// What the server holds for its own soldier. Kit choice, zeroing and the quick reload edge are
+// not in the server yet, so parts are stock, the preset is zero and no first edge is recorded.
+pub fn wave_owner_record(
+    srv: MatchServer,
+    live: WaveLive,
+    pid: u64,
+) -> Option[game_rules.WaveOwner] {
+    let occupant = srv.round[0].occupant[pid]
+    if occupant == 0u32 || wave_ended(srv) {
+        return None
+    }
+    let ws = view srv.rules.weapons
+    let remaining = ws.reload_ticks_remaining[pid]
+    let who = utility_owner(srv, pid)
+    let mut interact = 0u8
+    for i in 0u64 .. 64u64 {
+        if let Some(e) = live.pool.slots[i] {
+            if e.disarmer == Some(who) {
+                let q: u32 = (int.widen(e.held) : u32) * 255u32 / order.max(1u32, srv.tick_hz)
+                interact = int.truncate(order.min(q, 255u32))
+            }
+        }
+    }
+    let cooldown = match vehicles.ability_vehicle(srv.battlefield, int.narrow(pid)) {
+        Some(
+            slot,
+        ) => vehicles.ability_remaining(
+            live.pool.abilities,
+            srv.battlefield,
+            slot,
+            srv.server_tick,
+            srv.tick_hz,
+        ),
+        None => 0u16,
+    }
+    Some(game_rules.WaveOwner(
+        generation: occupant,
+        parts: game_rules.Parts(muzzle: 0u8, grip: 0u8, extended: false),
+        optic: ws.primary_optic[pid],
+        utility: game_rules.UtilityDefault,
+        preset: 0u8,
+        flags: wave_actor_flags(srv, live, pid),
+        reload_mode: if remaining == 0u16 {
+            game_rules.RELOAD_IDLE
+        } else if ws.reload_is_tactical[pid] != 0u8 {
+            game_rules.RELOAD_TACTICAL
+        } else {
+            game_rules.RELOAD_DRY
+        },
+        remaining: remaining,
+        first_edge_tick: 0u32,
+        mag: game_rules.active_weapon_mag(ws, pid),
+        reserve: game_rules.active_weapon_reserve(ws, pid),
+        partner: game_rules.WAVE_NONE,
+        rope: game_rules.WAVE_NONE,
+        rope_gen: 0u16,
+        ability_cooldown: cooldown,
+        utility_count: utility_count(live.pool, who),
+        interact_q8: interact,
+    ))
+}
+
+// The nearest objects a viewer may see: its own, and any within charge spotting range. Owners
+// stay real here; the encoder hides those the viewer cannot see.
+pub fn wave_viewer_objects(
+    srv: MatchServer,
+    live: WaveLive,
+    pid: u64,
+) -> game_rules.UtilitySet noalloc {
+    let eye = world_eye(srv, pid)
+    let who = utility_owner(srv, pid)
+    let mut allowed = 0u64
+    for i in 0u64 .. 64u64 {
+        if let Some(e) = live.pool.slots[i] {
+            let d = physics.math.v3_sub(e.shape.p0, eye)
+            if e.owner == who
+                || float.le(physics.math.v3_dot(d, d), CHARGE_VIEW_RANGE_M * CHARGE_VIEW_RANGE_M) {
+                allowed |= 1u64 << i
+            }
+        }
+    }
+    let row = live.rows[pid]
+    let focus = if row.object < game_rules.UTILITY_CAPACITY {
+        Some(UtilityHandle(slot: row.object, generation: row.object_gen))
+    } else {
+        None
+    }
+    visible_utilities(live.pool, eye, allowed, [true; 254], focus)
+}
+
+// Owner first, then the utility set when it changed or is a tenth of a second old. A roster page
+// that does not fit beside the set waits unless the set is near its 300 ms expiry.
+pub fn wave_live_suffix(
+    mut srv: MatchServer,
+    mut s: WaveSuffix,
+    pid: u64,
+    roster: Option[game_rules.RosterPage],
+    tick: u32,
+) {
+    let mut live = replace(mut srv.wave, list.new())
+    if let Some(owner) = wave_owner_record(srv, live[0], pid) {
+        s.owner = Some(owner)
+        if option.is_none(wave_suffix_bytes(s)) {
+            s.owner = None
+        }
+    }
+    let hz = order.max(1u32, srv.tick_hz)
+    let set = wave_viewer_objects(srv, live[0], pid)
+    let age = match live[0].objects_tick[pid] {
+        Some(at) => int.wrapping_sub(tick, at),
+        None => int.U32_MAX,
+    }
+    let due = option.is_none(live[0].objects_tick[pid])
+        || set != live[0].objects_sent[pid]
+        || age >= order.max(1u32, hz / 10u32)
+    let mut with_objects = s
+    with_objects.objects = Some(set)
+    let mut both = with_objects
+    both.roster = roster
+    if due && option.is_some(wave_suffix_bytes(both)) {
+        s = both
+    } else if due
+        && option.is_some(wave_suffix_bytes(with_objects))
+        && (option.is_none(roster) || age >= order.max(1u32, hz / 5u32)) {
+        s = with_objects
+    } else {
+        s.roster = roster
+        if option.is_none(wave_suffix_bytes(s)) {
+            s.roster = None
+        }
+    }
+    if option.is_some(s.objects) {
+        live[0].objects_sent[pid] = set
+        live[0].objects_tick[pid] = Some(tick)
+    }
+    srv.wave = take live
+}
+
+pub fn reset_wave_slot(mut live: WaveLive, pid: u64) noalloc {
+    live.rows[pid] = game_rules.empty_wave_input()
+    live.objects_tick[pid] = None
+}

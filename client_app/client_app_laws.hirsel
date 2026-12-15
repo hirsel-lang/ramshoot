@@ -100,7 +100,7 @@ fn connect_law_match(
     while host.mono_ns(clk) < deadline {
         let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 50000000u64, 4u64)
         match client_core.pending_poll(mut pending, clk, 50000000u64)? {
-            Connected => return seat_law_match(take srv, take pending, options.bots),
+            Connected => return seat_law_match(take srv, take pending, options.bots, clk),
             Rejected(reason) => return Error(server.connect_rejection_message(reason)),
             _ => {},
         }
@@ -114,23 +114,25 @@ fn seat_law_match(
     take opened: server.MatchServer,
     take pending: client_core.PendingConnection,
     bots: u16,
+    clk: Clock,
 ) -> Result[LawMatch, String] {
     let mut srv = take opened
     let take session = client_core.finish_connection(take pending)?
     if let Error(_) = server.fill_bots(mut srv, bots) {
         return Error("could not populate the requested bots")
     }
-    Ok(law_match_from(take srv, take session))
+    Ok(law_match_from(take srv, take session, clk))
 }
 
 fn law_match_from(
     take srv: server.MatchServer,
     take connected: client_core.ClientSession,
+    clk: Clock,
 ) -> LawMatch {
     let mut session = take connected
     let camera = client_core.new_view_camera()
     let mut revisions = client_core.published_revisions(session)
-    let first = client_core.publish_client_view(mut session, camera, mut revisions)
+    let first = client_core.publish_client_view(mut session, camera, mut revisions, clk)
     LawMatch(
         solo: Some(take srv),
         session: take session,
@@ -161,7 +163,7 @@ fn advance_law_match(
     }
     let _ = client_core.poll_session_view(mut game.session, mut game.camera, clk, wait)?
     client_core.session_render(mut game.session, clk)
-    Ok(client_core.publish_client_view(mut game.session, game.camera, mut game.revisions))
+    Ok(client_core.publish_client_view(mut game.session, game.camera, mut game.revisions, clk))
 }
 
 /// `advance_law_match` with the published view adopted at once, as a frame that observes no
@@ -3628,6 +3630,7 @@ fn law_desktop_pointer_drain_splits_aim_at_press_and_clears_on_discontinuity() -
         weapon_cycle: false,
         pings: 0u8,
         passenger_weapon: None,
+        wave: client_core.neutral_wave_controls(),
     )
     let map = conquest_map.generate_riverfront_map(MAP_SEED)
     let hud = client_core.new_hud_model(
@@ -3695,6 +3698,7 @@ fn law_desktop_pointer_drain_splits_aim_at_press_and_clears_on_discontinuity() -
             weapon_cycle: false,
             pings: 0u8,
             passenger_weapon: None,
+            wave: client_core.neutral_wave_controls(),
         )
         let (_, fire_sample) = client_core.tick_command(mut command, hud.vm, 20u64, 30u64, 31u64)
         let Some(remote_press) = fire_sample else {
@@ -3852,6 +3856,7 @@ fn queue_pacing_input(
         weapon_cycle: false,
         pings: 0u8,
         passenger_weapon: None,
+        wave: client_core.neutral_wave_controls(),
     )
     if let Error(_) = channel.try_send(session.requests, Controls(command)) {
         return Error("desktop worker refused a scripted input")
@@ -4614,6 +4619,7 @@ fn walk_step(session: DesktopSession, clk: Clock, mut walk: HitchWalk) -> Result
         weapon_cycle: false,
         pings: 0u8,
         passenger_weapon: None,
+        wave: client_core.neutral_wave_controls(),
     )
     if let Error(_) = channel.try_send(session.requests, Controls(command)) {
         return Error("desktop worker refused a walking input")
@@ -6244,6 +6250,7 @@ fn step_desktop_input_tick(
         mut game.session,
         game.camera,
         mut game.revisions,
+        clk,
     )
     client_core.adopt_client_view(mut game.shown, take published)
     Ok(())
@@ -8257,5 +8264,175 @@ fn law_refused_settings_and_audio_reset_fail_closed(
             "settings refusal notice must render in lobby and pause without clipping or allocating",
         )?
     }
+    Ok(())
+}
+
+fn receipt_law_input(round: u64) -> Option[game_rules.CareerSummary] {
+    Some(game_rules.CareerSummary(
+        round_id: round,
+        outcome: 1u8,
+        kills: 9u32,
+        deaths: 4u32,
+        assists: 2u32,
+        revives: 1u32,
+        captures: 3u32,
+        score: 1800u32,
+        xp: 420u32,
+        primary_kills: [9u32, 0u32, 0u32, 0u32, 0u32],
+    ))
+}
+
+fn receipt_law_reply(round: u64, saved: bool, failed: bool) -> Option[CareerSaveOutcome] {
+    let Some(summary) = receipt_law_input(round) else {
+        return None
+    }
+    Some(CareerSaveOutcome(
+        receipt: client_core.career_receipt_view(
+            summary,
+            saved,
+            failed,
+            [client_core.empty_mastery_unlock(); 20],
+            0u8,
+        ),
+        durable: saved,
+    ))
+}
+
+/// bug: acking a career receipt before its save is durable (the server drops it and a crash loses
+///      the XP), saving one round twice while its save is in flight, retrying a failed save on
+///      every frame, never retrying after the saver drops a request, or saving an unrated round
+///      again on every frame.
+/// oracle: the receipt protocol: one save per round in flight; the ack is due
+///         only once the profile holds the round (applied or duplicate); a failure or a dropped
+///         save retries once `CAREER_RETRY_NS` has passed; a round that ended without failing is
+///         never saved again.
+@test
+fn law_career_receipt_acks_only_durable_saves() -> Result[(), String] {
+    let s = 1000000000u64
+    let mut st = new_career_receipt_state()
+    let seven = receipt_law_input(7u64)
+    require(
+        option.is_none(career_receipt_step(mut st, None, None, false, true, s)),
+        "no receipt, no save",
+    )?
+    let Some(first) = career_receipt_step(mut st, None, seven, false, true, s) else {
+        return Error("a new receipt must be saved")
+    }
+    require(
+        first.summary.round_id == 7u64 && first.authenticated_session && !first.is_practice,
+        "the save carries the receipt and its rating",
+    )?
+    require(st.ack_due == 0u64, "no ack before the save is durable")?
+    require(
+        option.is_none(career_receipt_step(mut st, None, seven, false, false, s + 500000000u64)),
+        "a repeat while the save runs must not save again",
+    )?
+    // A reply for another round does not settle this one.
+    let _ = career_receipt_step(mut st, receipt_law_reply(6u64, true, false), None, false, false, s)
+    require(st.saving && st.ack_due == 0u64, "a stale reply must not ack the round in flight")?
+    // The save fails: no ack, and the next repeat inside the retry window does not retry.
+    let failed_at = s + 600000000u64
+    require(
+        option
+            .is_none(career_receipt_step(
+            mut st,
+            receipt_law_reply(7u64, false, true),
+            seven,
+            false,
+            true,
+            failed_at,
+        )),
+        "a failed save must not retry on the same frame",
+    )?
+    require(st.ack_due == 0u64, "a failed save must not ack")?
+    require(
+        option
+            .is_none(career_receipt_step(
+            mut st,
+            None,
+            seven,
+            false,
+            true,
+            failed_at + CAREER_RETRY_NS - 1u64,
+        )),
+        "a repeat inside the retry window must not retry",
+    )?
+    require(
+        option
+            .is_some(career_receipt_step(
+            mut st,
+            None,
+            seven,
+            false,
+            true,
+            failed_at + CAREER_RETRY_NS,
+        )),
+        "a repeat after the retry window must retry",
+    )?
+    // The saver drops the request without a reply: counted as failed, retried later.
+    let dropped_at = failed_at + CAREER_RETRY_NS + 1u64
+    let _ = career_receipt_step(mut st, None, None, false, true, dropped_at)
+    require(!st.saving && st.ack_due == 0u64, "a dropped save must neither hang nor ack")?
+    let Some(
+        _,
+    ) = career_receipt_step(mut st, None, seven, false, true, dropped_at + CAREER_RETRY_NS) else {
+        return Error("a dropped save must retry after the window")
+    }
+    // Durable: the ack is due and repeats need nothing more.
+    let _ = career_receipt_step(mut st, receipt_law_reply(7u64, true, false), None, false, false, s)
+    require(st.ack_due == 7u64, "a durable save must make the ack due")?
+    require(
+        option
+            .is_none(career_receipt_step(mut st, None, seven, false, true, dropped_at + 9u64 * s)),
+        "a repeat after a durable save must not save again",
+    )?
+    // A practice round saves as unrated: that answer (neither held nor failed) settles the round
+    // without an ack, and it is not saved again.
+    let eight = receipt_law_input(8u64)
+    let Some(practice) = career_receipt_step(mut st, None, eight, true, true, s) else {
+        return Error("the next round must be saved")
+    }
+    require(practice.is_practice, "a practice round must reach the store as practice")?
+    let _ = career_receipt_step(mut st, receipt_law_reply(8u64, false, false), None, true, false, s)
+    require(st.ack_due == 7u64, "an unrated round must not be acked")?
+    require(
+        option.is_none(career_receipt_step(mut st, None, eight, true, true, s + 9u64 * s)),
+        "a settled unrated round must not be saved again",
+    )?
+    Ok(())
+}
+
+/// bug: Next match in practice starting a map the ballot did not choose: a fresh rotation instead
+///      of the locked winner, or card 1 instead of the leading card before the lock.
+/// oracle: the hand-set counts: locked winner 2 starts card 2; open with counts 0/3/1 starts
+///         card 1; no ballot keeps the fixed rotation (Swiss Works Conquest to Quarry Breakthrough).
+@test
+fn law_practice_rotation_follows_the_ballot() -> Result[(), String] {
+    let prev = game_rules.default_match_spec(42u64)
+    let b = game_rules.start_practice_ballot(prev, 3u64, 11u64, 100u32, 60u32, 0u8, 1u32)
+    let mut vote = game_rules.ballot_vote_state_for(b, 0u8, 1u32)
+    vote.cards[1].count = 3u16
+    vote.cards[2].count = 1u16
+    let mut ballot = client_core.BallotView(
+        tick: 160u32,
+        vote: vote,
+        eligible: true,
+        pending_choice: None,
+    )
+    require(vote.cards[1].spec != vote.cards[2].spec, "the law needs distinct cards")?
+    require(
+        next_practice_spec(Some(ballot), prev, 5u64) == vote.cards[1].spec,
+        "an open ballot must start the leading card",
+    )?
+    ballot.vote.winner = 2u8
+    require(
+        next_practice_spec(Some(ballot), prev, 5u64) == vote.cards[2].spec,
+        "a locked ballot must start its winner",
+    )?
+    let fixed = next_practice_spec(None, prev, 5u64)
+    require(
+        fixed.map_id == game_rules.MAP_QUARRY && fixed.mode == game_rules.MODE_BREAKTHROUGH,
+        "no ballot must keep the fixed rotation",
+    )?
     Ok(())
 }

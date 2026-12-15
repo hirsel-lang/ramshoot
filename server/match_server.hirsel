@@ -230,6 +230,7 @@ pub type MatchServer {
     peer_pitch: Inline[i16, 254],
     peer_fire_action: Inline[DatedFireAction, 254],
     peer_press_history: List[Inline[InputFire, 64]],
+    peer_wave_rows: List[Inline[WaveRowAt, 64]],
     shot_receipts: List[ShotReceiptQueue],
     bullets: vehicles.BulletPool,
     rounds: vehicles.RoundPool,
@@ -293,7 +294,12 @@ pub type MatchServer {
     use_fow: bool,
     fow_world_dirty: bool,
     carve_journal: List[voxel.VoxelCarveCmd],
-    // One round ledger, kept off the MatchServer stack along with the tick's confirms.
+    // One-element lists keep the round ledger, squad management, the support requests, the
+    // placements and the tick's confirms off the MatchServer stack.
+    round: List[RoundResults],
+    squad_actions: List[SquadActionsState],
+    rose: List[RoseTaskBoard],
+    wave: List[WaveLive],
     placements: List[PlacementState],
     confirms: List[Inline[Option[BuildRequest], 254]],
     deferred_explosions: List[DeferredExplosion],
@@ -569,6 +575,19 @@ fn build_match(
     list.push(mut placements, new_placement_state())
     let mut confirms: List[Inline[Option[BuildRequest], 254]] = list.with_capacity(1u64)
     list.push(mut confirms, [None; 254])
+    let mut squad_actions: List[SquadActionsState] = list.with_capacity(1u64)
+    list.push(mut squad_actions, new_squad_actions_state())
+    let mut rose: List[RoseTaskBoard] = list.with_capacity(1u64)
+    list.push(mut rose, new_rose_task_board())
+    let mut round: List[RoundResults] = list.with_capacity(1u64)
+    list.push(
+        mut round,
+        new_round_results(match_round_id(cfg.match_id, configured_match_epoch(cfg))),
+    )
+    let mut viewer_waves: List[WaveSuffix] = list.with_capacity(SERVER_MAX_PLAYERS)
+    list.fill(mut viewer_waves, SERVER_MAX_PLAYERS, empty_wave_suffix())
+    let mut actor_rows: List[WaveActorRow] = list.with_capacity(SERVER_MAX_PLAYERS)
+    list.fill(mut actor_rows, SERVER_MAX_PLAYERS, WaveActorRow(row: None, version: 0u32))
     let mut voip_recv_talkers: List[Inline[u16, 6]] = list.with_capacity(SERVER_MAX_PLAYERS)
     let mut voip_recv_ticks: List[Inline[u32, 6]] = list.with_capacity(SERVER_MAX_PLAYERS)
     for _ in 0u64 .. SERVER_MAX_PLAYERS {
@@ -578,6 +597,10 @@ fn build_match(
     let rx_cap: u64 = int.widen(SERVER_UDP_SLOTS) * int.widen(SERVER_UDP_SLOT_BYTES)
     let mut press_history: List[Inline[InputFire, 64]] = list.with_capacity(SERVER_MAX_PLAYERS)
     list.fill(mut press_history, SERVER_MAX_PLAYERS, [empty_input_fire(); 64])
+    let mut wave_rows: List[Inline[WaveRowAt, 64]] = list.with_capacity(SERVER_MAX_PLAYERS)
+    list.fill(mut wave_rows, SERVER_MAX_PLAYERS, [empty_wave_row_at(); 64])
+    let mut wave: List[WaveLive] = list.with_capacity(1u64)
+    list.push(mut wave, new_wave_live())
     // A cached admission includes the whole response. Allocate once at boot
     // instead of multiplying its stack cost by every possible player.
     let mut admissions: List[Option[PeerAdmission]] = list.with_capacity(SERVER_MAX_PLAYERS)
@@ -643,6 +666,8 @@ fn build_match(
             carves: list.with_capacity(SERVER_MAX_PLAYERS),
             plumes: new_plume_pool(),
             motions: take viewer_motions,
+            waves: take viewer_waves,
+            actors: take actor_rows,
             eyes: take eyes,
         ),
         feedback: list.with_capacity(int.widen(SERVER_UDP_SLOTS)),
@@ -670,6 +695,7 @@ fn build_match(
             ); 254
         ],
         peer_press_history: take press_history,
+        peer_wave_rows: take wave_rows,
         shot_receipts: take shot_receipts,
         bullets: vehicles.new_bullet_pool(SERVER_MAX_PLAYERS),
         rounds: vehicles.new_round_pool(SERVER_MAX_PLAYERS),
@@ -717,6 +743,10 @@ fn build_match(
         use_fow: cfg.enable_fow,
         fow_world_dirty: false,
         carve_journal: list.with_capacity(conquest_map.TERRAIN_JOURNAL_CAPACITY),
+        round: take round,
+        squad_actions: take squad_actions,
+        rose: take rose,
+        wave: take wave,
         placements: take placements,
         confirms: take confirms,
         deferred_explosions: list.with_capacity(16u64 * SERVER_MAX_PLAYERS),
@@ -781,6 +811,8 @@ fn remove_bot(mut srv: MatchServer, slot: u64) {
     vehicles.clear_owner_rounds(mut srv.rounds, int.truncate(slot))
     game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
     game_rules.clear_ammo_box(mut srv.rules, slot)
+    reset_player_squad_actions(mut srv.squad_actions[0], slot)
+    clear_rose_for_player(mut srv.rose[0], slot)
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     srv.bots[slot] = None
     srv.peer_name[slot] = NO_NAME
@@ -846,6 +878,8 @@ pub type MatchStatus: cross + codec {
     tickets_a: i32,
     tickets_b: i32,
     ended: bool,
+    // The ballot result once the round has ended: card 0 until the vote locks, then the winner.
+    ballot: Option[RoundLock],
 }
 
 pub fn match_status(srv: MatchServer) -> MatchStatus noalloc {
@@ -862,6 +896,7 @@ pub fn match_status(srv: MatchServer) -> MatchStatus noalloc {
         tickets_a: srv.rules.conquest.tickets_a,
         tickets_b: srv.rules.conquest.tickets_b,
         ended: ended,
+        ballot: round_lock(srv.round[0]),
     )
 }
 
@@ -1006,17 +1041,6 @@ fn choose_admission_team(srv: MatchServer, requested: u8, leaving: Option[u16]) 
     }
 }
 
-fn find_bot_on_team(srv: MatchServer, team: u8) -> Option[u16] noalloc {
-    for i in 0u64 .. SERVER_MAX_PLAYERS {
-        if option.is_some(srv.bots[i]) {
-            if srv.rules.combatants.team[i] == team {
-                return Some(int.truncate(i))
-            }
-        }
-    }
-    None
-}
-
 fn source_slots(srv: MatchServer, ip: Ip) -> u16 noalloc {
     let mut n = 0u16
     for i in 0u64 .. SERVER_MAX_PLAYERS {
@@ -1094,21 +1118,6 @@ fn find_bot(srv: MatchServer) -> Option[u16] noalloc {
         }
     }
     None
-}
-
-fn assign_player_to_team_squad(mut srv: MatchServer, slot: u64, team: u8) {
-    let base = squad_base(team)
-    for sid in base .. base + 32u64 {
-        if srv.lobby_squad_map[sid] == 0u64
-            && game_rules.squad_join(
-                mut srv.rules.squads,
-                mut srv.rules.combatants,
-                slot,
-                int.truncate(sid),
-            ) {
-            return
-        }
-    }
 }
 
 // A spawn point is usable when a solid voxel sits directly under the feet and the capsule is
@@ -1234,16 +1243,20 @@ fn place_admitted_player(
     srv.voip_recv_talkers[slot] = [game_rules.INVALID_PLAYER_ID; 6]
     srv.voip_recv_ticks[slot] = [0u32; 6]
     srv.voip_ready_ns[slot] = 0u64
+    clear_rose_for_player(mut srv.rose[0], slot)
+    let mut actions = replace(mut srv.squad_actions, list.new())
+    reset_player_squad_actions(mut actions[0], slot)
     if let Some(sid) = lobby_squad {
-        assert(game_rules.squad_join(
+        assert(game_rules.squad_join_reserved(
             mut srv.rules.squads,
             mut srv.rules.combatants,
             slot,
             int.truncate(sid),
         ))
     } else {
-        assign_player_to_team_squad(mut srv, slot, team_u8)
+        let _ = squad_auto_fill_open(mut srv, slot, team_u8)
     }
+    srv.squad_actions = take actions
     game_rules.init_player_weapons(mut srv.rules.weapons, slot, class_u8)
     let init_yaw: u16 = if team_u8 == game_rules.TEAM_A_U8 {
         16384u16
@@ -1482,7 +1495,7 @@ fn handle_connect_req(
         if option.is_none(lobby_squad) {
             // Replace a bot on the chosen team, so the swap keeps the team sizes. When that team
             // has none, re-judge the team on the roster without the evicted bot.
-            evict = find_bot_on_team(srv, team)
+            evict = find_replaceable_bot_respecting_locks(srv, team, None)
             if option.is_none(evict) {
                 evict = find_bot(srv)
                 team = choose_admission_team(srv, req.desired_team, evict)
@@ -1584,6 +1597,7 @@ fn finalize_admitted_player(
     now_ns: u64,
 ) -> ConnectResponse {
     place_admitted_player(mut srv, slot, team, desired_class & 127u8, lobby_squad)
+    let _ = round_admit(mut srv.round[0], slot, true)
     srv.peer_srtt_ns[slot] = srtt_ns
     if (desired_class & CONNECT_DEPLOY_SELECT) != 0u8 {
         srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
@@ -1666,7 +1680,7 @@ pub fn admit_local_viewer(
         None
     }
     if option.is_none(free) {
-        evict = find_bot_on_team(srv, team)
+        evict = find_replaceable_bot_respecting_locks(srv, team, None)
         if option.is_none(evict) {
             evict = find_bot(srv)
             team = choose_admission_team(srv, desired_team, evict)
@@ -1868,9 +1882,13 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits
 // Returns false when a sharded match must also forward `Remove` to its owning shard Unit.
 fn release_peer_state(mut srv: MatchServer, slot: u64) -> bool {
     let id: u16 = int.truncate(slot)
+    let _ = game_rules.finalize_death_with_cause(mut srv.rules, slot, game_rules.DeathDisconnect)
     let _ = vehicles.exit_seat(mut srv.battlefield, id)
     vehicles.clear_shooter_bullets(mut srv.bullets, id)
     vehicles.clear_owner_rounds(mut srv.rounds, id)
+    round_release(mut srv.round[0], slot)
+    reset_player_squad_actions(mut srv.squad_actions[0], slot)
+    clear_rose_for_player(mut srv.rose[0], slot)
     let sid: u64 = int.widen(srv.rules.combatants.squad_id[slot])
     game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
     game_rules.clear_ammo_box(mut srv.rules, slot)
@@ -2033,7 +2051,11 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     if previous_life != game_rules.LIFE_DEAD && !selecting {
         if req.flags == LOADOUT_VOLUNTARY_REDEPLOY && previous_life == game_rules.LIFE_ALIVE {
             let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
-            srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
+            let _ = game_rules.finalize_death_with_cause(
+                mut srv.rules,
+                slot,
+                game_rules.DeathRedeploy,
+            )
             srv.rules.combatants.respawn_cooldown_ticks[slot] = int.narrow(3u32 * srv.tick_hz)
             return LOADOUT_REDEPLOYING
         }
@@ -2164,14 +2186,50 @@ fn handle_loadout(mut srv: MatchServer, slot: u64) {
     )
 }
 
+// The result rides the owner's next snapshot suffix; the client retries until it arrives.
+fn handle_wave_command(mut srv: MatchServer, slot: u64, now_ns: u64) noalloc {
+    let Some(cmd) = decode_wave_command(srv.open_plain) else {
+        return
+    }
+    let squad = match cmd.op {
+        CreateSquad | JoinSquad | LeaveSquad | LockSquad | PromotePlayer => true,
+        _ => false,
+    }
+    if !squad {
+        let _ = round_command(mut srv.round[0], slot, cmd, srv.server_tick)
+        return
+    }
+    let mut actions = replace(mut srv.squad_actions, list.new())
+    let result = handle_squad_command(mut srv, mut actions[0], slot, cmd, now_ns)
+    srv.squad_actions = take actions
+    round_note_reply(mut srv.round[0], slot, result)
+}
+
 // A live squad member's ping, at most one per `MARK_MIN_INTERVAL_NS` and within
 // `MARK_MAX_RANGE_M` of them. The leader's ping inside a flag's capture radius orders the squad
 // onto that flag; a double tap, or a ping on a hull not their team's or on an enemy they can see,
 // marks danger; any other ping is a waypoint. Every member of the squad gets the mark.
 fn handle_squad_mark(mut srv: MatchServer, slot: u64, now_ns: u64) {
-    let Some(req) = decode_squad_mark_request(srv.open_plain) else {
+    let Some(mark) = decode_wave_mark(srv.open_plain) else {
         return
     }
+    if option.is_some(mark.rose) {
+        let mut rose = replace(mut srv.rose, list.new())
+        let _ = submit_rose_mark(mut srv, mut rose[0], slot, mark, now_ns)
+        srv.rose = take rose
+        return
+    }
+    let req = SquadMarkRequest(
+        x: decimetres_f32(int.truncate(mark.point.x)),
+        y: decimetres_f32(int.truncate(mark.point.y)),
+        z: decimetres_f32(int.truncate(mark.point.z)),
+        target: mark.target,
+        flags: if mark.double {
+            MARK_REQ_DOUBLE
+        } else {
+            0u8
+        },
+    )
     if srv.rules.combatants.life_state[slot] != game_rules.LIFE_ALIVE
         || (
             srv.peer_mark_ns[slot] != 0u64 && now_ns < srv.peer_mark_ns[slot] + MARK_MIN_INTERVAL_NS
@@ -2316,6 +2374,8 @@ fn handle_sealed_client_packet(mut srv: MatchServer, ingress: IngressSource, now
                 handle_loadout(mut srv, slot)
             } else if ohdr.pkt_type == PKT_SQUAD_MARK {
                 handle_squad_mark(mut srv, slot, now_ns)
+            } else if ohdr.pkt_type == PKT_WAVE_COMMAND {
+                handle_wave_command(mut srv, slot, now_ns)
             }
         },
         Error(e) => {
@@ -2342,16 +2402,17 @@ fn ingest_peer_input(
     header: netcode.types.PacketOuterHeader,
 ) {
     let seq = header.pkt_seq
-    let Some((length, input_aim)) = read_input_aim(srv.open_plain) else {
+    let Some(dated) = read_dated_input(srv.open_plain, seq) else {
         return
     }
+    let input_aim = dated.input.aim
+    let ack = dated.ack
+    let bundle = dated.bundle
+    let length = dated.prefix
     if input_aim.life != srv.rules.combatants.life_sequence[slot] {
         return
     }
     list.truncate(mut srv.open_plain, length)
-    let Ok((ack, bundle)) = read_netcode_input(srv.open_plain, seq) else {
-        return
-    }
     if !valid_press_samples(bundle, input_aim) {
         return
     }
@@ -2394,6 +2455,12 @@ fn ingest_peer_input(
         }
     }
     if deliver_input(mut srv, slot, bundle, input_aim) {
+        store_wave_rows(
+            mut srv.peer_wave_rows[slot],
+            srv.peers[slot].input_ring,
+            bundle,
+            dated.input.rows,
+        )
         srv.stats.inputs_ingested += 1u64
         if srv.carve_cursors[slot].sent_bits != 0u32 {
             acknowledge_carves(mut srv.carve_cursors[slot], ack)
@@ -2492,7 +2559,8 @@ fn ingest_staged(
         || pkt_type == netcode.types.PKT_DISCONNECT
         || pkt_type == PKT_VOIP
         || pkt_type == PKT_LOADOUT_REQ
-        || pkt_type == PKT_SQUAD_MARK {
+        || pkt_type == PKT_SQUAD_MARK
+        || pkt_type == PKT_WAVE_COMMAND {
         handle_sealed_client_packet(mut srv, ingress, recv_ns)
     }
     replace(mut srv.ingress_reply, NoReply)
@@ -2556,6 +2624,8 @@ fn handle_plain_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) {
         handle_loadout(mut srv, slot)
     } else if hdr.pkt_type == PKT_SQUAD_MARK {
         handle_squad_mark(mut srv, slot, now_ns)
+    } else if hdr.pkt_type == PKT_WAVE_COMMAND {
+        handle_wave_command(mut srv, slot, now_ns)
     }
 }
 
@@ -2578,7 +2648,8 @@ pub fn ingest_plain_datagram(
     } else if pkt_type == netcode.types.PKT_INPUT
         || pkt_type == netcode.types.PKT_DISCONNECT
         || pkt_type == PKT_LOADOUT_REQ
-        || pkt_type == PKT_SQUAD_MARK {
+        || pkt_type == PKT_SQUAD_MARK
+        || pkt_type == PKT_WAVE_COMMAND {
         handle_plain_client_packet(mut srv, peer, recv_ns)
     }
     replace(mut srv.ingress_reply, NoReply)
@@ -4542,6 +4613,9 @@ fn shatter_window_ahead(
 fn prepare_movement(mut srv: MatchServer) {
     srv.tick_carve_start = list.len(srv.carve_journal)
     // Bots read the world as it stands and deliver next tick's input like any client.
+    let mut rose = replace(mut srv.rose, list.new())
+    apply_rose_tasks_to_bots(mut srv, mut rose[0])
+    srv.rose = take rose
     drive_bots(mut srv)
     srv.server_tick = int.wrapping_add(srv.server_tick, 1u32)
     let tick = srv.server_tick
@@ -4563,6 +4637,10 @@ fn prepare_movement(mut srv: MatchServer) {
         let cmd = if srv.peers[pid].active || option.is_some(srv.bots[pid]) {
             let cons = netcode.input.consume_server_tick(mut srv.peers[pid].input_ring, tick)
             netcode.clock.record_queue_depth(mut srv.peers[pid].queue_mon, cons.queue_depth_ticks)
+            let dated_row = srv.peer_wave_rows[pid][(int.widen(cons.cmd.tick) : u64) & 63u64]
+            srv.wave[0].rows[
+                pid
+            ] = wave_row_for_tick(dated_row, srv.wave[0].rows[pid], cons.starved, cons.cmd.tick)
             if !cons.starved {
                 srv.peer_ack_input_tick[pid] = cons.cmd.tick
                 // The authenticated input ring is reset on each life. Never repeat
@@ -4614,6 +4692,7 @@ fn prepare_movement(mut srv: MatchServer) {
             cons.cmd
         } else {
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
+            srv.wave[0].rows[pid] = game_rules.empty_wave_input()
             continue
         }
         let prev_btn = srv.peer_prev_buttons[pid]
@@ -5434,6 +5513,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         }
     }
     explosions_triggered += step_charges(mut srv, tick)
+    step_wave_utilities(mut srv)
     step_bullets(mut srv)
     explosions_triggered += step_rounds(mut srv)
     // Include all final deaths in this tick before awarding a sector bonus
@@ -5497,6 +5577,31 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         }
         srv.last_event_total_pushed = srv.rules.events.total_pushed
     }
+    // Every final death since the last drain, including those from ingress between ticks and
+    // from before the rules step, is read here once and then drained.
+    let _ = round_credit_deaths(mut srv.round[0], srv.rules)
+    game_rules.clear_credited_deaths(mut srv.rules)
+    if let Ended(winner) = srv.rules.conquest.phase {
+        if !srv.round[0].started {
+            let mut eligible = [0u32; 254]
+            for pid in 0u64 .. SERVER_MAX_PLAYERS {
+                if srv.peers[pid].active && option.is_none(srv.bots[pid]) {
+                    eligible[pid] = srv.round[0].occupant[pid]
+                }
+            }
+            let _ = round_end(
+                mut srv.round[0],
+                srv.rules,
+                srv.spec,
+                game_rules.team_to_u8(winner),
+                option.is_some(srv.seats),
+                tick,
+                srv.tick_hz,
+                eligible,
+            )
+        }
+    }
+    let _ = round_step(mut srv.round[0], tick)
     // Periodic / low-overhead Conquest flag progress + Team A/B tickets sync on Ch 0.
     let conquest_period: u32 = if srv.active_players <= 16u16 {
         1u32
@@ -5879,6 +5984,23 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         }
     }
     srv.snapshot.shots = srv.tick_shots
+    refresh_wave_actors(mut srv)
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        srv.snapshot.actors[
+            pid
+        ] = WaveActorRow(row: srv.wave[0].actors[pid], version: srv.wave[0].actor_versions[pid])
+    }
+    // Changed roster pages go first, then all four cycle, eight pages a second per team.
+    let mut pages: Inline[Option[game_rules.RosterPage], 3] = [None; 3]
+    if tick % order.max(srv.tick_hz / 8u32, 1u32) == 0u32 {
+        let mut actions = replace(mut srv.squad_actions, list.new())
+        for team in game_rules.TEAM_A_U8 ..= game_rules.TEAM_B_U8 {
+            let _ = reconcile_team_roster(srv, mut actions[0], team)
+            let page = next_team_roster_page(mut actions[0], team)
+            pages[int.widen(team)] = build_team_roster_page(actions[0], team, page)
+        }
+        srv.squad_actions = take actions
+    }
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         if !srv.peers[pid].active {
             srv.snapshot.viewers[pid] = None
@@ -6018,6 +6140,16 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         } else {
             None
         }
+        let mut wave = empty_wave_suffix()
+        round_viewer_suffix(mut srv.round[0], mut wave, pid, tick, srv.tick_hz)
+        let team: u64 = int.widen(srv.rules.combatants.team[pid])
+        let roster = if team < 3u64 {
+            pages[team]
+        } else {
+            None
+        }
+        wave_live_suffix(mut srv, mut wave, pid, roster, tick)
+        srv.snapshot.waves[pid] = wave
     }
     HotTickReport(
         server_tick: tick,

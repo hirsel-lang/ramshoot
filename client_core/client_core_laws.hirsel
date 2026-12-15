@@ -5382,7 +5382,7 @@ fn law_quarry_session_replicas_and_sector_sync() -> Result[(), String] {
     )
     let mut session = new_session_core(admission_from_connect_response(admission), 0u64)?
     let mut revisions = published_revisions_core(session)
-    let first = publish_client_view_core(mut session, new_view_camera(), mut revisions)
+    let first = publish_client_view_core(mut session, new_view_camera(), mut revisions, 0u64)
     let shown = new_shown_match(take first)
     let digest = conquest_map.map_state_digest(host_match.srv.map.world, host_match.srv.map.layout)
     require(
@@ -5721,5 +5721,865 @@ fn law_ch1_glass_batch_coalesces_touching_shatters_only() -> Result[(), String] 
     require(
         glass_breaks == 2u32 && total_cells == 18u32,
         "batch must coalesce touching pane carves into 1 break per window without merging across mullions",
+    )
+}
+
+type WaveSeen {
+    careers: u64,
+    career: Option[game_rules.CareerSummary],
+    reply: Option[game_rules.CommandResult],
+    vote: Option[game_rules.VoteState],
+    pages: Inline[Option[game_rules.RosterPage], 4],
+}
+
+fn empty_wave_seen() -> WaveSeen {
+    WaveSeen(careers: 0u64, career: None, reply: None, vote: None, pages: [None; 4])
+}
+
+fn wave_law_cfg(match_id: u64) -> server.MatchServerConfig {
+    server.MatchServerConfig(
+        match_id: match_id,
+        spec: game_rules.default_match_spec(LAW_SEED),
+        zone: "eu-central",
+        tick_hz: 60u32,
+        shards: 1u64,
+        bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+        cookie_k0: 0x1415700000000001u64,
+        cookie_k1: 0x1415700000000002u64,
+        ticket_key: b"ramshoot-round-results-law-ticket-key",
+        enable_fow: false,
+        max_slots_per_source: 254u16,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+}
+
+// The result records a snapshot carried, read off the wire apart from the session.
+fn wave_observe(mut seen: WaveSeen, datagram: Bytes) -> Result[(), String] {
+    let Some((pkt_type, _, _, offset)) = decode_local_packet(datagram) else {
+        return Error("undecodable local datagram")
+    }
+    if pkt_type != netcode.types.PKT_SNAPSHOT {
+        return Ok(())
+    }
+    let mut plain: Bytes = list.new()
+    list.append(mut plain, list.slice(datagram, offset, list.len(datagram)))
+    let Some(wave) = server.take_snapshot_wave(mut plain) else {
+        return Error("snapshot without result records")
+    }
+    if let Some(summary) = wave.career {
+        seen.careers += 1u64
+        seen.career = Some(summary)
+    }
+    if let Some(reply) = wave.reply {
+        seen.reply = Some(reply)
+    }
+    if let Some(vote) = wave.vote {
+        seen.vote = Some(vote)
+    }
+    if let Some(page) = wave.roster {
+        if page.page < 4u8 {
+            seen.pages[int.widen(page.page)] = Some(page)
+        }
+    }
+    Ok(())
+}
+
+fn wave_send_commands(
+    mut host: server.MatchCore,
+    mut s: SessionCore,
+    addr: Addr,
+    now: u64,
+) -> Result[(), String] {
+    for _ in 0u64 .. 9u64 {
+        let (_, due) = session_core_poll_wave_command(mut s, now, 0u64)?
+        let Some(counter) = due else {
+            break
+        }
+        let mut out: Bytes = list.new()
+        session_core_encode_local_aux(s, AuxWaveCommand, counter, mut out)
+        let _ = server.match_core_ingest_plain(mut host, addr, out, now)
+    }
+    Ok(())
+}
+
+fn wave_step(
+    mut host: server.MatchCore,
+    tick: u64,
+    mut a: SessionCore,
+    a_addr: Addr,
+    mut seen_a: WaveSeen,
+    mut b: SessionCore,
+    b_addr: Addr,
+    mut seen_b: WaveSeen,
+) -> Result[(), String] {
+    let now = tick * 16666667u64
+    wave_send_commands(mut host, mut a, a_addr, now)?
+    wave_send_commands(mut host, mut b, b_addr, now)?
+    let out = server.match_core_step_tick(mut host, now)
+    require(out.report.bound_zero_ok, "a round tick allocated")?
+    for packet in out.packets {
+        if packet.to == a_addr {
+            wave_observe(mut seen_a, packet.data)?
+            let _ = session_core_ingest_local_datagram(mut a, packet.data, now)?
+        } else if packet.to == b_addr {
+            wave_observe(mut seen_b, packet.data)?
+            let _ = session_core_ingest_local_datagram(mut b, packet.data, now)?
+        }
+    }
+    Ok(())
+}
+
+fn wave_send_raw(
+    mut host: server.MatchCore,
+    mut s: SessionCore,
+    addr: Addr,
+    pkt_type: u8,
+    payload: Bytes,
+    now: u64,
+) {
+    let seq = s.net.next_send_seq
+    s.net.next_send_seq += 1u64
+    let mut out: Bytes = list.new()
+    encode_local_packet(pkt_type, s.conn_id, int.truncate(seq), payload, mut out)
+    let _ = server.match_core_ingest_plain(mut host, addr, out, now)
+}
+
+fn wave_vote_command(request: u16, card: u8, round_id: u64) -> Bytes {
+    let mut payload: Bytes = list.with_capacity(server.WAVE_COMMAND_BYTES)
+    assert(server.encode_wave_command(
+        mut payload,
+        game_rules.WaveCommand(
+            request: request,
+            op: game_rules.CastVote,
+            argument: card,
+            target: game_rules.WAVE_NONE,
+            generation: 0u32,
+            round_id: round_id,
+        ),
+    ))
+    payload
+}
+
+@test
+fn law_round_vote_and_receipt_reach_only_their_owner() -> Result[(), String] {
+    let mut host = server.match_core_open(wave_law_cfg(14157001u64), 0u64)
+    require(
+        result
+            .is_ok(server.enable_seats(mut host.srv, server.SeatPolicy(humans: 4u16, fill: 0u16))),
+        "seats refused",
+    )?
+    let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41571u16)
+    let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41572u16)
+    let c_addr = Addr(ip: net.LOCALHOST_V4, port: 41573u16)
+    let a_resp = server.match_core_admit_local(
+        mut host,
+        a_addr,
+        1u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Ash",
+        0u64,
+    )
+    let b_resp = server.match_core_admit_local(
+        mut host,
+        b_addr,
+        2u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        "Birch",
+        0u64,
+    )
+    require(
+        a_resp.accepted
+            && b_resp.accepted
+            && a_resp.team == game_rules.TEAM_A_U8
+            && b_resp.team == game_rules.TEAM_B_U8,
+        "players not admitted to their teams",
+    )?
+    let mut a = new_session_core(admission_from_connect_response(a_resp), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(b_resp), 0u64)?
+    let mut seen_a = empty_wave_seen()
+    let mut seen_b = empty_wave_seen()
+    let mut tick = 0u64
+    for _ in 0u64 .. 3u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    require(
+        option.is_none(session_core_ballot(a))
+            && !session_core_cast_vote(mut a, 0u8)
+            && seen_a.careers == 0u64,
+        "a live round offered a ballot or a receipt",
+    )?
+    host.srv.rules.combatants.score[int.widen(a_resp.client_id)] = 250u32
+    host.srv.rules.combatants.score[int.widen(b_resp.client_id)] = 40u32
+    host.srv.rules.conquest.phase = game_rules.Ended(game_rules.TeamA)
+    for _ in 0u64 .. 3u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    let Some(a_ballot) = session_core_ballot(a) else {
+        return Error("no ballot after the round ended")
+    }
+    let Some(b_ballot) = session_core_ballot(b) else {
+        return Error("no ballot for the losing side")
+    }
+    let Some(a_career) = seen_a.career else {
+        return Error("winner received no receipt")
+    }
+    let Some(b_career) = seen_b.career else {
+        return Error("loser received no receipt")
+    }
+    let round_id = a_ballot.vote.round_id
+    require(
+        round_id != 0u64
+            && b_ballot.vote.round_id == round_id
+            && a_career.round_id == round_id
+            && b_career.round_id == round_id,
+        "ballot and receipts name different rounds",
+    )?
+    // XP is score plus 100 for finishing and 100 for a win.
+    require(
+        a_career.outcome == game_rules.OUTCOME_WIN | game_rules.OUTCOME_RATED
+            && a_career.xp == 450u32
+            && b_career.outcome == game_rules.OUTCOME_LOSS | game_rules.OUTCOME_RATED
+            && b_career.xp == 140u32,
+        "a receipt carried the wrong player's result",
+    )?
+    require(
+        session_core_cast_vote(mut a, 2u8) && session_core_cast_vote(mut b, 2u8),
+        "an open ballot refused a vote",
+    )?
+    for _ in 0u64 .. 3u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    let Some(first) = session_core_command_result(a, game_rules.CastVote) else {
+        return Error("first vote got no reply")
+    }
+    require(first.status == game_rules.CommandApplied, "first vote not applied")?
+    require(session_core_cast_vote(mut a, 1u8), "a changed vote was refused")?
+    for _ in 0u64 .. 15u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    let Some(second) = session_core_command_result(a, game_rules.CastVote) else {
+        return Error("changed vote got no reply")
+    }
+    let Some(tally) = seen_b.vote else {
+        return Error("ballot not repeated")
+    }
+    require(
+        second.status == game_rules.CommandApplied
+            && second.request != first.request
+            && tally.cards[1].count == 1u16
+            && tally.cards[2].count == 1u16
+            && tally.own_choice == 2u8,
+        "the other voter did not see the changed vote",
+    )?
+    // A late copy of the first vote must not undo the change.
+    wave_send_raw(
+        mut host,
+        mut a,
+        a_addr,
+        server.PKT_WAVE_COMMAND,
+        wave_vote_command(first.request, 2u8, round_id),
+        tick * 16666667u64,
+    )
+    for _ in 0u64 .. 15u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    let Some(after) = seen_b.vote else {
+        return Error("ballot lost")
+    }
+    let Some(own) = seen_a.vote else {
+        return Error("own ballot lost")
+    }
+    require(
+        after.cards[1].count == 1u16 && after.cards[2].count == 1u16 && own.own_choice == 1u8,
+        "a stale vote request undid a newer one",
+    )?
+    // The leaver's slot goes to a new player, who inherits neither receipt nor vote.
+    wave_send_raw(
+        mut host,
+        mut b,
+        b_addr,
+        netcode.types.PKT_DISCONNECT,
+        list.new(),
+        tick * 16666667u64,
+    )
+    let c_resp = server.match_core_admit_local(
+        mut host,
+        c_addr,
+        3u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        "Cedar",
+        tick * 16666667u64,
+    )
+    require(
+        c_resp.accepted && c_resp.client_id == b_resp.client_id,
+        "the leaver's slot was not reused",
+    )?
+    let mut c = new_session_core(admission_from_connect_response(c_resp), tick * 16666667u64)?
+    let mut seen_c = empty_wave_seen()
+    for _ in 0u64 .. 70u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut c, c_addr, mut seen_c)?
+    }
+    let Some(c_vote) = seen_c.vote else {
+        return Error("a newcomer saw no ballot")
+    }
+    require(
+        seen_c.careers == 0u64 && c_vote.own_choice == game_rules.WAVE_NONE,
+        "a newcomer inherited the leaver's receipt or vote",
+    )?
+    require(session_core_cast_vote(mut c, 0u8), "newcomer could not send a vote")?
+    for _ in 0u64 .. 3u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut c, c_addr, mut seen_c)?
+    }
+    let Some(c_result) = session_core_command_result(c, game_rules.CastVote) else {
+        return Error("newcomer vote got no reply")
+    }
+    let Some(c_view) = session_core_ballot(c) else {
+        return Error("newcomer ballot lost")
+    }
+    require(
+        c_result.status == game_rules.CommandForbidden && !c_view.eligible,
+        "a player who joined after the round ended could vote",
+    )?
+    // Resent at 2 Hz until acknowledged, then never again.
+    require(seen_a.careers >= 3u64, "receipt not resent before its acknowledgement")?
+    let Some(taken) = session_core_take_career(mut a) else {
+        return Error("receipt not handed to the saver")
+    }
+    require(
+        taken.round_id == round_id && option.is_none(session_core_take_career(mut a)),
+        "receipt handed to the saver twice",
+    )?
+    require(session_core_ack_receipt(mut a, round_id), "ack refused")?
+    for _ in 0u64 .. 3u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut c, c_addr, mut seen_c)?
+    }
+    let Some(ack) = session_core_command_result(a, game_rules.AckReceipt) else {
+        return Error("ack got no reply")
+    }
+    require(ack.status == game_rules.CommandApplied, "ack not applied")?
+    let acked_at = seen_a.careers
+    while tick < 760u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut c, c_addr, mut seen_c)?
+    }
+    require(seen_a.careers == acked_at, "an acknowledged receipt was resent")?
+    let Some(lock) = server.match_status(host.srv).ballot else {
+        return Error("ended round has no ballot result")
+    }
+    let Some(last) = seen_a.vote else {
+        return Error("ballot lost before lock")
+    }
+    require(
+        lock.locked
+            && lock.round_id == round_id
+            && last.winner == 1u8
+            && lock.winner_spec == last.cards[1].spec,
+        "the locked winner differs from the votes the players saw",
+    )?
+    require(!session_core_cast_vote(mut a, 0u8), "a locked ballot accepted a vote")?
+    wave_send_raw(
+        mut host,
+        mut a,
+        a_addr,
+        server.PKT_WAVE_COMMAND,
+        wave_vote_command(second.request + 100u16, 0u8, round_id),
+        tick * 16666667u64,
+    )
+    tick += 1u64
+    wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut c, c_addr, mut seen_c)?
+    let Some(late) = seen_a.reply else {
+        return Error("late vote got no reply")
+    }
+    require(
+        late.request == second.request + 100u16 && late.status == game_rules.CommandExpired,
+        "a vote after lock was not refused as expired",
+    )
+}
+
+@test
+fn law_unrated_round_votes_without_receipts() -> Result[(), String] {
+    let mut host = server.match_core_open(wave_law_cfg(14157002u64), 0u64)
+    let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41574u16)
+    let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41575u16)
+    let a_resp = server.match_core_admit_local(
+        mut host,
+        a_addr,
+        4u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Alder",
+        0u64,
+    )
+    let b_resp = server.match_core_admit_local(
+        mut host,
+        b_addr,
+        5u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        "Beech",
+        0u64,
+    )
+    let mut a = new_session_core(admission_from_connect_response(a_resp), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(b_resp), 0u64)?
+    let mut seen_a = empty_wave_seen()
+    let mut seen_b = empty_wave_seen()
+    host.srv.rules.combatants.score[int.widen(a_resp.client_id)] = 250u32
+    host.srv.rules.conquest.phase = game_rules.Ended(game_rules.TeamA)
+    for tick in 1u64 ..= 70u64 {
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    require(
+        option.is_some(session_core_ballot(a))
+            && seen_a.careers == 0u64
+            && seen_b.careers == 0u64
+            && option.is_none(session_core_take_career(mut a)),
+        "an unrated round credited a career",
+    )
+}
+
+// Ends one life of `victim` as a final death by `attacker`'s primary, as ingress does between
+// ticks, and starts the next life.
+fn credit_law_kill(
+    mut host: server.MatchCore,
+    attacker: u16,
+    victim: u16,
+    weapon: u8,
+) -> Result[(), String] {
+    let v: u64 = int.widen(victim)
+    game_rules.begin_combatant_life(mut host.srv.rules, v)
+    host.srv.rules.combatants.life_state[v] = game_rules.LIFE_ALIVE
+    host.srv.rules.combatants.hp[v] = 100i32
+    host.srv.rules.combatants.spawn_protect_ticks[v] = 0u16
+    let dealt = game_rules.apply_damage(
+        mut host.srv.rules,
+        attacker,
+        victim,
+        weapon,
+        200.0f32,
+        game_rules.HitLimb,
+    )
+    require(
+        dealt > 0i32 && host.srv.rules.combatants.life_state[v] == game_rules.LIFE_ALIVE,
+        "the setup wound missed or was lethal",
+    )?
+    let Some(
+        death,
+    ) = game_rules.finalize_death_with_cause(mut host.srv.rules, v, game_rules.DeathCombat) else {
+        return Error("a live victim did not die")
+    }
+    require(death.mastery_eligible, "the setup death was not a primary elimination")
+}
+
+// More final deaths than the record holds across a round, two to a tick, one to a tick or none,
+// all of one victim, are each credited once to the killer's receipt.
+@test
+fn law_round_credits_every_final_death_once() -> Result[(), String] {
+    let mut host = server.match_core_open(wave_law_cfg(14157003u64), 0u64)
+    require(
+        result
+            .is_ok(server.enable_seats(mut host.srv, server.SeatPolicy(humans: 4u16, fill: 0u16))),
+        "seats refused",
+    )?
+    let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41576u16)
+    let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41577u16)
+    let a_resp = server.match_core_admit_local(
+        mut host,
+        a_addr,
+        5u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Aspen",
+        0u64,
+    )
+    let b_resp = server.match_core_admit_local(
+        mut host,
+        b_addr,
+        6u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        "Beech",
+        0u64,
+    )
+    require(
+        a_resp.accepted
+            && b_resp.accepted
+            && a_resp.team == game_rules.TEAM_A_U8
+            && b_resp.team == game_rules.TEAM_B_U8,
+        "players not admitted to their teams",
+    )?
+    let weapon = game_rules.class_spec(game_rules.CLASS_ASSAULT).primary_weapon
+    require(weapon <= 4u8, "the assault primary has no mastery bucket")?
+    let mut a = new_session_core(admission_from_connect_response(a_resp), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(b_resp), 0u64)?
+    let mut seen_a = empty_wave_seen()
+    let mut seen_b = empty_wave_seen()
+    host.srv.rules.conquest.tickets_a = 100000i32
+    host.srv.rules.conquest.tickets_b = 100000i32
+    let mut tick = 0u64
+    let mut deaths = 0u32
+    for i in 1u64 ..= 300u64 {
+        for _ in 0u64 .. i % 3u64 {
+            credit_law_kill(mut host, a_resp.client_id, b_resp.client_id, weapon)?
+            deaths += 1u32
+        }
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    for _ in 0u64 .. 30u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    host.srv.rules.conquest.phase = game_rules.Ended(game_rules.TeamA)
+    for _ in 0u64 .. 3u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    let Some(a_career) = seen_a.career else {
+        return Error("the killer received no receipt")
+    }
+    let Some(b_career) = seen_b.career else {
+        return Error("the victim received no receipt")
+    }
+    let mut a_primary = 0u32
+    let mut b_primary = 0u32
+    for w in 0u64 .. 5u64 {
+        a_primary += a_career.primary_kills[w]
+        b_primary += b_career.primary_kills[w]
+    }
+    require(
+        deaths == 300u32
+            && a_primary == deaths
+            && a_career.primary_kills[int.widen(weapon)] == deaths
+            && b_primary == 0u32,
+        "a final death was credited other than once",
+    )
+}
+
+// The squad `player` is in on the last complete roster read off the wire, or None when the
+// pages seen so far do not all carry one version.
+fn seen_squad_of(seen: WaveSeen, player: u8) -> Option[Option[game_rules.SquadRow]] {
+    let Some(first) = seen.pages[0] else {
+        return None
+    }
+    let mut found: Option[game_rules.SquadRow] = None
+    for p in 0u64 .. 4u64 {
+        let Some(page) = seen.pages[p] else {
+            return None
+        }
+        if page.version != first.version {
+            return None
+        }
+        for row in page.squads {
+            for id in row.members {
+                if id == player {
+                    found = Some(row)
+                }
+            }
+        }
+    }
+    Some(found)
+}
+
+// A squad change sent through the session reaches the match, is answered, and the teammate's
+// roster shows it.
+@test
+fn law_squad_commands_round_trip_through_the_roster() -> Result[(), String] {
+    let mut host = server.match_core_open(wave_law_cfg(14157004u64), 0u64)
+    let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41578u16)
+    let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41579u16)
+    let a_resp = server.match_core_admit_local(
+        mut host,
+        a_addr,
+        7u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Alder",
+        0u64,
+    )
+    // Teams admit in balance, so a filler on the other side lets the second player join A.
+    let filler = server.match_core_admit_local(
+        mut host,
+        Addr(ip: net.LOCALHOST_V4, port: 41580u16),
+        9u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        "Fir",
+        0u64,
+    )
+    let b_resp = server.match_core_admit_local(
+        mut host,
+        b_addr,
+        8u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Box",
+        0u64,
+    )
+    require(
+        a_resp.accepted
+            && filler.accepted
+            && b_resp.accepted
+            && a_resp.team == game_rules.TEAM_A_U8
+            && b_resp.team == game_rules.TEAM_A_U8,
+        "teammates not admitted",
+    )?
+    let a_id: u8 = int.truncate(a_resp.client_id)
+    let b_id: u8 = int.truncate(b_resp.client_id)
+    let mut a = new_session_core(admission_from_connect_response(a_resp), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(b_resp), 0u64)?
+    let mut seen_a = empty_wave_seen()
+    let mut seen_b = empty_wave_seen()
+    let mut tick = 0u64
+    while tick < 90u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    let Some(Some(joined)) = seen_squad_of(seen_b, a_id) else {
+        return Error("the roster never showed the auto-filled squad")
+    }
+    require(
+        joined.leader == a_id || joined.leader == b_id,
+        "the auto-filled squad has an outside leader",
+    )?
+    require(session_core_squad_leave(mut a, tick * 16666667u64), "leave refused")?
+    while tick < 150u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    let Some(left) = session_core_command_result(a, game_rules.LeaveSquad) else {
+        return Error("leave got no reply")
+    }
+    require(left.status == game_rules.CommandApplied, "leave not applied")?
+    require(seen_squad_of(seen_b, a_id) == Some(None), "the teammate still sees the leaver")?
+    require(session_core_squad_create(mut a, tick * 16666667u64), "create refused")?
+    while tick < 210u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    let Some(created) = session_core_command_result(a, game_rules.CreateSquad) else {
+        return Error("create got no reply")
+    }
+    let Some(Some(own)) = seen_squad_of(seen_b, a_id) else {
+        return Error("the teammate never saw the new squad")
+    }
+    require(
+        created.status == game_rules.CommandApplied
+            && own.leader == a_id
+            && own.members[0] == a_id
+            && own.members[1] == game_rules.WAVE_NONE,
+        "the created squad is not led by its creator alone",
+    )?
+    let Some(Some(b_row)) = seen_squad_of(seen_b, b_id) else {
+        return Error("the teammate lost its own squad")
+    }
+    require(b_row.leader != a_id, "the creator took over the teammate's squad")?
+    Ok(())
+}
+
+fn committed_has(s: SessionCore, player: u8) -> bool {
+    option.is_some(squad_view_find_player_row(session_core_squads(s).committed, player))
+}
+
+// A teammate's departure, a newcomer in the departed seat and a bot leaving all reach a committed
+// roster within its page cycle, and a leader action aimed at the departed occupant goes stale
+// instead of landing on the newcomer.
+@test
+fn law_committed_rosters_follow_departures_and_seat_reuse() -> Result[(), String] {
+    let mut host = server.match_core_open(wave_law_cfg(14157011u64), 0u64)
+    let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41591u16)
+    let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41592u16)
+    let r_addr = Addr(ip: net.LOCALHOST_V4, port: 41593u16)
+    let a_resp = server.match_core_admit_local(
+        mut host,
+        a_addr,
+        21u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Ash",
+        0u64,
+    )
+    let filler = server.match_core_admit_local(
+        mut host,
+        Addr(ip: net.LOCALHOST_V4, port: 41594u16),
+        22u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        "Elm",
+        0u64,
+    )
+    let b_resp = server.match_core_admit_local(
+        mut host,
+        b_addr,
+        23u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Oak",
+        0u64,
+    )
+    require(
+        a_resp.accepted
+            && filler.accepted
+            && b_resp.accepted
+            && b_resp.team == game_rules.TEAM_A_U8,
+        "teammates not admitted",
+    )?
+    let a_id: u8 = int.truncate(a_resp.client_id)
+    let b_id: u8 = int.truncate(b_resp.client_id)
+    let mut a = new_session_core(admission_from_connect_response(a_resp), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(b_resp), 0u64)?
+    let mut seen_a = empty_wave_seen()
+    let mut seen_b = empty_wave_seen()
+    let mut tick = 0u64
+    while tick < 90u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    let v0 = session_core_squads(a).committed.version
+    let Some(Some(row)) = seen_squad_of(seen_a, a_id) else {
+        return Error("no committed squad")
+    }
+    require(
+        committed_has(a, b_id) && row.leader == a_id && row.members[1] == b_id,
+        "setup: the second teammate is not the last member of the first's squad",
+    )?
+    // The teammate leaves and a newcomer takes the same seat in the same squad, so the rows read
+    // as before. The leader's promote still names the departed occupant.
+    let now = tick * 16666667u64
+    wave_send_raw(mut host, mut b, b_addr, netcode.types.PKT_DISCONNECT, list.new(), now)
+    let r_resp = server.match_core_admit_local(
+        mut host,
+        r_addr,
+        24u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Yew",
+        now,
+    )
+    require(
+        r_resp.accepted && (int.truncate(r_resp.client_id) : u8) == b_id,
+        "setup: the newcomer did not take the departed seat",
+    )?
+    let mut r = new_session_core(admission_from_connect_response(r_resp), now)?
+    let mut seen_r = empty_wave_seen()
+    require(session_core_squad_promote(mut a, b_id, now), "promote refused locally")?
+    let until = tick + 150u64
+    while tick < until {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut r, r_addr, mut seen_r)?
+    }
+    let Some(promote) = session_core_command_result(a, game_rules.PromotePlayer) else {
+        return Error("promote got no reply")
+    }
+    require(
+        promote.status == game_rules.CommandStale,
+        "a promote of the departed seat was not stale",
+    )?
+    let Some(Some(after)) = seen_squad_of(seen_a, a_id) else {
+        return Error("roster lost")
+    }
+    require(
+        after.leader == a_id && session_core_squads(a).committed.version > v0,
+        "the newcomer's seat did not publish a new roster or the promote landed",
+    )?
+    // Bots join and leave outside squad commands; the committed roster drops them.
+    require(result.is_ok(server.fill_bots(mut host.srv, 2u16)), "bots refused")?
+    let until_bots = tick + 90u64
+    while tick < until_bots {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut r, r_addr, mut seen_r)?
+    }
+    let mut bot: u8 = game_rules.WAVE_NONE
+    for slot in 0u64 .. server.SERVER_MAX_PLAYERS {
+        if option.is_some(host.srv.bots[slot])
+            && host.srv.rules.combatants.team[slot] == game_rules.TEAM_A_U8 {
+            bot = int.truncate(slot)
+        }
+    }
+    require(
+        bot != game_rules.WAVE_NONE && committed_has(a, bot),
+        "the roster never showed the bot",
+    )?
+    require(result.is_ok(server.fill_bots(mut host.srv, 0u16)), "bot removal refused")?
+    let until_gone = tick + 90u64
+    while tick < until_gone {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut r, r_addr, mut seen_r)?
+    }
+    require(!committed_has(a, bot), "a removed bot stayed on the committed roster")?
+    Ok(())
+}
+
+// A rose request from the session reaches the server as the kind sent, from the sender, and
+// takes the tick's mark over a ping pressed in the same tick.
+@test
+fn law_session_rose_request_reaches_the_server() -> Result[(), String] {
+    let mut host = server.match_core_open(wave_law_cfg(14157012u64), 0u64)
+    let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41595u16)
+    let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41596u16)
+    let a_resp = server.match_core_admit_local(
+        mut host,
+        a_addr,
+        31u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Ash",
+        0u64,
+    )
+    let b_resp = server.match_core_admit_local(
+        mut host,
+        b_addr,
+        32u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Oak",
+        0u64,
+    )
+    require(a_resp.accepted && b_resp.accepted, "teammates not admitted")?
+    let a_id: u64 = int.widen(a_resp.client_id)
+    let mut a = new_session_core(admission_from_connect_response(a_resp), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(b_resp), 0u64)?
+    let mut seen_a = empty_wave_seen()
+    let mut seen_b = empty_wave_seen()
+    let mut tick = 0u64
+    while tick < 90u64 {
+        tick += 1u64
+        wave_step(mut host, tick, mut a, a_addr, mut seen_a, mut b, b_addr, mut seen_b)?
+    }
+    let now = tick * 16666667u64
+    let aim = netcode.types.empty_input_cmd(int.truncate(tick))
+    let Some(
+        counter,
+    ) = session_core_prepare_mark(mut a, 1u8, Some(game_rules.NeedAmmo), aim, now)? else {
+        return Error("a squad member's rose request was not prepared")
+    }
+    let mut out: Bytes = list.new()
+    session_core_encode_local_aux(a, AuxSquadMark, counter, mut out)
+    let _ = server.match_core_ingest_plain(mut host, a_addr, out, now)
+    let req = host.srv.rose[0].requests[a_id]
+    require(
+        req.active && req.kind == game_rules.NeedAmmo && (int.widen(req.sender) : u64) == a_id,
+        "the server must hold the sender's ammo request",
+    )?
+    let Some(again) = session_core_prepare_mark(mut a, 0u8, Some(game_rules.Push), aim, now)? else {
+        return Error("a second rose request was not prepared")
+    }
+    let mut out2: Bytes = list.new()
+    session_core_encode_local_aux(a, AuxSquadMark, again, mut out2)
+    let _ = server.match_core_ingest_plain(mut host, a_addr, out2, now)
+    require(
+        host.srv.rose[0].requests[a_id].kind == game_rules.NeedAmmo,
+        "a request inside the cooldown must not replace the first",
     )
 }

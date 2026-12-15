@@ -47,9 +47,10 @@ pub type LobbySquad: send {
     order: Option[LobbyDeployOrder],
 }
 
-/// The lobby's two tabs: Servers (Quick Play, the server list, join by code, create a server and
-/// practice) and Squad (squadmates and the squad's invite code and link).
-pub type LobbyTab: key + cross = Servers | Squad
+/// The lobby's three tabs: Servers (Quick Play, the server list, join by code, create a server and
+/// practice), Squad (squadmates and the squad's invite code and link) and Career (rank, XP, weapon
+/// mastery and the last round's receipt).
+pub type LobbyTab: key + cross = Servers | Squad | Career
 
 pub type WakeStatus: cross = StartingServer | MintingJoinTicket | ConnectingUdp
 
@@ -116,8 +117,9 @@ pub const SQUAD_SPAWN_COOLDOWN: u8 = 3u8
 pub const SQUAD_SPAWN_CHOICES: u64 = 6u64
 
 pub type LobbyTabKeys: cross {
-    tab_servers: bool,
-    tab_squad: bool,
+    /// The number-row key (1-9) first pressed this poll, 0 for none: a lobby tab on the lobby
+    /// sheet, a vote card on MatchResult.
+    number: u8,
     space: bool,
     /// The first key or pointer button pressed this poll as a binding code
     /// (`client_core.bind_slot`), 0 for none: what a binding cell that is listening takes.
@@ -254,6 +256,19 @@ pub type LobbyOverlayModel {
     match_result: MatchResultSummary,
     /// Whole seconds remaining on the MatchResult "NEXT MATCH" countdown.
     next_match_wait: u64,
+    /// The server's next-map ballot for the ended round, with the card this client has sent but
+    /// the server has not yet confirmed; None when the server runs none.
+    ballot: Option[client_core.BallotView],
+    /// The match tick rate the ballot's ticks count in.
+    ballot_tick_hz: u32,
+    /// The durable career profile the Career tab shows.
+    career: client_core.CareerProfile,
+    /// Where the last round's career receipt stands: saving, saved or failed.
+    career_receipt: Option[client_core.CareerReceiptView],
+    /// What the career store last said about itself: a preserved file or a save error.
+    career_notice: String,
+    /// The mastery unlock on show over the menus, after its save is durable.
+    unlock_toast: Option[game_rules.MasteryUnlock],
 }
 
 type ServerSort: key = SortPlayers | SortTickRate | SortPing
@@ -309,6 +324,12 @@ pub type LobbyOverlay {
     /// This frame's paste key, and which text field being edited took it.
     paste_key: bool,
     paste_target: PasteTarget,
+    /// The vote card picked on MatchResult and not yet taken by the shell.
+    vote_pick: Option[u8],
+    /// The Squads sheet is open over the Pause screen.
+    squads_open: bool,
+    /// The Squads sheet button pressed and not yet taken by the shell.
+    squad_pick: SquadPanelAction,
     /// The enabled Deploy spawn under the pointer or keyboard focus, as (spawn kind, target).
     deploy_peek: Option[(u8, u16)],
     /// The part of the screen the Deploy plate leaves to the world preview.
@@ -343,6 +364,12 @@ pub fn empty_lobby_model() -> LobbyOverlayModel {
         clipboard_link: false,
         match_result: empty_match_result(),
         next_match_wait: 0u64,
+        ballot: None,
+        ballot_tick_hz: 0u32,
+        career: client_core.empty_career_profile(),
+        career_receipt: None,
+        career_notice: "",
+        unlock_toast: None,
     )
 }
 
@@ -426,13 +453,26 @@ pub fn new_lobby_overlay() -> LobbyOverlay {
         ),
         paste_key: false,
         paste_target: PasteNone,
+        vote_pick: None,
+        squads_open: false,
+        squad_pick: SquadPanelNone,
         deploy_peek: None,
         deploy_open: None,
     )
 }
 
+/// The vote card the player picked since the last call, for the shell to send.
+pub fn take_lobby_vote(mut ui: LobbyOverlay) -> Option[u8] noalloc {
+    replace(mut ui.vote_pick, None)
+}
+
+/// The Squads sheet button pressed since the last call, for the shell to send.
+pub fn take_lobby_squad_action(mut ui: LobbyOverlay) -> SquadPanelAction noalloc {
+    replace(mut ui.squad_pick, SquadPanelNone)
+}
+
 pub fn empty_lobby_keys() -> LobbyTabKeys noalloc {
-    LobbyTabKeys(tab_servers: false, tab_squad: false, space: false, bind: 0u16, paste: false)
+    LobbyTabKeys(number: 0u8, space: false, bind: 0u16, paste: false)
 }
 
 pub fn lobby_pointer_locked(screen: LobbyScreen) -> bool noalloc {
@@ -2064,8 +2104,10 @@ fn menu_bind_capture(
         ui.bind_slot = None
         let b = model.desktop_settings.bindings
         if let Some(owner) = client_core.binding_owner(b, slot, keys.bind) {
-            ui.bind_moved = keys.bind
-            ui.bind_moved_from = owner / 2u64
+            if client_core.action_offered(owner / 2u64) {
+                ui.bind_moved = keys.bind
+                ui.bind_moved_from = owner / 2u64
+            }
         }
         edit = Some(Bind(slot, keys.bind))
     }
@@ -2414,8 +2456,8 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     let has_invite = menu_has_invite(model)
     let mut content = MODAL_HEAD_H
         + 24.0f32
-        + 3.0f32 * BUTTON_H
-        + 2.0f32 * 8.0f32
+        + 4.0f32 * BUTTON_H
+        + 3.0f32 * 8.0f32
         + 33.0f32
         + BUTTON_H
     if has_invite {
@@ -2458,6 +2500,8 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
         true,
     )
     flow_gap(mut f, gap)
+    let squads = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Squads", Secondary, true)
+    flow_gap(mut f, gap)
     let settings = menu_button(
         mut ui,
         flow_row(mut f, us(u, BUTTON_H)),
@@ -2486,6 +2530,13 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     if redeploy {
         return RedeployMatch
     }
+    if squads {
+        ui.squads_open = true
+        ui.first_row = 0u64
+        ui.focus = 0u64
+        ui.armed = 0u64
+        return LobbyIdle
+    }
     if menu_acted(copied) {
         return copied
     }
@@ -2497,6 +2548,387 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
         ui.focus = 0u64
     }
     LobbyIdle
+}
+
+/// One button of the Squads sheet where `draw_squad_panel` draws it, and whether it acts now.
+pub type SquadSheetControl: cross {
+    action: SquadPanelAction,
+    bounds: ui_im.Rect,
+    enabled: bool,
+}
+
+/// The header buttons plus, per squad card that fits, its Join or Lock button and up to four
+/// Promote buttons.
+pub const SQUAD_SHEET_CONTROLS: u64 = 48u64
+
+/// The buttons `draw_squad_panel` draws in `bounds` past `scroll_row` occupied squads, in draw
+/// order. Only buttons wholly inside the panel's list are listed, so keyboard focus never lands on
+/// a clipped one; `more_below` says an occupied squad lies past the last card that fits.
+pub type SquadSheetLayout: cross {
+    controls: Inline[SquadSheetControl, 48],
+    count: u64,
+    first_card_control: u64,
+    more_below: bool,
+}
+
+fn squad_sheet_push(
+    mut l: SquadSheetLayout,
+    action: SquadPanelAction,
+    r: ui_im.Rect,
+    on: bool,
+) noalloc {
+    if l.count < SQUAD_SHEET_CONTROLS {
+        l.controls[l.count] = SquadSheetControl(action: action, bounds: r, enabled: on)
+        l.count += 1u64
+    }
+}
+
+fn rect_inside(inner: ui_im.Rect, outer: ui_im.Rect) -> bool noalloc {
+    float.ge(inner.x, outer.x)
+        && float.ge(inner.y, outer.y)
+        && float.le(inner.x + inner.w, outer.x + outer.w)
+        && float.le(inner.y + inner.h, outer.y + outer.h)
+}
+
+pub fn squad_sheet_layout(
+    bounds: ui_im.Rect,
+    u: f32,
+    squads: client_core.SquadViewState,
+    local_id: u16,
+    scroll_row: u8,
+) -> SquadSheetLayout noalloc {
+    let none = SquadSheetControl(
+        action: SquadPanelNone,
+        bounds: ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        enabled: false,
+    )
+    let mut l = SquadSheetLayout(
+        controls: [none; 48],
+        count: 0u64,
+        first_card_control: 0u64,
+        more_below: false,
+    )
+    let panel = snap_rect(bounds)
+    if float.le(panel.w, 0.0f32) || float.le(panel.h, 0.0f32) {
+        return l
+    }
+    let pad = sp(u, 12.0f32)
+    let gap = sp(u, 8.0f32)
+    let rule = rule_px(u)
+    let can_mutate = client_core.squad_view_can_mutate(squads)
+    let me: u8 = int.truncate(local_id)
+    let own_row = client_core.squad_view_find_player_row(squads.committed, me)
+    let is_leader = client_core.squad_view_is_leader(squads.committed, me)
+    let head_h = px(40.0f32 * u)
+    let btn_h = px(26.0f32 * u)
+    let btn_y = px(panel.y + (head_h - btn_h) * 0.5f32 + rule)
+    let create_w = px(78.0f32 * u)
+    let create_r = ui_im.rect(panel.x + panel.w - pad - create_w, btn_y, create_w, btn_h)
+    squad_sheet_push(mut l, PanelCreateSquad, create_r, can_mutate)
+    if option.is_some(own_row) {
+        let leave_w = px(70.0f32 * u)
+        let leave_r = ui_im.rect(create_r.x - gap - leave_w, btn_y, leave_w, btn_h)
+        squad_sheet_push(mut l, PanelLeaveSquad, leave_r, can_mutate)
+    }
+    l.first_card_control = l.count
+    let list_top = panel.y + head_h + rule * 2.0f32
+    let well = ui_im.rect(
+        panel.x + pad,
+        list_top + gap,
+        panel.w - pad * 2.0f32,
+        std.float.max_f32(0.0f32, panel.y + panel.h - list_top - gap - pad),
+    )
+    let card_head_h = px(28.0f32 * u)
+    let member_row_h = px(20.0f32 * u)
+    let mut y = well.y
+    let mut seen = 0u8
+    for r in 0u64 .. 32u64 {
+        let row_idx: u8 = int.truncate(r)
+        let row = squads.committed.squads[r]
+        let mc = client_core.squad_view_member_count(row)
+        if mc == 0u8 {
+            continue
+        }
+        if seen < scroll_row {
+            seen += 1u8
+            continue
+        }
+        seen += 1u8
+        let card_h = card_head_h + (float.from_int(mc) : f32) * member_row_h + sp(u, 6.0f32)
+        if float.gt(y + card_h, well.y + well.h) {
+            l.more_below = true
+        }
+        if float.gt(y, well.y + well.h) {
+            break
+        }
+        let is_own = own_row == Some(row_idx)
+        let card = ui_im.rect(well.x, y, well.w, card_h)
+        let act_w = px(68.0f32 * u)
+        let act_h = px(20.0f32 * u)
+        let act_r = ui_im.rect(
+            card.x + card.w - sp(u, 8.0f32) - act_w,
+            px(card.y + (card_head_h - act_h) * 0.5f32),
+            act_w,
+            act_h,
+        )
+        if rect_inside(act_r, well) {
+            if is_own && is_leader {
+                squad_sheet_push(mut l, PanelSetLocked(!row.locked), act_r, can_mutate)
+            } else if !is_own {
+                squad_sheet_push(
+                    mut l,
+                    PanelJoinSquad(row_idx),
+                    act_r,
+                    can_mutate && !row.locked && mc < 5u8,
+                )
+            }
+        }
+        let mut my = card.y + card_head_h
+        for m_id in row.members {
+            if m_id == game_rules.WAVE_NONE {
+                continue
+            }
+            if is_own && is_leader && m_id != row.leader {
+                let promo_w = px(66.0f32 * u)
+                let pr_h = px(17.0f32 * u)
+                let pr_r = ui_im.rect(
+                    card.x + card.w - sp(u, 8.0f32) - promo_w,
+                    px(my + (member_row_h - pr_h) * 0.5f32),
+                    promo_w,
+                    pr_h,
+                )
+                if rect_inside(pr_r, well) {
+                    squad_sheet_push(mut l, PanelPromoteMember(m_id), pr_r, can_mutate)
+                }
+            }
+            my += member_row_h
+        }
+        y += card_h + gap
+    }
+    l
+}
+
+/// What the Squads sheet says under the roster: the command in flight, the server's last answer
+/// in the player's words, or that the roster is still arriving. Refusals are red.
+pub fn squad_sheet_status(squads: client_core.SquadViewState) -> (String, bool) noalloc {
+    if option.is_some(squads.pending) {
+        return ("Sending to the server…", false)
+    }
+    if let Some(reply) = squads.last_reply {
+        let op = reply.op
+        return match reply.status {
+            CommandApplied => (
+                match op {
+                    CreateSquad => "Squad created. You lead it.",
+                    JoinSquad => "Joined the squad.",
+                    LeaveSquad => "Left the squad.",
+                    LockSquad => "Squad lock changed.",
+                    PromotePlayer => "Squad lead handed over.",
+                    _ => "Done.",
+                },
+                false,
+            ),
+            CommandStale => ("The roster changed before that arrived. Try again.", true),
+            CommandForbidden => (
+                if op == game_rules.JoinSquad {
+                    "That squad is locked or held for a party."
+                } else {
+                    "Only the squad leader can do that."
+                },
+                true,
+            ),
+            CommandFull => (
+                if op == game_rules.CreateSquad {
+                    "Every squad on your team is taken."
+                } else {
+                    "That squad is full."
+                },
+                true,
+            ),
+            CommandLimited => ("Too many changes at once. Wait a moment.", true),
+            CommandExpired => ("The round is over.", true),
+            CommandInvalid => ("The server refused that change.", true),
+        }
+    }
+    if !squads.committed.current {
+        return (
+            if squads.committed.version == 0u32 {
+                "Waiting for the team roster…"
+            } else {
+                "Refreshing the roster…"
+            },
+            false,
+        )
+    }
+    ("", false)
+}
+
+/// Whether the shell draws the Squads sheet with `render_squad_sheet` instead of `render_overlay`.
+pub fn squad_sheet_showing(ui: LobbyOverlay, screen: LobbyScreen) -> bool noalloc {
+    match screen {
+        Pause => ui.squads_open && !ui.settings_open && !ui.confirm_leave,
+        _ => false,
+    }
+}
+
+/// The live squads of the own team over the paused match, from the session's roster and replies.
+/// Buttons act by pointer or by keyboard focus and Enter; the press waits in `squad_pick`.
+fn menu_squads(
+    mut ui: LobbyOverlay,
+    squads: client_core.SquadViewState,
+    vm: client_core.HudViewModel,
+    vw: f32,
+    vh: f32,
+) -> LobbyAction {
+    menu_scrim(mut ui, vw, vh)
+    let u = ui.u
+    let room = vh / u - 2.0f32 * 16.0f32 - 2.0f32 * 24.0f32
+    let content = std.float.min_f32(640.0f32, std.float.max_f32(300.0f32, room))
+    let (f0, fill) = menu_modal_w(mut ui, vw, vh, content, 560.0f32)
+    let mut f = f0
+    menu_modal_head(
+        mut ui,
+        mut f,
+        "LIVE MATCH",
+        "Squads",
+        "Five seats a squad. A locked squad takes no one new.",
+    )
+    flow_gap(mut f, us(u, 8.0f32))
+    let panel_units = content - MODAL_HEAD_H - 8.0f32 - 8.0f32 - LINE_SMALL - 12.0f32 - BUTTON_H
+    let panel = flow_row(mut f, us(u, std.float.max_f32(80.0f32, panel_units)))
+    let occupied = squad_occupied_count(squads)
+    ui.first_row = order.min(ui.first_row, order.max(occupied, 1u64) - 1u64)
+    if menu_hovered(ui, panel) {
+        if float.lt(ui.ctx.input.scroll_delta.y, 0.0f32) {
+            ui.first_row = order.min(ui.first_row + 1u64, order.max(occupied, 1u64) - 1u64)
+        } else if float.gt(ui.ctx.input.scroll_delta.y, 0.0f32) {
+            ui.first_row -= order.min(ui.first_row, 1u64)
+        }
+    }
+    let scroll: u8 = int.truncate(ui.first_row)
+    let layout = squad_sheet_layout(panel, u, squads, vm.local_id, scroll)
+    let mut ids = [0u64; 48]
+    let mut pick: SquadPanelAction = SquadPanelNone
+    for i in 0u64 .. layout.count {
+        let c = layout.controls[i]
+        let id = menu_next_control(mut ui)
+        ids[i] = id
+        if i == layout.first_card_control {
+            ui.list_first = id
+        }
+        if i >= layout.first_card_control {
+            ui.list_last = id
+        }
+        if menu_activate(mut ui, id, c.bounds, c.enabled) {
+            pick = c.action
+        }
+    }
+    ui.list_more_above = scroll > 0u8
+    ui.list_more_below = layout.more_below
+    menu_probe(mut ui, "SQUADS", panel)
+    let _ = draw_squad_panel(
+        mut ui.ctx,
+        mut ui.text,
+        ui.face,
+        ui.palette,
+        u,
+        panel,
+        squads,
+        vm,
+        scroll,
+    )
+    for i in 0u64 .. layout.count {
+        menu_focus_ring(mut ui, ids[i], snap_rect(layout.controls[i].bounds))
+    }
+    flow_gap(mut f, us(u, 8.0f32))
+    let (status, refused) = squad_sheet_status(squads)
+    let line = flow_row(mut f, us(u, LINE_SMALL))
+    if status != "" {
+        menu_probe(mut ui, status, line)
+        menu_label(
+            mut ui,
+            ts_small(u),
+            line,
+            status,
+            ALIGN_LEFT,
+            if refused {
+                col_red_deep()
+            } else {
+                col_ink_muted()
+            },
+        )
+    }
+    flow_gap(mut f, us(u, 12.0f32))
+    let back = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Back", Secondary, true)
+    menu_close_sheet(mut ui, f, fill, vh)
+    if back || ui.ctx.input.key_escape {
+        ui.squads_open = false
+        ui.focus = 0u64
+        ui.armed = 0u64
+        return LobbyIdle
+    }
+    if pick != SquadPanelNone {
+        ui.squad_pick = pick
+    }
+    LobbyIdle
+}
+
+fn squad_occupied_count(squads: client_core.SquadViewState) -> u64 noalloc {
+    let mut n = 0u64
+    for row in squads.committed.squads {
+        if client_core.squad_view_member_count(row) > 0u8 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn squad_sheet_frame(
+    mut ui: LobbyOverlay,
+    screen: LobbyScreen,
+    model: LobbyOverlayModel,
+    squads: client_core.SquadViewState,
+    vm: client_core.HudViewModel,
+    input: ui_im.InputState,
+    width: f32,
+    height: f32,
+) -> LobbyAction {
+    ui_im.begin_frame(mut ui.ctx, width, height, input)
+    ui.paste_key = false
+    ui.paste_target = PasteNone
+    menu_begin(mut ui, screen)
+    ui.ui_scale = model.desktop_settings.interface_scale
+    ui.palette = settings_palette(model.desktop_settings)
+    ui.u = ui_unit(width, height, ui.ui_scale)
+    let action = menu_squads(mut ui, squads, vm, width, height)
+    if let Some(unlock) = model.unlock_toast {
+        menu_unlock_toast(mut ui, unlock, width)
+    }
+    menu_end(mut ui)
+    ui_im.end_frame(mut ui.ctx)
+    action
+}
+
+/// `render_overlay` for the Squads sheet: it reads the live squads and the match's names from the
+/// shown picture in place.
+pub fn render_squad_sheet(
+    mut ui: LobbyOverlay,
+    screen: LobbyScreen,
+    model: LobbyOverlayModel,
+    squads: client_core.SquadViewState,
+    vm: client_core.HudViewModel,
+    input: ui_im.InputState,
+    width: f32,
+    height: f32,
+) -> LobbyAction {
+    match (
+        bound bytes 0 {
+            squad_sheet_frame(mut ui, screen, model, squads, vm, input, width, height)
+        }
+    ) {
+        Ok(action) => action,
+        Error(_) => LobbyIdle,
+    }
 }
 
 /// Height (units) of `menu_invite_rows`.
@@ -2793,7 +3225,7 @@ fn menu_settings_tab_name(tab: client_core.SettingsTab) -> String noalloc {
 fn menu_settings_tab_rows(tab: client_core.SettingsTab, model: LobbyOverlayModel) -> u64 noalloc {
     match tab {
         PlayerTab => 2u64,
-        ControlsTab => 6u64 + client_core.ACTION_COUNT,
+        ControlsTab => 6u64 + client_core.offered_action_count(),
         VideoTab => {
             let s = model.desktop_settings
             let m = view model.display_menu
@@ -2983,7 +3415,7 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
                 }
             }
             for action in 0u64 .. client_core.ACTION_COUNT {
-                if menu_row_shown(mut ui, mut rows) {
+                if client_core.action_offered(action) && menu_row_shown(mut ui, mut rows) {
                     if let Some(slot) = menu_binding_row(mut ui, mut f, action, current.bindings) {
                         ui.bind_slot = Some(slot)
                         ui.bind_moved = 0u16
@@ -4426,7 +4858,66 @@ fn menu_squad(
     LobbyIdle
 }
 
-/// The lobby sheet: wordmark, Servers / Squad tabs with Settings at the right of the strip, the
+/// The Career tab: the durable profile's rank, totals and weapon mastery with the last round's
+/// receipt, and what the career store last reported about itself.
+fn menu_career(
+    mut ui: LobbyOverlay,
+    mut f: Flow,
+    model: LobbyOverlayModel,
+    floor: f32,
+    base_u: f32,
+) -> LobbyAction {
+    let u = ui.u
+    ui.editing_code = false
+    let notice_h = if model.career_notice != "" {
+        us(u, LINE_SMALL) + us(u, 8.0f32)
+    } else {
+        0.0f32
+    }
+    // The panel's natural height keeps every mastery row at 28 units; spare room grows them. A
+    // sheet too short for it draws the panel at a smaller unit, never below the one the default
+    // interface scale uses, so its text is never smaller than an unscaled interface's.
+    let room = floor - f.y - notice_h
+    let natural = us(u, CAREER_PANEL_H)
+    let (h, pu) = if float.lt(room, natural) {
+        let pu = std.float.max_f32(base_u, u * room / natural)
+        if float.gt(us(pu, CAREER_PANEL_H), room + 0.5f32) {
+            ui.clipped += 1u64
+        }
+        (std.float.max_f32(room, 0.0f32), pu)
+    } else {
+        (std.float.min_f32(room, us(u, 446.0f32)), u)
+    }
+    let panel = snap_rect(flow_row(mut f, h))
+    menu_probe(mut ui, "CAREER", panel)
+    let practice = model.match_result.valid && model.match_result.is_practice
+    draw_career_panel(
+        mut ui.ctx,
+        mut ui.text,
+        ui.face,
+        pu,
+        model.career,
+        model.career_receipt,
+        practice,
+        panel,
+    )
+    if model.career_notice != "" {
+        flow_gap(mut f, us(u, 8.0f32))
+        list.clear(mut ui.text)
+        menu_append(mut ui.text, model.career_notice)
+        menu_text(
+            mut ui,
+            ts_small(u),
+            flow_row(mut f, us(u, LINE_SMALL)),
+            ALIGN_LEFT,
+            col_ink_muted(),
+            true,
+        )
+    }
+    LobbyIdle
+}
+
+/// The lobby sheet: wordmark, Servers / Squad / Career tabs with Settings at the right of the strip, the
 /// tab's content and the audio line, on paper at the left inset, as tall as its content.
 fn menu_lobby(
     mut ui: LobbyOverlay,
@@ -4470,14 +4961,13 @@ fn menu_lobby(
     flow_gap(mut f, us(u, 16.0f32))
     let tab_h = us(u, 40.0f32)
     menu_hline(mut ui, f.x, f.y + tab_h - rule_px(u), f.w)
-    let tabs: Inline[LobbyTab, 2] = [Servers, Squad]
-    let labels: Inline[String, 2] = ["Servers", "Squad"]
-    let shortcut: Inline[bool, 2] = [keys.tab_servers, keys.tab_squad]
+    let tabs: Inline[LobbyTab, 3] = [Servers, Squad, Career]
+    let labels: Inline[String, 3] = ["Servers", "Squad", "Career"]
     let mut strip = Flow(x: f.x, y: f.y, w: 0.0f32)
     let mut picked: LobbyAction = LobbyIdle
-    for i in 0u64 .. 2u64 {
+    for i in 0u64 .. 3u64 {
         let clicked = menu_tab(mut ui, mut strip, tab_h, labels[i], tab == tabs[i])
-        if clicked || (shortcut[i] && !ui.editing_code) {
+        if clicked || (int.widen(keys.number) == i + 1u64 && !ui.editing_code) {
             picked = OpenTab(tabs[i])
         }
     }
@@ -4497,6 +4987,7 @@ fn menu_lobby(
     let body = match tab {
         Servers => menu_servers(mut ui, mut f, model, floor),
         Squad => menu_squad(mut ui, mut f, model, floor),
+        Career => menu_career(mut ui, mut f, model, floor, ui_unit(vw, vh, 1.0f32)),
     }
     if float.gt(footer, 0.0f32) {
         flow_gap(mut f, us(u, 16.0f32))
@@ -5368,9 +5859,109 @@ fn menu_match_result_local_strip(mut ui: LobbyOverlay, strip: ui_im.Rect, res: M
     menu_text(mut ui, tb, stats_box, ALIGN_RIGHT, col_paper(), true)
 }
 
+/// The ballot strip's height on MatchResult: header row and the three cards.
+const MATCH_RESULT_VOTE_H: f32 = 140.0f32
+
+// The Career panel's natural height in units: hero, totals strip, mastery header and five 28-unit
+// mastery rows.
+const CAREER_PANEL_H: f32 = 366.0f32
+
+/// The career receipt for the ended round on one line: whether the round counts, and whether its
+/// XP is saving, saved or failed to save.
+fn menu_match_result_receipt(mut ui: LobbyOverlay, r: ui_im.Rect, model: LobbyOverlayModel) {
+    let u = ui.u
+    let practice = model.match_result.is_practice
+    let (text, colour) = match model.career_receipt {
+        Some(
+            rv,
+        ) => (
+            client_core.career_receipt_status_text(true, practice, rv.saved, rv.save_failed),
+            if practice {
+                col_ink_muted()
+            } else if rv.save_failed {
+                col_signal_red()
+            } else if rv.saved {
+                col_enamel_green()
+            } else {
+                col_ink_muted()
+            },
+        ),
+        None => (
+            client_core.career_receipt_status_text(false, practice, false, false),
+            col_ink_muted(),
+        ),
+    }
+    menu_probe(mut ui, "CAREER RECEIPT", r)
+    let (left, right) = menu_split_right(r, us(u, 160.0f32), us(u, 8.0f32))
+    menu_label(mut ui, ts_caption(u), left, text, ALIGN_LEFT, colour)
+    if let Some(rv) = model.career_receipt {
+        if !practice {
+            list.clear(mut ui.text)
+            menu_append(mut ui.text, "+")
+            menu_number(mut ui.text, int.widen(rv.summary.xp))
+            menu_append(mut ui.text, " XP")
+            menu_text(mut ui, ts_caption(u), right, ALIGN_RIGHT, col_ink(), true)
+        }
+    }
+}
+
+/// The three ballot cards. A card is picked by a click, by Enter on its keyboard focus or by the
+/// number keys 1-3, only while the ballot is open and the player may vote; the pick waits in
+/// `vote_pick` for the shell to send.
+fn menu_match_result_vote(
+    mut ui: LobbyOverlay,
+    r: ui_im.Rect,
+    ballot: client_core.BallotView,
+    tick_hz: u32,
+    keys: LobbyTabKeys,
+) {
+    let u = ui.u
+    let can_vote = ballot.eligible && ballot.vote.winner > 2u8
+    let mut pick: Option[u8] = None
+    if can_vote && keys.number >= 1u8 && keys.number <= 3u8 {
+        pick = Some(keys.number - 1u8)
+    }
+    let labels: Inline[String, 3] = ["Vote 1", "Vote 2", "Vote 3"]
+    let mut ids = [0u64; 3]
+    for i in 0u64 .. 3u64 {
+        let card = vote_card_rect(r, u, i)
+        let id = menu_next_control(mut ui)
+        ids[i] = id
+        menu_probe(mut ui, labels[i], card)
+        if menu_activate(mut ui, id, card, can_vote) {
+            pick = Some(int.truncate(i))
+        }
+    }
+    let input = VoteCardInput(
+        mouse_x: ui.ctx.input.pointer.x,
+        mouse_y: ui.ctx.input.pointer.y,
+        clicked: false,
+        key_choice: pick,
+    )
+    let chosen = draw_vote_cards(mut ui.ctx, mut ui.text, ui.face, u, ballot, tick_hz, input, r)
+    for i in 0u64 .. 3u64 {
+        menu_focus_ring(mut ui, ids[i], vote_card_rect(r, u, i))
+    }
+    if let Some(card) = chosen {
+        if card != ballot.vote.own_choice {
+            ui.vote_pick = Some(card)
+        }
+    }
+}
+
+/// A mastery unlock across the top of whatever menu is up, over every sheet and modal.
+fn menu_unlock_toast(mut ui: LobbyOverlay, unlock: game_rules.MasteryUnlock, vw: f32) {
+    let u = ui.u
+    let w = std.float.min_f32(us(u, 560.0f32), vw - 2.0f32 * us(u, 16.0f32))
+    let r = snap_rect(ui_im.rect(px((vw - w) * 0.5f32), us(u, 16.0f32), w, us(u, 48.0f32)))
+    menu_probe(mut ui, "UNLOCKED", r)
+    draw_unlock_toast(mut ui.ctx, mut ui.text, ui.face, u, unlock, r)
+}
+
 fn menu_match_result(
     mut ui: LobbyOverlay,
     model: LobbyOverlayModel,
+    keys: LobbyTabKeys,
     vw: f32,
     vh: f32,
 ) -> LobbyAction {
@@ -5522,16 +6113,25 @@ fn menu_match_result(
     // 3. Highlighted local player stat strip
     let local_strip = flow_row(mut f, us(u, 34.0f32))
     menu_match_result_local_strip(mut ui, local_strip, res)
+    flow_gap(mut f, us(u, 6.0f32))
+    menu_match_result_receipt(mut ui, flow_row(mut f, us(u, LINE_SMALL)), model)
     flow_gap(mut f, us(u, 10.0f32))
 
-    // 4. Side-by-side final scoreboard (fills remaining height above footer)
+    // 4. The server's next-map ballot, while it runs one.
+    if let Some(ballot) = model.ballot {
+        let strip = snap_rect(flow_row(mut f, us(u, MATCH_RESULT_VOTE_H)))
+        menu_match_result_vote(mut ui, strip, ballot, model.ballot_tick_hz, keys)
+        flow_gap(mut f, us(u, 10.0f32))
+    }
+
+    // 5. Side-by-side final scoreboard (fills remaining height above footer)
     let footer_h = us(u, 48.0f32)
     let footer_y = plate.y + plate.h - pad - footer_h
     let board_h = std.float.max_f32(us(u, 80.0f32), footer_y - us(u, 12.0f32) - f.y)
     let board_rect = snap_rect(ui_im.rect(f.x, f.y, inner_w, board_h))
     draw_match_result_board(mut ui.ctx, mut ui.text, ui.face, ui.palette, u, res, board_rect)
 
-    // 5. Footer: NEXT MATCH countdown + upcoming Map · Mode · Atmosphere + actions
+    // 6. Footer: NEXT MATCH countdown + upcoming Map · Mode · Atmosphere + actions
     let footer = ui_im.rect(f.x, footer_y, inner_w, footer_h)
     draw_hline(
         mut ui.ctx,
@@ -5588,6 +6188,7 @@ fn menu_screen_key(screen: LobbyScreen) -> u8 noalloc {
     match screen {
         Lobby(Servers) => 1u8,
         Lobby(Squad) => 2u8,
+        Lobby(Career) => 3u8,
         Waking(..) => 4u8,
         DeploySelect(_) => 5u8,
         MatchResult => 9u8,
@@ -5602,7 +6203,7 @@ fn menu_screen_key(screen: LobbyScreen) -> u8 noalloc {
 fn menu_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
     let key = menu_screen_key(screen)
     if key != ui.screen_key {
-        if !(key <= 2u8 && ui.screen_key != 0u8 && ui.screen_key <= 2u8) {
+        if !(key <= 3u8 && ui.screen_key != 0u8 && ui.screen_key <= 3u8) {
             ui.focus = 0u64
         }
         // The Servers and Squad tabs each have a code field; a typed code stays with its tab.
@@ -5614,6 +6215,7 @@ fn menu_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
         ui.room_sheet = NoRoomSheet
         ui.dragging_volume = None
         ui.settings_open = false
+        ui.squads_open = false
         ui.deploy_peek = None
         ui.deploy_open = None
         ui.dragging_setting = None
@@ -5713,13 +6315,18 @@ pub fn menu_frame(
             Waking(elapsed, status) => menu_waking(mut ui, elapsed, status, model, width, height),
             Failed(cause) => menu_failure(mut ui, cause, model, width, height),
             DeploySelect(mut choice) => menu_deploy(mut ui, mut choice, model, keys, width, height),
-            MatchResult => menu_match_result(mut ui, model, width, height),
+            MatchResult => menu_match_result(mut ui, model, keys, width, height),
             Playing => if ui.ctx.input.key_escape {
                 PauseMatch
             } else {
                 LobbyIdle
             },
             Pause => menu_pause(mut ui, model, width, height),
+        }
+    }
+    if let Some(unlock) = model.unlock_toast {
+        if !lobby_pointer_locked(screen) {
+            menu_unlock_toast(mut ui, unlock, width)
         }
     }
     menu_end(mut ui)

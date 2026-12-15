@@ -17,6 +17,11 @@ pub type UtilitySnapshot: key + cross {
     owner: Option[game_rules.WaveOwner],
 }
 
+pub type LightView: key + cross {
+    requested: bool,
+    granted: bool,
+}
+
 pub type SquadRosterView: key + cross {
     team: u8,
     version: u32,
@@ -55,4 +60,320 @@ pub fn stock_kit_selection(class_id: u8, primary: u8) -> KitSelection noalloc {
         kits[i] = game_rules.stock_kit(int.truncate(i))
     }
     KitSelection(class_id: class_id, primary: primary, kits: kits)
+}
+
+const WAVE_OPS: u64 = 9u64
+
+// The client's half of the round results: the newest ballot and receipt the server sent this
+// session, and at most one outstanding command per op, resent every `COMMAND_RETRY_NS` until the
+// server's reply names its request.
+pub type WaveSessionState: cross {
+    vote: Option[game_rules.VoteState],
+    vote_tick: u32,
+    vote_forbidden_round: u64,
+    career: Option[game_rules.CareerSummary],
+    career_taken_round: u64,
+    next_request: u16,
+    pending: Inline[Option[game_rules.WaveCommand], 9],
+    resend_ns: Inline[u64, 9],
+    results: Inline[Option[game_rules.CommandResult], 9],
+    // Squad commands keep their own request ids, retries and stale handling in `squad`.
+    squad: SquadViewState,
+    squad_due: Option[game_rules.WaveCommand],
+    // The server's own-soldier record, each actor row and the utility set, with the snapshot tick
+    // each came in; only a newer tick replaces one.
+    newest_tick: Option[u32],
+    owner: Option[game_rules.WaveOwner],
+    owner_tick: u32,
+    actors: Inline[Option[game_rules.VisibleActor], 254],
+    actor_ticks: Inline[u32, 254],
+    objects: UtilityView,
+    // The controls for the next command and the row each recent command carried.
+    controls: WaveControls,
+    interact: WaveInteract,
+    preset: u8,
+    rows: Inline[server.WaveRowAt, 64],
+}
+
+pub fn new_wave_session_state(team: u8) -> WaveSessionState noalloc {
+    WaveSessionState(
+        vote: None,
+        vote_tick: 0u32,
+        vote_forbidden_round: 0u64,
+        career: None,
+        career_taken_round: 0u64,
+        next_request: 0u16,
+        pending: [None; 9],
+        resend_ns: [0u64; 9],
+        results: [None; 9],
+        squad: new_squad_view(team),
+        squad_due: None,
+        newest_tick: None,
+        owner: None,
+        owner_tick: 0u32,
+        actors: [None; 254],
+        actor_ticks: [0u32; 254],
+        objects: new_utility_view(),
+        controls: neutral_wave_controls(),
+        interact: NoInteract,
+        preset: 0u8,
+        rows: [server.empty_wave_row_at(); 64],
+    )
+}
+
+fn wave_tick_newer(tick: u32, last: u32) -> bool noalloc {
+    let age = int.wrapping_sub(tick, last)
+    age != 0u32 && age < 0x80000000u32
+}
+
+// A new life starts with no owner record; the next snapshot brings it.
+pub fn wave_forget_owner(mut w: WaveSessionState) noalloc {
+    w.owner = None
+}
+
+// A soldier that left the entity view loses its row, so a later occupant never wears it.
+pub fn wave_forget_absent_actors(mut w: WaveSessionState, iv: InterpView) noalloc {
+    let mut present: Inline[bool, 254] = [false; 254]
+    for i in 0u64 .. int.widen(iv.count) {
+        let id: u64 = int.widen(iv.entities[i].entity_id)
+        if id < 254u64 {
+            present[id] = true
+        }
+    }
+    for id in 0u64 .. 254u64 {
+        if !present[id] {
+            w.actors[id] = None
+        }
+    }
+}
+
+// The present actors, flashlights first, at most six.
+pub fn wave_visible_actors(
+    w: WaveSessionState,
+    iv: InterpView,
+) -> game_rules.VisibleActors noalloc {
+    let mut out = server.empty_visible_actors()
+    for pass in 0u64 .. 2u64 {
+        for i in 0u64 .. int.widen(iv.count) {
+            if out.count >= 6u8 {
+                return out
+            }
+            let id: u64 = int.widen(iv.entities[i].entity_id)
+            if id >= 254u64 {
+                continue
+            }
+            let Some(row) = w.actors[id] else {
+                continue
+            }
+            if (row.flags & game_rules.ACTOR_FLASHLIGHT != 0u8) != (pass == 0u64) {
+                continue
+            }
+            out.rows[out.count] = row
+            out.count += 1u8
+        }
+    }
+    out
+}
+
+// The owner record stops counting 300 ms after the last snapshot that carried it.
+pub fn wave_owner_view(
+    w: WaveSessionState,
+    now: u32,
+    hz: u32,
+) -> Option[game_rules.WaveOwner] noalloc {
+    let owner = w.owner?
+    let age = int.wrapping_sub(now, w.owner_tick)
+    if age < 0x80000000u32 && age >= (3u32 * order.max(hz, 1u32) + 9u32) / 10u32 {
+        return None
+    }
+    Some(owner)
+}
+
+// Queues a squad command the roster view accepted for sending on the next poll.
+pub fn wave_queue_squad(
+    mut w: WaveSessionState,
+    cmd: Option[game_rules.WaveCommand],
+) -> bool noalloc {
+    let Some(c) = cmd else {
+        return false
+    }
+    w.squad_due = Some(c)
+    true
+}
+
+fn wave_op_index(op: game_rules.CommandOp) -> u64 noalloc {
+    int.widen(game_rules.command_op_id(op) - 1u8)
+}
+
+// A newer request for an op replaces the outstanding one; the server drops the older if it
+// arrives late.
+fn queue_wave_command(
+    mut w: WaveSessionState,
+    op: game_rules.CommandOp,
+    argument: u8,
+    round_id: u64,
+) noalloc {
+    w.next_request = if w.next_request == 65535u16 {
+        1u16
+    } else {
+        w.next_request + 1u16
+    }
+    let i = wave_op_index(op)
+    w.pending[
+        i
+    ] = Some(game_rules.WaveCommand(
+        request: w.next_request,
+        op: op,
+        argument: argument,
+        target: game_rules.WAVE_NONE,
+        generation: 0u32,
+        round_id: round_id,
+    ))
+    w.resend_ns[i] = 0u64
+}
+
+// Queues a vote for card `card` of the ballot last received; false with no open ballot.
+pub fn wave_cast_vote(mut w: WaveSessionState, card: u8) -> bool noalloc {
+    let Some(vote) = w.vote else {
+        return false
+    }
+    if card > 2u8 || vote.winner != game_rules.WAVE_NONE {
+        return false
+    }
+    queue_wave_command(mut w, game_rules.CastVote, card, vote.round_id)
+    true
+}
+
+// Queues the acknowledgement that stops the server resending the receipt for `round_id`.
+pub fn wave_ack_receipt(mut w: WaveSessionState, round_id: u64) -> bool noalloc {
+    if round_id == 0u64 {
+        return false
+    }
+    queue_wave_command(mut w, game_rules.AckReceipt, 0u8, round_id)
+    true
+}
+
+// The command due to go out at `now_ns`, if any, with how long until the next one is due.
+pub fn wave_due_command(
+    mut w: WaveSessionState,
+    now_ns: u64,
+    timeout_ns: u64,
+) -> (u64, Option[game_rules.WaveCommand]) noalloc {
+    let mut wait = timeout_ns
+    let mut due = w.squad_due
+    w.squad_due = None
+    if option.is_none(due) {
+        due = squad_view_poll_retry(mut w.squad, now_ns)
+    }
+    if let Some(p) = w.squad.pending {
+        let next = p.sent_ns + game_rules.COMMAND_RETRY_NS
+        wait = order.min(wait, next - order.min(next, now_ns))
+    }
+    for i in 0u64 .. WAVE_OPS {
+        let Some(cmd) = w.pending[i] else {
+            continue
+        }
+        if option.is_none(due) && now_ns >= w.resend_ns[i] {
+            w.resend_ns[i] = now_ns + game_rules.COMMAND_RETRY_NS
+            due = Some(cmd)
+        }
+        wait = order.min(wait, w.resend_ns[i] - order.min(w.resend_ns[i], now_ns))
+    }
+    (wait, due)
+}
+
+// Applies one snapshot's result records. Only the newest snapshot may replace the ballot.
+pub fn wave_apply_suffix(
+    mut w: WaveSessionState,
+    s: server.WaveSuffix,
+    tick: u32,
+    newest: bool,
+) noalloc {
+    let fresh = match w.newest_tick {
+        Some(last) => wave_tick_newer(tick, last),
+        None => true,
+    }
+    if fresh {
+        w.newest_tick = Some(tick)
+    }
+    if let Some(owner) = s.owner {
+        if option.is_none(w.owner) || wave_tick_newer(tick, w.owner_tick) {
+            w.owner = Some(owner)
+            w.owner_tick = tick
+        }
+    }
+    if let Some(actors) = s.actors {
+        for i in 0u64 .. int.widen(actors.count) {
+            let row = actors.rows[i]
+            let id: u64 = int.widen(row.player)
+            if option.is_none(w.actors[id]) || wave_tick_newer(tick, w.actor_ticks[id]) {
+                w.actors[id] = Some(row)
+                w.actor_ticks[id] = tick
+            }
+        }
+    }
+    if let Some(set) = s.objects {
+        let _ = accept_utility_view(mut w.objects, tick, set)
+    }
+    if let Some(page) = s.roster {
+        let _ = squad_view_ingest_page(mut w.squad, page)
+    }
+    if let Some(reply) = s.reply {
+        let i = wave_op_index(reply.op)
+        if squad_view_apply_reply(mut w.squad, reply) {
+            w.results[i] = Some(reply)
+        } else if let Some(cmd) = w.pending[i] {
+            if cmd.request == reply.request {
+                w.pending[i] = None
+                w.results[i] = Some(reply)
+                if reply.op == game_rules.CastVote && reply.status == game_rules.CommandForbidden {
+                    w.vote_forbidden_round = cmd.round_id
+                }
+            }
+        }
+    }
+    if newest {
+        if let Some(vote) = s.vote {
+            w.vote = Some(vote)
+            w.vote_tick = tick
+        }
+    }
+    if let Some(summary) = s.career {
+        w.career = Some(summary)
+    }
+}
+
+pub fn wave_ballot_view(w: WaveSessionState) -> Option[BallotView] noalloc {
+    let vote = w.vote?
+    let pending = match w.pending[wave_op_index(game_rules.CastVote)] {
+        Some(cmd) => if cmd.round_id == vote.round_id {
+            Some(cmd.argument)
+        } else {
+            None
+        },
+        None => None,
+    }
+    Some(BallotView(
+        tick: w.vote_tick,
+        vote: vote,
+        eligible: w.vote_forbidden_round != vote.round_id,
+        pending_choice: pending,
+    ))
+}
+
+// The receipt the server sent, once per round, for the caller to save before acknowledging it.
+pub fn wave_take_career(mut w: WaveSessionState) -> Option[game_rules.CareerSummary] noalloc {
+    let summary = w.career?
+    if summary.round_id == w.career_taken_round {
+        return None
+    }
+    w.career_taken_round = summary.round_id
+    Some(summary)
+}
+
+pub fn wave_command_result(
+    w: WaveSessionState,
+    op: game_rules.CommandOp,
+) -> Option[game_rules.CommandResult] noalloc {
+    w.results[wave_op_index(op)]
 }
