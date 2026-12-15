@@ -276,6 +276,41 @@ uninstall() {
     fi
 }
 
+# The game's built-in updater replaces the install only while it holds flock(2) on the install's
+# parent directory. Holding the same lock on fd 9 keeps the two from replacing it at once.
+lock_parent() {
+    exec 9<"$parent" || die "could not open $parent"
+    if command -v flock >/dev/null 2>&1; then
+        flock -n 9 && return
+        say "waiting for the game to finish updating $dest"
+        flock -w 300 9 && return
+    elif command -v perl >/dev/null 2>&1; then
+        perl -MFcntl=:flock -e '
+            $| = 1;
+            open(my $fh, "<&=", 9) or exit 2;
+            for my $i (0 .. 300) {
+                exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+                print "ramshoot: waiting for the game to finish updating $ARGV[0]\n" if $i == 0;
+                sleep 1;
+            }
+            exit 1;' "$dest" && return
+    elif [ ! -e "$dest" ]; then
+        return
+    else
+        die "updating $dest needs flock or perl to wait for the game's own updater"
+    fi
+    die "the game is still updating $dest; run this again once it has finished"
+}
+
+# On any exit before the new version is in place, the previous install goes back.
+finish_install() {
+    if [ -d "$work/old" ] && [ ! -e "$dest" ] && ! mv "$work/old" "$dest"; then
+        printf 'ramshoot: error: your previous install is kept at %s; move it back to %s\n' "$work/old" "$dest" >&2
+        return
+    fi
+    rm -rf "$work"
+}
+
 main() {
     tag=${RAMSHOOT_VERSION:-}
     force=0
@@ -324,7 +359,7 @@ main() {
         mkdir -p "$parent"
         # Stage next to the destination so the final swap is a rename.
         work=$(mktemp -d "$parent/.ramshoot-install.XXXXXX")
-        trap 'rm -rf "$work"' EXIT
+        trap finish_install EXIT
         trap 'exit 130' INT TERM
 
         asset=$bundle.tar.gz
@@ -350,12 +385,28 @@ main() {
             # ad-hoc signed app; clearing the attribute covers any copy that has it.
             xattr -dr com.apple.quarantine "$new" 2>/dev/null || true
         fi
-        if [ -e "$dest" ]; then
-            mv "$dest" "$work/old"
+        lock_parent
+        if [ -e "$parent/.ramshoot-update.journal" ]; then
+            die "the game's last update of $dest is not finished: start Ramshoot once, then run this again"
         fi
-        mv "$new" "$dest"
-        rm -rf "$work"
+        if [ -e "$dest" ] && [ ! -e "$launcher" ]; then
+            die "$dest exists but is not a Ramshoot install; move it away first"
+        fi
+        current=
+        if [ -e "$launcher" ]; then
+            current=$(cat "$version_file" 2>/dev/null || echo unknown)
+        fi
+        if [ "$current" = "$tag" ] && [ "$force" = 0 ]; then
+            say "Ramshoot $tag is already installed at $dest"
+        else
+            if [ -e "$dest" ]; then
+                mv "$dest" "$work/old"
+            fi
+            mv "$new" "$dest" || die "could not move Ramshoot $tag into $dest"
+        fi
+        finish_install
         trap - EXIT
+        exec 9<&-
     fi
 
     write_wrapper

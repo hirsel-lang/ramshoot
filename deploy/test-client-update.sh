@@ -734,6 +734,153 @@ launch --capture-ui shots
 check 'headless and capture runs start no updater and pass no channel' \
     'log_has "v0.6.0|--headless --frames 1" && log_has "v0.6.0|--capture-ui shots"'
 
+# --- 7. the site installer beside the updater ----------------------------------------------
+# install.sh runs against the same fixture releases and install as the helper. A stand-in mv
+# first on PATH holds or fails its renames of the install, so a case can act inside them.
+real_mv=$(command -v mv)
+mkdir -p "$work/mvbin"
+cat > "$work/mvbin/mv" <<SH
+#!/bin/sh
+dest=\$HOME/.local/share/ramshoot
+case \${RAMSHOOT_TEST_MV-}:\$1:\$2 in
+    hold:"\$dest":*)
+        : > "\$RAMSHOOT_TEST_GATE/at-mv"
+        while [ ! -e "\$RAMSHOOT_TEST_GATE/go-mv" ]; do sleep 0.05; done ;;
+    fail-new:*/x/ramshoot-linux-x86_64:"\$dest" | fail-into:*:"\$dest") exit 1 ;;
+    term-new:*/x/ramshoot-linux-x86_64:"\$dest") kill -TERM \$PPID; exit 1 ;;
+esac
+exec $real_mv "\$@"
+SH
+chmod +x "$work/mvbin/mv"
+
+# A PATH holding what install.sh needs on Linux, with or without perl, and never flock.
+for tools in perl none; do
+    mkdir -p "$work/tools-$tools"
+    for tool in curl tar gzip sha256sum awk cut mkdir mktemp dirname rm cat grep sed chmod cp sleep uname \
+        $([[ $tools == perl ]] && echo perl); do
+        ln -s "$(command -v "$tool")" "$work/tools-$tools/$tool"
+    done
+done
+
+# run_installer TAG: install.sh into this case's HOME, exit code in $installed_with.
+run_installer() {
+    installed_with=0
+    (cd / && PATH="$work/mvbin:${TOOLS:-$PATH}" RAMSHOOT_RELEASES=$RAMSHOOT_UPDATE_TEST_RELEASES \
+        /bin/sh "$root/deploy/site/install.sh" --version "$1") > "$case_dir/installer.out" 2>&1 || installed_with=$?
+}
+await_file() { for _ in $(seq 300); do [[ -e $1 ]] && return 0; sleep 0.1; done; return 1; }
+await_line() { for _ in $(seq 300); do grep -q -- "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
+installing() { find "$HOME/.local/share" -maxdepth 1 -name '.ramshoot-install.*' | wc -l; }
+
+for TOOLS in '' "$work/tools-perl"; do
+    tool=${TOOLS:+perl}; tool=${tool:-flock}
+    name=installer-waits-$tool
+    new_case "$name"
+    case_dir="$work/case/$name"
+    gate="$case_dir/gate"
+    mkdir -p "$gate"
+    install_release v0.6.0
+    printf 'send update v0.7.0\nawait ready\nsend restart v0.7.0\nawait ready\nexit 0\n' > "$plans/v0.6.0.plan"
+    RAMSHOOT_UPDATE_TEST_PAUSE=recheck RAMSHOOT_UPDATE_TEST_GATE=$gate launch &
+    game=$!
+    await_file "$gate/at-recheck"
+    before_inode=$(stat -c %i "$HOME/.local/share/ramshoot")
+    run_installer v0.8.0 &
+    installer=$!
+    waited=0
+    await_line 'waiting for' "$case_dir/installer.out" && waited=1
+    held=0
+    [[ $(stat -c %i "$HOME/.local/share/ramshoot") == "$before_inode" &&
+        $(cat "$HOME/.local/share/ramshoot/VERSION") == v0.6.0 ]] && held=1
+    : > "$gate/go-recheck"
+    wait "$installer" || true
+    wait "$game" || true
+    check "a manual update waits while the game's updater replaces the install ($tool)" \
+        '[[ $waited == 1 && $held == 1 ]]'
+    check "the manual update then replaces the finished update and nothing is left behind ($tool)" \
+        'log_has "v0.7.0|hello 1 idle managed v0.7.0 - 0 0 -" &&
+         [[ $(tree_digest "$HOME/.local/share/ramshoot") == $(tree_digest "$work/stage/v0.8.0/ramshoot-linux-x86_64") ]] &&
+         [[ $(leftovers) == 0 && $(installing) == 0 ]] && [[ $(cat "$HOME/.config/ramshoot/settings") == name=Fixture ]]'
+done
+unset TOOLS
+
+for TOOLS in '' "$work/tools-perl"; do
+    tool=${TOOLS:+perl}; tool=${tool:-flock}
+    name=updater-waits-$tool
+    new_case "$name"
+    case_dir="$work/case/$name"
+    gate="$case_dir/gate"
+    mkdir -p "$gate"
+    install_release v0.6.0
+    cat > "$plans/v0.6.0.plan" <<EOF2
+send update v0.7.0
+await ready
+sh while [ ! -e "$gate/at-mv" ]; do sleep 0.05; done
+send restart v0.7.0
+await ready
+touch $gate/quit
+exit 0
+EOF2
+    (RAMSHOOT_TEST_MV=hold RAMSHOOT_TEST_GATE=$gate run_installer v0.8.0) &
+    installer=$!
+    launch &
+    game=$!
+    await_file "$gate/at-mv"
+    locked=0
+    flock -n "$HOME/.local/share" true || locked=1
+    await_file "$gate/quit"
+    : > "$gate/go-mv"
+    wait "$installer" || true
+    wait "$game" || true
+    check "the game's updater waits while a manual update replaces the install, then keeps it ($tool)" \
+        '[[ $locked == 1 ]] &&
+         [[ $(tree_digest "$HOME/.local/share/ramshoot") == $(tree_digest "$work/stage/v0.8.0/ramshoot-linux-x86_64") ]] &&
+         ! grep -q "^v0.7.0|" "$RAMSHOOT_TEST_LOG" && log_has "v0.8.0|hello 1 failed managed v0.8.0 v0.7.0 0 0 changed" &&
+         [[ $(leftovers) == 0 && $(installing) == 0 ]]'
+done
+unset TOOLS
+
+new_case installer-unsettled
+case_dir="$work/case/installer-unsettled"
+install_release v0.6.0
+printf 'send update v0.7.0\nawait ready\nsend restart v0.7.0\nawait ready\nexit 0\n' > "$plans/v0.6.0.plan"
+RAMSHOOT_UPDATE_TEST_FAIL=crash-after-swap launch
+journal=$(cat "$HOME/.local/share/.ramshoot-update.journal")
+run_installer v0.8.0
+check 'a manual update refuses an install whose swap the game has not settled' \
+    '[[ $installed_with != 0 ]] && grep -q "not finished" "$case_dir/installer.out" &&
+     [[ $(cat "$HOME/.local/share/.ramshoot-update.journal") == "$journal" ]] && [[ $(installing) == 0 ]] &&
+     [[ $(tree_digest "$HOME/.local/share/ramshoot") == $(tree_digest "$work/stage/v0.7.0/ramshoot-linux-x86_64") ]] &&
+     [[ $(tree_digest "$HOME/.local/share/${journal%% *}/x/ramshoot-linux-x86_64") == $(tree_digest "$work/stage/v0.6.0/ramshoot-linux-x86_64") ]]'
+
+new_case installer-no-lock
+case_dir="$work/case/installer-no-lock"
+install_release v0.6.0
+before=$(tree_digest "$HOME/.local/share/ramshoot")
+TOOLS="$work/tools-none" run_installer v0.8.0
+check 'a manual update that cannot take the lock refuses and keeps the install' \
+    '[[ $installed_with != 0 ]] && [[ $(tree_digest "$HOME/.local/share/ramshoot") == "$before" ]] && [[ $(installing) == 0 ]]'
+
+for mode in fail-new term-new; do
+    new_case "installer-$mode"
+    case_dir="$work/case/installer-$mode"
+    install_release v0.6.0
+    before=$(tree_digest "$HOME/.local/share/ramshoot")
+    RAMSHOOT_TEST_MV=$mode run_installer v0.8.0
+    check "a manual update stopped at its last rename ($mode) puts the previous install back" \
+        '[[ $installed_with != 0 ]] && [[ $(tree_digest "$HOME/.local/share/ramshoot") == "$before" ]] && [[ $(installing) == 0 ]]'
+done
+
+new_case installer-fail-into
+case_dir="$work/case/installer-fail-into"
+install_release v0.6.0
+before=$(tree_digest "$HOME/.local/share/ramshoot")
+RAMSHOOT_TEST_MV=fail-into run_installer v0.8.0
+kept=$(find "$HOME/.local/share" -maxdepth 2 -path '*/.ramshoot-install.*/old')
+check 'a manual update that can put back neither version keeps the previous install and names it' \
+    '[[ $installed_with != 0 ]] && [[ -n $kept ]] && [[ $(tree_digest "$kept") == "$before" ]] &&
+     grep -qF -- "$kept" "$case_dir/installer.out"'
+
 # The game drops a status line whose reason it does not know, so every reason the helper can
 # publish must be one the lobby maps.
 reasons=$( {

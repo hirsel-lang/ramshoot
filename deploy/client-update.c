@@ -388,6 +388,27 @@ static void nap_ms(long ms) {
     nanosleep(&t, NULL);
 }
 
+// The test build stops at a named step until the case lets it go, so a case can act inside it.
+#ifdef RAMSHOOT_UPDATE_TESTING
+static void paused(const char *step) {
+    const char *at = getenv("RAMSHOOT_UPDATE_TEST_PAUSE"), *gate = getenv("RAMSHOOT_UPDATE_TEST_GATE");
+    char path[PATH_MAX];
+    if (!at || !gate || strcmp(at, step) != 0 || snprintf(path, sizeof path, "%s/at-%s", gate, step) >= (int)sizeof path) {
+        return;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        close(fd);
+    }
+    snprintf(path, sizeof path, "%s/go-%s", gate, step);
+    while (access(path, F_OK) != 0) {
+        nap_ms(50);
+    }
+}
+#else
+static void paused(const char *step) { (void)step; }
+#endif
+
 static int join(char *out, size_t cap, const char *a, const char *b) {
     int n = snprintf(out, cap, "%s/%s", a, b);
     return n < 0 || (size_t)n >= cap ? -1 : 0;
@@ -1489,6 +1510,7 @@ static void swap_and_restart(void) {
     if (!staged_payload_ok()) {
         refuse("layout");
     }
+    paused("recheck");
     staged_tree(staged, sizeof staged);
     snprintf(line, sizeof line, "%s %s %s\n", strrchr(u.work, '/') + 1, u.installed, u.target);
     if (write_note(JOURNAL, line) != 0) {
