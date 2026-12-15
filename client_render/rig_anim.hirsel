@@ -1703,8 +1703,10 @@ pub type HeldAnimInput: cross {
     strafe_mps: f32,
     // Sprint/Shift held while scoped on Sniper/DMR to steady scope sway.
     hold_breath: bool,
+    // The local accepted-discharge edge. It also starts a grenade throw, a charge placement or a
+    // detonator click, so a tap plays its whole action and a held trigger plays it once.
     shot_sequence: Option[u32],
-    // Normalized RPG raise, grenade throw or C4 placement progress.
+    // How hard a held tool is in use, 0 to 1: the repair tool against a hull.
     equipment_action: f32,
     // Lower the model when the caller's camera-to-wall query reports an obstruction.
     wall_obstruction: f32,
@@ -1755,6 +1757,13 @@ pub opaque type HeldAnimState {
     scope_sway_t: f32,
     scope_sway_yaw: f32,
     scope_sway_pitch: f32,
+    // The equipment action under way (`HELD_ACTION_*`) and the seconds since it was accepted.
+    action: u8,
+    action_s: f32,
+    // Eased repair-tool reach, 0 to 1.
+    hold_w: f32,
+    // Rises while a reload, throw, placement or tool use owns the hands; it keeps sprint carry off.
+    busy: f32,
 }
 
 pub type AnimatedHeldPose: cross {
@@ -1800,7 +1809,90 @@ pub fn new_held_anim_state() -> HeldAnimState noalloc {
         scope_sway_t: 0.0f32,
         scope_sway_yaw: 0.0f32,
         scope_sway_pitch: 0.0f32,
+        action: HELD_ACTION_NONE,
+        action_s: 0.0f32,
+        hold_w: 0.0f32,
+        busy: 0.0f32,
     )
+}
+
+const HELD_ACTION_NONE: u8 = 0u8
+
+const HELD_ACTION_THROW: u8 = 1u8
+
+const HELD_ACTION_PLACE: u8 = 2u8
+
+const HELD_ACTION_CLICK: u8 = 3u8
+
+// Seconds after an accepted throw. The arm is below the view at the handoff, where a slot that
+// switched away meanwhile takes over; a fresh grenade is back in hand at the end.
+pub const HELD_THROW_HANDOFF_S: f32 = 0.34f32
+
+pub const HELD_THROW_END_S: f32 = 0.86f32
+
+const HELD_CLICK_END_S: f32 = 0.16f32
+
+// A placement keeps the hands at the surface for as long as the charge slot cannot fire again.
+fn held_place_end_s() -> f32 noalloc {
+    60.0f32 / game_rules.weapon_spec(game_rules.WPN_C4_CHARGE).rpm
+}
+
+fn held_action_end_s(action: u8) -> f32 noalloc {
+    if action == HELD_ACTION_THROW {
+        HELD_THROW_END_S
+    } else if action == HELD_ACTION_PLACE {
+        held_place_end_s()
+    } else {
+        HELD_CLICK_END_S
+    }
+}
+
+type HeldThrowPose {
+    offset: math3d.Vec3,
+    pitch: f32,
+    roll: f32,
+    yaw: f32,
+    pin: f32,
+    clear: f32,
+    lever: f32,
+}
+
+// The projectile leaves on the accepted tick, so the cock-back is brief: up and back by 0.05 s,
+// released forward by 0.13 s, followed through below the view by the handoff, held there, then
+// raised again. Each ease overlaps the next so the arm never stops on a key.
+fn held_throw_pose(t: f32) -> HeldThrowPose noalloc {
+    let cock = anim_ramp(t, 0.0f32, 0.05f32)
+    let whip = anim_ramp(t, 0.04f32, 0.13f32)
+    let follow = anim_ramp(t, 0.10f32, HELD_THROW_HANDOFF_S)
+    let back = anim_ramp(t, 0.52f32, HELD_THROW_END_S)
+    let cocked = point(0.035f32, 0.10f32, 0.12f32)
+    let released = point(-0.02f32, 0.07f32, -0.17f32)
+    let lowered = point(-0.10f32, -0.36f32, -0.05f32)
+    HeldThrowPose(
+        offset: point(
+            held_throw_key(cocked.x, released.x, lowered.x, cock, whip, follow, back),
+            held_throw_key(cocked.y, released.y, lowered.y, cock, whip, follow, back),
+            held_throw_key(cocked.z, released.z, lowered.z, cock, whip, follow, back),
+        ),
+        pitch: held_throw_key(0.62f32, -0.42f32, -0.95f32, cock, whip, follow, back),
+        roll: held_throw_key(0.34f32, -0.08f32, -0.30f32, cock, whip, follow, back),
+        yaw: held_throw_key(-0.10f32, 0.08f32, 0.16f32, cock, whip, follow, back),
+        pin: anim_ramp(t, 0.0f32, 0.03f32) * (1.0f32 - anim_ramp(t, 0.04f32, 0.09f32)),
+        clear: anim_ramp(t, 0.02f32, 0.09f32) * (1.0f32 - back),
+        lever: anim_ramp(t, 0.08f32, 0.13f32) * (1.0f32 - back),
+    )
+}
+
+fn held_throw_key(
+    cocked: f32,
+    released: f32,
+    lowered: f32,
+    cock: f32,
+    whip: f32,
+    follow: f32,
+    back: f32,
+) -> f32 noalloc {
+    cocked * cock + (released - cocked) * whip + (lowered - released) * follow - lowered * back
 }
 
 pub fn held_scope_sway_rad(state: HeldAnimState) -> (f32, f32) noalloc {
@@ -2194,13 +2286,39 @@ fn held_pose_rules(
     mut state: HeldAnimState,
     catalog: RigCatalog,
     timing: HeldReloadTiming,
-    input: HeldAnimInput,
-    duration_ticks: Option[u16],
-    scope_w: f32,
+    requested: HeldAnimInput,
+    requested_ticks: Option[u16],
+    requested_scope: f32,
     braced: bool,
     kick: f32,
     flash: f32,
 ) -> Option[AnimatedHeldPose] noalloc {
+    if state.generation != requested.generation {
+        state = new_held_anim_state()
+        state.generation = requested.generation
+    }
+    let edge = anim_new_edge(state.shot_sequence, requested.shot_sequence)
+    // A thrown grenade keeps the hands until the arm is below the view, even when the slot has
+    // already switched back; the next weapon then rises from there. The incoming weapon cannot
+    // fire during its switch, so an edge that arrives with the switch is still the throw. A later
+    // edge, aiming or a reload is the player's next action and ends the throw at once.
+    let to_other = rig_held_model(requested.weapon_id) != Some(RIG_GRENADE)
+        && state.mesh == Some(RIG_GRENADE)
+    let throwing = state.action == HELD_ACTION_THROW
+        && float.lt(state.action_s, HELD_THROW_HANDOFF_S)
+        && float.le(requested.ads_blend, 0.0f32)
+        && requested.remaining_reload_ticks == 0u16
+    let mut input = requested
+    let mut duration_ticks = requested_ticks
+    let mut scope_w = requested_scope
+    if to_other && (throwing != edge) {
+        input.weapon_id = game_rules.WPN_FRAG_GRENADE
+        input.optic = game_rules.OPTIC_STOCK
+        input.remaining_reload_ticks = 0u16
+        input.ads_blend = 0.0f32
+        duration_ticks = None
+        scope_w = 0.0f32
+    }
     // The optic variant only changes the sights; the stock mesh decides how the weapon handles.
     let mesh = rig_held_model(input.weapon_id)?
     let drawn = if catalog.modular {
@@ -2216,10 +2334,6 @@ fn held_pose_rules(
     let reloadable = mesh <= RIG_RPG7
     let reloading = reloadable && input.remaining_reload_ticks > 0u16
     let dt = std.float.max_f32(input.dt_s, 0.0f32)
-    if state.generation != input.generation {
-        state = new_held_anim_state()
-        state.generation = input.generation
-    }
     let switched = state.mesh != Some(drawn)
     if switched {
         let rest = HeldSpring(displacement: 0.0f32, velocity: 0.0f32)
@@ -2229,6 +2343,9 @@ fn held_pose_rules(
         state.flash_left = 0.0f32
         state.trigger_pull = 0.0f32
         state.bolt_cycle_s = -1.0f32
+        state.action = HELD_ACTION_NONE
+        state.action_s = 0.0f32
+        state.hold_w = 0.0f32
         state.equip_t = if option.is_some(state.mesh) {
             1.0f32
         } else {
@@ -2238,11 +2355,54 @@ fn held_pose_rules(
         state.equip_t = std.float.max_f32(0.0f32, state.equip_t - dt / 0.24f32)
     }
     state.mesh = Some(drawn)
-    let edge = anim_new_edge(state.shot_sequence, input.shot_sequence)
     if edge {
         state.shot_sequence = input.shot_sequence
     }
     let shot = edge && firearm
+    if edge && !switched {
+        let started = if mesh == RIG_GRENADE {
+            HELD_ACTION_THROW
+        } else if mesh == RIG_C4 && input.weapon_id == game_rules.WPN_DETONATOR {
+            HELD_ACTION_PLACE
+        } else if mesh == RIG_C4 && input.weapon_id == game_rules.WPN_C4_CHARGE {
+            HELD_ACTION_CLICK
+        } else {
+            HELD_ACTION_NONE
+        }
+        if started != HELD_ACTION_NONE {
+            state.action = started
+            state.action_s = 0.0f32
+        }
+    }
+    if state.action != HELD_ACTION_NONE {
+        state.action_s += dt
+        if float.ge(state.action_s, held_action_end_s(state.action)) {
+            state.action = HELD_ACTION_NONE
+            state.action_s = 0.0f32
+        }
+    }
+    let hold_target = if mesh == RIG_C4 {
+        anim_saturate(input.equipment_action)
+    } else {
+        0.0f32
+    }
+    state.hold_w = if float.gt(hold_target, state.hold_w) {
+        std.float.min_f32(hold_target, state.hold_w + dt / 0.12f32)
+    } else {
+        std.float.max_f32(hold_target, state.hold_w - dt / 0.16f32)
+    }
+    let hands_busy = reloading
+        || state.action == HELD_ACTION_THROW
+        || state.action == HELD_ACTION_PLACE
+        || float.gt(state.hold_w, 0.0f32)
+    state.busy = if hands_busy {
+        std.float.min_f32(1.0f32, state.busy + dt / 0.12f32)
+    } else {
+        std.float.max_f32(0.0f32, state.busy - dt / 0.16f32)
+    }
+    let busy = anim_smooth(state.busy)
+    // The RPG launches on the press: its kick goes through the same springs, without a flash.
+    let kicked = shot || (edge && mesh == RIG_RPG7)
     let ar_pitch = game_rules.weapon_spec(game_rules.WPN_ASSAULT_RIFLE).recoil_pitch_deg
     let heft = kick
         * anim_clamp(
@@ -2250,10 +2410,10 @@ fn held_pose_rules(
             0.75f32,
             2.0f32,
         )
-    if shot {
+    if kicked {
         state.recoil_side = -state.recoil_side
     }
-    let (kick_z, kick_pitch, kick_roll) = if shot {
+    let (kick_z, kick_pitch, kick_roll) = if kicked {
         (2.0f32 * heft, 4.0f32 * heft, state.recoil_side * 1.15f32 * heft)
     } else {
         (0.0f32, 0.0f32, 0.0f32)
@@ -2266,7 +2426,7 @@ fn held_pose_rules(
     } else {
         std.float.max_f32(0.0f32, state.flash_left - dt)
     }
-    state.trigger_pull = if shot {
+    state.trigger_pull = if kicked {
         1.0f32
     } else {
         std.float.max_f32(0.0f32, state.trigger_pull - dt / 0.08f32)
@@ -2436,7 +2596,6 @@ fn held_pose_rules(
     let speed = std.float.max_f32(0.0f32, input.speed_mps) * (1.0f32 - tuck)
     let sprinting = float.gt(speed, 5.4f32)
         && float.lt(ads, 0.10f32)
-        && !reloading
         && float.le(state.flash_left, 0.0f32)
         && float.le(state.equip_t, 0.0f32)
         && !input.vaulting
@@ -2454,7 +2613,9 @@ fn held_pose_rules(
     state.idle_time_s = anim_advance_cycle(state.idle_time_s, dt)
     state.bob_phase = anim_wrap(state.bob_phase + speed * dt * (ANIM_TAU / 1.50f32))
     let (s, c) = std.float.sin_cos_f32(state.bob_phase)
-    let bob = 0.012f32 * state.move_amp * (1.0f32 - 0.85f32 * ads) * sway_damp
+    // Busy hands steady the carry so a reload or throw stays readable on the move.
+    let steady = 1.0f32 - 0.6f32 * busy
+    let bob = 0.012f32 * state.move_amp * (1.0f32 - 0.85f32 * ads) * sway_damp * steady
     // At full ADS, bob along the sight ray; at the hip, trace a figure-8 dipping on each footfall.
     let bob_offset = point(
         c * bob * (1.0f32 - ads),
@@ -2486,11 +2647,8 @@ fn held_pose_rules(
     )
     let wall_drop = wall * hip_weight
     let equip_ease = state.equip_t * state.equip_t
-    let equip = equip_ease * hip_weight * (1.0f32 - anim_saturate(input.equipment_action * 4.0f32))
-    let sprint = anim_smooth(state.sprint_blend)
-        * hip_weight
-        * (1.0f32 - anim_saturate(reload_phase * 8.0f32))
-        * (1.0f32 - anim_saturate(input.equipment_action * 4.0f32))
+    let equip = equip_ease * hip_weight
+    let sprint = anim_smooth(state.sprint_blend) * hip_weight * (1.0f32 - busy)
     let heavy_weapon = mesh == RIG_LMG || mesh == RIG_RPG7 || mesh == RIG_SNIPER
     let compact_weapon = mesh == RIG_SIDEARM || mesh == RIG_SMG
     let (sprint_x, sprint_y, sprint_z, sprint_p, sprint_r, sprint_yaw) = if heavy_weapon {
@@ -2508,8 +2666,8 @@ fn held_pose_rules(
     let land_dip_pitch = (state.land_dip.displacement * 1.4f32 + state.air_float * 1.1f32)
         * hip_weight
     let strafe_cant = state.strafe_roll * (0.25f32 + 0.75f32 * hip_weight)
-    let walk_roll = -0.016f32 * c * state.move_amp * hip_weight * sway_damp
-    let walk_pitch = -0.010f32 * (s * s) * state.move_amp * hip_weight * sway_damp
+    let walk_roll = -0.016f32 * c * state.move_amp * hip_weight * sway_damp * steady
+    let walk_pitch = -0.010f32 * (s * s) * state.move_amp * hip_weight * sway_damp * steady
     let idle_w = hip_weight
         * (1.0f32 - anim_saturate(state.move_amp * 2.0f32))
         * (1.0f32 - anim_saturate(reload_phase * 8.0f32))
@@ -2536,7 +2694,20 @@ fn held_pose_rules(
         + 0.25f32 * equip
         + sprint_r * sprint
         + sprint_sway_roll
-    let yaw = (input.base_yaw + state.sway_yaw) * hip_weight + reload.yaw + sprint_yaw * sprint
+    let throw = held_throw_pose(
+        if state.action == HELD_ACTION_THROW {
+            state.action_s
+        } else {
+            0.0f32
+        },
+    )
+    pitch += throw.pitch
+    roll += throw.roll
+    position = math3d.vec3.add(position, throw.offset)
+    let yaw = (input.base_yaw + state.sway_yaw) * hip_weight
+        + reload.yaw
+        + sprint_yaw * sprint
+        + throw.yaw
     position = math3d.vec3.add(
         position,
         math3d.vec3.add(
@@ -2556,7 +2727,6 @@ fn held_pose_rules(
             ),
         ),
     )
-    let action = anim_saturate(input.equipment_action)
     let mut action_joint = reload.action
     let mut right_to_action = reload.right_to_action
     let bolt_active = mesh == RIG_SNIPER && !reloading && float.ge(state.bolt_cycle_s, 0.15f32)
@@ -2584,40 +2754,29 @@ fn held_pose_rules(
         action_joint.slide = std.float.max_f32(action_joint.slide, slide_kick)
     }
     if mesh == RIG_RPG7 {
-        let raise = anim_smooth(action)
-        let hip_raise = raise * hip_weight * (1.0f32 - anim_saturate(reload_phase * 8.0f32))
-        pitch += 0.32f32 * hip_raise
-        roll -= 0.18f32
-            * (1.0f32 - raise)
-            * hip_weight
-            * if reloading {
-                0.0f32
-            } else {
-                1.0f32
-            }
-        position = math3d.vec3.add(
-            position,
-            point(0.0f32, 0.08f32 * hip_raise, -0.07f32 * hip_raise),
-        )
+        roll -= 0.18f32 * hip_weight * (1.0f32 - busy)
     } else if mesh == RIG_GRENADE {
-        let windup = anim_ramp(action, 0.0f32, 0.55f32)
-            * (1.0f32 - anim_ramp(action, 0.55f32, 1.0f32))
-        let throw = anim_ramp(action, 0.55f32, 1.0f32)
-        pitch += 0.72f32 * windup - 0.55f32 * throw
-        roll += 0.46f32 * windup
-        position = math3d.vec3.add(
-            position,
-            point(0.03f32, 0.13f32 * windup, 0.15f32 * windup - 0.12f32 * throw),
-        )
-        action_joint.rotation = anim_rot_x(-0.75f32 * anim_ramp(action, 0.0f32, 0.35f32))
+        action_joint.rotation = anim_rot_x(-0.75f32 * throw.lever)
     } else if mesh == RIG_C4 {
-        let reach = anim_smooth(action)
-        pitch -= 0.60f32 * reach
+        let t = state.action_s
+        let place = if state.action == HELD_ACTION_PLACE {
+            let end = held_place_end_s()
+            anim_ramp(t, 0.0f32, 0.12f32) * (1.0f32 - anim_ramp(t, end - 0.22f32, end))
+        } else {
+            0.0f32
+        }
+        let click = if state.action == HELD_ACTION_CLICK {
+            anim_ramp(t, 0.0f32, 0.04f32) * (1.0f32 - anim_ramp(t, 0.07f32, HELD_CLICK_END_S))
+        } else {
+            0.0f32
+        }
+        let reach = std.float.max_f32(place, anim_smooth(state.hold_w))
+        pitch -= 0.60f32 * reach + 0.08f32 * click
         position = math3d.vec3.add(
             position,
-            point(-0.055f32 * reach, -0.13f32 * reach, -0.15f32 * reach),
+            point(-0.055f32 * reach, -0.13f32 * reach - 0.010f32 * click, -0.15f32 * reach),
         )
-        action_joint.slide = 0.016f32 * reach
+        action_joint.slide = 0.016f32 * std.float.max_f32(reach, click)
     }
     position.z += state.recoil_z.displacement
     let rotation = math3d.quat.mul(
@@ -2698,10 +2857,9 @@ fn held_pose_rules(
     let mut left_target = math3d.vec3.lerp(rest_grips[1], mag_grip, reload.left_to_mag)
     left_target = math3d.vec3.lerp(left_target, left_action_grip, reload.left_to_action)
     left_target = math3d.vec3.add(left_target, reload.left_extra)
-    if mesh == RIG_GRENADE && float.gt(action, 0.0f32) {
-        let pin_pull = anim_ramp(action, 0.02f32, 0.30f32)
-            * (1.0f32 - anim_ramp(action, 0.34f32, 0.48f32))
-        let clear_hand = anim_ramp(action, 0.30f32, 0.58f32)
+    if mesh == RIG_GRENADE && state.action == HELD_ACTION_THROW {
+        let pin_pull = throw.pin
+        let clear_hand = throw.clear
         left_target = math3d.vec3.add(
             left_target,
             point(
