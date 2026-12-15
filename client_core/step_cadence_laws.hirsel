@@ -1,0 +1,309 @@
+// A rifleman stands, walks, sprints, crouches and crawls over a live MatchServer at 60 Hz while a
+// second session listens nearby. Both the runner's own footsteps and the listener's remote ones
+// are counted against the distance the server actually moved the runner.
+
+const CADENCE_STILL: u8 = 0u8
+
+const CADENCE_WALK: u8 = 1u8
+
+const CADENCE_SPRINT: u8 = 2u8
+
+const CADENCE_CROUCH: u8 = 3u8
+
+const CADENCE_PRONE: u8 = 4u8
+
+const CADENCE_SLIDE: u8 = 5u8
+
+const CADENCE_SEGMENTS: u64 = 9u64
+
+// First tick of each segment; the last runs to `CADENCE_END`.
+const CADENCE_STARTS: Inline[
+    u32,
+    9,
+] = [1u32, 61u32, 301u32, 541u32, 562u32, 601u32, 841u32, 1081u32, 1111u32]
+
+const CADENCE_GAITS: Inline[
+    u8,
+    9,
+] = [
+    CADENCE_STILL,
+    CADENCE_WALK,
+    CADENCE_SPRINT,
+    CADENCE_SLIDE,
+    CADENCE_STILL,
+    CADENCE_CROUCH,
+    CADENCE_PRONE,
+    CADENCE_STILL,
+    CADENCE_SPRINT,
+]
+
+const CADENCE_END: u32 = 1350u32
+
+// In the last segment the listener reads its socket only on some ticks, so the remote runner
+// arrives over uneven gaps of one, three and five ticks.
+const CADENCE_IRREGULAR: u64 = 8u64
+
+fn cadence_segment(t: u32) -> u64 {
+    let mut seg = 0u64
+    for i in 0u64 .. CADENCE_SEGMENTS {
+        if t >= CADENCE_STARTS[i] {
+            seg = i
+        }
+    }
+    seg
+}
+
+fn cadence_cmd(t: u32) -> netcode.types.InputCmd {
+    let seg = cadence_segment(t)
+    let gait = CADENCE_GAITS[seg]
+    let mut cmd = walk_cmd(t)
+    cmd.yaw_q16 = if ((t - CADENCE_STARTS[seg]) / 50u32) % 2u32 == 0u32 {
+        16384u16
+    } else {
+        49152u16
+    }
+    if gait == CADENCE_STILL {
+        cmd.move_y = 0i8
+    }
+    cmd.buttons = if gait == CADENCE_SPRINT {
+        netcode.types.BTN_SPRINT
+    } else if gait == CADENCE_SLIDE {
+        netcode.types.BTN_SPRINT | netcode.types.BTN_CROUCH
+    } else if gait == CADENCE_CROUCH {
+        netcode.types.BTN_CROUCH
+    } else if gait == CADENCE_PRONE {
+        netcode.types.BTN_PRONE
+    } else {
+        0u16
+    }
+    cmd
+}
+
+type CadenceTally {
+    steps: u32,
+    last: u32,
+    min_gap: u32,
+    max_gap: u32,
+}
+
+fn empty_cadence_tally() -> CadenceTally {
+    CadenceTally(steps: 0u32, last: 0u32, min_gap: 0u32, max_gap: 0u32)
+}
+
+fn cadence_count(mut tally: CadenceTally, t: u32) {
+    if tally.steps > 0u32 {
+        let gap = t - tally.last
+        tally.min_gap = if tally.steps == 1u32 {
+            gap
+        } else {
+            order.min(tally.min_gap, gap)
+        }
+        tally.max_gap = order.max(tally.max_gap, gap)
+    }
+    tally.steps += 1u32
+    tally.last = t
+}
+
+fn cadence_drain(mut s: ClientSession, runner: u16, mut tally: CadenceTally, t: u32) {
+    while let Some(ev) = session_next_audio_event(mut s) {
+        if let EvFootstep(id, _, _) = ev {
+            if id == runner {
+                cadence_count(mut tally, t)
+            }
+        }
+    }
+}
+
+fn cadence_milli(v: f32) -> i32 {
+    round_i32(v * 1000.0f32)
+}
+
+type CadenceRow {
+    gait: u8,
+    seconds: f32,
+    metres: f32,
+    local: CadenceTally,
+    remote: CadenceTally,
+}
+
+fn cadence_rate(row: CadenceRow, tally: CadenceTally) -> f32 {
+    float.from_int(tally.steps) / row.seconds
+}
+
+@test
+fn law_footstep_cadence_follows_ground_speed_for_local_and_remote(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let now_ms: u64 = 20000u64
+    let match_id: u64 = 14206u64
+    let key = b"ramshoot-client-core-law-ticket-key"
+    let cfg = server.MatchServerConfig(
+        match_id: match_id,
+        spec: game_rules.default_match_spec(LAW_SEED),
+        zone: "eu-central",
+        tick_hz: 60u32,
+        shards: 1u64,
+        bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+        cookie_k0: 0x14206a1122334455u64,
+        cookie_k1: 0x99aabbccddeeff06u64,
+        ticket_key: clone(key),
+        enable_fow: false,
+        max_slots_per_source: 254u16,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+    let Ok(take srv_r) = server.new_match_server(network, clk, tasks, cfg) else {
+        return Error("failed to bind MatchServer for the footstep cadence law")
+    }
+    let mut srv = take srv_r
+    let t0 = fleet_control.grant_join_ticket(
+        key,
+        match_id,
+        1u64,
+        "assault-alpha",
+        "Tester",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_grant_context(srv.match_epoch, 1u8),
+    )
+    let mut s0 = connect_session(
+        network,
+        clk,
+        mut srv,
+        take t0,
+        0xE206u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    let t1 = fleet_control.grant_join_ticket(
+        key,
+        match_id,
+        2u64,
+        "recon-alpha",
+        "Tester",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_grant_context(srv.match_epoch, 2u8),
+    )
+    let mut s1 = connect_session(
+        network,
+        clk,
+        mut srv,
+        take t1,
+        0xE207u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_RECON,
+        now_ms,
+    )?
+    game_rules.set_player_position(mut srv.rules, 0u64, 24.6f32, 4.0f32, 46.6f32)
+    game_rules.set_player_position(mut srv.rules, 1u64, 23.0f32, 4.0f32, 49.0f32)
+    let runner = s0.core.client_id
+    let mut rows: List[CadenceRow] = list.with_capacity(CADENCE_SEGMENTS)
+    for i in 0u64 .. CADENCE_SEGMENTS {
+        list.push(
+            mut rows,
+            CadenceRow(
+                gait: CADENCE_GAITS[i],
+                seconds: 0.0f32,
+                metres: 0.0f32,
+                local: empty_cadence_tally(),
+                remote: empty_cadence_tally(),
+            ),
+        )
+    }
+    let mut px = srv.rules.combatants.px[0]
+    let mut pz = srv.rules.combatants.pz[0]
+    for t in 1u32 ..= CADENCE_END {
+        let seg = cadence_segment(t)
+        let _ = session_send_input(mut s0, clk, cadence_cmd(t))?
+        let _ = session_send_input(mut s1, clk, gadget_cmd(t, 0u16, false))?
+        let until = host.mono_ns(clk) + 5000000u64
+        let mut arrived = 0u64
+        while arrived < 2u64 {
+            let remaining = int.saturating_sub(until, host.mono_ns(clk))
+            if remaining == 0u64 {
+                break
+            }
+            arrived += server.server_poll_udp(mut srv, clk, now_ms, remaining, 4u64)
+        }
+        require(arrived == 2u64, "a cadence tick missed an input datagram")?
+        let rep = server.server_step_and_send_scheduled_tick(mut srv)
+        require(rep.bound_zero_ok, "cadence law tick tripped bound bytes 0")?
+        let nx = srv.rules.combatants.px[0]
+        let nz = srv.rules.combatants.pz[0]
+        rows[seg].metres += float.sqrt((nx - px) * (nx - px) + (nz - pz) * (nz - pz))
+        rows[seg].seconds += 1.0f32 / 60.0f32
+        px = nx
+        pz = nz
+        let _ = session_poll(mut s0, clk, 50000000u64)?
+        cadence_drain(mut s0, runner, mut rows[seg].local, t)
+        let listening = seg != CADENCE_IRREGULAR
+            || t % 9u32 == 0u32
+            || t % 9u32 == 1u32
+            || t % 9u32 == 4u32
+        if listening {
+            let _ = session_poll(mut s1, clk, 50000000u64)?
+        }
+        cadence_drain(mut s1, runner, mut rows[seg].remote, t)
+    }
+    let refusals = s0.core.stats.bound_refusals + s1.core.stats.bound_refusals
+    close_session(take s0)
+    close_session(take s1)
+    server.close_match_server(take srv)
+    for i in 0u64 .. CADENCE_SEGMENTS {
+        let row = rows[i]
+        let mut line = string.from("cadence seg \(i) gait \(row.gait)")
+        string.push(mut line, " speed_mm_s \(cadence_milli(row.metres / row.seconds))")
+        string.push(mut line, " local_n \(row.local.steps)")
+        string.push(mut line, " local_milli_hz \(cadence_milli(cadence_rate(row, row.local)))")
+        string.push(mut line, " local_gap \(row.local.min_gap)..\(row.local.max_gap)")
+        string.push(mut line, " remote_n \(row.remote.steps)")
+        string.push(mut line, " remote_milli_hz \(cadence_milli(cadence_rate(row, row.remote)))")
+        string.push(mut line, " remote_gap \(row.remote.min_gap)..\(row.remote.max_gap)\n")
+        let _ = stdout.write(out, line)
+    }
+    require(refusals == 0u64, "a cadence tick's audio events allocated")?
+    for i in 0u64 .. CADENCE_SEGMENTS {
+        cadence_judge(rows[i])?
+    }
+    let walk = cadence_rate(rows[1], rows[1].local)
+    let sprint = cadence_rate(rows[2], rows[2].local)
+    let crouch = cadence_rate(rows[5], rows[5].local)
+    require(
+        float.gt(sprint, walk) && float.gt(walk, crouch),
+        "footsteps must quicken from a crouch through a run to a sprint",
+    )
+}
+
+// No sound without steps: standing and sliding are silent to the runner and to a listener. While
+// walking, sprinting or crawling, both hear the same steps, no faster than four a second (a
+// sprinter at 6.8 m/s takes about three), and with no gap half again as long as the shortest:
+// a skipped contact would double one.
+fn cadence_judge(row: CadenceRow) -> Result[(), String] {
+    if row.gait == CADENCE_STILL || row.gait == CADENCE_SLIDE {
+        return require(
+            row.local.steps == 0u32 && row.remote.steps == 0u32,
+            "a soldier standing still or sliding made a footstep",
+        )
+    }
+    require(
+        row.local.steps <= row.remote.steps + 1u32 && row.remote.steps <= row.local.steps + 1u32,
+        "the listener heard a different number of the runner's steps than the runner",
+    )?
+    if row.gait == CADENCE_PRONE {
+        return Ok(())
+    }
+    for tally in [row.local, row.remote] {
+        require(tally.steps >= 4u32, "a moving soldier made too few footsteps to judge")?
+        require(tally.min_gap >= 15u32, "footsteps came faster than four a second")?
+        require(
+            tally.max_gap * 2u32 < tally.min_gap * 3u32,
+            "a footstep went missing between two others",
+        )?
+    }
+    Ok(())
+}

@@ -469,11 +469,61 @@ pub fn audio_event_pop(mut ring: AudioEventRing) -> Option[AudioEvent] noalloc {
 
 type AudioMotion {
     pos: math3d.Vec3,
-    stride_m: f32,
+    tick: u32,
+    // How far through the current step the feet are, in steps.
+    stride: f32,
 }
 
 fn empty_audio_motion() -> AudioMotion noalloc {
-    AudioMotion(pos: math3d.vec3.new(0.0f32, 0.0f32, 0.0f32), stride_m: 0.0f32)
+    AudioMotion(pos: math3d.vec3.new(0.0f32, 0.0f32, 0.0f32), tick: 0u32, stride: 0.0f32)
+}
+
+// Step length at crouching and at sprinting speed. Steps lengthen with speed, so cadence climbs
+// from about 1.7 steps a second crouched through 2.6 at a run to 3.2 sprinting instead of keeping
+// pace with speed.
+const CROUCH_STEP_M: f32 = 1.45f32
+
+const SPRINT_STEP_M: f32 = 2.10f32
+
+fn step_length_m(speed: f32) -> f32 noalloc {
+    let slow = server.SOLDIER_CONFIG.crouch_speed
+    let fast = server.SOLDIER_CONFIG.sprint_speed
+    CROUCH_STEP_M + (SPRINT_STEP_M - CROUCH_STEP_M) * (speed - slow) / (fast - slow)
+}
+
+// Where the capsule stands over a ledge or a stair nosing, the cell under its centre is air; the
+// foot lands on the solid cell under the rest of its footprint.
+fn step_material(world: voxel.World, pos: math3d.Vec3) -> u8 noalloc {
+    let r = physics.character.CHAR_RADIUS
+    let d = r * 0.7071f32
+    let offsets: Inline[
+        (f32, f32),
+        9,
+    ] = [
+        (0.0f32, 0.0f32),
+        (r, 0.0f32),
+        (-r, 0.0f32),
+        (0.0f32, r),
+        (0.0f32, -r),
+        (d, d),
+        (d, -d),
+        (-d, d),
+        (-d, -d),
+    ]
+    let y = conquest_map.meters_to_voxel_floor(pos.y - 0.06f32)
+    for i in 0u64 .. 9u64 {
+        let (ox, oz) = offsets[i]
+        let mat = voxel.world_material(
+            world,
+            conquest_map.meters_to_voxel_floor(pos.x + ox),
+            y,
+            conquest_map.meters_to_voxel_floor(pos.z + oz),
+        )
+        if mat != 0u8 {
+            return mat
+        }
+    }
+    0u8
 }
 
 fn footstep(
@@ -482,28 +532,31 @@ fn footstep(
     world: voxel.World,
     id: u16,
     pos: math3d.Vec3,
+    tick: u32,
+    tick_hz: u32,
     grounded: bool,
+    low: bool,
     audible: bool,
 ) {
     let dx = pos.x - motion.pos.x
     let dz = pos.z - motion.pos.z
     let distance = float.sqrt(dx * dx + dz * dz)
+    let ticks: u32 = order.max(int.wrapping_sub(tick, motion.tick), 1u32)
+    let speed = distance * float.from_int(tick_hz) / float.from_int(ticks)
     motion.pos = pos
-    if !grounded || float.gt(distance, 2.5f32) {
-        motion.stride_m = 0.0f32
+    motion.tick = tick
+    // A crouched or prone soldier moving faster than a walk is sliding, not stepping.
+    let sliding = low && float.gt(speed, server.SOLDIER_CONFIG.walk_speed)
+    if !grounded || sliding || float.gt(distance, 2.5f32) {
+        motion.stride = 0.0f32
         return
     }
-    motion.stride_m += distance
-    if float.lt(motion.stride_m, 1.35f32) {
+    motion.stride += distance / step_length_m(speed)
+    if float.lt(motion.stride, 1.0f32) {
         return
     }
-    motion.stride_m -= 1.35f32
-    let mat = voxel.world_material(
-        world,
-        conquest_map.meters_to_voxel_floor(pos.x),
-        conquest_map.meters_to_voxel_floor(pos.y - 0.06f32),
-        conquest_map.meters_to_voxel_floor(pos.z),
-    )
+    motion.stride = std.float.min_f32(motion.stride - 1.0f32, 0.5f32)
+    let mat = step_material(world, pos)
     if mat != 0u8 && audible {
         audio_event_push(mut ring, EvFootstep(id, mat, pos))
     }
@@ -610,7 +663,13 @@ fn audio_local_input(
         s.replica.map.world,
         s.client_id,
         pos,
+        next.cmd.tick,
+        s.tick_hz,
         grounded && next.motion.slide_ticks == 0u8,
+        match next.capsule.stance {
+            Stand => false,
+            _ => true,
+        },
         true,
     )
 }
@@ -704,7 +763,10 @@ fn audio_remote_snapshot(mut s: SessionCore, tick: u32, shots: server.RemoteShot
             s.replica.map.world,
             id,
             pos,
+            tick,
+            s.tick_hz,
             grounded,
+            stance != game_rules.STANCE_STAND,
             within(pos, listener, REMOTE_STEP_RANGE_M),
         )
     }
