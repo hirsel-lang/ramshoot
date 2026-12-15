@@ -1,1 +1,328 @@
-// Wave 4 — reserved for kit_state.
+pub fn selected_kit(selection: KitSelection) -> Option[game_rules.Kit] noalloc {
+    if selection.primary > game_rules.WPN_DMR {
+        return None
+    }
+    let k = selection.kits[int.widen(selection.primary)]
+    if k.primary != selection.primary || !game_rules.valid_kit(selection.class_id, k) {
+        return None
+    }
+    Some(k)
+}
+
+pub fn select_kit(mut selection: KitSelection, class_id: u8, k: game_rules.Kit) -> bool noalloc {
+    if !game_rules.valid_kit(class_id, k) {
+        return false
+    }
+    selection.class_id = class_id
+    selection.primary = k.primary
+    selection.kits[int.widen(k.primary)] = k
+    true
+}
+
+pub fn kit_page(weapon: u8, preset: u8, up: bool, down: bool) -> u8 noalloc {
+    if weapon != game_rules.WPN_SNIPER_RIFLE || preset >= game_rules.PRESET_COUNT {
+        return 0u8
+    }
+    if up && !down && preset + 1u8 < game_rules.PRESET_COUNT {
+        preset + 1u8
+    } else if down && !up && preset > 0u8 {
+        preset - 1u8
+    } else {
+        preset
+    }
+}
+
+pub type KitReadout: cross {
+    zero_m: Option[u16],
+    surface_m: Option[u16],
+    braced: bool,
+}
+
+// Only static surfaces on the viewer's replica. No entity query and no range on miss.
+pub fn kit_surface_range(
+    world: voxel.World,
+    eye: math3d.Vec3,
+    dir: math3d.Vec3,
+) -> Option[u16] noalloc {
+    if !float.gt(math3d.vec3.length(dir), 0.00001f32) {
+        return None
+    }
+    let ray = math3d.Ray(origin: eye, dir: math3d.vec3.normalize(dir))
+    let hit = physics.voxel_collide.raycast_voxels(world, conquest_map.VOXEL_SIZE_M, ray, 300.0f32)
+    if !hit.hit {
+        return None
+    }
+    match (float.to_int(float.round(hit.fraction * 300.0f32)) : Result[u16, FloatError]) {
+        Ok(m) => Some(m),
+        Error(_) => None,
+    }
+}
+
+pub fn kit_readout(
+    world: voxel.World,
+    frame: PredictedFrame,
+    eye: math3d.Vec3,
+    direction: math3d.Vec3,
+    accepted_brace: bool,
+) -> KitReadout noalloc {
+    let mut out = KitReadout(zero_m: None, surface_m: None, braced: false)
+    if let Some(state) = frame.kit {
+        if frame.life_state == game_rules.LIFE_ALIVE
+            && frame.vehicle_id == 0u16
+            && frame.weapon.active_slot == game_rules.SLOT_PRIMARY {
+            out.braced = state.braced && accepted_brace
+            out.zero_m = game_rules.kit_zero_m(frame.weapon.primary_id, state.preset)
+            if option.is_some(out.zero_m) {
+                out.surface_m = kit_surface_range(world, eye, direction)
+            }
+        }
+    }
+    out
+}
+
+pub fn predictor_deploy_kit(
+    mut p: MovementPredictor,
+    class_id: u8,
+    k: game_rules.Kit,
+    life: u32,
+) -> bool {
+    let Some(state) = game_rules.deploy_kit(mut p.weapon.ws, 0u64, class_id, k, life) else {
+        return false
+    }
+    p.weapon.class_id = class_id
+    p.current.class_id = class_id
+    p.current.weapon = weapon_predictor_row(p.weapon)
+    p.current.kit = Some(state)
+    p.current.wave = game_rules.empty_wave_input()
+    p.current.pre_kick_aim = None
+    history_invalidate_all(mut p.history)
+    history_record(mut p.history, p.current)
+    true
+}
+
+// Restore both stores at the same ack. The legacy ammo field may be narrower.
+fn kit_checkpoint(
+    frame: PredictedFrame,
+    life: u32,
+    owner: game_rules.WaveOwner,
+) -> Option[PredictedFrame] noalloc {
+    let mut out = frame
+    let mut row = frame.weapon
+    let kit = game_rules.Kit(
+        primary: row.primary_id,
+        optic: owner.optic,
+        parts: owner.parts,
+        utility: owner.utility,
+    )
+    if !game_rules.valid_kit(frame.class_id, kit)
+        || !game_rules.kit_preset_valid(kit.primary, owner.preset)
+        || owner.reload_mode > game_rules.RELOAD_QUICK
+        || (owner.reload_mode == game_rules.RELOAD_IDLE) != (owner.remaining == 0u16)
+        || (owner.reload_mode == game_rules.RELOAD_QUICK && owner.mag != 0u16) {
+        return None
+    }
+    let mut state = game_rules.new_kit_state(kit, life)
+    state.last_tick = Some(frame.tick)
+    state.preset = owner.preset
+    state.braced = owner.flags & game_rules.ACTOR_BRACED != 0u8
+    state.mode = owner.reload_mode
+    state.slot = row.active_slot
+    state.first_edge_tick = owner.first_edge_tick
+    state.reload_held = frame.cmd.buttons & netcode.types.BTN_RELOAD != 0u16
+    row.primary_optic = owner.optic
+    row.reload_ticks_remaining = owner.remaining
+    row.reload_is_tactical = if state.mode == game_rules.RELOAD_TACTICAL {
+        1u8
+    } else {
+        0u8
+    }
+    row = weapon_row_with_active_mag(row, owner.mag)
+    if row.active_slot == game_rules.SLOT_PRIMARY {
+        row.primary_reserve = owner.reserve
+    } else if row.active_slot == game_rules.SLOT_SECONDARY {
+        row.secondary_reserve = owner.reserve
+    } else if row.active_slot == game_rules.SLOT_GADGET {
+        row.gadget_reserve = owner.reserve
+    }
+    out.weapon = row
+    out.kit = Some(state)
+    Some(out)
+}
+
+fn advance_kit_prediction(
+    mut next: PredictedFrame,
+    mut wp: WeaponPredictor,
+    kit: game_rules.KitState,
+    cmd: game_rules.WeaponCmd,
+    speed: f32,
+    stance: u8,
+    wave: game_rules.WaveInput,
+    dt: f32,
+) {
+    let mut state = kit
+    let _ = columns.set(mut wp.ws, 0u64, next.weapon)
+    let fire = game_rules.step_kit_weapon(
+        mut wp.ws,
+        0u64,
+        wp.class_id,
+        cmd,
+        speed,
+        stance,
+        wp.tick_hz,
+        dt,
+        mut state,
+        kit.life,
+        next.tick,
+        wave,
+    )
+    next.weapon = weapon_predictor_row(wp)
+    next.pre_kick_aim = fire.aim_before_kick
+    next.kit = Some(state)
+}
+
+// The same seat restrictions as passenger_weapon_predictor_step. Only the accepted
+// command enters the common weapon reducer, including when a checkpoint is replayed.
+fn kit_passenger_cmd(frame: PredictedFrame, cmd: netcode.types.InputCmd) -> game_rules.WeaponCmd {
+    let (_, requested) = server.unpack_embarked_slot(cmd.weapon_slot)
+    let armed = frame.weapon.active_slot <= game_rules.SLOT_SECONDARY
+    let slot = option.unwrap_or(
+        requested,
+        if armed {
+            game_rules.SWITCH_NONE
+        } else {
+            game_rules.SLOT_PRIMARY
+        },
+    )
+    let mut input = cmd
+    input.weapon_slot = slot
+    let mut w = weapon_command_from_input(input, frame.weapon)
+    let id = server.weapon_for_command(frame.weapon, slot)
+    w
+        .fire = w.fire
+        && armed
+        && !game_rules.weapon_flies_as_round(id)
+        && game_rules.weapon_spec(id).carve.op == game_rules.CARVE_OP_NONE
+        && vehicles.passenger_yaw_in_arc(
+            hull_heading_rad(frame.hull_rotation),
+            server.u16_angle_to_rad(cmd.yaw_q16),
+        )
+    w.ads = false
+    w.sprint = false
+    w
+}
+
+// Correct at the acknowledged tick, never at the latest local tick. The authenticated
+// session filters generations and stale snapshots before calling this entry point.
+pub fn reconcile_kit_snapshot(
+    mut p: MovementPredictor,
+    world: voxel.World,
+    own: netcode.types.OwnPlayerState,
+    aim: server.AimBaseline,
+    motion: Option[server.OwnerMotion],
+    owner: game_rules.WaveOwner,
+    local_tick: u32,
+) -> Option[ReconcileOutcome] {
+    let ack = own.ack_input_tick
+    let saved = history_get(p.history, ack)
+    let mut base = option.unwrap_or(saved, p.current)
+    base.tick = ack
+    let old = base.kit?
+    if old.life != aim.life || ack > local_tick {
+        return None
+    }
+    let mut corrected = kit_checkpoint(
+        frame_with_vehicle_pose(apply_authoritative(base, own, aim, motion), p),
+        aim.life,
+        owner,
+    )?
+    if option.is_none(saved) || local_tick - ack > MAX_REPLAY_TICKS {
+        if ack < p.current.tick {
+            return None
+        }
+        corrected.tick = ack
+        corrected.step_eye = rebase_step_eye(corrected.step_eye)
+        history_invalidate_all(mut p.history)
+        history_record(mut p.history, corrected)
+        p.current = corrected
+        p.seeded = true
+        p.stats.hard_resets += 1u64
+        return Some(HardReset)
+    }
+    if p.seeded
+        && base.kit == corrected.kit
+        && base.weapon.reload_ticks_remaining == owner.remaining
+        && weapon_row_active_mag(base.weapon) == owner.mag
+        && weapon_row_active_reserve(base.weapon) == owner.reserve
+        && own.ammo == owner.mag {
+        return Some(reconcile_with_snapshot(mut p, world, own, aim, motion, local_tick))
+    }
+    // A missing command or life boundary invalidates the whole replay, before any mutation.
+    for offset in 0u32 .. (local_tick - ack) {
+        let rec = history_get(p.history, ack + offset + 1u32)?
+        let state = rec.kit?
+        if state.life != aim.life {
+            return None
+        }
+    }
+    if float.gt(dist3(base.capsule.position, corrected.capsule.position), RECONCILE_EPSILON_M)
+        || base.vehicle_id != corrected.vehicle_id
+        || base.life_state != corrected.life_state {
+        corrected.step_eye = rebase_step_eye(corrected.step_eye)
+    }
+    history_record(mut p.history, corrected)
+    let mut prev = corrected
+    for offset in 0u32 .. (local_tick - ack) {
+        let rec = history_get(p.history, ack + offset + 1u32)?
+        let next = simulate_frame(
+            prev,
+            rec.cmd,
+            rec.wave,
+            world,
+            mut p.weapon,
+            p.bodies,
+            p.gravity,
+            p.tick_hz,
+            p.dt_s,
+        )
+        history_record(mut p.history, next)
+        prev = next
+    }
+    p.current = prev
+    p.seeded = true
+    let count = local_tick - ack
+    p.stats.checks += 1u64
+    p.stats.snaps += 1u64
+    p.stats.replayed_ticks += int.widen(count)
+    p.stats.max_replay = order.max(p.stats.max_replay, count)
+    Some(Corrected(count))
+}
+
+// The shell and viewmodel share the actual kit raise duration, including grip and muzzle.
+pub fn kit_scope_blend(k: game_rules.Kit, phase: f32) -> f32 noalloc {
+    if game_rules.kit_zoom(k.primary, k.optic) == 100u16 {
+        return 0.0f32
+    }
+    let engage = 1.0f32 - SCOPE_SWITCH_S / game_rules.kit_ads_time_s(k)
+    game_rules.aim_phase_blend((phase - engage) / (1.0f32 - engage))
+}
+
+pub fn kit_desktop_optic(
+    k: game_rules.Kit,
+    phase: f32,
+    hip_fov: f32,
+    ads_ratio: f32,
+) -> DesktopOptic noalloc {
+    let scope = kit_scope_blend(k, phase)
+    if float.le(phase, 0.0f32) {
+        return DesktopOptic(fov_y_deg: hip_fov, gain: 1.0f32)
+    }
+    let blend = game_rules.aim_phase_blend(phase)
+    let half = 0.008726646259971648f32
+    let raised = 1.0f32 + (1.0f32 / ads_magnification(k.primary, k.optic) - 1.0f32) * blend
+    let zoom = game_rules.kit_scale(game_rules.kit_zoom(k.primary, k.optic))
+    let scale = raised + (1.0f32 / zoom - raised) * scope
+    DesktopOptic(
+        fov_y_deg: std.float.atan_f32(std.float.tan_f32(hip_fov * half) * scale) / half,
+        gain: scale * (1.0f32 + (ads_ratio - 1.0f32) * blend),
+    )
+}

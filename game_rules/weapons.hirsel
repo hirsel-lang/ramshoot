@@ -823,7 +823,7 @@ pub fn recoil_kick_scale(ads_phase: f32, stance: u8) -> f32 noalloc {
 // climbs and has to be pulled down; released, it settles at the full rate.
 const RECOIL_HELD_RECOVERY: f32 = 0.35f32
 
-pub fn seconds_to_ticks(secs: f32, tick_hz: u32) -> u16 {
+pub fn seconds_to_ticks(secs: f32, tick_hz: u32) -> u16 noalloc {
     let raw = secs * float.from_int(tick_hz)
     let r: Result[i32, FloatError] = float.to_int(float.round(raw))
     let ticks_i = result.unwrap_or(r, 1i32)
@@ -1019,6 +1019,127 @@ pub fn step_player_weapon(
     tick_hz: u32,
     dt: f32,
 ) -> FireOutcome {
+    step_weapon_rules(mut ws, pid, class_id, cmd, move_speed_mps, stance, tick_hz, dt, None)
+}
+
+// Dated edges come from the input ring, never the synthesized held level.
+// Reject redundant or older commands without advancing any simulation clock.
+pub fn step_kit_weapon(
+    mut ws: Columns[WeaponStateRow],
+    pid: u64,
+    class_id: u8,
+    cmd: WeaponCmd,
+    move_speed_mps: f32,
+    stance: u8,
+    tick_hz: u32,
+    dt: f32,
+    mut state: KitState,
+    life: u32,
+    tick: u32,
+    wave: WaveInput,
+) -> FireOutcome {
+    if let Some(last) = state.last_tick {
+        let age = int.wrapping_sub(tick, last)
+        if state.life == life && (age == 0u32 || age >= 0x80000000u32) {
+            let id = active_weapon_id(ws, pid)
+            let spec = weapon_spec(id)
+            return FireOutcome(
+                fired: false,
+                weapon_id: id,
+                muzzle_velocity_mps: spec.muzzle_velocity_mps,
+                gravity_scale: spec.gravity_scale,
+                spread_deg: 0.0f32,
+                aim_before_kick: None,
+            )
+        }
+    }
+    let slot = ws.active_slot[pid]
+    if state.life != life || state.slot != slot {
+        ws.reload_ticks_remaining[pid] = 0u16
+        ws.reload_is_tactical[pid] = 0u8
+        if state.life != life {
+            state = new_kit_state(state.kit, life)
+        }
+        state.mode = RELOAD_IDLE
+        state.first_edge_tick = 0u32
+        state.braced = false
+    }
+    state.last_tick = Some(tick)
+    let fresh = wave.flags & WAVE_RELOAD_EDGE != 0u16 && !state.reload_held
+    state.reload_held = cmd.reload
+    if kit_preset_valid(state.kit.primary, wave.preset) {
+        state.preset = wave.preset
+    }
+    let was_busy = ws.reload_ticks_remaining[pid] > 0u16
+    let age = int.wrapping_sub(tick, state.first_edge_tick)
+    if was_busy
+        && fresh
+        && !cmd.sprint
+        && slot <= SLOT_SECONDARY
+        && (cmd.switch_slot == SWITCH_NONE || cmd.switch_slot == slot)
+        && (state.mode == RELOAD_TACTICAL || state.mode == RELOAD_DRY)
+        && age > 0u32
+        && age <= tick_hz / 4u32 {
+        let active = if slot == SLOT_PRIMARY {
+            state.kit
+        } else {
+            stock_kit(ws.secondary_id[pid])
+        }
+        let total: u32 = int.widen(kit_reload_ticks(class_id, active, RELOAD_QUICK, tick_hz))
+        // Progress below consumes this tick too. Preserve time already spent.
+        let left = if total > age {
+            total - age + 1u32
+        } else {
+            1u32
+        }
+        ws.reload_ticks_remaining[pid] = int.narrow(left)
+        ws.reload_is_tactical[pid] = 0u8
+        let reserve = active_weapon_reserve(ws, pid)
+        set_active_mag_reserve(mut ws, pid, 0u16, reserve)
+        state.mode = RELOAD_QUICK
+    }
+    let mut dated = cmd
+    dated.reload = fresh
+    let result = step_weapon_rules(
+        mut ws,
+        pid,
+        class_id,
+        dated,
+        move_speed_mps,
+        stance,
+        tick_hz,
+        dt,
+        Some(state.kit),
+    )
+    state.slot = ws.active_slot[pid]
+    if ws.reload_ticks_remaining[pid] == 0u16 {
+        state.mode = RELOAD_IDLE
+        state.first_edge_tick = 0u32
+    } else if !was_busy {
+        state.first_edge_tick = tick
+        state.mode = if ws.reload_is_tactical[pid] != 0u8 {
+            RELOAD_TACTICAL
+        } else {
+            RELOAD_DRY
+        }
+    }
+    if state.slot != SLOT_PRIMARY || !cmd.ads || cmd.sprint || state.mode != RELOAD_IDLE {
+        state.braced = false
+    }
+    result
+}
+
+fn step_weapon_rules(
+    mut ws: Columns[WeaponStateRow],
+    pid: u64,
+    class_id: u8,
+    cmd: WeaponCmd,
+    move_speed_mps: f32,
+    stance: u8,
+    tick_hz: u32,
+    dt: f32,
+    kit: Option[Kit],
+) -> FireOutcome {
     let cs = class_spec(class_id)
     // 1. Weapon switch or sprint cancels any active reload.
     let switch_ok = cmd.switch_slot <= SLOT_GADGET
@@ -1040,6 +1161,21 @@ pub fn step_player_weapon(
     }
     let wpn_id = active_weapon_id(ws, pid)
     let spec = weapon_spec(wpn_id)
+    let mut capacity = spec.mag_size
+    let mut ads_time = weapon_ads_time_s(wpn_id, active_weapon_optic(ws, pid))
+    let mut reload_scale = 1.0f32
+    let mut kick_scale = 1.0f32
+    let mut spread_scale = 1.0f32
+    if let Some(k) = kit {
+        if ws.active_slot[pid] == SLOT_PRIMARY && k.primary == wpn_id {
+            let stats = kit_stats(k)
+            capacity = stats.capacity
+            ads_time = spec.ads_time_s * kit_scale(stats.ads)
+            reload_scale = kit_scale(stats.reload)
+            kick_scale = kit_scale(stats.kick)
+            spread_scale = kit_scale(stats.spread)
+        }
+    }
     // 2. Decrement timers.
     if ws.fire_cooldown_ticks[pid] > 0u16 {
         ws.fire_cooldown_ticks[pid] -= 1u16
@@ -1053,11 +1189,11 @@ pub fn step_player_weapon(
         if ws.reload_ticks_remaining[pid] == 0u16 {
             let cur_mag = active_weapon_mag(ws, pid)
             let cur_res = active_weapon_reserve(ws, pid)
-            let target_mag = if ws.reload_is_tactical[pid] != 0u8 && spec.mag_size > 1u16 {
+            let target_mag = if ws.reload_is_tactical[pid] != 0u8 && capacity > 1u16 {
                 // Tactical reload retains +1 round in chamber.
-                spec.mag_size + 1u16
+                capacity + 1u16
             } else {
-                spec.mag_size
+                capacity
             }
             if target_mag > cur_mag && cur_res > 0u16 {
                 let needed = target_mag - cur_mag
@@ -1074,10 +1210,10 @@ pub fn step_player_weapon(
         let cur_mag = active_weapon_mag(ws, pid)
         let cur_res = active_weapon_reserve(ws, pid)
         let is_tactical = cur_mag > 0u16
-        let max_allowed = if is_tactical && spec.mag_size > 1u16 {
-            spec.mag_size + 1u16
+        let max_allowed = if is_tactical && capacity > 1u16 {
+            capacity + 1u16
         } else {
-            spec.mag_size
+            capacity
         }
         if cur_mag < max_allowed && cur_res > 0u16 {
             let base_s = if is_tactical {
@@ -1085,7 +1221,7 @@ pub fn step_player_weapon(
             } else {
                 spec.empty_reload_s
             }
-            let eff_s = base_s / cs.reload_speed_mult
+            let eff_s = base_s * reload_scale / cs.reload_speed_mult
             ws.reload_ticks_remaining[pid] = seconds_to_ticks(eff_s, tick_hz)
             ws.reload_is_tactical[pid] = if is_tactical {
                 1u8
@@ -1099,8 +1235,7 @@ pub fn step_player_weapon(
     let can_ads = cmd.ads
         && ws.reload_ticks_remaining[pid] == 0u16
         && ws.switch_cooldown_ticks[pid] == 0u16
-    let ads_step = (dt / weapon_ads_time_s(wpn_id, active_weapon_optic(ws, pid)))
-        * cs.ads_speed_mult
+    let ads_step = (dt / ads_time) * cs.ads_speed_mult
     let mut ads = ws.ads_blend[pid]
     if can_ads {
         ads += ads_step
@@ -1163,10 +1298,10 @@ pub fn step_player_weapon(
         let shot_idx = ws.burst_shot_index[pid]
         ws.burst_shot_index[pid] = shot_idx + 1u32
         let kick = weapon_shot_recoil(wpn_id, shot_idx)
-        let scale = weapon_recoil_kick_scale(wpn_id, ads, stance)
+        let scale = weapon_recoil_kick_scale(wpn_id, ads, stance) * kick_scale
         ws.recoil_pitch[pid] += kick.pitch_deg * scale
         ws.recoil_yaw[pid] += kick.yaw_deg * scale
-        let spread = weapon_effective_spread_deg(wpn_id, ads, move_speed_mps, stance)
+        let spread = weapon_effective_spread_deg(wpn_id, ads, move_speed_mps, stance) * spread_scale
         return FireOutcome(
             fired: true,
             weapon_id: wpn_id,
@@ -1189,7 +1324,7 @@ pub fn step_player_weapon(
         weapon_id: wpn_id,
         muzzle_velocity_mps: spec.muzzle_velocity_mps,
         gravity_scale: spec.gravity_scale,
-        spread_deg: weapon_effective_spread_deg(wpn_id, ads, move_speed_mps, stance),
+        spread_deg: weapon_effective_spread_deg(wpn_id, ads, move_speed_mps, stance) * spread_scale,
         aim_before_kick: None,
     )
 }

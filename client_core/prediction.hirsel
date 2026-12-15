@@ -268,6 +268,9 @@ pub type PredictedFrame {
     // Set on the shown copy only, so a pointer late latch keeps the presented kick.
     view_kick: math3d.Vec2,
     weapon: game_rules.WeaponStateRow,
+    // None until Wave 4 deploy. Each frame owns both its input and its post-tick state.
+    kit: Option[game_rules.KitState],
+    wave: game_rules.WaveInput,
     pre_kick_aim: Option[game_rules.AimWeaponState],
     // Bail-out state on foot (`server.AirState`).
     air: server.AirState,
@@ -300,6 +303,8 @@ pub fn empty_predicted_frame() -> PredictedFrame {
         class_id: game_rules.CLASS_ASSAULT,
         view_kick: math3d.Vec2(x: 0.0f32, y: 0.0f32),
         weapon: empty_weapon_row(),
+        kit: None,
+        wave: game_rules.empty_wave_input(),
         pre_kick_aim: None,
         air: server.AIR_STATE_NONE,
         motion: server.TRAVERSAL_ZERO,
@@ -451,6 +456,7 @@ pub fn predictor_set_vehicle_pose(
 fn simulate_frame(
     prev: PredictedFrame,
     cmd: netcode.types.InputCmd,
+    wave: game_rules.WaveInput,
     world: voxel.World,
     mut wp: WeaponPredictor,
     bodies: physics.body.BodyStore,
@@ -461,6 +467,7 @@ fn simulate_frame(
     let mut next = prev
     next.tick = cmd.tick
     next.cmd = cmd
+    next.wave = wave
     next.pre_kick_aim = None
     if prev.vehicle_id == 0u16 && prev.life_state == game_rules.LIFE_ALIVE {
         let (
@@ -495,8 +502,8 @@ fn simulate_frame(
         let move_speed = float.sqrt(vel.x * vel.x + vel.z * vel.z)
         // Mid vault, falling from a bail or under a chute the server idles the weapon (no shot,
         // aim, reload or switch); so does this.
-        let weapon_cmd = if server.soldier_vaulting(prev.capsule)
-            || server.air_stows_weapons(air.state) {
+        let stowed = server.soldier_vaulting(prev.capsule) || server.air_stows_weapons(air.state)
+        let weapon_cmd = if stowed {
             let mut lowered = cmd
             lowered.buttons = 0u16
             lowered.weapon_slot = game_rules.SWITCH_NONE
@@ -504,19 +511,30 @@ fn simulate_frame(
         } else {
             cmd
         }
-        let (
-            weapon,
-            aim,
-        ) = weapon_predictor_step(
-            mut wp,
-            prev.weapon,
-            weapon_cmd,
-            move_speed,
-            server.character_stance_to_u8(next.capsule.stance),
-            dt,
-        )
-        next.weapon = weapon
-        next.pre_kick_aim = aim
+        let stance = server.character_stance_to_u8(next.capsule.stance)
+        if let Some(state) = prev.kit {
+            let mut dated = wave
+            if stowed {
+                dated.flags = 0u16
+            }
+            advance_kit_prediction(
+                mut next,
+                mut wp,
+                state,
+                weapon_command_from_input(weapon_cmd, prev.weapon),
+                move_speed,
+                stance,
+                dated,
+                dt,
+            )
+        } else {
+            let (
+                weapon,
+                aim,
+            ) = weapon_predictor_step(mut wp, prev.weapon, weapon_cmd, move_speed, stance, dt)
+            next.weapon = weapon
+            next.pre_kick_aim = aim
+        }
     } else if prev.vehicle_id == 0u16 && prev.life_state == game_rules.LIFE_DOWNED {
         let (
             capsule,
@@ -541,19 +559,48 @@ fn simulate_frame(
     } else if prev.vehicle_id != 0u16
         && prev.life_state == game_rules.LIFE_ALIVE
         && prev.passenger_armed {
-        let (
-            weapon,
-            aim,
-        ) = passenger_weapon_predictor_step(
-            mut wp,
-            prev.weapon,
+        if let Some(state) = prev.kit {
+            advance_kit_prediction(
+                mut next,
+                mut wp,
+                state,
+                kit_passenger_cmd(prev, cmd),
+                0.0f32,
+                server.character_stance_to_u8(prev.capsule.stance),
+                wave,
+                dt,
+            )
+        } else {
+            let (
+                weapon,
+                aim,
+            ) = passenger_weapon_predictor_step(
+                mut wp,
+                prev.weapon,
+                cmd,
+                prev.hull_rotation,
+                server.character_stance_to_u8(prev.capsule.stance),
+                dt,
+            )
+            next.weapon = weapon
+            next.pre_kick_aim = aim
+        }
+    }
+    if let Some(kit) = next.kit {
+        let mut state = kit
+        state
+            .braced = server.kit_brace_accepted(
+            world,
+            prev.capsule,
+            next.capsule,
             cmd,
-            prev.hull_rotation,
-            server.character_stance_to_u8(prev.capsule.stance),
-            dt,
+            wave,
+            next.weapon,
+            next.life_state == game_rules.LIFE_ALIVE
+                && next.vehicle_id == 0u16
+                && next.air.state == server.AIR_NONE,
         )
-        next.weapon = weapon
-        next.pre_kick_aim = aim
+        next.kit = Some(state)
     }
     if prev.vehicle_id != 0u16 {
         next.motion = server.TRAVERSAL_ZERO
@@ -595,9 +642,27 @@ pub fn predictor_step(
     world: voxel.World,
     cmd: netcode.types.InputCmd,
 ) -> PredictedFrame {
+    predictor_step_kit(mut p, world, cmd, game_rules.empty_wave_input())
+}
+
+pub fn predictor_step_kit(
+    mut p: MovementPredictor,
+    world: voxel.World,
+    cmd: netcode.types.InputCmd,
+    wave: game_rules.WaveInput,
+) -> PredictedFrame {
+    if let Some(state) = p.current.kit {
+        if let Some(last) = state.last_tick {
+            let age = int.wrapping_sub(cmd.tick, last)
+            if age == 0u32 || age >= 0x80000000u32 {
+                return p.current
+            }
+        }
+    }
     let next = simulate_frame(
         p.current,
         cmd,
+        wave,
         world,
         mut p.weapon,
         p.bodies,
@@ -857,6 +922,7 @@ fn predictor_seed_with_replay(
                 let next = simulate_frame(
                     prev,
                     rec.cmd,
+                    rec.wave,
                     world,
                     mut p.weapon,
                     p.bodies,
@@ -966,6 +1032,7 @@ pub fn reconcile_with_snapshot(
                 let next = simulate_frame(
                     prev,
                     rec.cmd,
+                    rec.wave,
                     world,
                     mut p.weapon,
                     p.bodies,
@@ -1053,6 +1120,7 @@ pub fn reconcile_with_snapshot(
             let next = simulate_frame(
                 prev,
                 rec.cmd,
+                rec.wave,
                 world,
                 mut p.weapon,
                 p.bodies,
@@ -1143,8 +1211,7 @@ pub fn frame_aim_sample(
     state: game_rules.AimWeaponState,
 ) -> game_rules.AimSample noalloc {
     let velocity = frame.capsule.velocity
-    game_rules
-        .aim_sample(game_rules.AimInput(
+    let input = game_rules.AimInput(
         tick: tick,
         tick_fraction: sample.tick_fraction,
         tick_hz: tick_hz,
@@ -1167,7 +1234,11 @@ pub fn frame_aim_sample(
         } else {
             1.0f32
         },
-    ))
+    )
+    match frame.kit {
+        Some(state) => game_rules.kit_aim_sample(input, state),
+        None => game_rules.aim_sample(input),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

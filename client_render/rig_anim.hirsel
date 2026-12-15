@@ -1393,9 +1393,69 @@ pub fn held_animation_pose(
     timing: HeldReloadTiming,
     input: HeldAnimInput,
 ) -> Option[AnimatedHeldPose] noalloc {
+    let scope = client_core.optic_scope(input.weapon_id, input.optic, input.ads_blend)
+    held_pose_rules(mut state, catalog, timing, input, None, scope, false, 1.0f32, 1.0f32)
+}
+
+// Reuse the same spring, hand and reload curves. Hold breath takes precedence,
+// including its entry and recovery blends, so brace never multiplies its reduction.
+pub fn held_kit_animation_pose(
+    mut state: HeldAnimState,
+    catalog: RigCatalog,
+    timing: HeldReloadTiming,
+    input: HeldAnimInput,
+    kit: game_rules.KitState,
+    hz: u32,
+) -> Option[AnimatedHeldPose] noalloc {
+    if !catalog.modular || !game_rules.valid_kit(input.class_id, kit.kit) {
+        return None
+    }
+    let primary = input.weapon_id == kit.kit.primary
+    let active = if primary {
+        kit.kit
+    } else {
+        game_rules.stock_kit(input.weapon_id)
+    }
+    let mut given = input
+    given.optic = active.optic
+    given.tactical_reload = kit.mode == game_rules.RELOAD_TACTICAL
+    let duration = if kit.mode == game_rules.RELOAD_IDLE {
+        None
+    } else {
+        Some(game_rules.kit_reload_ticks(input.class_id, active, kit.mode, hz))
+    }
+    let stats = game_rules.kit_stats(active)
+    held_pose_rules(
+        mut state,
+        catalog,
+        timing,
+        given,
+        duration,
+        client_core.kit_scope_blend(active, input.ads_blend),
+        primary && kit.braced,
+        game_rules.kit_scale(stats.kick),
+        game_rules.kit_scale(stats.flash),
+    )
+}
+
+fn held_pose_rules(
+    mut state: HeldAnimState,
+    catalog: RigCatalog,
+    timing: HeldReloadTiming,
+    input: HeldAnimInput,
+    duration_ticks: Option[u16],
+    scope_w: f32,
+    braced: bool,
+    kick: f32,
+    flash: f32,
+) -> Option[AnimatedHeldPose] noalloc {
     // The optic variant only changes the sights; the stock mesh decides how the weapon handles.
     let mesh = rig_held_model(input.weapon_id)?
-    let drawn = rig_held_optic_model(input.weapon_id, input.optic)?
+    let drawn = if catalog.modular {
+        mesh
+    } else {
+        rig_held_optic_model(input.weapon_id, input.optic)?
+    }
     let model = rig_model(catalog, drawn)?
     let right_socket = model.sockets.right_grip?
     let left_socket = model.sockets.left_grip?
@@ -1431,11 +1491,12 @@ pub fn held_animation_pose(
     }
     let shot = edge && firearm
     let ar_pitch = game_rules.weapon_spec(game_rules.WPN_ASSAULT_RIFLE).recoil_pitch_deg
-    let heft = anim_clamp(
-        game_rules.weapon_spec(input.weapon_id).recoil_pitch_deg / ar_pitch,
-        0.75f32,
-        2.0f32,
-    )
+    let heft = kick
+        * anim_clamp(
+            game_rules.weapon_spec(input.weapon_id).recoil_pitch_deg / ar_pitch,
+            0.75f32,
+            2.0f32,
+        )
     if shot {
         state.recoil_side = -state.recoil_side
     }
@@ -1494,7 +1555,10 @@ pub fn held_animation_pose(
         }
     }
     // Recon scoped hold-breath: 4 s steady stamina pool while holding Shift on Sniper/DMR.
-    let scope_eligible = scope_breath_eligible(input.weapon_id, input.optic, input.ads_blend)
+    let scope_eligible = (
+        input.weapon_id == game_rules.WPN_SNIPER_RIFLE || input.weapon_id == game_rules.WPN_DMR
+    )
+        && float.gt(scope_w, 0.0f32)
     let recover_rate = HOLD_BREATH_DURATION_S / HOLD_BREATH_RECOVER_S
     if scope_eligible {
         state.scope_sway_t += dt
@@ -1523,14 +1587,13 @@ pub fn held_animation_pose(
         } else {
             std.float.max_f32(0.0f32, state.breath_blend - dt / 0.12f32)
         }
-        let scope_w = client_core.optic_scope(input.weapon_id, input.optic, input.ads_blend)
         let (
             sy,
             sp,
         ) = scope_sway_rad(
             input.weapon_id,
             state.scope_sway_t,
-            state.breath_blend,
+            brace_steady(state, braced),
             state.breath_exhausted,
         )
         state.scope_sway_yaw = sy * scope_w
@@ -1587,7 +1650,7 @@ pub fn held_animation_pose(
     let strafe_norm = anim_clamp(input.strafe_mps / STRAFE_REF_MPS, -1.0f32, 1.0f32)
     let strafe_target = -strafe_norm * STRAFE_CANT_MAX_RAD
     state.strafe_roll += (strafe_target - state.strafe_roll) * anim_filter(dt, 0.075f32)
-    let sway_damp = 1.0f32 - 0.85f32 * state.breath_blend
+    let sway_damp = 1.0f32 - 0.85f32 * brace_steady(state, braced)
     let sway_limit = math3d.PI / 120.0f32
     let alpha = anim_filter(dt, 0.055f32)
     let yaw_target = anim_clamp(-2.0f32 * input.look_yaw_delta, -sway_limit, sway_limit) * sway_damp
@@ -1621,7 +1684,15 @@ pub fn held_animation_pose(
     position = math3d.vec3.add(position, bob_offset)
     let reload_phase = if reloading {
         let duration: f32 = float.from_int(
-            held_reload_ticks(timing, input.weapon_id, input.class_id, input.tactical_reload)?,
+            match duration_ticks {
+                Some(n) => n,
+                None => held_reload_ticks(
+                    timing,
+                    input.weapon_id,
+                    input.class_id,
+                    input.tactical_reload,
+                )?,
+            },
         )
         1.0f32 - anim_saturate((float.from_int(input.remaining_reload_ticks) : f32) / duration)
     } else {
@@ -1750,7 +1821,13 @@ pub fn held_animation_pose(
     pose.joints[3].rotation = reload.mag.rotation
     pose.joints[3].slide = reload.mag.slide
     pose.joints[12] = action_joint
-    pose.aux = [state.recoil_pitch.displacement, ads, reload_phase, state.flash_left / 0.065f32]
+    pose
+        .aux = [
+        state.recoil_pitch.displacement,
+        ads,
+        reload_phase,
+        flash * state.flash_left / 0.065f32,
+    ]
     let rest_grips: Inline[
         math3d.Vec3,
         2,
@@ -2224,7 +2301,7 @@ fn append_animation(
         return Error(RigRootOverflow)
     }
     let mut base: Option[u32] = None
-    if !rig_shares_identity_pose(pose.mesh_id) {
+    if !uses_identity(catalog, pose.mesh_id) {
         let count: u64 = int.widen(model.joint_count)
         if list.len(batch.motion) + count > MAX_RIG_POSE_JOINTS {
             return Error(RigPoseOverflow)
@@ -2339,4 +2416,190 @@ pub fn append_animated_rubble(
         aux3: 0.0f32,
     )
     append_animation(mut batch, catalog, actor, pose, false)
+}
+
+fn brace_steady(state: HeldAnimState, braced: bool) -> f32 noalloc {
+    if braced && !state.breath_holding && float.eq(state.breath_blend, 0.0f32) {
+        0.65f32
+    } else {
+        state.breath_blend
+    }
+}
+
+// Camera-only travel around the confirmed rest. Raw look history remains untouched.
+pub fn kit_camera_travel(offset: math3d.Vec3, braced: bool) -> math3d.Vec3 noalloc {
+    let n = math3d.vec3.length(offset)
+    if braced && float.gt(n, 0.035f32) {
+        math3d.vec3.scale(offset, 0.035f32 / n)
+    } else {
+        offset
+    }
+}
+
+pub fn kit_world_model(primary: u8) -> Option[u32] noalloc {
+    if primary > game_rules.WPN_DMR {
+        return None
+    }
+    Some(RIG_WORLD_WEAPON_FIRST + int.widen(primary))
+}
+
+// Compose the socket transform with the already animated root. The pose palette
+// keeps a single identity for all rigid attachments, even the moving feed extension.
+fn kit_transform(root: PoseJoint, local: math3d.Mat4) -> PoseJoint noalloc {
+    let a = root.rows
+    let b = rig_affine(local).rows
+    let mut out = root
+    for i in 0u64 .. 3u64 {
+        let r = i * 4u64
+        for c in 0u64 .. 4u64 {
+            out.rows[r + c] = a[r] * b[c] + a[r + 1u64] * b[4u64 + c] + a[r + 2u64] * b[8u64 + c]
+        }
+        out.rows[r + 3u64] += a[r + 3u64]
+    }
+    out
+}
+
+fn kit_piece(
+    mut batch: RigAnimBatch,
+    catalog: RigCatalog,
+    actor: ActorInstance,
+    parent: AnimatedRigPose,
+    first: u32,
+    part: u32,
+    local: math3d.Mat4,
+) -> Result[(), RigPackError] noalloc {
+    let pose = AnimatedRigPose(
+        mesh_id: first + part,
+        root: kit_transform(parent.root, local),
+        joints: [rest_joint_motion(); 16],
+        aux: [0.0f32; 4],
+    )
+    append_animation(mut batch, catalog, actor, pose, false)
+}
+
+fn kit_mesh_at(offset: math3d.Vec3, scale: math3d.Vec3) -> math3d.Mat4 noalloc {
+    math3d.mat4.from_trs(offset, math3d.quat.identity(), scale)
+}
+
+// Call after appending the held or world base. Preflight every child together so a
+// full frame refuses one whole attachment set and leaves its existing actors intact.
+pub fn append_kit_parts(
+    mut batch: RigAnimBatch,
+    catalog: RigCatalog,
+    actor: ActorInstance,
+    parent: AnimatedRigPose,
+    k: game_rules.Kit,
+) -> Result[(), RigPackError] noalloc {
+    if !catalog.modular
+        || !game_rules.kit_optic_allowed(k.primary, k.optic)
+        || option.is_none(game_rules.parts_bits(k.parts)) {
+        return Error(InvalidRigMotion)
+    }
+    let base = RIG_ASSAULT_RIFLE + int.widen(k.primary)
+    let held = parent.mesh_id == base
+    if !held && kit_world_model(k.primary) != Some(parent.mesh_id) {
+        return Error(InvalidRigMotion)
+    }
+    let Some(model) = rig_model(catalog, base) else {
+        return Error(UnknownRigModel(base))
+    }
+    let Some(muzzle) = model.sockets.muzzle else {
+        return Error(InvalidRigMotion)
+    }
+    let Some(rear) = model.sockets.rear_sight else {
+        return Error(InvalidRigMotion)
+    }
+    let Some(grip) = model.sockets.left_grip else {
+        return Error(InvalidRigMotion)
+    }
+    let mut count = 1u64
+    if k.parts.muzzle != 0u8 {
+        count += 1u64
+    }
+    if k.parts.grip != 0u8 {
+        count += 1u64
+    }
+    if k.parts.extended {
+        count += 1u64
+    }
+    if list.len(batch.roots) + count > MAX_RIG_ROOTS {
+        return Error(RigRootOverflow)
+    }
+    let first = if held {
+        RIG_HELD_OPTIC_FIRST
+    } else {
+        KIT_WORLD_PART
+    }
+    let zoom = game_rules.kit_zoom(k.primary, k.optic)
+    let sight = if zoom > 100u16 {
+        KIT_SCOPE
+    } else {
+        int.widen(k.optic)
+    }
+    let mut anchor = held_rest_socket(catalog, model, rear)
+    let mut scale = math3d.vec3.one()
+    if sight != KIT_IRON {
+        anchor.z = 0.0f32
+    }
+    if sight == KIT_SCOPE {
+        scale.z = 0.55f32 + (float.from_int(zoom) : f32) * 0.0016f32
+    }
+    kit_piece(mut batch, catalog, actor, parent, first, sight, kit_mesh_at(anchor, scale))?
+    if k.parts.muzzle != 0u8 {
+        let id = if k.parts.muzzle == game_rules.MUZZLE_SUPPRESSOR {
+            KIT_SUPPRESSOR
+        } else {
+            KIT_COMPENSATOR
+        }
+        kit_piece(
+            mut batch,
+            catalog,
+            actor,
+            parent,
+            first,
+            id,
+            kit_mesh_at(held_rest_socket(catalog, model, muzzle), math3d.vec3.one()),
+        )?
+    }
+    if k.parts.grip != 0u8 {
+        let id = if k.parts.grip == game_rules.GRIP_VERTICAL {
+            KIT_VERTICAL
+        } else {
+            KIT_ANGLED
+        }
+        let mut support = held_rest_socket(catalog, model, grip)
+        support.x = 0.0f32
+        kit_piece(
+            mut batch,
+            catalog,
+            actor,
+            parent,
+            first,
+            id,
+            kit_mesh_at(support, math3d.vec3.one()),
+        )?
+    }
+    if k.parts.extended {
+        let (width, depth, thickness) = feed_size(base)
+        let feed = catalog.joints[(int.widen(model.first_joint) : u64) + 3u64]
+        let origin = if held {
+            rig_local_pose(feed, parent.joints[3])
+        } else {
+            kit_mesh_at(feed.pivot, math3d.vec3.one())
+        }
+        let tip = kit_mesh_at(
+            point(0.0f32, -depth, 0.0f32),
+            point(width / 0.027f32, 1.0f32, thickness / 0.038f32),
+        )
+        kit_piece(
+            mut batch,
+            catalog,
+            actor,
+            parent,
+            first,
+            KIT_EXTENDED,
+            math3d.mat4.mul(origin, tip),
+        )?
+    }
+    Ok(())
 }
