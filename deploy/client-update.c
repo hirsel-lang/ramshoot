@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -30,19 +31,30 @@
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #define BUNDLE "ramshoot-macos-arm64"
-#define TREE BUNDLE "/Ramshoot.app"
+#define APP "Ramshoot.app"
+#define TREE BUNDLE "/" APP
 #define LAUNCHER_REL "Contents/MacOS/Ramshoot"
+#define LIBEXEC_REL "Contents/MacOS/libexec"
 #define VERSION_REL "Contents/Resources/VERSION"
 #else
+#include <sys/syscall.h>
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1 << 1)
+#endif
 #define BUNDLE "ramshoot-linux-x86_64"
 #define TREE BUNDLE
 #define LAUNCHER_REL "ramshoot-client"
+#define LIBEXEC_REL "libexec"
 #define VERSION_REL "VERSION"
 #endif
 #define ASSET BUNDLE ".tar.gz"
 #define OFFICIAL_RELEASES "https://github.com/hirsel-lang/ramshoot/releases"
 #define CURL "/usr/bin/curl"
 #define TAG_MAX 32
+#define WORK_PREFIX ".ramshoot-update."
+// Beside the install: the swap in progress, and how the last restart ended for the next launch.
+#define JOURNAL WORK_PREFIX "journal"
+#define OUTCOME WORK_PREFIX "outcome"
 
 // Only the test build reads its releases from a local fixture over plain HTTP.
 #ifdef RAMSHOOT_UPDATE_TESTING
@@ -66,12 +78,23 @@ static int injected(const char *step) {
 
 typedef enum { P_NONE, P_CHECK, P_RESOLVE, P_SUMS, P_SIZE, P_ASSET, P_EXTRACT, P_SEALED } Phase;
 
+// A swap whose new version has not yet shown it starts. CONFIRM: another helper holds the lock
+// and waits for this game's hello. WATCH: that helper is gone, so this one decides.
+typedef enum { PENDING_NONE, PENDING_CONFIRM, PENDING_WATCH } Pending;
+
 static struct {
     char install[PATH_MAX];
     char parent[PATH_MAX];
     char channel[PATH_MAX];
     const char *kind;
     char installed[TAG_MAX + 1];
+    dev_t install_dev;
+    ino_t install_ino;
+    int lock_fd;
+    Pending pending;
+    char pending_work[PATH_MAX];
+    char pending_old[TAG_MAX + 1];
+    char pending_new[TAG_MAX + 1];
     int argc;
     char **argv;
     pid_t game;
@@ -360,6 +383,11 @@ static int sha256_file(const char *path, char out[65]) {
 // Files
 // ---------------------------------------------------------------------------------------------
 
+static void nap_ms(long ms) {
+    struct timespec t = {.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L};
+    nanosleep(&t, NULL);
+}
+
 static int join(char *out, size_t cap, const char *a, const char *b) {
     int n = snprintf(out, cap, "%s/%s", a, b);
     return n < 0 || (size_t)n >= cap ? -1 : 0;
@@ -380,7 +408,9 @@ static int remove_tree(const char *path) {
     return nftw(path, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
 }
 
+// Consent to restart covers one staged update, so dropping it withdraws the consent too.
 static void drop_work(void) {
+    u.armed = 0;
     if (u.work[0]) {
         remove_tree(u.work);
         u.work[0] = '\0';
@@ -412,85 +442,235 @@ static ssize_t read_small(const char *path, char *buf, size_t cap) {
 // The install's own files
 // ---------------------------------------------------------------------------------------------
 
-#if !defined(__APPLE__)
-static struct {
-    char *list;
-    size_t root_len;
-    char first[256];
-} manifest;
+typedef struct {
+    const char *name;
+    const char *hash;
+    int seen;
+} Listed;
 
-static int listed(const char *rel, int dir) {
+// A release manifest (SHA256SUMS.txt lines "<sha256>  <path>") against one tree on disk.
+static struct {
+    char sums[1 << 20];
+    Listed *files;
+    size_t count;
+    size_t root_len;
+    int own_sums;
+} tree;
+
+// Loads the manifest's entries under prefix, as paths relative to it. 0 for a missing,
+// malformed or empty manifest.
+static int load_manifest(const char *path, const char *prefix) {
+    tree.count = 0;
+    if (read_small(path, tree.sums, sizeof tree.sums) <= 0) {
+        return 0;
+    }
+    size_t cap = 0, plen = strlen(prefix);
+    for (char *line = tree.sums; *line;) {
+        char *end = strchr(line, '\n');
+        if (end) {
+            *end = '\0';
+        }
+        if (strspn(line, "0123456789abcdef") != 64 || strncmp(line + 64, "  ", 2) != 0 || !line[66]) {
+            return 0;
+        }
+        line[64] = '\0';
+        if (strncmp(line + 66, prefix, plen) == 0 && line[66 + plen]) {
+            if (tree.count == cap) {
+                cap = cap ? 2 * cap : 256;
+                Listed *grown = realloc(tree.files, cap * sizeof *grown);
+                if (!grown) {
+                    return 0;
+                }
+                tree.files = grown;
+            }
+            tree.files[tree.count++] = (Listed){.name = line + 66 + plen, .hash = line, .seen = 0};
+        }
+        line = end ? end + 1 : line + strlen(line);
+    }
+    return tree.count > 0;
+}
+
+static Listed *find_listed(const char *rel) {
+    for (size_t i = 0; i < tree.count; ++i) {
+        if (strcmp(tree.files[i].name, rel) == 0) {
+            return &tree.files[i];
+        }
+    }
+    return NULL;
+}
+
+static int dir_listed(const char *rel) {
     size_t n = strlen(rel);
-    for (const char *line = manifest.list; *line; line += strlen(line) + 1) {
-        if (dir ? strncmp(line, rel, n) == 0 && line[n] == '/' : strcmp(line, rel) == 0) {
+    for (size_t i = 0; i < tree.count; ++i) {
+        if (strncmp(tree.files[i].name, rel, n) == 0 && tree.files[i].name[n] == '/') {
             return 1;
         }
     }
     return 0;
 }
 
-static int check_entry(const char *path, const struct stat *st, int type, struct FTW *ftw) {
-    (void)st;
+static int tree_entry(const char *path, const struct stat *st, int type, struct FTW *ftw) {
     if (ftw->level == 0) {
         return 0;
     }
-    const char *rel = path + manifest.root_len + 1;
-    int dir = type == FTW_D || type == FTW_DP;
-    if ((!dir && strcmp(rel, "SHA256SUMS.txt") == 0) || listed(rel, dir)) {
+    const char *rel = path + tree.root_len + 1;
+    if (type == FTW_D) {
+        return dir_listed(rel) ? 0 : 1;
+    }
+    if (type != FTW_F || !S_ISREG(st->st_mode)) {
+        return 1;
+    }
+    if (tree.own_sums && strcmp(rel, "SHA256SUMS.txt") == 0) {
         return 0;
     }
-    snprintf(manifest.first, sizeof manifest.first, "%s", rel);
+    Listed *file = find_listed(rel);
+    char got[65];
+    if (!file || file->seen || sha256_file(path, got) != 0 || strcmp(got, file->hash) != 0) {
+        return 1;
+    }
+    file->seen = 1;
+    return 0;
+}
+
+// Whether root holds exactly the manifest's files under prefix: each one present as a regular
+// file with its listed SHA-256, and nothing else but the directories that hold them (and the
+// manifest itself when own_sums).
+static int tree_matches(const char *root, const char *manifest, const char *prefix, int own_sums) {
+    struct stat st;
+    if (lstat(root, &st) != 0 || !S_ISDIR(st.st_mode) || !load_manifest(manifest, prefix)) {
+        return 0;
+    }
+    tree.root_len = strlen(root);
+    tree.own_sums = own_sums;
+    if (nftw(root, tree_entry, 16, FTW_PHYS) != 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < tree.count; ++i) {
+        if (!tree.files[i].seen) {
+            return 0;
+        }
+    }
     return 1;
 }
-#endif
 
-// Whether the install holds exactly what its release shipped, so swapping it loses nothing the
-// player put there. Linux bundles list every file in SHA256SUMS.txt; a macOS bundle is sealed
-// by its code signature, which codesign checks.
-static int install_unmodified(void) {
 #if defined(__APPLE__)
+static int codesign_verifies(const char *app) {
     pid_t pid = fork();
     if (pid == 0) {
         int null = open("/dev/null", O_RDWR);
         dup2(null, 0);
         dup2(null, 1);
         dup2(null, 2);
-        execl("/usr/bin/codesign", "codesign", "--verify", "--deep", "--strict", u.install, (char *)NULL);
+        execl("/usr/bin/codesign", "codesign", "--verify", "--deep", "--strict", app, (char *)NULL);
         _exit(127);
     }
     int status;
     return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-#else
-    char path[PATH_MAX];
-    if (join(path, sizeof path, u.install, "SHA256SUMS.txt") != 0) {
-        return 0;
-    }
-    static char sums[1 << 20];
-    ssize_t len = read_small(path, sums, sizeof sums);
-    if (len <= 0) {
-        return 0;
-    }
-    // Keep the names only, each NUL-terminated, the list ending in an empty name.
-    char *write = sums;
-    for (char *line = sums; *line;) {
-        char *end = strchr(line, '\n');
-        if (end) {
-            *end = '\0';
-        }
-        char *name = strstr(line, "  ");
-        if (name && name - line == 64) {
-            size_t n = strlen(name + 2);
-            memmove(write, name + 2, n + 1);
-            write += n + 1;
-        }
-        line = end ? end + 1 : line + strlen(line);
-    }
-    *write = '\0';
-    manifest.list = sums;
-    manifest.root_len = strlen(u.install);
-    manifest.first[0] = '\0';
-    return nftw(u.install, check_entry, 16, FTW_PHYS) == 0;
+}
 #endif
+
+// Whether the install holds exactly what its release shipped, so swapping it loses nothing the
+// player put there: on Linux every file, byte for byte, against the bundle's own SHA256SUMS.txt;
+// on macOS the app's code signature seal, which codesign checks.
+static int install_unmodified(void) {
+#if defined(__APPLE__)
+    return codesign_verifies(u.install);
+#else
+    char manifest[PATH_MAX];
+    return join(manifest, sizeof manifest, u.install, "SHA256SUMS.txt") == 0 &&
+           tree_matches(u.install, manifest, "", 1);
+#endif
+}
+
+// Whether the install path still names the directory this launch started from, at the version
+// it started with: anything else (another update, a reinstall) is a different install.
+static int install_same(void) {
+    struct stat st;
+    char version[PATH_MAX], tag[TAG_MAX + 1];
+    if (lstat(u.install, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_dev != u.install_dev ||
+        st.st_ino != u.install_ino || join(version, sizeof version, u.install, VERSION_REL) != 0) {
+        return 0;
+    }
+    read_tag_file(version, tag);
+    return tag[0] && strcmp(tag, u.installed) == 0;
+}
+
+// Swaps two directories in one step, so the install path never stands empty.
+static int exchange(const char *a, const char *b) {
+#if defined(__APPLE__)
+    return renamex_np(a, b, RENAME_SWAP);
+#else
+    return (int)syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE);
+#endif
+}
+
+static void sync_dir(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+}
+
+// Replaces a small file beside the install with one line, durably.
+static int write_note(const char *name, const char *line) {
+    char tmp[PATH_MAX], path[PATH_MAX], tmp_name[64];
+    snprintf(tmp_name, sizeof tmp_name, "%s.tmp", name);
+    if (join(tmp, sizeof tmp, u.parent, tmp_name) != 0 || join(path, sizeof path, u.parent, name) != 0) {
+        return -1;
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+    size_t n = strlen(line);
+    int ok = write(fd, line, n) == (ssize_t)n && fsync(fd) == 0;
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    sync_dir(u.parent);
+    return 0;
+}
+
+static ssize_t read_note(const char *name, char *buf, size_t cap) {
+    char path[PATH_MAX];
+    return join(path, sizeof path, u.parent, name) == 0 ? read_small(path, buf, cap) : -1;
+}
+
+static void remove_note(const char *name) {
+    char path[PATH_MAX];
+    if (join(path, sizeof path, u.parent, name) == 0 && unlink(path) == 0) {
+        sync_dir(u.parent);
+    }
+}
+
+// One updater at a time may replace the install or settle a swap: an exclusive lock on the
+// install's parent directory, held by the helper process only.
+static int lock_install(int wait_ms) {
+    if (u.lock_fd < 0) {
+        u.lock_fd = open(u.parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (u.lock_fd < 0) {
+            return 0;
+        }
+    }
+    for (int waited = 0;; waited += 100) {
+        if (flock(u.lock_fd, LOCK_EX | LOCK_NB) == 0) {
+            return 1;
+        }
+        if (errno != EWOULDBLOCK || waited >= wait_ms) {
+            return 0;
+        }
+        nap_ms(100);
+    }
+}
+
+static void unlock_install(void) {
+    if (u.lock_fd >= 0) {
+        close(u.lock_fd);
+        u.lock_fd = -1;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -536,7 +716,8 @@ typedef struct {
     char tag[TAG_MAX + 1];
 } Request;
 
-// One line: "<seq> check", "<seq> update <tag>", "<seq> cancel" or "<seq> restart <tag>".
+// One line: "<seq> hello", "<seq> check", "<seq> update <tag>", "<seq> cancel" or
+// "<seq> restart <tag>". The game says hello once, when it opens the channel.
 static int read_request(Request *r) {
     char path[PATH_MAX], buf[128];
     if (join(path, sizeof path, u.channel, "request") != 0) {
@@ -570,7 +751,8 @@ static int read_request(Request *r) {
             return 0;
         }
         strcpy(r->tag, p + 1);
-    } else if (*p || (strcmp(r->verb, "check") != 0 && strcmp(r->verb, "cancel") != 0)) {
+    } else if (*p || (strcmp(r->verb, "check") != 0 && strcmp(r->verb, "cancel") != 0 &&
+                      strcmp(r->verb, "hello") != 0)) {
         return 0;
     }
     return 1;
@@ -580,18 +762,20 @@ static int read_request(Request *r) {
 // Child jobs: curl, tar and codesign run one at a time while the helper keeps polling
 // ---------------------------------------------------------------------------------------------
 
-static void start_job(Phase phase, char *const args[]) {
+// Starts one child job, or reports the update failed when the system refuses a pipe or process.
+// Returns whether the job runs, so the caller never covers that failure with a later state.
+static int start_job(Phase phase, char *const args[]) {
     int fds[2];
-    if (pipe(fds) != 0) {
-        fail("disk");
-        return;
+    if (injected("job") || pipe(fds) != 0) {
+        fail("system");
+        return 0;
     }
     pid_t pid = fork();
     if (pid < 0) {
         close(fds[0]);
         close(fds[1]);
-        fail("disk");
-        return;
+        fail("system");
+        return 0;
     }
     if (pid == 0) {
         int null = open("/dev/null", O_RDWR);
@@ -608,6 +792,7 @@ static void start_job(Phase phase, char *const args[]) {
     u.job = pid;
     u.job_fd = fds[0];
     u.out_len = 0;
+    return 1;
 }
 
 static void drain_job(void) {
@@ -660,7 +845,7 @@ static const char *curl_reason(int code) {
 
 static char url[PATH_MAX];
 
-static void curl_job(Phase phase, const char *mode, const char *output, const char *target) {
+static int curl_job(Phase phase, const char *mode, const char *output, const char *target) {
     char *args[24];
     int n = 0;
     args[n++] = CURL;
@@ -697,16 +882,16 @@ static void curl_job(Phase phase, const char *mode, const char *output, const ch
     }
     args[n++] = (char *)target;
     args[n] = NULL;
-    start_job(phase, args);
+    return start_job(phase, args);
 }
 
 static void release_url(const char *tag, const char *file) {
     snprintf(url, sizeof url, "%s/download/%s/%s", releases(), tag, file);
 }
 
-static void start_resolve(Phase phase) {
+static int start_resolve(Phase phase) {
     snprintf(url, sizeof url, "%s/latest", releases());
-    curl_job(phase, "redirect", NULL, url);
+    return curl_job(phase, "redirect", NULL, url);
 }
 
 // The tag GitHub's /releases/latest redirect names, or "" when the reply is anything else.
@@ -782,7 +967,7 @@ static void finish_resolve_for_update(void) {
     }
     strcpy(u.target, latest);
     char pattern[PATH_MAX];
-    if (join(pattern, sizeof pattern, u.parent, ".ramshoot-update.XXXXXX") != 0 || !mkdtemp(pattern)) {
+    if (join(pattern, sizeof pattern, u.parent, WORK_PREFIX "XXXXXX") != 0 || !mkdtemp(pattern)) {
         fail("disk");
         return;
     }
@@ -795,20 +980,58 @@ static void finish_resolve_for_update(void) {
 
 static void staged_tree(char *out, size_t cap) { work_path(out, cap, "x/" TREE); }
 
-// The extracted release must be the tag that was verified, laid out as the launcher expects.
-static int staged_layout_ok(void) {
-    char tree[PATH_MAX], launcher[PATH_MAX], version[PATH_MAX], tag[TAG_MAX + 1];
-    staged_tree(tree, sizeof tree);
-    struct stat st;
-    if (lstat(tree, &st) != 0 || !S_ISDIR(st.st_mode) || join(launcher, sizeof launcher, tree, LAUNCHER_REL) ||
-        join(version, sizeof version, tree, VERSION_REL)) {
+// The extracted release must be complete and the tag that was verified: every file its own
+// SHA256SUMS.txt lists, with those bytes and nothing else, including the launcher, the Hirsel
+// launcher and the game image the launcher hands over to.
+static int staged_payload_ok(void) {
+    char bundle[PATH_MAX], app[PATH_MAX], manifest[PATH_MAX], path[PATH_MAX], tag[TAG_MAX + 1];
+    work_path(bundle, sizeof bundle, "x/" BUNDLE);
+    staged_tree(app, sizeof app);
+    if (join(manifest, sizeof manifest, bundle, "SHA256SUMS.txt") != 0) {
         return 0;
     }
-    if (lstat(launcher, &st) != 0 || !S_ISREG(st.st_mode) || !(st.st_mode & S_IXUSR)) {
+#if defined(__APPLE__)
+    if (!tree_matches(app, manifest, APP "/", 0)) {
         return 0;
     }
-    read_tag_file(version, tag);
+#else
+    if (!tree_matches(app, manifest, "", 1)) {
+        return 0;
+    }
+#endif
+    static const struct {
+        const char *rel;
+        int run;
+    } needed[] = {
+        {LAUNCHER_REL, 1},
+        {LIBEXEC_REL "/hirsel", 1},
+        {LIBEXEC_REL "/ramshoot-game", 0},
+        {VERSION_REL, 0},
+    };
+    for (size_t i = 0; i < sizeof needed / sizeof needed[0]; ++i) {
+        struct stat st;
+        if (join(path, sizeof path, app, needed[i].rel) != 0 || lstat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+            (needed[i].run && !(st.st_mode & S_IXUSR))) {
+            return 0;
+        }
+    }
+    if (join(path, sizeof path, app, VERSION_REL) != 0) {
+        return 0;
+    }
+    read_tag_file(path, tag);
     return strcmp(tag, u.target) == 0;
+}
+
+// Whether this filesystem swaps two directories in one step; without that the install is
+// never replaced, and the player gets the separate download instead.
+static int exchange_works(void) {
+    char a[PATH_MAX], b[PATH_MAX];
+    work_path(a, sizeof a, "swap-a");
+    work_path(b, sizeof b, "swap-b");
+    int ok = a[0] && b[0] && mkdir(a, 0700) == 0 && mkdir(b, 0700) == 0 && !injected("probe") && exchange(a, b) == 0;
+    rmdir(a);
+    rmdir(b);
+    return ok;
 }
 
 static void become_ready(void) {
@@ -822,8 +1045,16 @@ static void after_extract(void) {
     char asset[PATH_MAX];
     work_path(asset, sizeof asset, ASSET);
     unlink(asset);
-    if (!staged_layout_ok()) {
+    if (!staged_payload_ok()) {
         fail("layout");
+        return;
+    }
+    if (!exchange_works()) {
+        fail("swap");
+        return;
+    }
+    if (!install_same()) {
+        fail("changed");
         return;
     }
 #if defined(__APPLE__)
@@ -969,57 +1200,7 @@ static void poll_job(void) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Requests from the game
-// ---------------------------------------------------------------------------------------------
-
-static int busy(void) {
-    return strcmp(u.state, "downloading") == 0 || strcmp(u.state, "verifying") == 0;
-}
-
-static void handle(const Request *r) {
-    u.seq = r->seq;
-    if (strcmp(r->verb, "check") == 0) {
-        if (busy() || strcmp(u.state, "ready") == 0) {
-            publish();
-            return;
-        }
-        stop_job();
-        u.done = u.total = 0;
-        start_resolve(P_CHECK);
-        set_state("checking", "-");
-    } else if (strcmp(r->verb, "update") == 0) {
-        if (strcmp(u.kind, "managed") != 0) {
-            set_state("failed", u.kind);
-            return;
-        }
-        if (busy() || (strcmp(u.state, "ready") == 0 && strcmp(u.available, r->tag) == 0)) {
-            publish();
-            return;
-        }
-        stop_job();
-        drop_work();
-        strcpy(u.approved, r->tag);
-        strcpy(u.available, r->tag);
-        u.done = u.total = 0;
-        start_resolve(P_RESOLVE);
-        set_state("downloading", "-");
-    } else if (strcmp(r->verb, "cancel") == 0) {
-        if (busy() || strcmp(u.state, "ready") == 0) {
-            stop_job();
-            drop_work();
-            u.done = u.total = 0;
-            set_state(u.available[0] ? "available" : "idle", "-");
-        } else {
-            publish();
-        }
-    } else if (strcmp(r->verb, "restart") == 0) {
-        u.armed = strcmp(u.state, "ready") == 0 && strcmp(u.available, r->tag) == 0;
-        publish();
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// After the game exits
+// Processes, launches and the install
 // ---------------------------------------------------------------------------------------------
 
 static unsigned long long process_start(pid_t pid, int *zombie) {
@@ -1065,14 +1246,10 @@ static void say(const char *what, const char *detail) {
     fprintf(stderr, "ramshoot-update: %s%s%s\n", what, detail ? " " : "", detail ? detail : "");
 }
 
-static void relaunch(void) {
-    char launcher[PATH_MAX];
-    if (join(launcher, sizeof launcher, u.install, LAUNCHER_REL) != 0) {
-        _exit(1);
-    }
+static char **launch_args(char *launcher) {
     char **args = calloc((size_t)u.argc + 1, sizeof *args);
     if (!args) {
-        _exit(1);
+        return NULL;
     }
     int n = 0;
     args[n++] = launcher;
@@ -1080,36 +1257,22 @@ static void relaunch(void) {
         args[n++] = u.argv[i];
     }
     args[n] = NULL;
+    return args;
+}
+
+// Becomes the installed launcher with the original arguments.
+static void relaunch(void) {
+    char launcher[PATH_MAX];
+    char **args;
+    if (join(launcher, sizeof launcher, u.install, LAUNCHER_REL) != 0 || !(args = launch_args(launcher))) {
+        _exit(1);
+    }
     execv(launcher, args);
     say("could not restart Ramshoot:", strerror(errno));
     _exit(1);
 }
 
-static void swap_and_restart(void) {
-    remove_tree(u.channel);
-    char tree[PATH_MAX], old[PATH_MAX];
-    staged_tree(tree, sizeof tree);
-    work_path(old, sizeof old, "old");
-    if (!staged_layout_ok() || !install_unmodified()) {
-        say("kept", u.installed);
-        drop_work();
-        relaunch();
-    }
-    if (rename(u.install, old) != 0) {
-        say("kept", u.installed);
-        drop_work();
-        relaunch();
-    }
-    if (injected("swap") || rename(tree, u.install) != 0) {
-        if (rename(old, u.install) != 0) {
-            say("the update stopped halfway; your previous install is at", old);
-            _exit(1);
-        }
-        say("kept", u.installed);
-        drop_work();
-        relaunch();
-    }
-    drop_work();
+static void register_app(void) {
 #if defined(__APPLE__)
     utimes(u.install, NULL);
     pid_t pid = fork();
@@ -1126,54 +1289,26 @@ static void swap_and_restart(void) {
         waitpid(pid, NULL, 0);
     }
 #endif
-    say("updated to", u.target);
-    relaunch();
 }
 
-static void helper(void) {
-    signal(SIGPIPE, SIG_IGN);
-    publish();
-    for (;;) {
-        if (!game_running()) {
-            if (u.armed && strcmp(u.state, "ready") == 0) {
-                swap_and_restart();
-            }
-            stop_job();
-            drop_work();
-            remove_tree(u.channel);
-            _exit(0);
-        }
-        poll_job();
-        Request r;
-        if (read_request(&r) && r.seq > u.seq) {
-            handle(&r);
-        }
-        struct pollfd pfd = {.fd = u.job_fd, .events = POLLIN};
-        poll(&pfd, u.job_fd >= 0 ? 1 : 0, 200);
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Start
-// ---------------------------------------------------------------------------------------------
-
-static const char *classify(void) {
+static const char *classify(char installed[TAG_MAX + 1]) {
     char version[PATH_MAX];
+    installed[0] = '\0';
     if (join(version, sizeof version, u.install, VERSION_REL) != 0) {
         return "dev";
     }
-    read_tag_file(version, u.installed);
-    if (!u.installed[0]) {
+    read_tag_file(version, installed);
+    if (!installed[0]) {
         return "dev";
     }
     const char *home = getenv("HOME");
     char expected[PATH_MAX], resolved[PATH_MAX];
     int managed = 0;
 #if defined(__APPLE__)
-    if (realpath("/Applications/Ramshoot.app", resolved) && strcmp(resolved, u.install) == 0) {
+    if (realpath("/Applications/" APP, resolved) && strcmp(resolved, u.install) == 0) {
         managed = 1;
     }
-    if (home && *home == '/' && snprintf(expected, sizeof expected, "%s/Applications/Ramshoot.app", home) < (int)sizeof expected &&
+    if (home && *home == '/' && snprintf(expected, sizeof expected, "%s/Applications/" APP, home) < (int)sizeof expected &&
         realpath(expected, resolved) && strcmp(resolved, u.install) == 0) {
         managed = 1;
     }
@@ -1197,6 +1332,337 @@ static const char *classify(void) {
     return "managed";
 }
 
+// ---------------------------------------------------------------------------------------------
+// Replacing the install
+//
+// A restart the player agreed to swaps the staged release and the install in one step, after a
+// journal beside the install names the work directory now holding the previous install. The
+// new version keeps that previous install until its game says hello; if it exits first, the
+// previous install is swapped back and started, and the next launch shows why.
+// ---------------------------------------------------------------------------------------------
+
+static void note_outcome(const char *reason, const char *installed, const char *target) {
+    char line[128];
+    snprintf(line, sizeof line, "%s %s %s\n", reason, installed[0] ? installed : "-", target[0] ? target : "-");
+    write_note(OUTCOME, line);
+}
+
+// The reason the last restart left for this launch, shown as the first status.
+static void take_outcome(void) {
+    char line[128];
+    if (read_note(OUTCOME, line, sizeof line) < 0) {
+        return;
+    }
+    remove_note(OUTCOME);
+    static const char *const reasons[] = {"changed", "modified", "layout", "swap", "handoff", "disk"};
+    char *words[3] = {line, NULL, NULL};
+    for (int i = 1; i < 3; ++i) {
+        words[i] = strchr(words[i - 1], ' ');
+        if (!words[i]) {
+            return;
+        }
+        *words[i]++ = '\0';
+    }
+    words[2][strcspn(words[2], "\n")] = '\0';
+    for (size_t i = 0; i < sizeof reasons / sizeof reasons[0]; ++i) {
+        if (strcmp(words[0], reasons[i]) == 0) {
+            u.state = "failed";
+            u.reason = reasons[i];
+            if (valid_tag(words[2], strlen(words[2]))) {
+                strcpy(u.available, words[2]);
+            }
+        }
+    }
+}
+
+static void commit_pending(void) {
+    remove_tree(u.pending_work);
+    remove_note(JOURNAL);
+    u.pending = PENDING_NONE;
+    unlock_install();
+}
+
+// The new version exited before its game said hello: put the previous install back and start it.
+static void roll_back(void) {
+    remove_tree(u.channel);
+    char previous[PATH_MAX];
+    if (join(previous, sizeof previous, u.pending_work, "x/" TREE) != 0 || exchange(previous, u.install) != 0) {
+        say("the new version did not start and could not be undone; your previous install is at", previous);
+        _exit(1);
+    }
+    sync_dir(u.parent);
+    register_app();
+    note_outcome("handoff", u.pending_old, u.pending_new);
+    remove_tree(u.pending_work);
+    remove_note(JOURNAL);
+    unlock_install();
+    say("the new version did not start; restarting", u.pending_old);
+    relaunch();
+}
+
+static void settle_hello(void) {
+    if (u.pending == PENDING_WATCH) {
+        commit_pending();
+    } else if (u.pending == PENDING_CONFIRM) {
+        char path[PATH_MAX];
+        if (join(path, sizeof path, u.pending_work, "confirmed") == 0) {
+            int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
+        u.pending = PENDING_NONE;
+    }
+}
+
+// The agreed restart cannot replace the install: keep it as it is, leave the reason for the
+// next launch and start the installed version again.
+static void refuse(const char *reason) {
+    say("kept the installed version:", reason);
+    note_outcome(reason, u.installed, u.target);
+    drop_work();
+    unlock_install();
+    relaunch();
+}
+
+// Starts the new version as a child of this helper and waits for its hello, which its own
+// helper records in the work directory, or for it to exit without one.
+static void hand_off(void) {
+    char launcher[PATH_MAX], confirmed[PATH_MAX];
+    char **args;
+    int fds[2];
+    if (join(launcher, sizeof launcher, u.install, LAUNCHER_REL) != 0 ||
+        join(confirmed, sizeof confirmed, u.pending_work, "confirmed") != 0 || !(args = launch_args(launcher)) ||
+        pipe(fds) != 0) {
+        roll_back();
+    }
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    pid_t child = fork();
+    if (child == 0) {
+        close(fds[0]);
+        execv(launcher, args);
+        int err = errno ? errno : ENOEXEC;
+        ssize_t wrote = write(fds[1], &err, sizeof err);
+        (void)wrote;
+        _exit(127);
+    }
+    close(fds[1]);
+    int err = 0;
+    ssize_t n = child > 0 ? read(fds[0], &err, sizeof err) : -1;
+    close(fds[0]);
+    if (n != 0) {
+        if (child > 0) {
+            waitpid(child, NULL, 0);
+        }
+        roll_back();
+    }
+    // A hello just before a quick exit still counts: its helper records it within a poll.
+    for (int after_exit = -1; after_exit < 5;) {
+        if (access(confirmed, F_OK) == 0) {
+            commit_pending();
+            _exit(0);
+        }
+        if (after_exit >= 0) {
+            ++after_exit;
+        } else if (waitpid(child, NULL, WNOHANG) == child) {
+            after_exit = 0;
+        }
+        nap_ms(200);
+    }
+    roll_back();
+}
+
+static void swap_and_restart(void) {
+    remove_tree(u.channel);
+    char now[TAG_MAX + 1], line[256], staged[PATH_MAX];
+    if (!lock_install(10000) || read_note(JOURNAL, line, sizeof line) >= 0) {
+        refuse("changed");
+    }
+    if (strcmp(classify(now), "managed") != 0 || !install_same() || tag_cmp(u.target, u.installed) <= 0) {
+        refuse("changed");
+    }
+    if (!install_unmodified()) {
+        refuse("modified");
+    }
+    if (!staged_payload_ok()) {
+        refuse("layout");
+    }
+    staged_tree(staged, sizeof staged);
+    snprintf(line, sizeof line, "%s %s %s\n", strrchr(u.work, '/') + 1, u.installed, u.target);
+    if (write_note(JOURNAL, line) != 0) {
+        refuse("disk");
+    }
+    if (injected("crash-before-swap")) {
+        _exit(1);
+    }
+    if (injected("swap") || exchange(staged, u.install) != 0) {
+        remove_note(JOURNAL);
+        refuse("swap");
+    }
+    sync_dir(u.parent);
+    if (injected("crash-after-swap")) {
+        _exit(1);
+    }
+    u.pending = PENDING_WATCH;
+    strcpy(u.pending_work, u.work);
+    strcpy(u.pending_old, u.installed);
+    strcpy(u.pending_new, u.target);
+    u.work[0] = '\0';
+    register_app();
+    say("updated to", u.target);
+    hand_off();
+}
+
+// Settles a swap an earlier helper left behind: confirm it for that helper while it still
+// waits, or decide it here, or clear one that never happened.
+static void recover(void) {
+    char line[256];
+    if (read_note(JOURNAL, line, sizeof line) <= 0) {
+        return;
+    }
+    char *words[3] = {line, NULL, NULL};
+    for (int i = 1; i < 3; ++i) {
+        words[i] = strchr(words[i - 1], ' ');
+        if (!words[i]) {
+            return;
+        }
+        *words[i]++ = '\0';
+    }
+    words[2][strcspn(words[2], "\n")] = '\0';
+    if (strncmp(words[0], WORK_PREFIX, strlen(WORK_PREFIX)) != 0 || strchr(words[0], '/') ||
+        !valid_tag(words[1], strlen(words[1])) || !valid_tag(words[2], strlen(words[2])) ||
+        join(u.pending_work, sizeof u.pending_work, u.parent, words[0]) != 0) {
+        return;
+    }
+    strcpy(u.pending_old, words[1]);
+    strcpy(u.pending_new, words[2]);
+    if (!lock_install(0)) {
+        u.pending = PENDING_CONFIRM;
+        return;
+    }
+    char version[PATH_MAX], now[TAG_MAX + 1], confirmed[PATH_MAX];
+    if (join(version, sizeof version, u.install, VERSION_REL) != 0 ||
+        join(confirmed, sizeof confirmed, u.pending_work, "confirmed") != 0) {
+        unlock_install();
+        return;
+    }
+    read_tag_file(version, now);
+    if (strcmp(now, u.pending_new) == 0) {
+        u.pending = PENDING_WATCH;
+        if (access(confirmed, F_OK) == 0) {
+            commit_pending();
+        }
+        return;
+    }
+    if (strcmp(now, u.pending_old) == 0) {
+        remove_tree(u.pending_work);
+        remove_note(JOURNAL);
+        if (strcmp(u.state, "failed") != 0) {
+            strcpy(u.available, u.pending_new);
+            u.state = "failed";
+            u.reason = "stopped";
+        }
+    }
+    unlock_install();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests from the game
+// ---------------------------------------------------------------------------------------------
+
+static int busy(void) {
+    return strcmp(u.state, "downloading") == 0 || strcmp(u.state, "verifying") == 0;
+}
+
+static void handle(const Request *r) {
+    u.seq = r->seq;
+    // Consent to restart is the newest request, answered while the update it names is staged.
+    if (strcmp(r->verb, "restart") != 0) {
+        u.armed = 0;
+    }
+    if (strcmp(r->verb, "hello") == 0) {
+        settle_hello();
+        publish();
+    } else if (strcmp(r->verb, "check") == 0) {
+        if (busy() || strcmp(u.state, "ready") == 0) {
+            publish();
+            return;
+        }
+        stop_job();
+        u.done = u.total = 0;
+        if (start_resolve(P_CHECK)) {
+            set_state("checking", "-");
+        }
+    } else if (strcmp(r->verb, "update") == 0) {
+        if (strcmp(u.kind, "managed") != 0) {
+            set_state("failed", u.kind);
+            return;
+        }
+        if (busy() || (strcmp(u.state, "ready") == 0 && strcmp(u.available, r->tag) == 0)) {
+            publish();
+            return;
+        }
+        stop_job();
+        drop_work();
+        strcpy(u.approved, r->tag);
+        strcpy(u.available, r->tag);
+        u.done = u.total = 0;
+        if (start_resolve(P_RESOLVE)) {
+            set_state("downloading", "-");
+        }
+    } else if (strcmp(r->verb, "cancel") == 0) {
+        if (busy() || strcmp(u.state, "ready") == 0) {
+            stop_job();
+            drop_work();
+            u.done = u.total = 0;
+            set_state(u.available[0] ? "available" : "idle", "-");
+        } else {
+            publish();
+        }
+    } else if (strcmp(r->verb, "restart") == 0) {
+        u.armed = strcmp(u.state, "ready") == 0 && u.work[0] && strcmp(u.target, r->tag) == 0;
+        publish();
+    }
+}
+
+static void helper(void) {
+    signal(SIGPIPE, SIG_IGN);
+    take_outcome();
+    recover();
+    publish();
+    for (;;) {
+        if (!game_running()) {
+            // The game's last request still counts: a quit after a cancel is only a quit.
+            Request last;
+            if (read_request(&last) && last.seq > u.seq) {
+                handle(&last);
+            }
+            stop_job();
+            if (u.pending == PENDING_WATCH) {
+                roll_back();
+            }
+            if (u.armed && strcmp(u.state, "ready") == 0) {
+                swap_and_restart();
+            }
+            drop_work();
+            remove_tree(u.channel);
+            _exit(0);
+        }
+        poll_job();
+        Request r;
+        if (read_request(&r) && r.seq > u.seq) {
+            handle(&r);
+        }
+        struct pollfd pfd = {.fd = u.job_fd, .events = POLLIN};
+        poll(&pfd, u.job_fd >= 0 ? 1 : 0, 200);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------------------------
+
 int ramshoot_update_start(const char *install, int argc, char **argv, char token[RAMSHOOT_UPDATE_TOKEN_LEN + 1]) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "--headless") == 0 ||
@@ -1205,6 +1671,7 @@ int ramshoot_update_start(const char *install, int argc, char **argv, char token
         }
     }
     memset(&u, 0, sizeof u);
+    u.lock_fd = -1;
     if (!realpath(install, u.install)) {
         return 0;
     }
@@ -1227,7 +1694,12 @@ int ramshoot_update_start(const char *install, int argc, char **argv, char token
         return 0;
     }
 
-    u.kind = classify();
+    u.kind = classify(u.installed);
+    struct stat st;
+    if (lstat(u.install, &st) == 0) {
+        u.install_dev = st.st_dev;
+        u.install_ino = st.st_ino;
+    }
     u.state = "idle";
     u.reason = "-";
     u.argc = argc;

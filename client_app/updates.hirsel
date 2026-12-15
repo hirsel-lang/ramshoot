@@ -71,14 +71,8 @@ fn update_link_job(take args: (Dir, Clock, Receiver[Bytes], Sender[Bytes])) wait
     }
 }
 
-/// The link to the updater named on the command line, or none for a copy started without one.
-fn open_update_link(
-    tasks: Tasks,
-    clk: Clock,
-    temporary: Dir,
-    token: Option[String],
-) -> UpdateLink waits {
-    let mut link = UpdateLink(
+fn no_update_link() -> UpdateLink {
+    UpdateLink(
         worker: None,
         seq: 0u64,
         waiting: 0u64,
@@ -87,13 +81,31 @@ fn open_update_link(
         restart_seq: 0u64,
         sheet_open: false,
     )
+}
+
+/// A link over a running worker. Its first request tells the updater this game started, which
+/// settles a restart into it.
+fn greet_update_link(take worker: UpdateWorker, now: u64) -> UpdateLink {
+    let mut link = no_update_link()
+    link.worker = Some(take worker)
+    let _ = send_update_request(mut link, "hello", "", now)
+    link
+}
+
+/// The link to the updater named on the command line, or none for a copy started without one.
+fn open_update_link(
+    tasks: Tasks,
+    clk: Clock,
+    temporary: Dir,
+    token: Option[String],
+) -> UpdateLink waits {
     let Some(token) = token else {
-        return link
+        return no_update_link()
     }
     let mut name = string.from("ramshoot-update-")
     string.push(mut name, token)
     let Ok(dir) = std.dir.narrow(temporary, name) else {
-        return link
+        return no_update_link()
     }
     let (take requests, take inbox): (Sender[Bytes], Receiver[Bytes]) = channel.new(4u64)
     let (take outbox, take statuses): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
@@ -103,13 +115,10 @@ fn open_update_link(
         (dir, clk, take inbox, take outbox),
         update_link_job,
     )
-    link
-        .worker = Some(UpdateWorker(
-        requests: take requests,
-        statuses: take statuses,
-        worker: take worker,
-    ))
-    link
+    greet_update_link(
+        UpdateWorker(requests: take requests, statuses: take statuses, worker: take worker),
+        host.mono_ns(clk),
+    )
 }
 
 fn close_update_link(take link: UpdateLink) waits {
@@ -157,6 +166,10 @@ fn update_problem(word: String) -> Option[client_hud.UpdateProblem] noalloc {
         "modified" => Some(UpdateModified),
         "changed" => Some(UpdateChanged),
         "disk" => Some(UpdateDisk),
+        "swap" => Some(UpdateCannotReplace),
+        "handoff" => Some(UpdateDidNotStart),
+        "stopped" => Some(UpdateInterrupted),
+        "system" => Some(UpdateSystem),
         "ahead" => Some(UpdateAhead),
         "protected" | "portable" | "dev" => Some(UpdateNotManaged),
         _ => None,
@@ -309,13 +322,6 @@ fn tick_update_link(
     if option.is_none(link.worker) {
         return false
     }
-    if sheet_open && !link.sheet_open {
-        let _ = send_update_request(mut link, "check", "", now)
-    }
-    if !sheet_open {
-        link.restart_wanted = false
-    }
-    link.sheet_open = sheet_open
     let mut answered = 0u64
     if let Some(worker) = link.worker {
         while let Ok(take raw) = channel.try_receive(worker.statuses) {
@@ -330,24 +336,39 @@ fn tick_update_link(
     if answered >= link.waiting {
         link.waiting = 0u64
     }
+    // What the last restart left stays on the sheet until the player asks again.
+    let outcome = state.stage == UpdateFailed && link.seq == 1u64
+    if sheet_open && !link.sheet_open && !outcome {
+        let _ = send_update_request(mut link, "check", "", now)
+    }
+    if !sheet_open {
+        link.restart_wanted = false
+    }
+    link.sheet_open = sheet_open
     if link.restart_seq != 0u64 && answered >= link.restart_seq {
         let agreed = state.stage == UpdateReady && answered == link.restart_seq
         link.restart_seq = 0u64
         link.restart_wanted = false
         if agreed {
-            if in_lobby {
+            if in_lobby && sheet_open {
                 state.stage = UpdateRestarting
                 return true
             }
-            // The player left the lobby before the updater agreed: disarm it, so quitting later
-            // stays a quit.
+            // The player closed the sheet or left the lobby before the updater agreed: disarm it,
+            // so quitting later stays a quit.
             let _ = send_update_request(mut link, "cancel", "", now)
         }
     }
     if link.waiting != 0u64 && now - link.waiting_since_ns > UPDATE_ANSWER_NS {
+        let restarting = link.restart_seq != 0u64
         link.waiting = 0u64
         link.restart_seq = 0u64
         link.restart_wanted = false
+        if restarting {
+            // A late agreement must not turn the next quit into a restart.
+            let _ = send_update_request(mut link, "cancel", "", now)
+            link.waiting = 0u64
+        }
         state.stage = UpdateFailed
         state.problem = UpdaterGone
         return false
