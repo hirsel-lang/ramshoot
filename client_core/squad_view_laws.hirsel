@@ -1,1 +1,213 @@
-// Wave 4 — reserved for squad_view laws.
+// Laws for `client_core/squad_view.hirsel`: 4-page roster staging & atomic swap, stale mutation
+// gating, 250 ms command retry, +250 order bonus dedup, and visibility-safe DeploySelect 3D
+// preview resolution under `bound bytes 0`.
+fn sample_roster_page(version: u32, page: u8) -> game_rules.RosterPage noalloc {
+    let mut rows = [empty_squad_row(); 8]
+    if page == 0u8 {
+        rows[
+            0
+        ] = game_rules.SquadRow(
+            leader: 0u8,
+            locked: false,
+            members: [0u8, 2u8, game_rules.WAVE_NONE, game_rules.WAVE_NONE, game_rules.WAVE_NONE],
+        )
+        rows[
+            1
+        ] = game_rules.SquadRow(
+            leader: 4u8,
+            locked: true,
+            members: [
+                4u8,
+                game_rules.WAVE_NONE,
+                game_rules.WAVE_NONE,
+                game_rules.WAVE_NONE,
+                game_rules.WAVE_NONE,
+            ],
+        )
+    }
+    game_rules.RosterPage(version: version, page: page, squads: rows)
+}
+
+@test
+fn law_squad_view_staging_swap_retry_and_order_bonus() -> Result[(), String] {
+    let proof = bound bytes 0 {
+        let mut st = new_squad_view(game_rules.TEAM_A_U8)
+        assert(!squad_view_can_mutate(st))
+        // Ingest pages 0..2 -> still staged, not committed yet.
+        assert(!squad_view_ingest_page(mut st, sample_roster_page(1u32, 0u8)))
+        assert(!squad_view_ingest_page(mut st, sample_roster_page(1u32, 1u8)))
+        assert(!squad_view_ingest_page(mut st, sample_roster_page(1u32, 2u8)))
+        assert(!squad_view_can_mutate(st))
+        // Page 3 completes version 1 -> atomic swap enables mutations.
+        assert(squad_view_ingest_page(mut st, sample_roster_page(1u32, 3u8)))
+        assert(squad_view_can_mutate(st))
+        assert(st.committed.version == 1u32)
+        assert(squad_view_find_player_row(st.committed, 0u8) == Some(0u8))
+        assert(squad_view_is_leader(st.committed, 0u8))
+        assert(!squad_view_is_leader(st.committed, 2u8))
+
+        // Local preflight blocks joining locked squad row 1.
+        assert(option.is_none(squad_view_request_join(mut st, 2u8, 1u8, 1000000000u64)))
+        // Leader 0 requests lock on squad 0 -> serializes mutation (second request blocked until reply).
+        let cmd = option.unwrap(squad_view_request_lock(mut st, 0u8, true, 1000000000u64))
+        assert(cmd.op == game_rules.LockSquad && cmd.argument == 1u8 && cmd.generation == 1u32)
+        assert(!squad_view_can_mutate(st))
+        assert(option.is_none(squad_view_request_leave(mut st, 0u8, 1050000000u64)))
+
+        // Retry at 100 ms returns None; retry at 250 ms returns identical command body.
+        assert(option.is_none(squad_view_poll_retry(mut st, 1100000000u64)))
+        let retry = option.unwrap(squad_view_poll_retry(mut st, 1250000000u64))
+        assert(retry == cmd)
+
+        // Stale reply clears pending and disables mutations until version 2 arrives.
+        assert(squad_view_apply_reply(
+            mut st,
+            game_rules.CommandResult(
+                op: cmd.op,
+                request: cmd.request,
+                status: game_rules.CommandStale,
+            ),
+        ))
+        assert(!squad_view_can_mutate(st))
+
+        // Order bonus +250 surfaces once per sequence and expires cleanly.
+        assert(squad_view_note_order_bonus(mut st, 7u32, game_rules.SCORE_SQUAD_ORDER_BONUS))
+        assert(!squad_view_note_order_bonus(mut st, 7u32, game_rules.SCORE_SQUAD_ORDER_BONUS))
+        assert(st.order_bonus_delta == 250u32 && st.order_bonus_ticks == ORDER_BONUS_SHOW_TICKS)
+        for _ in 0u16 .. ORDER_BONUS_SHOW_TICKS {
+            squad_view_tick_bonus(mut st)
+        }
+        assert(st.order_bonus_delta == 0u32 && st.order_bonus_ticks == 0u16)
+        true
+    }
+    if result.unwrap_or(proof, false) {
+        Ok(())
+    } else {
+        Error("squad_view staging/retry/bonus law failed or allocated")
+    }
+}
+
+@test
+fn law_deploy_preview_resolver_enforces_visibility_combat_and_staleness() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(19u64)
+    let mut hm = new_hud_model(0u16, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, 60u32, layout)
+    hm.vm.local_squad = 0u8
+    hm.vm.active_flags = 5u8
+    hm.vm.flags[0].id = 0u8
+    hm.vm.flags[0].owner_team = game_rules.TEAM_A_U8
+    hm.vm.flags[0].pos_x = layout.flags[0].pos.x
+    hm.vm.flags[0].pos_z = layout.flags[0].pos.z
+    hm.vm.flags[0].contested = false
+    hm.vm.squad_spawn.valid = true
+    hm.vm.squad_spawn.team = game_rules.TEAM_A_U8
+    hm.vm.squad_spawn.leader_id = 2u16
+    hm.vm.squad_spawn.leader_alive = true
+    hm.vm.squad_spawn.leader_in_combat = false
+    hm.vm.squad_spawn.beacon = true
+    hm.vm.squad_spawn.beacon_x = 30.0f32
+    hm.vm.squad_spawn.beacon_y = 4.0f32
+    hm.vm.squad_spawn.beacon_z = 35.0f32
+    hm.vm.net.snapshot_age_ms = 16u64
+
+    let mut iv = new_interp_view()
+    // Squadmate 2 (leader, alive), squadmate 4 (non-leader, alive), enemy 5 (alive).
+    iv.count = 5u8
+    iv.entities[0] = empty_remote_render()
+    iv.entities[0].entity_id = 2u16
+    iv.entities[0].team = game_rules.TEAM_A_U8
+    iv.entities[0].squad_id = 0u8
+    iv.entities[0].life_state = game_rules.LIFE_ALIVE
+    iv.entities[0].x = 40.0f32
+    iv.entities[0].y = 4.0f32
+    iv.entities[0].z = 40.0f32
+
+    iv.entities[1] = empty_remote_render()
+    iv.entities[1].entity_id = 4u16
+    iv.entities[1].team = game_rules.TEAM_A_U8
+    iv.entities[1].squad_id = 0u8
+    iv.entities[1].life_state = game_rules.LIFE_ALIVE
+    iv.entities[1].x = 50.0f32
+    iv.entities[1].y = 4.0f32
+    iv.entities[1].z = 50.0f32
+
+    iv.entities[2] = empty_remote_render()
+    iv.entities[2].entity_id = 5u16
+    iv.entities[2].team = game_rules.TEAM_B_U8
+    iv.entities[2].squad_id = 32u8
+    iv.entities[2].life_state = game_rules.LIFE_ALIVE
+    iv.entities[2].x = 60.0f32
+    iv.entities[2].y = 4.0f32
+    iv.entities[2].z = 60.0f32
+
+    // Downed squadmate 6 and same-team player 8 from another squad.
+    iv.entities[3] = empty_remote_render()
+    iv.entities[3].entity_id = 6u16
+    iv.entities[3].team = game_rules.TEAM_A_U8
+    iv.entities[3].squad_id = 0u8
+    iv.entities[3].life_state = game_rules.LIFE_DOWNED
+    iv.entities[3].x = 44.0f32
+    iv.entities[3].y = 4.0f32
+    iv.entities[3].z = 44.0f32
+
+    iv.entities[4] = empty_remote_render()
+    iv.entities[4].entity_id = 8u16
+    iv.entities[4].team = game_rules.TEAM_A_U8
+    iv.entities[4].squad_id = 1u8
+    iv.entities[4].life_state = game_rules.LIFE_ALIVE
+    iv.entities[4].x = 46.0f32
+    iv.entities[4].y = 4.0f32
+    iv.entities[4].z = 46.0f32
+
+    // Occupied friendly vehicle at slot 0.
+    iv.vehicles[0] = empty_vehicle_render()
+    iv.vehicles[0].active = true
+    iv.vehicles[0].destroyed = false
+    iv.vehicles[0].team = game_rules.TEAM_A_U8
+    iv.vehicles[0].occupied_mask = 1u8
+    iv.vehicles[0].x = 70.0f32
+    iv.vehicles[0].y = 4.0f32
+    iv.vehicles[0].z = 70.0f32
+
+    let proof = bound bytes 0 {
+        // Any visible squadmate (leader or non-leader), owned flag, beacon, and occupied friendly
+        // vehicle resolve cleanly; enemy entity is refused.
+        assert(option.is_some(resolve_deploy_preview(hm.vm, iv, layout, PreviewSquadmate(2u16))))
+        assert(option.is_some(resolve_deploy_preview(hm.vm, iv, layout, PreviewSquadmate(4u16))))
+        assert(option.is_none(resolve_deploy_preview(hm.vm, iv, layout, PreviewSquadmate(5u16))))
+        // Downed squadmates, other squads, players outside the replicated set and the local
+        // player never resolve.
+        assert(option.is_none(resolve_deploy_preview(hm.vm, iv, layout, PreviewSquadmate(6u16))))
+        assert(option.is_none(resolve_deploy_preview(hm.vm, iv, layout, PreviewSquadmate(8u16))))
+        assert(option.is_none(resolve_deploy_preview(hm.vm, iv, layout, PreviewSquadmate(10u16))))
+        assert(option.is_none(resolve_deploy_preview(hm.vm, iv, layout, PreviewSquadmate(0u16))))
+        assert(option.is_some(resolve_deploy_preview(hm.vm, iv, layout, PreviewFlag(0u8))))
+        assert(option.is_some(resolve_deploy_preview(hm.vm, iv, layout, PreviewBeacon)))
+        assert(option
+            .is_some(resolve_deploy_preview(hm.vm, iv, layout, PreviewFriendlyVehicle(0u8))))
+        // Combat denial drops leader preview while non-leader squadmate stays previewable.
+        hm.vm.squad_spawn.leader_in_combat = true
+        assert(option.is_none(resolve_deploy_preview(hm.vm, iv, layout, PreviewSquadmate(2u16))))
+        assert(option.is_some(resolve_deploy_preview(hm.vm, iv, layout, PreviewSquadmate(4u16))))
+        // Contested flag drops preview.
+        hm.vm.flags[0].contested = true
+        assert(option.is_none(resolve_deploy_preview(hm.vm, iv, layout, PreviewFlag(0u8))))
+        // Stale individual entity pose drops that actor's preview while fresh vehicle stays valid.
+        iv.server_est_tick = 200.0
+        iv.entities[1].base_tick = 100u32
+        iv.vehicles[0].sample_tick = 195u32
+        assert(option.is_none(resolve_deploy_preview(hm.vm, iv, layout, PreviewSquadmate(4u16))))
+        assert(option
+            .is_some(resolve_deploy_preview(hm.vm, iv, layout, PreviewFriendlyVehicle(0u8))))
+        // Stale world drops every preview immediately.
+        hm.vm.net.snapshot_age_ms = STALE_WORLD_MS
+        assert(option
+            .is_none(resolve_deploy_preview(hm.vm, iv, layout, PreviewFriendlyVehicle(0u8))))
+        assert(option.is_none(resolve_deploy_preview(hm.vm, iv, layout, PreviewBeacon)))
+        true
+    }
+    if result.unwrap_or(proof, false) {
+        Ok(())
+    } else {
+        Error("deploy preview resolver law failed or allocated")
+    }
+}

@@ -1,1 +1,615 @@
-// Wave 4 — reserved for squad_view.
+// Client-side team squad roster staging, serialized roster mutation commands with 250 ms retry,
+// +250 squad order bonus surfacing, and live permitted DeploySelect 3D preview target resolution.
+// All hot paths are allocation-free (`noalloc` / `bound bytes 0`).
+pub const SQUAD_VIEW_PAGES: u8 = 4u8
+
+pub const SQUAD_VIEW_PAGE_MASK: u8 = 15u8
+
+pub const SQUAD_VIEW_MAX_RETRIES: u8 = 12u8
+
+pub const ORDER_BONUS_SHOW_TICKS: u16 = 240u16
+
+/// One in-flight serialized squad management command awaiting its `CommandResult` reply.
+pub type PendingSquadCommand: key + cross {
+    cmd: game_rules.WaveCommand,
+    sent_ns: u64,
+    retries: u8,
+}
+
+/// Complete client squad roster & command state for own team (32 squads across 4 staged pages).
+pub type SquadViewState: key + cross {
+    committed: SquadRosterView,
+    staging_version: u32,
+    staging_mask: u8,
+    staging_squads: Inline[game_rules.SquadRow, 32],
+    next_request: Inline[u16, 5],
+    pending: Option[PendingSquadCommand],
+    last_reply: Option[game_rules.CommandResult],
+    /// Nonzero while a fresh +250 squad order completion bonus is surfaced on the HUD/panel.
+    order_bonus_delta: u32,
+    order_bonus_ticks: u16,
+    last_order_event_seq: u32,
+}
+
+pub fn empty_squad_row() -> game_rules.SquadRow noalloc {
+    game_rules.SquadRow(
+        leader: game_rules.WAVE_NONE,
+        locked: false,
+        members: [game_rules.WAVE_NONE; 5],
+    )
+}
+
+pub fn empty_squad_roster_view(team: u8) -> SquadRosterView noalloc {
+    SquadRosterView(team: team, version: 0u32, current: false, squads: [empty_squad_row(); 32])
+}
+
+pub fn new_squad_view(team: u8) -> SquadViewState noalloc {
+    SquadViewState(
+        committed: empty_squad_roster_view(team),
+        staging_version: 0u32,
+        staging_mask: 0u8,
+        staging_squads: [empty_squad_row(); 32],
+        next_request: [1u16; 5],
+        pending: None,
+        last_reply: None,
+        order_bonus_delta: 0u32,
+        order_bonus_ticks: 0u16,
+        last_order_event_seq: 0u32,
+    )
+}
+
+/// Clears staged pages and pending commands on team or match epoch change.
+pub fn squad_view_reset_team(mut st: SquadViewState, team: u8) noalloc {
+    st.committed = empty_squad_roster_view(team)
+    st.staging_version = 0u32
+    st.staging_mask = 0u8
+    st.staging_squads = [empty_squad_row(); 32]
+    st.pending = None
+    st.last_reply = None
+    st.order_bonus_delta = 0u32
+    st.order_bonus_ticks = 0u16
+}
+
+fn squad_view_op_index(op: game_rules.CommandOp) -> Option[u64] noalloc {
+    match op {
+        CreateSquad => Some(0u64),
+        JoinSquad => Some(1u64),
+        LeaveSquad => Some(2u64),
+        LockSquad => Some(3u64),
+        PromotePlayer => Some(4u64),
+        _ => None,
+    }
+}
+
+fn alloc_squad_request(mut st: SquadViewState, op_idx: u64) -> u16 noalloc {
+    let req = st.next_request[op_idx]
+    let next = int.wrapping_add(req, 1u16)
+    st.next_request[op_idx] = if next == 0u16 {
+        1u16
+    } else {
+        next
+    }
+    req
+}
+
+/// Stages one Tag 5 `RosterPage` (`page` in 0..3) and atomically swaps `committed` once all
+/// four pages for `page.version` have arrived. Returns `true` on atomic swap.
+pub fn squad_view_ingest_page(mut st: SquadViewState, page: game_rules.RosterPage) -> bool noalloc {
+    if page.version == 0u32 || page.page >= SQUAD_VIEW_PAGES {
+        return false
+    }
+    if st.committed.current && page.version < st.committed.version {
+        return false
+    }
+    if st.committed.current && page.version == st.committed.version {
+        return false
+    }
+    if page.version != st.staging_version {
+        if st.staging_version != 0u32 && page.version < st.staging_version {
+            return false
+        }
+        st.staging_version = page.version
+        st.staging_mask = 0u8
+        st.staging_squads = [empty_squad_row(); 32]
+    }
+    let row_base: u64 = (int.widen(page.page) : u64) * 8u64
+    for i in 0u64 .. 8u64 {
+        st.staging_squads[row_base + i] = page.squads[i]
+    }
+    st.staging_mask = st.staging_mask | (1u8 << page.page)
+    if st.staging_mask == SQUAD_VIEW_PAGE_MASK {
+        st
+            .committed = SquadRosterView(
+            team: st.committed.team,
+            version: st.staging_version,
+            current: true,
+            squads: st.staging_squads,
+        )
+        st.staging_version = 0u32
+        st.staging_mask = 0u8
+        return true
+    }
+    false
+}
+
+/// True only when a complete roster version is committed and no roster mutation is in flight.
+pub fn squad_view_can_mutate(st: SquadViewState) -> bool noalloc {
+    st.committed.current && st.committed.version != 0u32 && option.is_none(st.pending)
+}
+
+pub fn squad_view_squad_id(team: u8, row_index: u8) -> u8 noalloc {
+    let base = game_rules.squad_team_base(team)
+    if base >= game_rules.MAX_SQUADS || row_index >= 32u8 {
+        return game_rules.UNASSIGNED_SQUAD
+    }
+    int.truncate(base) + row_index
+}
+
+pub fn squad_view_member_count(row: game_rules.SquadRow) -> u8 noalloc {
+    let mut n = 0u8
+    for id in row.members {
+        if id != game_rules.WAVE_NONE {
+            n += 1u8
+        }
+    }
+    n
+}
+
+pub fn squad_view_find_player_row(roster: SquadRosterView, player_id: u8) -> Option[u8] noalloc {
+    if player_id >= 254u8 {
+        return None
+    }
+    for r in 0u64 .. 32u64 {
+        let row = roster.squads[r]
+        for id in row.members {
+            if id == player_id {
+                return Some(int.truncate(r))
+            }
+        }
+    }
+    None
+}
+
+pub fn squad_view_is_leader(roster: SquadRosterView, player_id: u8) -> bool noalloc {
+    let Some(row_idx) = squad_view_find_player_row(roster, player_id) else {
+        return false
+    }
+    roster.squads[int.widen(row_idx)].leader == player_id
+}
+
+fn queue_squad_command(
+    mut st: SquadViewState,
+    op: game_rules.CommandOp,
+    argument: u8,
+    target: u8,
+    now_ns: u64,
+) -> Option[game_rules.WaveCommand] noalloc {
+    if !squad_view_can_mutate(st) {
+        return None
+    }
+    let op_idx = squad_view_op_index(op)?
+    let req = alloc_squad_request(mut st, op_idx)
+    let cmd = game_rules.WaveCommand(
+        request: req,
+        op: op,
+        argument: argument,
+        target: target,
+        generation: st.committed.version,
+        round_id: 0u64,
+    )
+    st.pending = Some(PendingSquadCommand(cmd: cmd, sent_ns: now_ns, retries: 0u8))
+    Some(cmd)
+}
+
+pub fn squad_view_request_create(
+    mut st: SquadViewState,
+    now_ns: u64,
+) -> Option[game_rules.WaveCommand] noalloc {
+    if !squad_view_can_mutate(st) {
+        return None
+    }
+    // Preflight that at least one empty team squad exists locally.
+    let mut has_empty = false
+    for r in 0u64 .. 32u64 {
+        if squad_view_member_count(st.committed.squads[r]) == 0u8 {
+            has_empty = true
+            break
+        }
+    }
+    if !has_empty {
+        return None
+    }
+    queue_squad_command(mut st, game_rules.CreateSquad, 0u8, game_rules.WAVE_NONE, now_ns)
+}
+
+pub fn squad_view_request_join(
+    mut st: SquadViewState,
+    local_id: u8,
+    target_row: u8,
+    now_ns: u64,
+) -> Option[game_rules.WaveCommand] noalloc {
+    if !squad_view_can_mutate(st) || target_row >= 32u8 {
+        return None
+    }
+    let row = st.committed.squads[int.widen(target_row)]
+    let count = squad_view_member_count(row)
+    if count >= 5u8 || (count > 0u8 && row.locked) {
+        return None
+    }
+    if squad_view_find_player_row(st.committed, local_id) == Some(target_row) {
+        return None
+    }
+    let sid = squad_view_squad_id(st.committed.team, target_row)
+    if sid == game_rules.UNASSIGNED_SQUAD {
+        return None
+    }
+    queue_squad_command(mut st, game_rules.JoinSquad, 0u8, sid, now_ns)
+}
+
+pub fn squad_view_request_leave(
+    mut st: SquadViewState,
+    local_id: u8,
+    now_ns: u64,
+) -> Option[game_rules.WaveCommand] noalloc {
+    if !squad_view_can_mutate(st)
+        || option.is_none(squad_view_find_player_row(st.committed, local_id)) {
+        return None
+    }
+    queue_squad_command(mut st, game_rules.LeaveSquad, 0u8, game_rules.WAVE_NONE, now_ns)
+}
+
+pub fn squad_view_request_lock(
+    mut st: SquadViewState,
+    local_id: u8,
+    locked: bool,
+    now_ns: u64,
+) -> Option[game_rules.WaveCommand] noalloc {
+    if !squad_view_can_mutate(st) || !squad_view_is_leader(st.committed, local_id) {
+        return None
+    }
+    let arg = if locked {
+        1u8
+    } else {
+        0u8
+    }
+    queue_squad_command(mut st, game_rules.LockSquad, arg, game_rules.WAVE_NONE, now_ns)
+}
+
+pub fn squad_view_request_promote(
+    mut st: SquadViewState,
+    local_id: u8,
+    target_id: u8,
+    now_ns: u64,
+) -> Option[game_rules.WaveCommand] noalloc {
+    if !squad_view_can_mutate(st) || target_id == local_id || target_id >= 254u8 {
+        return None
+    }
+    let Some(my_row) = squad_view_find_player_row(st.committed, local_id) else {
+        return None
+    }
+    let row = st.committed.squads[int.widen(my_row)]
+    if row.leader != local_id {
+        return None
+    }
+    let mut in_squad = false
+    for id in row.members {
+        if id == target_id {
+            in_squad = true
+            break
+        }
+    }
+    if !in_squad {
+        return None
+    }
+    queue_squad_command(mut st, game_rules.PromotePlayer, 0u8, target_id, now_ns)
+}
+
+/// Retries the identical in-flight squad command every `COMMAND_RETRY_NS` (250 ms) until a reply
+/// arrives or `SQUAD_VIEW_MAX_RETRIES` is exhausted.
+pub fn squad_view_poll_retry(
+    mut st: SquadViewState,
+    now_ns: u64,
+) -> Option[game_rules.WaveCommand] noalloc {
+    let Some(p) = st.pending else {
+        return None
+    }
+    if now_ns < p.sent_ns + game_rules.COMMAND_RETRY_NS {
+        return None
+    }
+    if p.retries >= SQUAD_VIEW_MAX_RETRIES {
+        st.pending = None
+        return None
+    }
+    st.pending = Some(PendingSquadCommand(cmd: p.cmd, sent_ns: now_ns, retries: p.retries + 1u8))
+    Some(p.cmd)
+}
+
+/// Applies a server Tag 2 `CommandResult` reply. Clears matching pending mutation; on stale
+/// version, disables further mutations until a fresh complete roster swaps in.
+pub fn squad_view_apply_reply(
+    mut st: SquadViewState,
+    reply: game_rules.CommandResult,
+) -> bool noalloc {
+    let Some(p) = st.pending else {
+        return false
+    }
+    if p.cmd.op != reply.op || p.cmd.request != reply.request {
+        return false
+    }
+    st.pending = None
+    st.last_reply = Some(reply)
+    if reply.status == game_rules.CommandStale {
+        st.committed.current = false
+    }
+    true
+}
+
+/// Surfaces a +250 squad order completion bonus once per distinct completion sequence.
+pub fn squad_view_note_order_bonus(mut st: SquadViewState, seq: u32, bonus: u32) -> bool noalloc {
+    if bonus == 0u32 || seq == 0u32 || seq == st.last_order_event_seq {
+        return false
+    }
+    st.last_order_event_seq = seq
+    st.order_bonus_delta = bonus
+    st.order_bonus_ticks = ORDER_BONUS_SHOW_TICKS
+    true
+}
+
+pub fn squad_view_tick_bonus(mut st: SquadViewState) noalloc {
+    if st.order_bonus_ticks > 0u16 {
+        st.order_bonus_ticks -= 1u16
+        if st.order_bonus_ticks == 0u16 {
+            st.order_bonus_delta = 0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DeploySelect 3D Squad-Spawn Preview target & permitted live-state resolver
+// ---------------------------------------------------------------------------------------------
+/// Hovered / selected spawn preview source during `DeploySelect`. Any visible squadmate may be
+/// previewed; actual spawning remains restricted to legal targets (HQ, owned flag, leader, beacon,
+/// squad vehicle).
+pub type DeployPreviewTarget: key + cross =
+    PreviewNone
+    | PreviewSquadmate(u16)
+    | PreviewFlag(u8)
+    | PreviewBeacon
+    | PreviewFriendlyVehicle(u8)
+
+/// Resolved world-space camera anchor for a permitted live preview source.
+pub type DeployPreviewAnchor: cross {
+    pivot: math3d.Vec3,
+    heading_rad: f32,
+    distance_m: f32,
+    shoulder_right_m: f32,
+    pitch_rad: f32,
+    orbit: bool,
+}
+
+const PREVIEW_POSE_STALE_TICKS: f64 = 60.0
+
+fn vehicle_occupied(occupied_mask: u8) -> bool noalloc {
+    occupied_mask != 0u8
+}
+
+fn pose_tick_stale(est_tick: f64, sample_tick: u32) -> bool noalloc {
+    if sample_tick == 0u32 || est_tick <= 0.0 {
+        return false
+    }
+    let sample_f: f64 = float.from_int(sample_tick)
+    est_tick > sample_f + PREVIEW_POSE_STALE_TICKS
+}
+
+/// Resolves a `DeployPreviewTarget` strictly from live permitted client state (`HudViewModel` +
+/// `InterpView`). Returns `None` on stale world or actor pose, missing pose, death, combat denial,
+/// or unauthorized / enemy targets so the camera falls back to the tactical map overview without
+/// leaking remote visibility.
+pub fn resolve_deploy_preview(
+    vm: HudViewModel,
+    iv: InterpView,
+    layout: conquest_map.ConquestMapLayout,
+    target: DeployPreviewTarget,
+) -> Option[DeployPreviewAnchor] noalloc {
+    if world_stale(vm.net) || vm.local_team == game_rules.TEAM_NONE_U8 {
+        return None
+    }
+    match target {
+        PreviewNone => None,
+        PreviewSquadmate(pid) => {
+            if vm.local_squad == game_rules.UNASSIGNED_SQUAD || pid == vm.local_id {
+                return None
+            }
+            if vm.squad_spawn.valid
+                && vm.squad_spawn.team == vm.local_team
+                && pid == vm.squad_spawn.leader_id
+                && (!vm.squad_spawn.leader_alive || vm.squad_spawn.leader_in_combat) {
+                return None
+            }
+            for i in 0u64 .. int.widen(iv.count) {
+                let e = iv.entities[i]
+                if e.entity_id != pid {
+                    continue
+                }
+                if e.team != vm.local_team
+                    || e.squad_id != vm.local_squad
+                    || e.life_state != game_rules.LIFE_ALIVE
+                    || pose_tick_stale(iv.server_est_tick, e.base_tick) {
+                    return None
+                }
+                if e.vehicle_id >= server.SERVER_VEHICLE_ENTITY_BASE {
+                    let vi: u64 = int.widen(e.vehicle_id - server.SERVER_VEHICLE_ENTITY_BASE)
+                    if vi < MAX_REPLICATED_VEHICLES {
+                        let v = iv.vehicles[vi]
+                        if v.active
+                            && !v.destroyed
+                            && v.team == vm.local_team
+                            && !pose_tick_stale(iv.server_est_tick, v.sample_tick) {
+                            let (pivot, dist) = chase_frame(v.kind, math3d.vec3.new(v.x, v.y, v.z))
+                            return Some(DeployPreviewAnchor(
+                                pivot: pivot,
+                                heading_rad: hull_heading_rad(v.rotation),
+                                distance_m: dist,
+                                shoulder_right_m: 0.6f32,
+                                pitch_rad: -0.26f32,
+                                orbit: false,
+                            ))
+                        }
+                    }
+                    return None
+                }
+                let eye_h = server.stance_eye_height_m(e.stance)
+                let yaw = server.u16_angle_to_rad(e.yaw_q16)
+                return Some(DeployPreviewAnchor(
+                    pivot: math3d.vec3.new(e.x, e.y + eye_h - 0.12f32, e.z),
+                    heading_rad: yaw,
+                    distance_m: 2.8f32,
+                    shoulder_right_m: 0.45f32,
+                    pitch_rad: -0.18f32,
+                    orbit: false,
+                ))
+            }
+            None
+        },
+        PreviewFlag(fid) => {
+            let idx: u64 = int.widen(fid)
+            if idx >= HUD_FLAG_COUNT || !hud_flag_active(vm, idx) {
+                return None
+            }
+            let f = vm.flags[idx]
+            if f.owner_team != vm.local_team || f.contested {
+                return None
+            }
+            let base_y = if idx < 5u64 {
+                layout.flags[idx].pos.y
+            } else {
+                4.0f32
+            }
+            Some(DeployPreviewAnchor(
+                pivot: math3d.vec3.new(f.pos_x, base_y + 2.2f32, f.pos_z),
+                heading_rad: 0.0f32,
+                distance_m: 14.0f32,
+                shoulder_right_m: 0.0f32,
+                pitch_rad: -0.45f32,
+                orbit: true,
+            ))
+        },
+        PreviewBeacon => {
+            if vm.local_squad == game_rules.UNASSIGNED_SQUAD
+                || !vm.squad_spawn.valid
+                || vm.squad_spawn.team != vm.local_team
+                || !vm.squad_spawn.beacon {
+                return None
+            }
+            Some(DeployPreviewAnchor(
+                pivot: math3d.vec3.new(
+                    vm.squad_spawn.beacon_x,
+                    vm.squad_spawn.beacon_y + 1.4f32,
+                    vm.squad_spawn.beacon_z,
+                ),
+                heading_rad: 0.0f32,
+                distance_m: 5.5f32,
+                shoulder_right_m: 0.0f32,
+                pitch_rad: -0.35f32,
+                orbit: true,
+            ))
+        },
+        PreviewFriendlyVehicle(slot) => {
+            let vi: u64 = int.widen(slot)
+            if vi >= MAX_REPLICATED_VEHICLES {
+                return None
+            }
+            let v = iv.vehicles[vi]
+            if !v.active
+                || v.destroyed
+                || v.team != vm.local_team
+                || !vehicle_occupied(v.occupied_mask)
+                || pose_tick_stale(iv.server_est_tick, v.sample_tick) {
+                return None
+            }
+            let (pivot, dist) = chase_frame(v.kind, math3d.vec3.new(v.x, v.y, v.z))
+            Some(DeployPreviewAnchor(
+                pivot: pivot,
+                heading_rad: hull_heading_rad(v.rotation),
+                distance_m: dist,
+                shoulder_right_m: 0.65f32,
+                pitch_rad: -0.26f32,
+                orbit: false,
+            ))
+        },
+    }
+}
+
+pub const DEPLOY_PREVIEW_Z_NEAR: f32 = 0.1f32
+
+pub const DEPLOY_PREVIEW_MIN_REACH_M: f32 = 0.45f32
+
+pub const DEPLOY_PREVIEW_CLEARANCE_M: f32 = 0.25f32
+
+pub const DEPLOY_PREVIEW_CORNER_PAD_M: f32 = 0.14f32
+
+/// Casts center + 4 near-plane corner rays from `pivot` toward `desired_eye` against the voxel
+/// replica and returns the shortest safe unobstructed distance along the camera arm.
+pub fn deploy_preview_probe_open_m(
+    world: voxel.World,
+    pivot: math3d.Vec3,
+    arm_dir: math3d.Vec3,
+    desired_dist: f32,
+    fov_y_deg: f32,
+    aspect: f32,
+) -> f32 noalloc {
+    let look = math3d.vec3.scale(arm_dir, -1.0f32)
+    let world_up = math3d.vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let raw_right = math3d.vec3.cross(look, world_up)
+    let right = if float.gt(math3d.vec3.length(raw_right), 0.001f32) {
+        math3d.vec3.normalize(raw_right)
+    } else {
+        math3d.vec3.new(1.0f32, 0.0f32, 0.0f32)
+    }
+    let up = math3d.vec3.normalize(math3d.vec3.cross(right, look))
+    let half_fov = fov_y_deg * (math3d.PI / 360.0f32)
+    let (sh, ch) = std.float.sin_cos_f32(half_fov)
+    let tan_half = sh / std.float.max_f32(0.05f32, ch)
+    let half_h = DEPLOY_PREVIEW_Z_NEAR * tan_half + DEPLOY_PREVIEW_CORNER_PAD_M
+    let half_w = half_h * aspect + DEPLOY_PREVIEW_CORNER_PAD_M
+    let probe_len = desired_dist + DEPLOY_PREVIEW_CLEARANCE_M
+
+    let mut open = desired_dist
+    let offsets: Inline[
+        (f32, f32),
+        5,
+    ] = [
+        (0.0f32, 0.0f32),
+        (half_w, half_h),
+        (-half_w, half_h),
+        (half_w, -half_h),
+        (-half_w, -half_h),
+    ]
+    for (ox, oy) in offsets {
+        let corner_shift = math3d.vec3.add(math3d.vec3.scale(right, ox), math3d.vec3.scale(up, oy))
+        let origin = math3d.vec3.add(pivot, math3d.vec3.scale(corner_shift, 0.25f32))
+        let target = math3d.vec3.add(
+            math3d.vec3.add(pivot, math3d.vec3.scale(arm_dir, probe_len)),
+            corner_shift,
+        )
+        let ray_vec = math3d.vec3.sub(target, origin)
+        let ray_len = math3d.vec3.length(ray_vec)
+        if float.le(ray_len, 0.001f32) {
+            continue
+        }
+        let hit = physics.voxel_collide.raycast_voxels(
+            world,
+            conquest_map.VOXEL_SIZE_M,
+            math3d.Ray(origin: origin, dir: math3d.vec3.scale(ray_vec, 1.0f32 / ray_len)),
+            ray_len,
+        )
+        if hit.hit {
+            let safe = std.float.max_f32(
+                DEPLOY_PREVIEW_MIN_REACH_M,
+                hit.fraction * ray_len - DEPLOY_PREVIEW_CLEARANCE_M,
+            )
+            open = std.float.min_f32(open, safe)
+        }
+    }
+    open
+}

@@ -104,6 +104,181 @@ pub fn hud_eye_for_camera(camera: CameraParams) -> client_core.HudEye noalloc {
     )
 }
 
+// ---------------------------------------------------------------------------------------------
+// Live 3D Squad-Spawn Camera Preview (DeploySelect — single world camera, zero extra pass)
+// ---------------------------------------------------------------------------------------------
+const DEPLOY_PREVIEW_Z_NEAR: f32 = client_core.DEPLOY_PREVIEW_Z_NEAR
+
+const DEPLOY_PREVIEW_Z_FAR: f32 = 256.0f32
+
+const DEPLOY_PREVIEW_EASE_OUT_MPS: f32 = 6.0f32
+
+const DEPLOY_PREVIEW_ORBIT_RAD_S: f32 = 0.22f32
+
+/// Presentation-side state for the live 3D DeploySelect squad-spawn camera preview.
+/// Tracks the locked preview target and smoothed release reach across frames with zero heap allocs.
+pub type DeployPreviewCameraState: cross {
+    locked_target: client_core.DeployPreviewTarget,
+    reach_m: f32,
+    updated_ns: Option[u64],
+    active: bool,
+}
+
+pub fn new_deploy_preview_camera_state() -> DeployPreviewCameraState noalloc {
+    DeployPreviewCameraState(
+        locked_target: client_core.PreviewNone,
+        reach_m: 0.0f32,
+        updated_ns: None,
+        active: false,
+    )
+}
+
+/// Tactical map overview camera used as the safe fallback when no DeploySelect preview target is
+/// selected, permitted, or in scope. Never reveals remote actors outside visibility scope.
+pub fn deploy_map_overview_camera(
+    layout: conquest_map.ConquestMapLayout,
+    fov_y_deg: f32,
+    viewport_w: u16,
+    viewport_h: u16,
+) -> CameraParams noalloc {
+    let ext_x = (float.from_int(conquest_map.MAP_SIZE_X) : f32) * conquest_map.VOXEL_SIZE_M
+    let ext_z = (float.from_int(conquest_map.MAP_SIZE_Z) : f32) * conquest_map.VOXEL_SIZE_M
+    let _ = layout
+    let w: f32 = float.from_int(order.max(viewport_w, 1u16))
+    let h: f32 = float.from_int(order.max(viewport_h, 1u16))
+    CameraParams(
+        pos_m: math3d.vec3.new(ext_x * 0.5f32, 68.0f32, ext_z * 0.5f32 + 28.0f32),
+        yaw_rad: -math3d.FRAC_PI_2,
+        pitch_rad: -1.18f32,
+        fov_y_deg: fov_y_deg,
+        aspect: w / h,
+        z_near: DEPLOY_PREVIEW_Z_NEAR,
+        z_far: DEPLOY_PREVIEW_Z_FAR,
+        cull_widen_rad: 0.20f32,
+    )
+}
+
+/// Computes the single world camera during `DeploySelect`, reusing `CameraParams` with:
+/// - M6 kill-cam/replay precedence (never overrides active replay).
+/// - Permitted live-state resolution (squadmate, owned flag, beacon, occupied friendly vehicle).
+/// - Zero remote free-look (fixed over-the-shoulder or deterministic tactical orbit only).
+/// - Near-plane 5-ray corner terrain probes with immediate contraction and smoothed release.
+/// - Clean fallback to tactical map overview on missing, stale, dead, or denied targets.
+pub fn deploy_preview_camera(
+    mut state: DeployPreviewCameraState,
+    mut shown: client_core.ShownMatch,
+    input: client_core.ControlState,
+    target: client_core.DeployPreviewTarget,
+    viewport_w: u16,
+    viewport_h: u16,
+    now_ns: u64,
+) -> (CameraParams, bool) noalloc {
+    // M6 replay / kill-cam retains strict precedence until finish or skip.
+    if option.is_some(shown.view.vm.replay) {
+        state.active = false
+        return (match_camera(mut shown, input, viewport_w, viewport_h, now_ns), false)
+    }
+    let w: f32 = float.from_int(order.max(viewport_w, 1u16))
+    let h: f32 = float.from_int(order.max(viewport_h, 1u16))
+    let aspect = w / h
+    let fov = input.settings.hip_fov_y_deg
+    let Some(
+        anchor,
+    ) = client_core.resolve_deploy_preview(
+        shown.view.vm,
+        shown.view.iv,
+        shown.presented.replica.map.layout,
+        target,
+    ) else {
+        state.locked_target = client_core.PreviewNone
+        state.active = false
+        state.updated_ns = Some(now_ns)
+        return (
+            deploy_map_overview_camera(
+                shown.presented.replica.map.layout,
+                fov,
+                viewport_w,
+                viewport_h,
+            ),
+            false,
+        )
+    }
+    let switched = !state.active || state.locked_target != target
+    let dt = match state.updated_ns {
+        Some(
+            prev,
+        ) => std.float.clamp(
+            (float.from_int(now_ns - order.min(now_ns, prev)) : f32) * 0.000000001f32,
+            0.0f32,
+            0.1f32,
+        ),
+        None => 0.0f32,
+    }
+    state.locked_target = target
+    state.updated_ns = Some(now_ns)
+    state.active = true
+
+    // Fixed shoulder orientation or slow deterministic tactical orbit (zero remote free-look).
+    let view_yaw = if anchor.orbit {
+        let t_s = (float.from_int(now_ns / 1000000u64) : f32) * 0.001f32
+        anchor.heading_rad + t_s * DEPLOY_PREVIEW_ORBIT_RAD_S
+    } else {
+        anchor.heading_rad
+    }
+    let look_dir = client_core.view_direction(view_yaw, anchor.pitch_rad)
+    let (sy, cy) = std.float.sin_cos_f32(view_yaw)
+    let right = math3d.vec3.new(-sy, 0.0f32, cy)
+    let raw_arm = math3d.vec3.add(
+        math3d.vec3.scale(look_dir, -anchor.distance_m),
+        math3d.vec3.scale(right, anchor.shoulder_right_m),
+    )
+    let desired_dist = math3d.vec3.length(raw_arm)
+    if float.le(desired_dist, 0.001f32) {
+        return (
+            deploy_map_overview_camera(
+                shown.presented.replica.map.layout,
+                fov,
+                viewport_w,
+                viewport_h,
+            ),
+            false,
+        )
+    }
+    let arm_dir = math3d.vec3.scale(raw_arm, 1.0f32 / desired_dist)
+    let open_m = client_core.deploy_preview_probe_open_m(
+        shown.presented.replica.map.world,
+        anchor.pivot,
+        arm_dir,
+        desired_dist,
+        fov,
+        aspect,
+    )
+    // Immediate contraction on obstruction; smoothed outward release once clear.
+    if switched || float.lt(open_m, state.reach_m) {
+        state.reach_m = open_m
+    } else {
+        state.reach_m = std.float.min_f32(open_m, state.reach_m + DEPLOY_PREVIEW_EASE_OUT_MPS * dt)
+    }
+    let eye = math3d.vec3.add(anchor.pivot, math3d.vec3.scale(arm_dir, state.reach_m))
+    let to_pivot = math3d.vec3.sub(anchor.pivot, eye)
+    let flat = float.sqrt(to_pivot.x * to_pivot.x + to_pivot.z * to_pivot.z)
+    let cam_yaw = std.float.atan2_f32(to_pivot.z, to_pivot.x)
+    let cam_pitch = std.float.atan2_f32(to_pivot.y, std.float.max_f32(0.001f32, flat))
+    (
+        CameraParams(
+            pos_m: eye,
+            yaw_rad: cam_yaw,
+            pitch_rad: cam_pitch,
+            fov_y_deg: fov,
+            aspect: aspect,
+            z_near: DEPLOY_PREVIEW_Z_NEAR,
+            z_far: DEPLOY_PREVIEW_Z_FAR,
+            cull_widen_rad: 0.20f32,
+        ),
+        true,
+    )
+}
+
 /// Result of one shared `step_match_frame` pass.
 pub type MatchFrameStep: cross {
     base_cam: CameraParams,
@@ -1502,5 +1677,189 @@ fn law_live_camera_fov_springs_and_grade_packing() -> Result[(), String] {
         Ok(())
     } else {
         Error("live camera FOV spring, ADS or grade packing diverged")
+    }
+}
+
+@test
+fn law_deploy_preview_camera_probes_contraction_release_no_freelook_and_replay_precedence() -> Result[
+    (),
+    String,
+] {
+    let now = 2000000000u64
+    let mut shown = law_camera_fixture(now)
+    // Open flat floor at y = 4 m (voxel y = 7), with a solid wall that we will slide behind the
+    // squadmate to verify immediate contraction and smoothed release.
+    let mut world = voxel.world_new()
+    for x in 10i32 .. 40i32 {
+        for z in 10i32 .. 40i32 {
+            let _ = voxel.world_set_voxel(mut world, x, 7i32, z, conquest_map.MAT_GROUND)
+        }
+    }
+    shown.presented.replica.map.world = take world
+    shown.view.vm.local_team = game_rules.TEAM_A_U8
+    shown.view.vm.local_squad = 0u8
+    shown.view.vm.net.snapshot_age_ms = 16u64
+    shown.view.vm.squad_spawn.valid = true
+    shown.view.vm.squad_spawn.team = game_rules.TEAM_A_U8
+    shown.view.vm.squad_spawn.leader_id = 2u16
+    shown.view.vm.squad_spawn.leader_alive = true
+    shown.view.vm.squad_spawn.leader_in_combat = false
+
+    shown.view.iv.count = 1u8
+    shown.view.iv.entities[0] = client_core.empty_remote_render()
+    shown.view.iv.entities[0].entity_id = 2u16
+    shown.view.iv.entities[0].team = game_rules.TEAM_A_U8
+    shown.view.iv.entities[0].squad_id = 0u8
+    shown.view.iv.entities[0].life_state = game_rules.LIFE_ALIVE
+    shown.view.iv.entities[0].x = 12.0f32
+    shown.view.iv.entities[0].y = 4.0f32
+    shown.view.iv.entities[0].z = 12.0f32
+    shown.view.iv.entities[0].yaw_q16 = 0u16
+
+    let mut input_a = client_core.new_controls()
+    let mut input_b = client_core.new_controls()
+    input_b.look.yaw = 20000i64
+    input_b.look.pitch = 10000i64
+    let mut state = new_deploy_preview_camera_state()
+
+    // 1. Open preview behind squadmate 2; mouse look changes MUST NOT move camera (zero free-look).
+    let (
+        cam_a,
+        active_a,
+    ) = deploy_preview_camera(
+        mut state,
+        mut shown,
+        input_a,
+        client_core.PreviewSquadmate(2u16),
+        1280u16,
+        720u16,
+        now,
+    )
+    let open_reach = state.reach_m
+    let (
+        cam_b,
+        active_b,
+    ) = deploy_preview_camera(
+        mut state,
+        mut shown,
+        input_b,
+        client_core.PreviewSquadmate(2u16),
+        1280u16,
+        720u16,
+        now,
+    )
+    if !active_a
+        || !active_b
+        || !float.eq(cam_a.yaw_rad, cam_b.yaw_rad)
+        || !float.eq(cam_a.pitch_rad, cam_b.pitch_rad)
+        || !float.eq(cam_a.pos_m.x, cam_b.pos_m.x) {
+        return Error("deploy preview must ignore remote free-look input")
+    }
+
+    // 2. Place a solid wall 1.0 m behind squadmate 2 (x = 11.0 m -> voxel x = 21..22) ->
+    //    camera MUST contract immediately on the very next frame!
+    for y in 8i32 .. 15i32 {
+        for z in 20i32 .. 28i32 {
+            let _ = voxel.world_set_voxel(
+                mut shown.presented.replica.map.world,
+                21i32,
+                y,
+                z,
+                conquest_map.MAT_CONCRETE,
+            )
+        }
+    }
+    let (
+        _,
+        active_wall,
+    ) = deploy_preview_camera(
+        mut state,
+        mut shown,
+        input_a,
+        client_core.PreviewSquadmate(2u16),
+        1280u16,
+        720u16,
+        now + 16000000u64,
+    )
+    let contracted_reach = state.reach_m
+    if !active_wall || !float.lt(contracted_reach, open_reach - 0.5f32) {
+        return Error("near-plane terrain probes must contract camera immediately on wall")
+    }
+
+    // 3. Remove wall -> release is smoothed (cannot jump straight back to open_reach in 16 ms).
+    for y in 8i32 .. 15i32 {
+        for z in 20i32 .. 28i32 {
+            let _ = voxel.world_set_voxel(mut shown.presented.replica.map.world, 21i32, y, z, 0u8)
+        }
+    }
+    let (
+        _,
+        _,
+    ) = deploy_preview_camera(
+        mut state,
+        mut shown,
+        input_a,
+        client_core.PreviewSquadmate(2u16),
+        1280u16,
+        720u16,
+        now + 32000000u64,
+    )
+    let easing_reach = state.reach_m
+    if !float.gt(easing_reach, contracted_reach) || !float.lt(easing_reach, open_reach) {
+        return Error("deploy preview release must ease outward smoothly instead of snapping")
+    }
+
+    // 4. Out-of-scope / combat-denied target falls back to tactical map overview (`active = false`).
+    shown.view.vm.squad_spawn.leader_in_combat = true
+    let (
+        overview_cam,
+        active_denied,
+    ) = deploy_preview_camera(
+        mut state,
+        mut shown,
+        input_a,
+        client_core.PreviewSquadmate(2u16),
+        1280u16,
+        720u16,
+        now + 48000000u64,
+    )
+    if active_denied || !float.gt(overview_cam.pos_m.y, 50.0f32) {
+        return Error("denied preview target must fall back to map overview camera")
+    }
+
+    // 5. M6 kill-cam replay retains precedence even when a valid preview target is hovered.
+    shown.view.vm.squad_spawn.leader_in_combat = false
+    let pose = client_core.ReplayPose(
+        x_mm: 20000i32,
+        y_mm: 15000i32,
+        z_mm: 30000i32,
+        orientation: 0u32,
+    )
+    shown
+        .view
+        .vm
+        .replay = Some(client_core.ReplayCamera(pose: pose, follow: false, death_tick: 42u32))
+    let proof = bound bytes 0 {
+        let (
+            replay_cam,
+            active_replay,
+        ) = deploy_preview_camera(
+            mut state,
+            mut shown,
+            input_a,
+            client_core.PreviewSquadmate(2u16),
+            1280u16,
+            720u16,
+            now + 64000000u64,
+        )
+        !active_replay
+            && float.lt(float.abs(replay_cam.pos_m.x - 20.0f32), 0.001f32)
+            && float.lt(float.abs(replay_cam.pos_m.y - 15.0f32), 0.001f32)
+            && float.lt(float.abs(replay_cam.pos_m.z - 30.0f32), 0.001f32)
+    }
+    if result.unwrap_or(proof, false) {
+        Ok(())
+    } else {
+        Error("M6 replay camera must retain precedence over DeploySelect preview")
     }
 }

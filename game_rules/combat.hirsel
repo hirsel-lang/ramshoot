@@ -2,6 +2,8 @@
 // Fixed-Capacity CombatEvent Ring & Zero-Alloc `step_conquest_tick`.
 pub const MAX_SQUADS: u64 = 64u64
 
+pub const SQUADS_PER_TEAM: u64 = 32u64
+
 pub const MAX_SQUAD_MEMBERS: u64 = 5u64
 
 pub const EVENT_RING_CAP: u64 = 256u64
@@ -181,6 +183,12 @@ pub type CombatantRow: cross {
     box_ticks: u16,
     box_cooldown_ticks: u16,
     spawn_protect_ticks: u16,
+    // The Commo-Rose support task the server assigned to this soldier's bot; kind 0 means none.
+    bot_task_kind: u8,
+    bot_task_target: u16,
+    bot_task_x: f32,
+    bot_task_y: f32,
+    bot_task_z: f32,
 }
 
 // One beacon per squad, placed by its leader: `beacon_hp == 0` means none stands.
@@ -188,6 +196,7 @@ pub type Squad: cross {
     id: u8,
     team: u8,
     leader_id: u16,
+    locked: bool,
     member_count: u8,
     members: Inline[u16, 5],
     order_flag_id: u8,
@@ -280,6 +289,88 @@ pub type CombatEventRing: cross {
     next_seq: u32,
 }
 
+/// Cause of a final death so downstream consumers (B death-mic, G career mastery) can gate
+/// eligibility cleanly without re-inferring from combat state.
+pub type DeathCause: key + cross =
+    DeathCombat
+    | DeathBleedOut
+    | DeathGiveUp
+    | DeathRedeploy
+    | DeathDisconnect
+
+/// Frozen final-death record published by `finalize_death_with_cause` (consumed by B/G).
+pub type CreditedDeath: cross {
+    tick: u32,
+    victim_id: u16,
+    victim_life: u32,
+    victim_team: u8,
+    attacker_id: u16,
+    attacker_team: u8,
+    weapon_id: u8,
+    primary_id: u8,
+    origin_x: f32,
+    origin_y: f32,
+    origin_z: f32,
+    headshot: bool,
+    cause: DeathCause,
+    /// True only on credited final enemy eliminations eligible to arm the death-mic window
+    /// (excludes downing, revive, give-up, menu redeploy, disconnect, self, and teamkills).
+    death_mic_eligible: bool,
+    /// True on credited final enemy eliminations eligible for weapon mastery (excludes team/self,
+    /// redeploy, disconnect, and non-primary weapons).
+    mastery_eligible: bool,
+}
+
+/// One squad order completion award (+250) emitted on the tick an ordered flag is captured.
+pub type SquadOrderBonus: key + cross {
+    tick: u32,
+    squad_id: u8,
+    flag_id: u8,
+    team: u8,
+    member_count: u8,
+    members: Inline[u16, 5],
+    bonus: u32,
+}
+
+// A player finalizes at most once per life and respawning takes seconds, so one slot per player
+// holds every final death between two server-tick drains.
+pub const CREDITED_DEATHS_CAP: u64 = MAX_PLAYERS
+
+// Each squad holds one order flag and a flag transitions at most once per tick.
+pub const ORDER_BONUS_CAP: u64 = MAX_SQUADS
+
+pub fn empty_credited_death() -> CreditedDeath noalloc {
+    CreditedDeath(
+        tick: 0u32,
+        victim_id: INVALID_PLAYER_ID,
+        victim_life: 0u32,
+        victim_team: TEAM_NONE_U8,
+        attacker_id: INVALID_PLAYER_ID,
+        attacker_team: TEAM_NONE_U8,
+        weapon_id: 0u8,
+        primary_id: WAVE_NONE,
+        origin_x: 0.0f32,
+        origin_y: 0.0f32,
+        origin_z: 0.0f32,
+        headshot: false,
+        cause: DeathCombat,
+        death_mic_eligible: false,
+        mastery_eligible: false,
+    )
+}
+
+pub fn empty_squad_order_bonus() -> SquadOrderBonus noalloc {
+    SquadOrderBonus(
+        tick: 0u32,
+        squad_id: UNASSIGNED_SQUAD,
+        flag_id: NO_FLAG_ORDER,
+        team: TEAM_NONE_U8,
+        member_count: 0u8,
+        members: [INVALID_PLAYER_ID; 5],
+        bonus: 0u32,
+    )
+}
+
 pub type ConquestMatch: shareable + send {
     tick: u32,
     tick_hz: u32,
@@ -299,6 +390,11 @@ pub type ConquestMatch: shareable + send {
     total_deaths: u64,
     total_resupplies: u64,
     friendly_fire: FriendlyFire,
+    credited_deaths: Columns[CreditedDeath],
+    credited_death_count: u8,
+    credited_deaths_dropped: u32,
+    order_bonuses: Columns[SquadOrderBonus],
+    order_bonus_count: u8,
 }
 
 pub fn event_kind_to_u8(k: CombatEventKind) -> u8 {
@@ -385,11 +481,12 @@ pub fn event_ring_oldest(ring: CombatEventRing) -> Option[CombatEvent] {
     event_ring_latest(ring, ring.count - 1u64)
 }
 
-fn empty_squad(id: u8) -> Squad {
+fn empty_squad(id: u8) -> Squad noalloc {
     Squad(
         id: id,
         team: TEAM_NONE_U8,
         leader_id: INVALID_PLAYER_ID,
+        locked: false,
         member_count: 0u8,
         members: [INVALID_PLAYER_ID; 5],
         order_flag_id: NO_FLAG_ORDER,
@@ -410,12 +507,95 @@ pub fn new_squad_manager() -> SquadManager {
     SquadManager(squads: sqs)
 }
 
-pub fn squad_join(
+pub fn squad_team_base(team: u8) -> u64 noalloc {
+    if team == TEAM_A_U8 {
+        0u64
+    } else if team == TEAM_B_U8 {
+        SQUADS_PER_TEAM
+    } else {
+        MAX_SQUADS
+    }
+}
+
+pub fn squad_in_team_range(team: u8, sid: u64) -> bool noalloc {
+    let base = squad_team_base(team)
+    base < MAX_SQUADS && sid >= base && sid < base + SQUADS_PER_TEAM
+}
+
+pub fn squad_is_member(sm: SquadManager, sid: u64, pid: u16) -> bool noalloc {
+    if sid >= MAX_SQUADS {
+        return false
+    }
+    let count: u64 = int.widen(sm.squads[sid].member_count)
+    for k in 0u64 .. count {
+        if sm.squads[sid].members[k] == pid {
+            return true
+        }
+    }
+    false
+}
+
+pub fn squad_is_locked(sm: SquadManager, sid: u64) -> bool noalloc {
+    sid < MAX_SQUADS && sm.squads[sid].member_count > 0u8 && sm.squads[sid].locked
+}
+
+pub fn squad_find_lowest_empty(sm: SquadManager, team: u8) -> Option[u8] noalloc {
+    let base = squad_team_base(team)
+    if base >= MAX_SQUADS {
+        return None
+    }
+    for sid in base .. base + SQUADS_PER_TEAM {
+        if sm.squads[sid].member_count == 0u8 {
+            return Some(int.truncate(sid))
+        }
+    }
+    None
+}
+
+pub fn squad_set_locked(
+    mut sm: SquadManager,
+    squad_id: u8,
+    leader_id: u16,
+    locked: bool,
+) -> bool noalloc {
+    let sid: u64 = int.widen(squad_id)
+    if sid >= MAX_SQUADS || sm.squads[sid].member_count == 0u8 {
+        return false
+    }
+    if sm.squads[sid].leader_id != leader_id {
+        return false
+    }
+    sm.squads[sid].locked = locked
+    true
+}
+
+pub fn squad_promote_leader(
+    mut sm: SquadManager,
+    squad_id: u8,
+    leader_id: u16,
+    new_leader_id: u16,
+) -> bool noalloc {
+    let sid: u64 = int.widen(squad_id)
+    if sid >= MAX_SQUADS || sm.squads[sid].member_count == 0u8 {
+        return false
+    }
+    if sm.squads[sid].leader_id != leader_id || new_leader_id == leader_id {
+        return false
+    }
+    if !squad_is_member(sm, sid, new_leader_id) {
+        return false
+    }
+    sm.squads[sid].leader_id = new_leader_id
+    true
+}
+
+fn squad_join_inner(
     mut sm: SquadManager,
     mut combatants: Columns[CombatantRow],
     pid: u64,
     squad_id: u8,
-) -> bool {
+    ignore_lock: bool,
+) -> bool noalloc {
     if pid >= MAX_PLAYERS {
         return false
     }
@@ -428,20 +608,26 @@ pub fn squad_join(
         return false
     }
     let cur_count: u64 = int.widen(sm.squads[sid].member_count)
-    if cur_count >= MAX_SQUAD_MEMBERS {
-        return false
-    }
-    if cur_count == 0u64 {
-        sm.squads[sid].team = p_team
-        sm.squads[sid].leader_id = int.truncate(pid)
-    } else if sm.squads[sid].team != p_team {
-        return false
-    }
     // Prevent duplicate membership in the same squad.
     let pid16: u16 = int.truncate(pid)
     for k in 0u64 .. cur_count {
         if sm.squads[sid].members[k] == pid16 {
             return true
+        }
+    }
+    if cur_count >= MAX_SQUAD_MEMBERS {
+        return false
+    }
+    if cur_count == 0u64 {
+        sm.squads[sid].team = p_team
+        sm.squads[sid].leader_id = pid16
+        sm.squads[sid].locked = false
+    } else {
+        if sm.squads[sid].team != p_team {
+            return false
+        }
+        if !ignore_lock && sm.squads[sid].locked {
+            return false
         }
     }
     sm.squads[sid].members[cur_count] = pid16
@@ -450,7 +636,26 @@ pub fn squad_join(
     true
 }
 
-pub fn squad_leave(mut sm: SquadManager, mut combatants: Columns[CombatantRow], pid: u64) {
+pub fn squad_join(
+    mut sm: SquadManager,
+    mut combatants: Columns[CombatantRow],
+    pid: u64,
+    squad_id: u8,
+) -> bool noalloc {
+    squad_join_inner(mut sm, mut combatants, pid, squad_id, false)
+}
+
+/// Joins a squad while honouring an existing lobby-party reservation even if the squad is locked.
+pub fn squad_join_reserved(
+    mut sm: SquadManager,
+    mut combatants: Columns[CombatantRow],
+    pid: u64,
+    squad_id: u8,
+) -> bool noalloc {
+    squad_join_inner(mut sm, mut combatants, pid, squad_id, true)
+}
+
+pub fn squad_leave(mut sm: SquadManager, mut combatants: Columns[CombatantRow], pid: u64) noalloc {
     let sid: u64 = int.widen(combatants.squad_id[pid])
     if sid >= MAX_SQUADS {
         return
@@ -483,7 +688,7 @@ pub fn squad_set_order(
     leader_id: u16,
     flag_id: u8,
     point_count: u8,
-) -> bool {
+) -> bool noalloc {
     let sid: u64 = int.widen(squad_id)
     if sid >= MAX_SQUADS || flag_id >= point_count {
         return false
@@ -610,6 +815,10 @@ pub fn new_conquest_match(
     let _ = add_capture_point(mut conquest, 60.0f32, 0.0f32, -40.0f32, 18.0f32, TeamNone)
     let _ = add_capture_point(mut conquest, 120.0f32, 0.0f32, 40.0f32, 18.0f32, TeamB)
     let mut combatants: Columns[CombatantRow] = columns.with_capacity(MAX_PLAYERS)
+    let mut credited_deaths: Columns[CreditedDeath] = columns.with_capacity(CREDITED_DEATHS_CAP)
+    columns.fill(mut credited_deaths, CREDITED_DEATHS_CAP, empty_credited_death())
+    let mut order_bonuses: Columns[SquadOrderBonus] = columns.with_capacity(ORDER_BONUS_CAP)
+    columns.fill(mut order_bonuses, ORDER_BONUS_CAP, empty_squad_order_bonus())
     let mut weapons = new_weapon_columns()
     let mut squads = new_squad_manager()
     for i in 0u64 .. MAX_PLAYERS {
@@ -679,6 +888,11 @@ pub fn new_conquest_match(
                 box_ticks: 0u16,
                 box_cooldown_ticks: 0u16,
                 spawn_protect_ticks: 0u16,
+                bot_task_kind: 0u8,
+                bot_task_target: 65535u16,
+                bot_task_x: 0.0f32,
+                bot_task_y: 0.0f32,
+                bot_task_z: 0.0f32,
             ),
         )
         init_player_weapons(mut weapons, i, class_id)
@@ -711,6 +925,11 @@ pub fn new_conquest_match(
         total_deaths: 0u64,
         total_resupplies: 0u64,
         friendly_fire: FriendlyOff,
+        credited_deaths: take credited_deaths,
+        credited_death_count: 0u8,
+        credited_deaths_dropped: 0u32,
+        order_bonuses: take order_bonuses,
+        order_bonus_count: 0u8,
     )
 }
 
@@ -768,12 +987,55 @@ pub fn begin_combatant_life(mut m: ConquestMatch, pid: u64) {
     clear_damage_attribution(mut m, pid)
 }
 
+/// Drains the final deaths recorded since the previous drain. The server calls this once at the
+/// start of each server tick, after B/G consumed the previous tick's records, so deaths finalized
+/// before the rules step (falls, hull strikes) survive until they are read.
+pub fn clear_credited_deaths(mut m: ConquestMatch) noalloc {
+    m.credited_death_count = 0u8
+}
+
+/// Returns the squad order completion bonus (+250) awarded to `pid` on the current tick, or 0.
+pub fn player_order_bonus_delta(m: ConquestMatch, pid: u16) -> u32 noalloc {
+    let mut total = 0u32
+    let n: u64 = int.widen(m.order_bonus_count)
+    for i in 0u64 .. n {
+        let Some(award) = columns.get(m.order_bonuses, i) else {
+            break
+        }
+        let mc: u64 = int.widen(award.member_count)
+        for k in 0u64 .. mc {
+            if award.members[k] == pid {
+                total += award.bonus
+                break
+            }
+        }
+    }
+    total
+}
+
 // A final death (bleed-out, give-up, a headshot, explosive overkill, or leaving the map) costs one
 // ticket and starts the respawn cooldown. Revivable downs never reach here.
 pub fn finalize_death(mut m: ConquestMatch, pid: u64) {
+    let _ = finalize_death_with_cause(mut m, pid, DeathCombat)
+}
+
+/// Finalizes a death with an explicit cause and returns the frozen `CreditedDeath` hook record
+/// consumed by Voice (death-mic) and Career (weapon mastery).
+pub fn finalize_death_with_cause(
+    mut m: ConquestMatch,
+    pid: u64,
+    cause: DeathCause,
+) -> Option[CreditedDeath] {
     if pid >= MAX_PLAYERS || m.combatants.life_state[pid] == LIFE_DEAD {
-        return
+        return None
     }
+    let victim_life = m.combatants.life_sequence[pid]
+    let origin_x = m.combatants.px[pid]
+    let origin_y = m.combatants.py[pid]
+    let origin_z = m.combatants.pz[pid]
+    let victim_team_u8 = m.combatants.team[pid]
+    let last_weapon = m.combatants.last_hit_weapon[pid]
+    let last_head = m.combatants.last_hit_head[pid]
     m.combatants.life_state[pid] = LIFE_DEAD
     m.combatants.hp[pid] = 0i32
     m.combatants.bleeding[pid] = 0u8
@@ -786,7 +1048,7 @@ pub fn finalize_death(mut m: ConquestMatch, pid: u64) {
     m.combatants.respawn_cooldown_ticks[pid] = seconds_to_ticks(RESPAWN_COOLDOWN_S, m.tick_hz)
     m.total_deaths = int.wrapping_add(m.total_deaths, 1u64)
     // Drain 1 team ticket ONLY on bleed-out / give-up (never while revivable!).
-    let victim_team = u8_to_team(m.combatants.team[pid])
+    let victim_team = u8_to_team(victim_team_u8)
     if let Some(current) = m.conquest.breakthrough {
         let mut state = current
         bt_on_final_death(mut state, victim_team)
@@ -799,6 +1061,7 @@ pub fn finalize_death(mut m: ConquestMatch, pid: u64) {
     let killer_u64: u64 = int.widen(killer_id)
     let mut killer_team = TEAM_NONE_U8
     let teamkill = teammates(m, killer_id, int.truncate(pid))
+    let mut enemy_kill = false
     if teamkill {
         // A teamkill scores nothing and takes one kill back, never below zero.
         if m.combatants.kills[killer_u64] > 0u32 {
@@ -809,6 +1072,7 @@ pub fn finalize_death(mut m: ConquestMatch, pid: u64) {
         m.combatants.kills[killer_u64] += 1u32
         m.combatants.score[killer_u64] += SCORE_KILL
         killer_team = m.combatants.team[killer_u64]
+        enemy_kill = true
     }
     let assister_id = m.combatants.assist_attacker[pid]
     let assister_u64: u64 = int.widen(assister_id)
@@ -825,11 +1089,49 @@ pub fn finalize_death(mut m: ConquestMatch, pid: u64) {
         EvKill,
         killer_id,
         int.truncate(pid),
-        m.combatants.last_hit_weapon[pid],
+        last_weapon,
         killer_team,
-        m.combatants.last_hit_head[pid],
+        last_head,
         teamkill,
     )
+    let combat_or_bleed = match cause {
+        DeathCombat | DeathBleedOut => true,
+        _ => false,
+    }
+    let not_admin = match cause {
+        DeathRedeploy | DeathDisconnect => false,
+        _ => true,
+    }
+    let primary_id = if enemy_kill && last_weapon <= 4u8 {
+        last_weapon
+    } else {
+        WAVE_NONE
+    }
+    let record = CreditedDeath(
+        tick: m.tick,
+        victim_id: int.truncate(pid),
+        victim_life: victim_life,
+        victim_team: victim_team_u8,
+        attacker_id: killer_id,
+        attacker_team: killer_team,
+        weapon_id: last_weapon,
+        primary_id: primary_id,
+        origin_x: origin_x,
+        origin_y: origin_y,
+        origin_z: origin_z,
+        headshot: last_head,
+        cause: cause,
+        death_mic_eligible: enemy_kill && combat_or_bleed,
+        mastery_eligible: enemy_kill && not_admin && primary_id <= 4u8,
+    )
+    let cnt: u64 = int.widen(m.credited_death_count)
+    if cnt < CREDITED_DEATHS_CAP {
+        let _ = columns.set(mut m.credited_deaths, cnt, record)
+        m.credited_death_count += 1u8
+    } else {
+        m.credited_deaths_dropped = int.wrapping_add(m.credited_deaths_dropped, 1u32)
+    }
+    Some(record)
 }
 
 pub fn apply_damage(
@@ -1218,7 +1520,7 @@ pub fn step_revive(mut m: ConquestMatch, medic_id: u64, target_id: u64) -> bool 
 }
 
 // A downed soldier calls for a medic; the call lasts until they get up or die.
-pub fn call_medic(mut m: ConquestMatch, pid: u64) -> bool {
+pub fn call_medic(mut m: ConquestMatch, pid: u64) -> bool noalloc {
     if pid >= MAX_PLAYERS || m.combatants.life_state[pid] != LIFE_DOWNED {
         return false
     }
@@ -1382,7 +1684,7 @@ pub fn give_up(mut m: ConquestMatch, pid: u64) -> bool {
     if pid >= MAX_PLAYERS || m.combatants.life_state[pid] != LIFE_DOWNED {
         return false
     }
-    finalize_death(mut m, pid)
+    let _ = finalize_death_with_cause(mut m, pid, DeathGiveUp)
     true
 }
 
@@ -1550,6 +1852,7 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
 pub fn step_players_and_flags(mut m: ConquestMatch) {
     m.tick = int.wrapping_add(m.tick, 1u32)
     m.fired_this_tick = 0u32
+    m.order_bonus_count = 0u8
     conquest_reset_point_counts(mut m.conquest)
     let bleed_period: u16 = int.narrow(m.tick_hz)
     // 1. Per-player weapon, bleed, downed, respawn & capture-zone presence updates.
@@ -1634,7 +1937,7 @@ pub fn step_players_and_flags(mut m: ConquestMatch) {
             }
             m.combatants.revive_held[pid] = 0u8
             if m.combatants.downed_ticks[pid] == 0u16 {
-                finalize_death(mut m, pid)
+                let _ = finalize_death_with_cause(mut m, pid, DeathBleedOut)
             }
         } else if m.combatants.respawn_cooldown_ticks[pid] > 0u16 {
             m.combatants.respawn_cooldown_ticks[pid] -= 1u16
@@ -1706,6 +2009,23 @@ pub fn step_players_and_flags(mut m: ConquestMatch) {
                         if mid < MAX_PLAYERS {
                             m.combatants.score[mid] += SCORE_SQUAD_ORDER_BONUS
                         }
+                    }
+                    let ob_idx: u64 = int.widen(m.order_bonus_count)
+                    if ob_idx < ORDER_BONUS_CAP {
+                        let _ = columns.set(
+                            mut m.order_bonuses,
+                            ob_idx,
+                            SquadOrderBonus(
+                                tick: m.tick,
+                                squad_id: sq.id,
+                                flag_id: tr.flag_id,
+                                team: cap_team_u8,
+                                member_count: sq.member_count,
+                                members: sq.members,
+                                bonus: SCORE_SQUAD_ORDER_BONUS,
+                            ),
+                        )
+                        m.order_bonus_count += 1u8
                     }
                     event_ring_push(
                         mut m.events,

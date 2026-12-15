@@ -1,1 +1,359 @@
-// Wave 4 — reserved for squad_actions laws.
+// Laws for live team squad management (`server/squad_actions.hirsel`): create, join, leave,
+// lock/unlock, promote leader, preflight-before-leave, lock-respecting auto-fill & bot
+// replacement, versioned roster pages, rate limits, and zero-alloc `bound bytes 0`.
+fn squad_law_server() -> MatchServer {
+    let mut srv = result
+        .unwrap(new_match_core(default_test_server_cfg(14163u64, 0x14163a01u64, false), 0u64))
+    for i in 0u64 .. 8u64 {
+        let team = if i % 2u64 == 0u64 {
+            game_rules.TEAM_A_U8
+        } else {
+            game_rules.TEAM_B_U8
+        }
+        let port: u16 = 40000u16 + int.truncate(i)
+        let _ = admit_local_viewer(
+            mut srv,
+            net.localhost(port),
+            100u64 + i,
+            team,
+            game_rules.CLASS_ASSAULT, "P\(i)",
+            1000000000u64,
+        )
+    }
+    take srv
+}
+
+@test
+fn law_squad_actions_create_join_leave_lock_promote_and_preflight() -> Result[(), String] {
+    let mut srv = squad_law_server()
+    let mut st = new_squad_actions_state()
+    srv.rules.squads = game_rules.new_squad_manager()
+    for pid in 0u64 .. 8u64 {
+        srv.rules.combatants.squad_id[pid] = game_rules.UNASSIGNED_SQUAD
+    }
+    assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, 0u64, 0u8))
+    assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, 2u64, 0u8))
+    assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, 4u64, 0u8))
+    assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, 6u64, 0u8))
+    assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, 1u64, 32u8))
+
+    let proof = bound bytes 0 {
+        let now = 2000000000u64
+        // 1. Player 2 creates a new squad -> allocates lowest available TeamA ID (1), leaves 0,
+        //    invalidates radio & markers immediately, bumps TeamA version 1 -> 2.
+        let v1 = team_roster_version(st, game_rules.TEAM_A_U8)
+        let r_create = handle_squad_command(
+            mut srv,
+            mut st,
+            2u64,
+            game_rules.WaveCommand(
+                request: 1u16,
+                op: game_rules.CreateSquad,
+                argument: 0u8,
+                target: game_rules.WAVE_NONE,
+                generation: v1,
+                round_id: 0u64,
+            ),
+            now,
+        )
+        assert(r_create.status == game_rules.CommandApplied)
+        assert(srv.rules.combatants.squad_id[2] == 1u8)
+        assert(srv.rules.squads.squads[1].leader_id == 2u16)
+        assert(st.radio_invalidated_gen[2] == 1u32 && st.marker_invalidated_gen[2] == 1u32)
+        assert(team_roster_version(st, game_rules.TEAM_A_U8) == 2u32)
+
+        // 2. Duplicate retry echoes CommandApplied without creating another squad or bumping version.
+        let r_dup = handle_squad_command(
+            mut srv,
+            mut st,
+            2u64,
+            game_rules.WaveCommand(
+                request: 1u16,
+                op: game_rules.CreateSquad,
+                argument: 0u8,
+                target: game_rules.WAVE_NONE,
+                generation: 1u32,
+                round_id: 0u64,
+            ),
+            now + 100000000u64,
+        )
+        assert(r_dup.status == game_rules.CommandApplied)
+        assert(srv.rules.combatants.squad_id[2] == 1u8)
+        assert(team_roster_version(st, game_rules.TEAM_A_U8) == 2u32)
+
+        // 3. Stale roster version is rejected without mutating.
+        let r_stale = handle_squad_command(
+            mut srv,
+            mut st,
+            4u64,
+            game_rules.WaveCommand(
+                request: 1u16,
+                op: game_rules.JoinSquad,
+                argument: 0u8,
+                target: 1u8,
+                generation: 1u32,
+                round_id: 0u64,
+            ),
+            now,
+        )
+        assert(r_stale.status == game_rules.CommandStale)
+        assert(srv.rules.combatants.squad_id[4] == 0u8)
+
+        // 4. Player 2 locks squad 1; player 4 tries to join squad 1 -> preflight rejects CommandFull
+        //    AND player 4 remains in squad 0 (preflight before leave!).
+        let v2 = team_roster_version(st, game_rules.TEAM_A_U8)
+        let r_lock = handle_squad_command(
+            mut srv,
+            mut st,
+            2u64,
+            game_rules.WaveCommand(
+                request: 1u16,
+                op: game_rules.LockSquad,
+                argument: 1u8,
+                target: game_rules.WAVE_NONE,
+                generation: v2,
+                round_id: 0u64,
+            ),
+            now + 200000000u64,
+        )
+        assert(r_lock.status == game_rules.CommandApplied)
+        assert(srv.rules.squads.squads[1].locked)
+        let sync_ev = wave_squad_sync_event(srv, 1u64, 7u16)
+        assert(sync_ev.flags & SQUAD_SYNC_LOCKED != 0u8)
+
+        let v3 = team_roster_version(st, game_rules.TEAM_A_U8)
+        let r_join_locked = handle_squad_command(
+            mut srv,
+            mut st,
+            4u64,
+            game_rules.WaveCommand(
+                request: 2u16,
+                op: game_rules.JoinSquad,
+                argument: 0u8,
+                target: 1u8,
+                generation: v3,
+                round_id: 0u64,
+            ),
+            now + 250000000u64,
+        )
+        assert(r_join_locked.status == game_rules.CommandFull)
+        assert(srv.rules.combatants.squad_id[4] == 0u8)
+
+        // 5. Cross-team join (TeamA player 4 -> TeamB squad 32) is forbidden without leaving squad 0.
+        let v3b = team_roster_version(st, game_rules.TEAM_A_U8)
+        let r_xteam = handle_squad_command(
+            mut srv,
+            mut st,
+            4u64,
+            game_rules.WaveCommand(
+                request: 3u16,
+                op: game_rules.JoinSquad,
+                argument: 0u8,
+                target: 32u8,
+                generation: v3b,
+                round_id: 0u64,
+            ),
+            now + 300000000u64,
+        )
+        assert(r_xteam.status == game_rules.CommandForbidden)
+        assert(srv.rules.combatants.squad_id[4] == 0u8)
+
+        // 6. Player 2 unlocks squad 1, player 4 joins squad 1, player 2 promotes player 4.
+        let v3c = team_roster_version(st, game_rules.TEAM_A_U8)
+        let r_unlock = handle_squad_command(
+            mut srv,
+            mut st,
+            2u64,
+            game_rules.WaveCommand(
+                request: 2u16,
+                op: game_rules.LockSquad,
+                argument: 0u8,
+                target: game_rules.WAVE_NONE,
+                generation: v3c,
+                round_id: 0u64,
+            ),
+            now + 350000000u64,
+        )
+        assert(r_unlock.status == game_rules.CommandApplied)
+        let v4 = team_roster_version(st, game_rules.TEAM_A_U8)
+        let r_join = handle_squad_command(
+            mut srv,
+            mut st,
+            4u64,
+            game_rules.WaveCommand(
+                request: 4u16,
+                op: game_rules.JoinSquad,
+                argument: 0u8,
+                target: 1u8,
+                generation: v4,
+                round_id: 0u64,
+            ),
+            now + 400000000u64,
+        )
+        assert(r_join.status == game_rules.CommandApplied)
+        assert(srv.rules.combatants.squad_id[4] == 1u8)
+        let v5 = team_roster_version(st, game_rules.TEAM_A_U8)
+        let r_promote = handle_squad_command(
+            mut srv,
+            mut st,
+            2u64,
+            game_rules.WaveCommand(
+                request: 1u16,
+                op: game_rules.PromotePlayer,
+                argument: 0u8,
+                target: 4u8,
+                generation: v5,
+                round_id: 0u64,
+            ),
+            now + 450000000u64,
+        )
+        assert(r_promote.status == game_rules.CommandApplied)
+        assert(srv.rules.squads.squads[1].leader_id == 4u16)
+        // The demoted leader keeps a current roster version but loses lock and promote authority.
+        let v6 = team_roster_version(st, game_rules.TEAM_A_U8)
+        let late = now + 2500000000u64
+        let r_old_lock = handle_squad_command(
+            mut srv,
+            mut st,
+            2u64,
+            game_rules.WaveCommand(
+                request: 3u16,
+                op: game_rules.LockSquad,
+                argument: 1u8,
+                target: game_rules.WAVE_NONE,
+                generation: v6,
+                round_id: 0u64,
+            ),
+            late,
+        )
+        assert(r_old_lock.status == game_rules.CommandForbidden)
+        let r_old_promote = handle_squad_command(
+            mut srv,
+            mut st,
+            2u64,
+            game_rules.WaveCommand(
+                request: 2u16,
+                op: game_rules.PromotePlayer,
+                argument: 0u8,
+                target: 2u8,
+                generation: v6,
+                round_id: 0u64,
+            ),
+            late,
+        )
+        assert(r_old_promote.status == game_rules.CommandForbidden)
+        // The new leader cannot hand leadership to an enemy outside the squad.
+        let r_enemy_promote = handle_squad_command(
+            mut srv,
+            mut st,
+            4u64,
+            game_rules.WaveCommand(
+                request: 1u16,
+                op: game_rules.PromotePlayer,
+                argument: 0u8,
+                target: 1u8,
+                generation: v6,
+                round_id: 0u64,
+            ),
+            late,
+        )
+        assert(r_enemy_promote.status == game_rules.CommandInvalid)
+        assert(srv.rules.squads.squads[1].leader_id == 4u16)
+        assert(!srv.rules.squads.squads[1].locked)
+        assert(srv.rules.combatants.squad_id[1] == 32u8)
+        assert(team_roster_version(st, game_rules.TEAM_A_U8) == v6)
+
+        // 7. Build all 4 roster pages for TeamA -> every page passes wire validation.
+        for p in 0u8 .. ROSTER_PAGES_PER_TEAM {
+            let page = option.unwrap(build_team_roster_page(srv, st, game_rules.TEAM_A_U8, p))
+            assert(wave_roster_valid(page))
+        }
+        true
+    }
+    if result.unwrap_or(proof, false) {
+        Ok(())
+    } else {
+        Error("squad_actions lifecycle law failed or allocated")
+    }
+}
+
+@test
+fn law_squad_locks_apply_to_auto_fill_bot_replacement_and_rate_limit() -> Result[(), String] {
+    let mut srv = result
+        .unwrap(new_match_core(default_test_server_cfg(14164u64, 0x14163a02u64, false), 0u64))
+    let _ = fill_bots(mut srv, 6u16)
+    let mut st = new_squad_actions_state()
+    let mut locked_bot = 254u64
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(srv.bots[i]) && srv.rules.combatants.team[i] == game_rules.TEAM_A_U8 {
+            locked_bot = i
+            break
+        }
+    }
+    assert(locked_bot < SERVER_MAX_PLAYERS)
+    let locked_sid = srv.rules.combatants.squad_id[locked_bot]
+    let locked_leader = srv.rules.squads.squads[int.widen(locked_sid)].leader_id
+    assert(game_rules.squad_set_locked(mut srv.rules.squads, locked_sid, locked_leader, true))
+
+    let mut unlocked_bot = 254u64
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(srv.bots[i])
+            && srv.rules.combatants.team[i] == game_rules.TEAM_A_U8
+            && i != locked_bot {
+            game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, i)
+            let created = squad_auto_fill_open(mut srv, mut st, i, game_rules.TEAM_A_U8)
+            assert(created != Some(locked_sid))
+            unlocked_bot = i
+            break
+        }
+    }
+    assert(unlocked_bot < SERVER_MAX_PLAYERS)
+
+    let rep = find_replaceable_bot_respecting_locks(srv, game_rules.TEAM_A_U8, None)
+    assert(rep == Some(int.truncate(unlocked_bot)))
+
+    // Rate limit: 4 accepted mutations in < 1s succeed; 5th within the same second returns CommandLimited.
+    let now = 5000000000u64
+    let mut accepted = 0u32
+    for step in 0u16 .. 4u16 {
+        let lock_arg: u8 = int.truncate(step % 2u16)
+        let ver = team_roster_version(st, game_rules.TEAM_A_U8)
+        let r = handle_squad_command(
+            mut srv,
+            mut st,
+            int.widen(locked_leader),
+            game_rules.WaveCommand(
+                request: step + 1u16,
+                op: game_rules.LockSquad,
+                argument: lock_arg,
+                target: game_rules.WAVE_NONE,
+                generation: ver,
+                round_id: 0u64,
+            ),
+            now + (int.widen(step) : u64) * 50000000u64,
+        )
+        if r.status == game_rules.CommandApplied {
+            accepted += 1u32
+        }
+    }
+    let ver5 = team_roster_version(st, game_rules.TEAM_A_U8)
+    let fifth = handle_squad_command(
+        mut srv,
+        mut st,
+        int.widen(locked_leader),
+        game_rules.WaveCommand(
+            request: 5u16,
+            op: game_rules.LockSquad,
+            argument: 1u8,
+            target: game_rules.WAVE_NONE,
+            generation: ver5,
+            round_id: 0u64,
+        ),
+        now + 250000000u64,
+    )
+    if accepted == 4u32 && fifth.status == game_rules.CommandLimited {
+        Ok(())
+    } else {
+        Error("rate limit did not allow 4 and reject 5th within 1s")
+    }
+}

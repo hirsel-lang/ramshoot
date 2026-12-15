@@ -1,1 +1,711 @@
-// Wave 4 — reserved for rose_tasks.
+// Server-authoritative Commo-Rose intent board & bot support reservations.
+// Coalesces to 1 outstanding intent per sender (6 s expiry, 1 s cooldown), keeps human Ch0 cues
+// strictly squad-scoped, and assigns at most 1 reachable idle friendly bot per request & per bot
+// (squad first, then travel cost, then lowest player ID). Zero heap allocations (`bound bytes 0`).
+pub const ROSE_EXPIRY_S: u32 = 6u32
+
+pub const ROSE_COOLDOWN_NS: u64 = 1000000000u64
+
+pub const ROSE_STALL_S: f32 = 3.0f32
+
+pub const ROSE_PROGRESS_M: f32 = 0.75f32
+
+pub const ROSE_REPAIR_SEARCH_M: f32 = 16.0f32
+
+pub const ROSE_RIDE_PICKUP_M: f32 = 6.0f32
+
+pub const ROSE_PUSH_RESOLVE_M: f32 = 32.0f32
+
+pub const ROSE_MAX_BOT_RANGE_M: f32 = 96.0f32
+
+pub type RoseSubmitStatus: key + cross =
+    RoseAccepted(u32)
+    | RoseCooldown
+    | RoseInvalidState
+    | RoseInvalidTarget
+    | RoseNoSquad
+
+/// One coalesced active Commo-Rose intent for a sender slot.
+pub type RoseIntent: cross {
+    active: bool,
+    seq: u32,
+    sender: u16,
+    team: u8,
+    squad_id: u8,
+    kind: game_rules.RoseKind,
+    anchor: math3d.Vec3,
+    target_vehicle: u32,
+    target_flag: u8,
+    created_tick: u32,
+    expires_tick: u32,
+    assigned_bot: u16,
+    best_dist_m: f32,
+    progress_tick: u32,
+}
+
+/// Active support directive injected into a bot's existing errand pipeline.
+pub type BotRoseDirective: key + cross =
+    RoseDirectiveMedic(u16)
+    | RoseDirectiveAmmo(u16, game_rules.WavePoint)
+    | RoseDirectiveRepair(u32)
+    | RoseDirectiveRide(u16, game_rules.WavePoint)
+
+const BOT_ROSE_NONE: u8 = 0u8
+
+const BOT_ROSE_MEDIC: u8 = 1u8
+
+const BOT_ROSE_AMMO: u8 = 2u8
+
+const BOT_ROSE_REPAIR: u8 = 3u8
+
+const BOT_ROSE_RIDE: u8 = 4u8
+
+fn vec3_to_wave_point(p: math3d.Vec3) -> game_rules.WavePoint noalloc {
+    let rx: Result[i16, FloatError] = float.to_int(float.round(p.x * 10.0f32))
+    let ry: Result[i16, FloatError] = float.to_int(float.round(p.y * 10.0f32))
+    let rz: Result[i16, FloatError] = float.to_int(float.round(p.z * 10.0f32))
+    game_rules.WavePoint(
+        x: result.unwrap_or(rx, 0i16),
+        y: result.unwrap_or(ry, 0i16),
+        z: result.unwrap_or(rz, 0i16),
+    )
+}
+
+fn wave_point_to_vec3(p: game_rules.WavePoint) -> math3d.Vec3 noalloc {
+    math3d.vec3.new(decimetres_to_m(p.x), decimetres_to_m(p.y), decimetres_to_m(p.z))
+}
+
+fn bot_task_anchor(srv: MatchServer, pid: u64) -> math3d.Vec3 noalloc {
+    math3d.vec3.new(
+        srv.rules.combatants.bot_task_x[pid],
+        srv.rules.combatants.bot_task_y[pid],
+        srv.rules.combatants.bot_task_z[pid],
+    )
+}
+
+pub type RoseTaskBoard: cross {
+    requests: Inline[RoseIntent, 254],
+    last_sent_ns: Inline[u64, 254],
+    /// Indexed by bot slot: sender ID whose request this bot has reserved, or `INVALID_PLAYER_ID`.
+    bot_reservation: Inline[u16, 254],
+    next_seq: u32,
+}
+
+pub fn empty_rose_intent() -> RoseIntent noalloc {
+    RoseIntent(
+        active: false,
+        seq: 0u32,
+        sender: game_rules.INVALID_PLAYER_ID,
+        team: game_rules.TEAM_NONE_U8,
+        squad_id: game_rules.UNASSIGNED_SQUAD,
+        kind: game_rules.Thanks,
+        anchor: math3d.vec3.zero(),
+        target_vehicle: vehicles.NO_SLOT,
+        target_flag: game_rules.NO_FLAG_ORDER,
+        created_tick: 0u32,
+        expires_tick: 0u32,
+        assigned_bot: game_rules.INVALID_PLAYER_ID,
+        best_dist_m: 0.0f32,
+        progress_tick: 0u32,
+    )
+}
+
+pub fn new_rose_task_board() -> RoseTaskBoard noalloc {
+    RoseTaskBoard(
+        requests: [empty_rose_intent(); 254],
+        last_sent_ns: [0u64; 254],
+        bot_reservation: [game_rules.INVALID_PLAYER_ID; 254],
+        next_seq: 1u32,
+    )
+}
+
+fn decimetres_to_m(v: i16) -> f32 noalloc {
+    let f: f32 = float.from_int(v)
+    f * 0.1f32
+}
+
+fn release_request_reservation(mut board: RoseTaskBoard, sender: u64) noalloc {
+    let bot_id = board.requests[sender].assigned_bot
+    let bot_u64: u64 = int.widen(bot_id)
+    if bot_u64 < SERVER_MAX_PLAYERS && board.bot_reservation[bot_u64] == int.truncate(sender) {
+        board.bot_reservation[bot_u64] = game_rules.INVALID_PLAYER_ID
+    }
+    board.requests[sender].assigned_bot = game_rules.INVALID_PLAYER_ID
+}
+
+pub fn clear_rose_for_player(mut board: RoseTaskBoard, pid: u64) noalloc {
+    if pid >= SERVER_MAX_PLAYERS {
+        return
+    }
+    release_request_reservation(mut board, pid)
+    board.requests[pid] = empty_rose_intent()
+    board.last_sent_ns[pid] = 0u64
+    let reserved_sender = board.bot_reservation[pid]
+    let rs_u64: u64 = int.widen(reserved_sender)
+    if rs_u64 < SERVER_MAX_PLAYERS && board.requests[rs_u64].assigned_bot == int.truncate(pid) {
+        board.requests[rs_u64].assigned_bot = game_rules.INVALID_PLAYER_ID
+    }
+    board.bot_reservation[pid] = game_rules.INVALID_PLAYER_ID
+}
+
+fn vehicle_has_free_seat_srv(bf: vehicles.Battlefield, vslot: u32) -> bool noalloc {
+    let s = bf.slots[vslot]
+    if !s.active || s.destroyed {
+        return false
+    }
+    let n: u64 = int.widen(s.seat_count)
+    for k in 0u64 .. n {
+        if s.seats[k] == vehicles.NO_OCCUPANT {
+            return true
+        }
+    }
+    false
+}
+
+fn resolve_repair_vehicle(
+    srv: MatchServer,
+    slot: u64,
+    team: u8,
+    target: u16,
+) -> Option[u32] noalloc {
+    // 1. Explicit vehicle target in mark packet.
+    if target >= MARK_TARGET_VEHICLE && target < MARK_TARGET_VEHICLE + 8u16 {
+        let vi: u32 = int.widen(target - MARK_TARGET_VEHICLE)
+        if vi < srv.battlefield.slot_count {
+            let s = srv.battlefield.slots[vi]
+            if s.active && !s.destroyed && s.team == team && s.hp < s.max_hp {
+                return Some(vi)
+            }
+        }
+        return None
+    }
+    // 2. Sender's own seated friendly vehicle.
+    let (seated_slot, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(slot))
+    if seated_slot != vehicles.NO_SLOT {
+        let s = srv.battlefield.slots[seated_slot]
+        if s.active && !s.destroyed && s.team == team && s.hp < s.max_hp {
+            return Some(seated_slot)
+        }
+    }
+    // 3. Nearest damaged friendly vehicle within ROSE_REPAIR_SEARCH_M.
+    let pos = bot_position(srv, slot)
+    let mut best: Option[u32] = None
+    let mut best_d2 = ROSE_REPAIR_SEARCH_M * ROSE_REPAIR_SEARCH_M
+    for vi in 0u32 .. srv.battlefield.slot_count {
+        let s = srv.battlefield.slots[vi]
+        if !s.active || s.destroyed || s.team != team || s.hp >= s.max_hp {
+            continue
+        }
+        let d2 = horizontal_distance_sq(vehicles.vehicle_position_m(srv.battlefield, vi), pos)
+        if float.lt(d2, best_d2) {
+            best_d2 = d2
+            best = Some(vi)
+        }
+    }
+    best
+}
+
+fn resolve_ride_vehicle(srv: MatchServer, team: u8, target: u16) -> Option[u32] noalloc {
+    if target >= MARK_TARGET_VEHICLE && target < MARK_TARGET_VEHICLE + 8u16 {
+        let vi: u32 = int.widen(target - MARK_TARGET_VEHICLE)
+        if vi < srv.battlefield.slot_count {
+            let s = srv.battlefield.slots[vi]
+            if s.active
+                && !s.destroyed
+                && s.team == team
+                && vehicle_has_free_seat_srv(srv.battlefield, vi) {
+                return Some(vi)
+            }
+        }
+        return None
+    }
+    None
+}
+
+/// Validates and ingests a Wave 4 Commo-Rose mark (`WaveMark` with `rose: Some(kind)`).
+/// Coalesces to 1 outstanding intent per sender, enforces 1 s cooldown and downed-Medic-only
+/// restriction, sets leader flag order on Push, and fans out Ch0 `CH0_EV_SQUAD_MARK` strictly to
+/// the sender's squad members.
+pub fn submit_rose_mark(
+    mut srv: MatchServer,
+    mut board: RoseTaskBoard,
+    slot: u64,
+    mark: WaveMark,
+    now_ns: u64,
+) -> RoseSubmitStatus noalloc {
+    let Some(kind) = mark.rose else {
+        return RoseInvalidTarget
+    }
+    if !wave_mark_valid(mark) || slot >= SERVER_MAX_PLAYERS || !player_present(srv, slot) {
+        return RoseInvalidState
+    }
+    let sid_u8 = srv.rules.combatants.squad_id[slot]
+    let sid: u64 = int.widen(sid_u8)
+    if sid >= game_rules.MAX_SQUADS || srv.rules.squads.squads[sid].member_count == 0u8 {
+        return RoseNoSquad
+    }
+    if board.last_sent_ns[slot] != 0u64 && now_ns < board.last_sent_ns[slot] + ROSE_COOLDOWN_NS {
+        return RoseCooldown
+    }
+    let life = srv.rules.combatants.life_state[slot]
+    if life == game_rules.LIFE_DEAD {
+        return RoseInvalidState
+    }
+    if life == game_rules.LIFE_DOWNED && kind != game_rules.NeedMedic {
+        return RoseInvalidState
+    }
+    let team = srv.rules.combatants.team[slot]
+    let sender_pos = bot_position(srv, slot)
+    let mut anchor = sender_pos
+    let mut target_vehicle = vehicles.NO_SLOT
+    let mut target_flag = game_rules.NO_FLAG_ORDER
+    let mut ch0_target: u16 = MARK_TARGET_NONE
+
+    match kind {
+        NeedMedic => {
+            if life == game_rules.LIFE_DOWNED {
+                let _ = game_rules.call_medic(mut srv.rules, slot)
+            }
+        },
+        NeedAmmo => {},
+        NeedRepair => {
+            let Some(vi) = resolve_repair_vehicle(srv, slot, team, mark.target) else {
+                return RoseInvalidTarget
+            }
+            target_vehicle = vi
+            anchor = vehicles.vehicle_position_m(srv.battlefield, vi)
+        },
+        NeedRide => {
+            if mark.target != MARK_TARGET_NONE {
+                let Some(vi) = resolve_ride_vehicle(srv, team, mark.target) else {
+                    return RoseInvalidTarget
+                }
+                target_vehicle = vi
+            }
+        },
+        Push => {
+            let px = decimetres_to_m(mark.point.x)
+            let pz = decimetres_to_m(mark.point.z)
+            let Some(
+                fid,
+            ) = game_rules.conquest_resolve_order_flag(
+                srv.rules.conquest,
+                px,
+                pz,
+                ROSE_PUSH_RESOLVE_M,
+            ) else {
+                return RoseInvalidTarget
+            }
+            target_flag = fid
+            ch0_target = int.widen(fid)
+            let pt = srv.rules.conquest.points[int.widen(fid)]
+            anchor = math3d.vec3.new(pt.px, pt.py, pt.pz)
+            // Only a validated squad leader Push updates the squad order (via existing sync 15).
+            let leader: u64 = int.widen(srv.rules.squads.squads[sid].leader_id)
+            if leader == slot {
+                let _ = game_rules.squad_set_order(
+                    mut srv.rules.squads,
+                    sid_u8,
+                    int.truncate(slot),
+                    fid,
+                    srv.rules.conquest.point_count,
+                )
+            }
+        },
+        Thanks => {},
+    }
+
+    // Coalesce: release any previous bot reservation owned by this sender's older intent.
+    release_request_reservation(mut board, slot)
+    let seq = board.next_seq
+    board.next_seq = int.wrapping_add(board.next_seq, 1u32)
+    if board.next_seq == 0u32 {
+        board.next_seq = 1u32
+    }
+    let ttl_ticks = ROSE_EXPIRY_S * order.max(srv.tick_hz, 1u32)
+    board.requests[
+        slot
+    ] = RoseIntent(
+        active: true,
+        seq: seq,
+        sender: int.truncate(slot),
+        team: team,
+        squad_id: sid_u8,
+        kind: kind,
+        anchor: anchor,
+        target_vehicle: target_vehicle,
+        target_flag: target_flag,
+        created_tick: srv.server_tick,
+        expires_tick: srv.server_tick + ttl_ticks,
+        assigned_bot: game_rules.INVALID_PLAYER_ID,
+        best_dist_m: 1000000.0f32,
+        progress_tick: srv.server_tick,
+    )
+    board.last_sent_ns[slot] = now_ns
+
+    // Squad-only Ch0 fanout: human cues remain squad-scoped even if an allied bot accepts.
+    let ch0_seq = next_aux_ch0_seq(mut srv)
+    let ev = netcode.types.ControlEvent(
+        seq: ch0_seq,
+        kind: CH0_EV_SQUAD_MARK,
+        flags: wave_mark_event(kind),
+        actor_id: int.truncate(slot),
+        target_id: ch0_target,
+        param_a: decimetres_u16(anchor.x) | (decimetres_u16(anchor.z) << 16u32),
+        param_b: decimetres_u16(anchor.y),
+    )
+    let sq = srv.rules.squads.squads[sid]
+    for k in 0u64 .. int.widen(sq.member_count) {
+        let member: u64 = int.widen(sq.members[k])
+        if member < SERVER_MAX_PLAYERS {
+            let _ = queue_ch0_to_peer(mut srv, member, ev, 1u8)
+        }
+    }
+    RoseAccepted(seq)
+}
+
+fn intent_still_needed(srv: MatchServer, req: RoseIntent) -> bool noalloc {
+    if !req.active || srv.server_tick >= req.expires_tick {
+        return false
+    }
+    let s: u64 = int.widen(req.sender)
+    if s >= SERVER_MAX_PLAYERS
+        || !player_present(srv, s)
+        || srv.rules.combatants.team[s] != req.team {
+        return false
+    }
+    let life = srv.rules.combatants.life_state[s]
+    if life == game_rules.LIFE_DEAD {
+        return false
+    }
+    match req.kind {
+        NeedMedic => {
+            life == game_rules.LIFE_DOWNED
+                || srv.rules.combatants.bleeding[s] != 0u8
+                || srv.rules.combatants.hp[s] < game_rules.MAX_HP
+        },
+        NeedAmmo => {
+            life == game_rules.LIFE_ALIVE
+                && game_rules.needs_resupply(srv.rules, s)
+                && option.is_none(game_rules.ammo_box_in_range(srv.rules, s))
+        },
+        NeedRepair => {
+            req.target_vehicle < srv.battlefield.slot_count
+                && srv.battlefield.slots[req.target_vehicle].active
+                && !srv.battlefield.slots[req.target_vehicle].destroyed
+                && srv.battlefield.slots[req.target_vehicle].team == req.team
+                && srv.battlefield.slots[req.target_vehicle].hp
+                    < srv.battlefield.slots[req.target_vehicle].max_hp
+        },
+        NeedRide => {
+            if life != game_rules.LIFE_ALIVE || bot_seated(srv, s) {
+                return false
+            }
+            if req.target_vehicle != vehicles.NO_SLOT {
+                req.target_vehicle < srv.battlefield.slot_count
+                    && vehicle_has_free_seat_srv(srv.battlefield, req.target_vehicle)
+            } else {
+                true
+            }
+        },
+        Push => {
+            req.target_flag != game_rules.NO_FLAG_ORDER
+                && game_rules.conquest_flag_active(srv.rules.conquest, req.target_flag)
+        },
+        Thanks => true,
+    }
+}
+
+fn bot_eligible_for_rose(
+    srv: MatchServer,
+    bot_pid: u64,
+    bot: MatchBot,
+    req: RoseIntent,
+) -> bool noalloc {
+    if bot_pid >= SERVER_MAX_PLAYERS
+        || bot_pid == int.widen(req.sender)
+        || !player_present(srv, bot_pid)
+        || srv.rules.combatants.team[bot_pid] != req.team
+        || srv.rules.combatants.life_state[bot_pid] != game_rules.LIFE_ALIVE {
+        return false
+    }
+    // Hazard gate: a bot actively trading fire does not abandon combat for a support errand.
+    if bot.target != BOT_NO_TARGET {
+        return false
+    }
+    let sender_u64: u64 = int.widen(req.sender)
+    let (vslot, vseat) = vehicles.find_player_seat(srv.battlefield, int.truncate(bot_pid))
+    match req.kind {
+        NeedMedic => {
+            if vslot != vehicles.NO_SLOT
+                || srv.rules.combatants.class_id[bot_pid] != game_rules.CLASS_MEDIC {
+                return false
+            }
+            if srv.rules.combatants.life_state[sender_u64] == game_rules.LIFE_DOWNED {
+                true
+            } else {
+                srv.rules.combatants.bandages_left[bot_pid] > 0u8
+            }
+        },
+        NeedAmmo => {
+            vslot == vehicles.NO_SLOT
+                && srv.rules.combatants.class_id[bot_pid] == game_rules.CLASS_ENGINEER
+                && srv.rules.combatants.box_cooldown_ticks[bot_pid] == 0u16
+        },
+        NeedRepair => {
+            vslot == vehicles.NO_SLOT
+                && game_rules.class_spec(srv.rules.combatants.class_id[bot_pid]).repair_tool
+        },
+        NeedRide => {
+            if vslot == vehicles.NO_SLOT || vseat != 0u64 {
+                return false
+            }
+            if req.target_vehicle != vehicles.NO_SLOT && req.target_vehicle != vslot {
+                return false
+            }
+            srv.battlefield.slots[vslot].team == req.team
+                && vehicle_has_free_seat_srv(srv.battlefield, vslot)
+        },
+        Push | Thanks => false,
+    }
+}
+
+fn bot_distance_to_anchor(srv: MatchServer, bot_pid: u64, anchor: math3d.Vec3) -> f32 noalloc {
+    let (vslot, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(bot_pid))
+    let pos = if vslot != vehicles.NO_SLOT {
+        vehicles.vehicle_position_m(srv.battlefield, vslot)
+    } else {
+        bot_position(srv, bot_pid)
+    }
+    let d = math3d.vec3.sub(anchor, pos)
+    float.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+}
+
+fn bot_route_reachable(
+    srv: MatchServer,
+    bot_pid: u64,
+    anchor: math3d.Vec3,
+    kind: game_rules.RoseKind,
+) -> bool noalloc {
+    let dist = bot_distance_to_anchor(srv, bot_pid, anchor)
+    if float.gt(dist, ROSE_MAX_BOT_RANGE_M) {
+        return false
+    }
+    if kind == game_rules.NeedRide {
+        return true
+    }
+    // Check vertical separation and nav connectivity when the nav grid is built.
+    let pos = bot_position(srv, bot_pid)
+    if float.gt(float.abs(anchor.y - pos.y), 6.0f32) {
+        return false
+    }
+    if !srv.bot_nav.ready {
+        return true
+    }
+    let feet = bot_stand_voxel(srv.map.world, pos)
+    let n: u64 = int.widen(srv.rules.conquest.point_count)
+    if let Some(cell) = nav_cell_of(pos.x, pos.z) {
+        let node = nav_node_at(srv.bot_nav, cell, feet)
+        return nav_routed_any(srv.bot_nav, node, n)
+    }
+    false
+}
+
+/// Steps expiration, completion, hazard/stall release, and deterministic 1:1 bot reservation
+/// (squad first, then travel cost, then lowest player ID). Zero heap allocations (`bound bytes 0`).
+pub fn step_rose_tasks(srv: MatchServer, mut board: RoseTaskBoard) noalloc {
+    let tick = srv.server_tick
+    let stall_ticks = bot_ticks(srv.tick_hz, ROSE_STALL_S)
+    // Phase 1: refresh anchors, expire/complete intents, release invalid/stalled reservations.
+    for s in 0u64 .. SERVER_MAX_PLAYERS {
+        if !board.requests[s].active {
+            continue
+        }
+        // Keep moving anchors fresh for live players and vehicles.
+        let kind = board.requests[s].kind
+        if kind == game_rules.NeedMedic
+            || kind == game_rules.NeedAmmo
+            || kind == game_rules.NeedRide {
+            board.requests[s].anchor = bot_position(srv, s)
+        } else if kind == game_rules.NeedRepair
+            && board.requests[s].target_vehicle < srv.battlefield.slot_count {
+            board.requests[s]
+                .anchor = vehicles.vehicle_position_m(
+                srv.battlefield,
+                board.requests[s].target_vehicle,
+            )
+        }
+        if !intent_still_needed(srv, board.requests[s]) {
+            release_request_reservation(mut board, s)
+            board.requests[s] = empty_rose_intent()
+            continue
+        }
+        let assigned = board.requests[s].assigned_bot
+        let b: u64 = int.widen(assigned)
+        if b < SERVER_MAX_PLAYERS {
+            let mut keep = false
+            if let Some(bot) = srv.bots[b] {
+                if bot_eligible_for_rose(srv, b, bot, board.requests[s]) {
+                    let d = bot_distance_to_anchor(srv, b, board.requests[s].anchor)
+                    if float.lt(d, board.requests[s].best_dist_m - ROSE_PROGRESS_M)
+                        || float.le(d, game_rules.REVIVE_RANGE_M) {
+                        board.requests[s].best_dist_m = d
+                        board.requests[s].progress_tick = tick
+                        keep = true
+                    } else if tick - board.requests[s].progress_tick <= stall_ticks {
+                        keep = true
+                    }
+                }
+            }
+            if !keep {
+                release_request_reservation(mut board, s)
+            }
+        }
+    }
+    // Phase 2: assign at most 1 idle reachable friendly bot per unreserved service request.
+    for s in 0u64 .. SERVER_MAX_PLAYERS {
+        let req = board.requests[s]
+        if !req.active || req.assigned_bot != game_rules.INVALID_PLAYER_ID {
+            continue
+        }
+        if req.kind == game_rules.Thanks || req.kind == game_rules.Push {
+            continue
+        }
+        let mut best_bot = SERVER_MAX_PLAYERS
+        let mut best_same_squad = false
+        let mut best_cost = 1000000000.0f32
+        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            if board.bot_reservation[pid] != game_rules.INVALID_PLAYER_ID {
+                continue
+            }
+            let Some(bot) = srv.bots[pid] else {
+                continue
+            }
+            if !bot_eligible_for_rose(srv, pid, bot, req) {
+                continue
+            }
+            if !bot_route_reachable(srv, pid, req.anchor, req.kind) {
+                continue
+            }
+            let same_squad = srv.rules.combatants.squad_id[pid] == req.squad_id
+                && req.squad_id != game_rules.UNASSIGNED_SQUAD
+            let cost = bot_distance_to_anchor(srv, pid, req.anchor)
+            let better = if best_bot >= SERVER_MAX_PLAYERS {
+                true
+            } else if same_squad != best_same_squad {
+                same_squad
+            } else if !float.eq(cost, best_cost) {
+                float.lt(cost, best_cost)
+            } else {
+                pid < best_bot
+            }
+            if better {
+                best_bot = pid
+                best_same_squad = same_squad
+                best_cost = cost
+            }
+        }
+        if best_bot < SERVER_MAX_PLAYERS {
+            board.requests[s].assigned_bot = int.truncate(best_bot)
+            board.requests[s].best_dist_m = best_cost
+            board.requests[s].progress_tick = tick
+            board.bot_reservation[best_bot] = int.truncate(s)
+        }
+    }
+}
+
+/// Builds the active `BotRoseDirective` for `bot_pid`, if it currently holds a reservation.
+pub fn rose_directive_for_bot(
+    board: RoseTaskBoard,
+    bot_pid: u64,
+) -> Option[BotRoseDirective] noalloc {
+    if bot_pid >= SERVER_MAX_PLAYERS {
+        return None
+    }
+    let sender_id = board.bot_reservation[bot_pid]
+    let s: u64 = int.widen(sender_id)
+    if s >= SERVER_MAX_PLAYERS || !board.requests[s].active {
+        return None
+    }
+    let req = board.requests[s]
+    if req.assigned_bot != int.truncate(bot_pid) {
+        return None
+    }
+    match req.kind {
+        NeedMedic => Some(RoseDirectiveMedic(req.sender)),
+        NeedAmmo => Some(RoseDirectiveAmmo(req.sender, vec3_to_wave_point(req.anchor))),
+        NeedRepair => Some(RoseDirectiveRepair(req.target_vehicle)),
+        NeedRide => Some(RoseDirectiveRide(req.sender, vec3_to_wave_point(req.anchor))),
+        Push | Thanks => None,
+    }
+}
+
+/// Active squad `Push` objective flag for `bot_pid`, if any squadmate recently issued a Push.
+pub fn rose_push_objective_for_bot(
+    srv: MatchServer,
+    board: RoseTaskBoard,
+    bot_pid: u64,
+) -> Option[u8] noalloc {
+    if bot_pid >= SERVER_MAX_PLAYERS {
+        return None
+    }
+    let team = srv.rules.combatants.team[bot_pid]
+    let sq = srv.rules.combatants.squad_id[bot_pid]
+    if sq == game_rules.UNASSIGNED_SQUAD {
+        return None
+    }
+    let mut best_flag: Option[u8] = None
+    let mut best_tick = 0u32
+    for s in 0u64 .. SERVER_MAX_PLAYERS {
+        let req = board.requests[s]
+        if req.active
+            && req.kind == game_rules.Push
+            && req.team == team
+            && req.squad_id == sq
+            && req.target_flag != game_rules.NO_FLAG_ORDER
+            && (option.is_none(best_flag) || req.created_tick >= best_tick) {
+            best_flag = Some(req.target_flag)
+            best_tick = req.created_tick
+        }
+    }
+    best_flag
+}
+
+/// Steps the rose task board and pushes active directives + Push objectives onto `srv.bots`.
+pub fn apply_rose_tasks_to_bots(mut srv: MatchServer, mut board: RoseTaskBoard) noalloc {
+    step_rose_tasks(srv, mut board)
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        let Some(state) = srv.bots[pid] else {
+            srv.rules.combatants.bot_task_kind[pid] = BOT_ROSE_NONE
+            continue
+        }
+        let mut bot = state
+        let (
+            kind,
+            target,
+            anchor,
+        ): (u8, u16, Option[game_rules.WavePoint]) = match rose_directive_for_bot(board, pid) {
+            Some(RoseDirectiveMedic(target)) => (BOT_ROSE_MEDIC, target, None),
+            Some(RoseDirectiveAmmo(target, pt)) => (BOT_ROSE_AMMO, target, Some(pt)),
+            Some(RoseDirectiveRepair(vslot)) => (BOT_ROSE_REPAIR, int.truncate(vslot), None),
+            Some(RoseDirectiveRide(target, pt)) => (BOT_ROSE_RIDE, target, Some(pt)),
+            None => (BOT_ROSE_NONE, BOT_NO_TARGET, None),
+        }
+        srv.rules.combatants.bot_task_kind[pid] = kind
+        srv.rules.combatants.bot_task_target[pid] = target
+        if let Some(pt) = anchor {
+            let at = wave_point_to_vec3(pt)
+            srv.rules.combatants.bot_task_x[pid] = at.x
+            srv.rules.combatants.bot_task_y[pid] = at.y
+            srv.rules.combatants.bot_task_z[pid] = at.z
+        }
+        if let Some(fid) = rose_push_objective_for_bot(srv, board, pid) {
+            if bot.objective != fid {
+                bot.objective = fid
+                bot.hold = false
+            }
+            bot.objective_tick = order.max(1u32, srv.server_tick)
+        }
+        srv.bots[pid] = Some(bot)
+    }
+}

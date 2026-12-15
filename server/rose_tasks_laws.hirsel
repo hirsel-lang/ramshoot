@@ -1,1 +1,286 @@
-// Wave 4 — reserved for rose_tasks laws.
+// Laws for Commo-Rose server intents & bot support reservations (`server/rose_tasks.hirsel` +
+// `server/bot_ai.hirsel`): coalescing (1 intent/sender), 1 s cooldown, 6 s expiry, downed Medic
+// only, 1 bot reservation per request & per bot, squad-first -> travel cost -> player ID ranking,
+// Medic/Ammo/Repair/Ride/Push/Thanks behaviors, and zero-alloc `bound bytes 0`.
+fn rose_law_point(x: f32, y: f32, z: f32) -> game_rules.WavePoint noalloc {
+    let rx: Result[i16, FloatError] = float.to_int(float.round(x * 10.0f32))
+    let ry: Result[i16, FloatError] = float.to_int(float.round(y * 10.0f32))
+    let rz: Result[i16, FloatError] = float.to_int(float.round(z * 10.0f32))
+    game_rules.WavePoint(
+        x: result.unwrap_or(rx, 0i16),
+        y: result.unwrap_or(ry, 0i16),
+        z: result.unwrap_or(rz, 0i16),
+    )
+}
+
+fn rose_law_server() -> MatchServer {
+    let mut srv = result
+        .unwrap(new_match_core(default_test_server_cfg(14165u64, 0x14163b01u64, false), 0u64))
+    // Admit 2 TeamA human senders (slots 0, 1) and 4 TeamA bots (slots 2..5) so we can test
+    // squad-first priority, travel cost, player-ID tie-breaks, and all 6 rose intents cleanly.
+    for i in 0u64 .. 2u64 {
+        let port: u16 = 41000u16 + int.truncate(i)
+        let _ = admit_local_viewer(
+            mut srv,
+            net.localhost(port),
+            200u64 + i,
+            game_rules.TEAM_A_U8,
+            game_rules.CLASS_ASSAULT, "H\(i)",
+            1000000000u64,
+        )
+        srv.rules.combatants.team[i] = game_rules.TEAM_A_U8
+        srv.rules.combatants.life_state[i] = game_rules.LIFE_ALIVE
+    }
+    let _ = fill_bots(mut srv, 8u16)
+    srv.rules.squads = game_rules.new_squad_manager()
+    for i in 0u64 .. 10u64 {
+        srv.rules.combatants.squad_id[i] = game_rules.UNASSIGNED_SQUAD
+        if i < 6u64 {
+            srv.rules.combatants.team[i] = game_rules.TEAM_A_U8
+            srv.rules.combatants.life_state[i] = game_rules.LIFE_ALIVE
+        }
+    }
+    // Squad 0: human 0 (leader) + bot 2 (Medic) + bot 3 (Engineer).
+    // Squad 1: human 1 (leader) + bot 4 (Medic, closer!) + bot 5 (Driver).
+    assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, 0u64, 0u8))
+    assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, 2u64, 0u8))
+    assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, 3u64, 0u8))
+    assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, 1u64, 1u8))
+    assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, 4u64, 1u8))
+    assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, 5u64, 1u8))
+    srv.rules.combatants.class_id[2] = game_rules.CLASS_MEDIC
+    srv.rules.combatants.class_id[3] = game_rules.CLASS_ENGINEER
+    srv.rules.combatants.class_id[4] = game_rules.CLASS_MEDIC
+    srv.rules.combatants.class_id[5] = game_rules.CLASS_ASSAULT
+    // Disable nav-ready check for synthetic open-ground positioning in unit laws.
+    srv.bot_nav.ready = false
+    for i in 0u64 .. 6u64 {
+        game_rules.set_player_position(mut srv.rules, i, 40.0f32, 4.0f32, 40.0f32)
+        if option.is_none(srv.bots[i]) && i >= 2u64 {
+            srv.bots[i] = Some(new_match_bot(srv, i, i))
+        }
+    }
+    take srv
+}
+
+@test
+fn law_rose_coalescing_cooldown_expiry_downed_medic_and_squad_first_reservation() -> Result[
+    (),
+    String,
+] {
+    let mut srv = rose_law_server()
+    let mut board = new_rose_task_board()
+    // Place human 0 downed at (40, 4, 40). Bot 4 (other squad Medic) is 5 m away; Bot 2 (same
+    // squad Medic) is 20 m away -> squad-first rule MUST pick Bot 2!
+    game_rules.set_player_position(mut srv.rules, 0u64, 40.0f32, 4.0f32, 40.0f32)
+    game_rules.set_player_position(mut srv.rules, 4u64, 45.0f32, 4.0f32, 40.0f32)
+    game_rules.set_player_position(mut srv.rules, 2u64, 60.0f32, 4.0f32, 40.0f32)
+    srv.rules.combatants.life_state[0] = game_rules.LIFE_DOWNED
+
+    let proof = bound bytes 0 {
+        let t0 = 5000000000u64
+        // 1. Downed player cannot call NeedAmmo / Push / Thanks — only NeedMedic is permitted.
+        let ammo_downed = submit_rose_mark(
+            mut srv,
+            mut board,
+            0u64,
+            WaveMark(
+                point: rose_law_point(40.0f32, 4.0f32, 40.0f32),
+                target: MARK_TARGET_NONE,
+                double: false,
+                rose: Some(game_rules.NeedAmmo),
+            ),
+            t0,
+        )
+        assert(ammo_downed == RoseInvalidState)
+
+        // 2. Downed NeedMedic succeeds, sets medic_call, and assigns squad-mate Medic (bot 2)
+        //    ahead of closer non-squad Medic (bot 4).
+        let med_ok = submit_rose_mark(
+            mut srv,
+            mut board,
+            0u64,
+            WaveMark(
+                point: rose_law_point(40.0f32, 4.0f32, 40.0f32),
+                target: MARK_TARGET_NONE,
+                double: false,
+                rose: Some(game_rules.NeedMedic),
+            ),
+            t0,
+        )
+        assert(med_ok == RoseAccepted(1u32))
+        assert(srv.rules.combatants.medic_call[0] == 1u8)
+        apply_rose_tasks_to_bots(mut srv, mut board)
+        assert(board.requests[0].assigned_bot == 2u16)
+        assert(board.bot_reservation[2] == 0u16)
+        assert(board.bot_reservation[4] == game_rules.INVALID_PLAYER_ID)
+        assert(rose_directive_for_bot(board, 2u64) == Some(RoseDirectiveMedic(0u16)))
+
+        // 3. 1 s cooldown rejects a second request at +500 ms.
+        let too_soon = submit_rose_mark(
+            mut srv,
+            mut board,
+            0u64,
+            WaveMark(
+                point: rose_law_point(40.0f32, 4.0f32, 40.0f32),
+                target: MARK_TARGET_NONE,
+                double: false,
+                rose: Some(game_rules.NeedMedic),
+            ),
+            t0 + 500000000u64,
+        )
+        assert(too_soon == RoseCooldown)
+
+        // 4. Revive human 0 -> intent completes & bot 2's reservation releases immediately.
+        srv.rules.combatants.life_state[0] = game_rules.LIFE_ALIVE
+        srv.rules.combatants.hp[0] = game_rules.MAX_HP
+        apply_rose_tasks_to_bots(mut srv, mut board)
+        assert(!board.requests[0].active)
+        assert(board.bot_reservation[2] == game_rules.INVALID_PLAYER_ID)
+
+        // 5. After 1 s cooldown, human 0 calls NeedAmmo (short on ammo) -> squad Engineer (bot 3)
+        //    reserves it; coalescing into Thanks releases bot 3 without rerouting.
+        srv.rules.weapons.primary_reserve[0] = 0u16
+        let ammo_ok = submit_rose_mark(
+            mut srv,
+            mut board,
+            0u64,
+            WaveMark(
+                point: rose_law_point(40.0f32, 4.0f32, 40.0f32),
+                target: MARK_TARGET_NONE,
+                double: false,
+                rose: Some(game_rules.NeedAmmo),
+            ),
+            t0 + 1100000000u64,
+        )
+        assert(ammo_ok == RoseAccepted(2u32))
+        apply_rose_tasks_to_bots(mut srv, mut board)
+        assert(board.requests[0].assigned_bot == 3u16)
+        assert(board.bot_reservation[3] == 0u16)
+
+        let thanks_ok = submit_rose_mark(
+            mut srv,
+            mut board,
+            0u64,
+            WaveMark(
+                point: rose_law_point(40.0f32, 4.0f32, 40.0f32),
+                target: MARK_TARGET_NONE,
+                double: false,
+                rose: Some(game_rules.Thanks),
+            ),
+            t0 + 2200000000u64,
+        )
+        assert(thanks_ok == RoseAccepted(3u32))
+        assert(board.bot_reservation[3] == game_rules.INVALID_PLAYER_ID)
+        apply_rose_tasks_to_bots(mut srv, mut board)
+        assert(board.requests[0].assigned_bot == game_rules.INVALID_PLAYER_ID)
+
+        // 6. 6 s expiry clears the intent automatically.
+        srv.server_tick += ROSE_EXPIRY_S * srv.tick_hz + 1u32
+        apply_rose_tasks_to_bots(mut srv, mut board)
+        assert(!board.requests[0].active)
+        true
+    }
+    if result.unwrap_or(proof, false) {
+        Ok(())
+    } else {
+        Error("rose coalescing/cooldown/expiry/squad-first law failed or allocated")
+    }
+}
+
+@test
+fn law_rose_repair_ride_and_push_directives() -> Result[(), String] {
+    let mut srv = rose_law_server()
+    let mut board = new_rose_task_board()
+    // Ensure a friendly damaged vehicle exists at slot 0 near human 0, and seat bot 5 as driver
+    // of friendly vehicle slot 0 (with free passenger seats!).
+    let vslot = 0u32
+    srv.battlefield.slots[vslot].active = true
+    srv.battlefield.slots[vslot].destroyed = false
+    srv.battlefield.slots[vslot].team = game_rules.TEAM_A_U8
+    srv.battlefield.slots[vslot].hp = srv.battlefield.slots[vslot].max_hp / 2i32
+    srv.battlefield.slots[vslot].seats[0] = 5u16
+    if srv.battlefield.slots[vslot].seat_count > 1u8 {
+        srv.battlefield.slots[vslot].seats[1] = vehicles.NO_OCCUPANT
+    }
+    let vpos = vehicles.vehicle_position_m(srv.battlefield, vslot)
+    game_rules.set_player_position(mut srv.rules, 0u64, vpos.x + 4.0f32, vpos.y, vpos.z)
+    game_rules.set_player_position(mut srv.rules, 1u64, vpos.x + 8.0f32, vpos.y, vpos.z)
+    game_rules.set_player_position(mut srv.rules, 3u64, vpos.x + 6.0f32, vpos.y, vpos.z)
+    game_rules.set_player_position(mut srv.rules, 5u64, vpos.x, vpos.y, vpos.z)
+
+    let proof = bound bytes 0 {
+        let t0 = 9000000000u64
+        // 1. NeedRepair on damaged friendly vehicle -> assigns squad Engineer (bot 3).
+        let rep = submit_rose_mark(
+            mut srv,
+            mut board,
+            0u64,
+            WaveMark(
+                point: rose_law_point(vpos.x, vpos.y, vpos.z),
+                target: MARK_TARGET_VEHICLE | int.truncate(vslot),
+                double: false,
+                rose: Some(game_rules.NeedRepair),
+            ),
+            t0,
+        )
+        assert(rep == RoseAccepted(1u32))
+        // 2. NeedRide by human 1 -> assigns friendly driver with free seat (bot 5).
+        let ride = submit_rose_mark(
+            mut srv,
+            mut board,
+            1u64,
+            WaveMark(
+                point: rose_law_point(vpos.x + 8.0f32, vpos.y, vpos.z),
+                target: MARK_TARGET_NONE,
+                double: false,
+                rose: Some(game_rules.NeedRide),
+            ),
+            t0,
+        )
+        assert(ride == RoseAccepted(2u32))
+        apply_rose_tasks_to_bots(mut srv, mut board)
+        assert(board.requests[0].assigned_bot == 3u16)
+        assert(rose_directive_for_bot(board, 3u64) == Some(RoseDirectiveRepair(vslot)))
+        assert(board.requests[1].assigned_bot == 5u16)
+        let is_ride = match rose_directive_for_bot(board, 5u64) {
+            Some(RoseDirectiveRide(1u16, _)) => true,
+            _ => false,
+        }
+        assert(is_ride)
+        assert(srv.rules.combatants.bot_task_kind[3] == BOT_ROSE_REPAIR)
+        assert(srv.rules.combatants.bot_task_target[3] == 0u16)
+        assert(srv.rules.combatants.bot_task_kind[5] == BOT_ROSE_RIDE)
+        assert(srv.rules.combatants.bot_task_target[5] == 1u16)
+        assert(float.le(float.abs(srv.rules.combatants.bot_task_x[5] - (vpos.x + 8.0f32)), 0.1f32))
+        assert(float.le(float.abs(srv.rules.combatants.bot_task_z[5] - vpos.z), 0.1f32))
+        assert(srv.rules.combatants.bot_task_kind[2] == BOT_ROSE_NONE)
+
+        // 3. Leader Push on active flag 1 -> sets squad 0 order AND updates squad 0 bots' objective!
+        let f1 = srv.rules.conquest.points[1]
+        let push = submit_rose_mark(
+            mut srv,
+            mut board,
+            0u64,
+            WaveMark(
+                point: rose_law_point(f1.px, f1.py, f1.pz),
+                target: MARK_TARGET_NONE,
+                double: false,
+                rose: Some(game_rules.Push),
+            ),
+            t0 + 1200000000u64,
+        )
+        assert(push == RoseAccepted(3u32))
+        assert(srv.rules.squads.squads[0].order_active == 1u8)
+        assert(srv.rules.squads.squads[0].order_flag_id == 1u8)
+        apply_rose_tasks_to_bots(mut srv, mut board)
+        let bot2 = option.unwrap(srv.bots[2])
+        assert(bot2.objective == 1u8)
+        true
+    }
+    if result.unwrap_or(proof, false) {
+        Ok(())
+    } else {
+        Error("rose repair/ride/push law failed or allocated")
+    }
+}
