@@ -31,8 +31,6 @@ fn law_round_awards_mastery_exclusions_freeze_and_2hz_ack_delivery() -> Result[(
         m.combatants.team[3] = game_rules.TEAM_B_U8
         m.combatants.team[4] = game_rules.TEAM_B_U8
         m.combatants.team[5] = game_rules.TEAM_A_U8
-        m.combatants.life_sequence[3] = 11u32
-        m.combatants.life_sequence[4] = 22u32
 
         let mut awards = new_round_awards(4242u64, true)
         round_awards_bind_slot(mut awards, 1u8, 1001u32, true)
@@ -121,31 +119,16 @@ fn law_round_awards_mastery_exclusions_freeze_and_2hz_ack_delivery() -> Result[(
                 game_rules.WPN_LMG,
             ),
         )
-        // Revivable down event (EvDowned) must not credit mastery; EvKill with DMR credits bucket 4.
-        let down_ev = game_rules.CombatEvent(
-            seq: 1u32,
-            tick: 10u32,
-            kind: game_rules.EvDowned,
-            actor_id: 1u16,
-            target_id: 4u16,
-            weapon_or_flag_id: game_rules.WPN_DMR,
-            team: game_rules.TEAM_A_U8,
-            headshot: false,
-            teamkill: false,
-        )
-        assert(!round_awards_ingest_combat_event(mut awards, m, down_ev))
-        let kill_ev = game_rules.CombatEvent(
-            seq: 2u32,
-            tick: 12u32,
-            kind: game_rules.EvKill,
-            actor_id: 1u16,
-            target_id: 4u16,
-            weapon_or_flag_id: game_rules.WPN_DMR,
-            team: game_rules.TEAM_A_U8,
-            headshot: true,
-            teamkill: false,
-        )
-        assert(round_awards_ingest_combat_event(mut awards, m, kill_ev))
+        // A final DMR elimination credits bucket 4.
+        assert(round_awards_on_final_elimination(
+            mut awards,
+            1u16,
+            game_rules.TEAM_A_U8,
+            4u16,
+            game_rules.TEAM_B_U8,
+            22u32,
+            game_rules.WPN_DMR,
+        ))
 
         // Populate authoritative combatant stats and freeze with Team A winning.
         m.combatants.kills[1] = 2u32
@@ -211,4 +194,175 @@ fn law_round_awards_mastery_exclusions_freeze_and_2hz_ack_delivery() -> Result[(
     }
     assert(result.is_ok(proof))
     Ok(())
+}
+
+fn credit_law_admit(mut srv: MatchServer, port: u16, team: u8) -> u64 {
+    let resp = admit_local_viewer(
+        mut srv,
+        net.localhost(port),
+        int.widen(port),
+        team,
+        game_rules.CLASS_ASSAULT, "C\(port)",
+        1000000000u64,
+    )
+    assert(resp.accepted && resp.team == team)
+    int.widen(resp.client_id)
+}
+
+fn credit_law_wound(mut srv: MatchServer, attacker: u64, victim: u64) {
+    srv.rules.combatants.spawn_protect_ticks[victim] = 0u16
+    let _ = game_rules.apply_damage(
+        mut srv.rules,
+        int.truncate(attacker),
+        int.truncate(victim),
+        game_rules.WPN_ASSAULT_RIFLE,
+        200.0f32,
+        game_rules.HitLimb,
+    )
+    assert(srv.rules.combatants.life_state[victim] != game_rules.LIFE_DEAD)
+    assert(srv.rules.combatants.last_attacker[victim] == int.truncate(attacker))
+}
+
+fn credit_law_kill(mut srv: MatchServer, victim: u64) -> game_rules.CreditedDeath {
+    option
+        .unwrap(game_rules.finalize_death_with_cause(mut srv.rules, victim, game_rules.DeathCombat))
+}
+
+fn credit_law_tally(srv: MatchServer, pid: u64, kills: u32, assists: u32, score: u32) -> bool {
+    srv.rules.combatants.kills[pid] == kills
+        && srv.rules.combatants.assists[pid] == assists
+        && srv.rules.combatants.score[pid] == score
+}
+
+// Redeploying, respawning and changing squad keep a soldier's slot and its credit for wounds
+// dealt in the previous life.
+fn credit_law_same_occupant_cycle(mut srv: MatchServer, pid: u64) -> Result[(), String] {
+    let _ = game_rules.finalize_death_with_cause(mut srv.rules, pid, game_rules.DeathRedeploy)
+    srv.rules.combatants.respawn_cooldown_ticks[pid] = 0u16
+    let spawned = match game_rules.spawn_player(mut srv.rules, pid, game_rules.SpawnTeamHQ) {
+        game_rules.SpawnAllowed(_, _, _) => true,
+        _ => false,
+    }
+    require(spawned, "the redeployed soldier respawns at HQ")?
+    game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, pid)
+    let sid = option
+        .unwrap(game_rules.squad_find_lowest_empty(srv.rules.squads, game_rules.TEAM_A_U8))
+    require(
+        game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, pid, sid),
+        "the redeployed soldier joins another squad",
+    )
+}
+
+fn credit_law_drain(m: game_rules.ConquestMatch, mut awards: RoundAwardsState) {
+    for i in 0u64 .. int.widen(m.credited_death_count) {
+        let d = option.unwrap(columns.get(m.credited_deaths, i))
+        if d.mastery_eligible {
+            let _ = round_awards_on_final_elimination(
+                mut awards,
+                d.attacker_id,
+                d.attacker_team,
+                d.victim_id,
+                d.victim_team,
+                d.victim_life,
+                d.primary_id,
+            )
+        }
+    }
+}
+
+fn credit_law_primary_kills(awards: RoundAwardsState, slot: u64, occupant: u32) -> u32 {
+    let s = option.unwrap(round_awards_summary_for(awards, int.truncate(slot), occupant))
+    s.primary_kills[0]
+        + s.primary_kills[1]
+        + s.primary_kills[2]
+        + s.primary_kills[3]
+        + s.primary_kills[4]
+}
+
+// A slot's next occupant, human or bot, inherits none of the previous occupant's wounds on
+// other soldiers or queued kills, while the soldiers who stay keep theirs.
+@test
+fn law_credit_follows_the_occupant_across_slot_reuse() -> Result[(), String] {
+    let a = game_rules.TEAM_A_U8
+    let b = game_rules.TEAM_B_U8
+    let mut srv = result
+        .unwrap(new_match_core(default_test_server_cfg(14179u64, 0x14179a01u64, false), 0u64))
+    let k = credit_law_admit(mut srv, 41000u16, a)
+    let v1 = credit_law_admit(mut srv, 41001u16, b)
+    let h = credit_law_admit(mut srv, 41002u16, a)
+    let v2 = credit_law_admit(mut srv, 41003u16, b)
+    let k2 = credit_law_admit(mut srv, 41004u16, a)
+    let v3 = credit_law_admit(mut srv, 41005u16, b)
+    let _ = credit_law_admit(mut srv, 41006u16, a)
+    let v4 = credit_law_admit(mut srv, 41007u16, b)
+    let v5 = credit_law_admit(mut srv, 41008u16, b)
+    let _ = credit_law_admit(mut srv, 41009u16, a)
+    let v6 = credit_law_admit(mut srv, 41010u16, b)
+    let tickets_b = srv.rules.conquest.tickets_b
+
+    credit_law_wound(mut srv, k, v2)
+    let queued = credit_law_kill(mut srv, v2)
+    require(queued.attacker_id == int.truncate(k) && queued.mastery_eligible, "K's kill is queued")?
+    credit_law_wound(mut srv, k, v1)
+    credit_law_wound(mut srv, h, v1)
+    credit_law_wound(mut srv, h, v4)
+    credit_law_wound(mut srv, k, v4)
+    credit_law_wound(mut srv, h, v3)
+    let v3_life = credit_law_kill(mut srv, v3).victim_life
+    credit_law_wound(mut srv, k2, v5)
+
+    let _ = release_peer_state(mut srv, k)
+    let n = credit_law_admit(mut srv, 41011u16, a)
+    require(n == k, "N takes K's slot")?
+    let _ = release_peer_state(mut srv, v3)
+    let w = credit_law_admit(mut srv, 41012u16, b)
+    require(w == v3, "W takes V3's slot")?
+
+    let _ = result.unwrap(fill_bots(mut srv, 1u16))
+    let bot = 253u64
+    require(option.is_some(srv.bots[bot]), "the first bot sits in the top slot")?
+    credit_law_wound(mut srv, bot, v6)
+    let _ = result.unwrap(fill_bots(mut srv, 0u16))
+    let _ = result.unwrap(fill_bots(mut srv, 1u16))
+    require(option.is_some(srv.bots[bot]), "the replacement bot takes the same slot")?
+
+    credit_law_same_occupant_cycle(mut srv, k2)?
+    let rec_v1 = credit_law_kill(mut srv, v1)
+    let rec_v4 = credit_law_kill(mut srv, v4)
+    credit_law_wound(mut srv, h, w)
+    let rec_w = credit_law_kill(mut srv, w)
+    let _ = credit_law_kill(mut srv, v5)
+    let rec_v6 = credit_law_kill(mut srv, v6)
+
+    require(credit_law_tally(srv, n, 0u32, 0u32, 0u32), "N inherits no kill, assist or score")?
+    require(credit_law_tally(srv, bot, 0u32, 0u32, 0u32), "the replacement bot inherits no kill")?
+    require(credit_law_tally(srv, h, 3u32, 1u32, 650u32), "H keeps V1, V3 and W and the V4 assist")?
+    require(credit_law_tally(srv, k2, 1u32, 0u32, 200u32), "K2 keeps V5 across redeploy")?
+    require(rec_v1.attacker_id == int.truncate(h), "V1 falls to H")?
+    require(
+        rec_v4.attacker_id == game_rules.INVALID_PLAYER_ID && !rec_v4.mastery_eligible,
+        "V4's departed killer credits nobody",
+    )?
+    require(
+        rec_v6.attacker_id == game_rules.INVALID_PLAYER_ID && !rec_v6.mastery_eligible,
+        "V6's removed bot killer credits nobody",
+    )?
+    require(
+        rec_w.victim_life != v3_life && rec_w.attacker_id == int.truncate(h),
+        "W is a new life",
+    )?
+    require(
+        srv.rules.conquest.tickets_b == tickets_b - 7i32,
+        "each final B death drains one ticket",
+    )?
+
+    let mut awards = new_round_awards(14179u64, true)
+    round_awards_bind_slot(mut awards, int.truncate(n), 2u32, true)
+    round_awards_bind_slot(mut awards, int.truncate(h), 3u32, true)
+    round_awards_bind_slot(mut awards, int.truncate(k2), 4u32, true)
+    credit_law_drain(srv.rules, mut awards)
+    require(round_awards_freeze(mut awards, srv.rules, a), "the round freezes")?
+    require(credit_law_primary_kills(awards, n, 2u32) == 0u32, "N inherits no mastery")?
+    require(credit_law_primary_kills(awards, h, 3u32) == 3u32, "H masters V1, V3 and W")?
+    require(credit_law_primary_kills(awards, k2, 4u32) == 1u32, "K2 masters V5")
 }
