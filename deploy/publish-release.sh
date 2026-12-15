@@ -3,7 +3,10 @@
 #
 #   deploy/publish-release.sh <tag> <run-id> [notes.md]
 #
-# The run must have succeeded with build_macos on and version=<tag>. The release gets
+# The run must have succeeded with build_macos on and version=<tag>, and every qualify
+# shard named in the workflow at the built commit, plus both builds, must have run and
+# passed: the builds run beside qualification, so a run whose shards were skipped or
+# missing still reports success and is refused here. The release gets
 # both tarballs, the macOS disk image and a SHA256SUMS.txt over all three, which
 # deploy/site/install.sh and the site's download links read.
 set -euo pipefail
@@ -36,6 +39,34 @@ if [[ $run_name != "${workflow// /_}" || $run_conclusion != success ]]; then
     exit 1
 fi
 
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+
+# Each job of the run's latest attempt must have succeeded, and the run must hold one
+# job per qualify shard in the workflow at the built commit and both builds.
+gh api -H 'Accept: application/vnd.github.raw' \
+    "repos/$repo/contents/.github/workflows/build-client-artifact.yml?ref=$release_sha" \
+    > "$stage/workflow.yml"
+mapfile -t shards < <(bash "$here/qualify-release.sh" --list-shards "$stage/workflow.yml")
+if (( ${#shards[@]} == 0 )); then
+    printf 'No qualify shards found in the workflow at %s\n' "$release_sha" >&2
+    exit 1
+fi
+required=("${shards[@]/#/qualify (}")
+required=("${required[@]/%/)}" 'build (ubuntu-latest)' 'build (macos-26)')
+job_rows=$(gh run view "$run" --repo "$repo" --json jobs --jq '.jobs[] | "\(.conclusion)\t\(.name)"')
+if failed=$(awk -F '\t' '$1 != "success"' <<< "$job_rows") && [[ -n $failed ]]; then
+    printf 'Run %s has jobs that did not succeed:\n%s\n' "$run" "$failed" >&2
+    exit 1
+fi
+for job in "${required[@]}"; do
+    if [[ $(awk -F '\t' -v job="$job" '$2 == job' <<< "$job_rows" | wc -l) != 1 ]]; then
+        printf 'Run %s has no single successful "%s" job\n' "$run" "$job" >&2
+        exit 1
+    fi
+done
+
 # An existing tag, including an annotated tag, must point to the built source.
 # gh release create ignores --target when the tag already exists.
 tag_ref="refs/tags/$tag"
@@ -47,8 +78,6 @@ if [[ -n $tag_sha && $tag_sha != "$release_sha" ]]; then
     exit 1
 fi
 
-stage=$(mktemp -d)
-trap 'rm -rf -- "$stage"' EXIT
 gh run download "$run" --repo "$repo" --dir "$stage/artifacts"
 
 assets=(ramshoot-linux-x86_64.tar.gz ramshoot-macos-arm64.tar.gz ramshoot-macos-arm64.dmg)

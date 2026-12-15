@@ -136,6 +136,27 @@ verify_workflow_matrix() {
         "$(wc -l <<< "$expected_members")"
 }
 
+# The qualify matrix entry names, one per line: each "- name:" line directly followed by
+# a "specs:" line. deploy/publish-release.sh expects a "qualify (<name>)" job for each.
+list_workflow_shards() {
+    local workflow=${1:-.github/workflows/build-client-artifact.yml}
+    awk '
+        /^[[:space:]]*- name:[[:space:]]*/ {
+            name = $0
+            sub(/^[[:space:]]*- name:[[:space:]]*/, "", name)
+            sub(/[[:space:]]*$/, "", name)
+            next
+        }
+        /^[[:space:]]*specs:[[:space:]]*"/ && name != "" { print name }
+        { name = "" }
+    ' "$workflow"
+}
+
+if [[ "${1:-}" == "--list-shards" ]]; then
+    list_workflow_shards "${2:-.github/workflows/build-client-artifact.yml}"
+    exit 0
+fi
+
 if [[ "${1:-}" == "--verify-workflow" ]]; then
     verify_workflow_matrix "${2:-.github/workflows/build-client-artifact.yml}"
     exit 0

@@ -48,12 +48,30 @@ with the `VERSION` file inside the installed bundle to skip a current install.
 ## Releases
 
 1. Run **Build Ramshoot playtest artifact** at the release commit with
-   `version` set to the tag and `build_macos` on:
-   `gh workflow run build-client-artifact.yml --ref main -f version=v0.5.8-alpha -f build_macos=true`.
-   The `version` input fills each bundle's `VERSION` file and the app's
-   `CFBundleShortVersionString`; the macOS job also builds the drag-to-Applications
-   `ramshoot-macos-arm64.dmg`.
+   `version` set to the tag and `build_macos` on, then confirm the run built that
+   commit and wait for it:
+
+   ```sh
+   gh workflow run build-client-artifact.yml --ref main -f version=v0.5.8-alpha -f build_macos=true
+   gh run list --workflow build-client-artifact.yml --limit 1 --json databaseId,headSha
+   gh run watch <run-id> --exit-status
+   ```
+
+   Twelve Linux qualify shards run every workspace law fresh in release mode
+   (`--locked --rerun`, no cached verdicts, the loopback soak required), and the
+   Linux and macOS builds run beside them on the same commit and toolchain. The
+   run takes as long as its slowest shard, about 30 minutes, since the builds
+   (5 to 10 minutes) no longer wait for qualification. The bundles upload before
+   the shards finish, so a run's artifacts are qualified only once the whole run
+   has succeeded. The `version` input fills each bundle's `VERSION` file and the
+   app's `CFBundleShortVersionString`; the macOS job also builds the
+   drag-to-Applications `ramshoot-macos-arm64.dmg`.
 2. Publish that run: `deploy/publish-release.sh v0.5.8-alpha <run-id> [notes.md]`.
-   It requires a successful run whose bundles carry that tag, refuses a tag that
-   points elsewhere, writes `SHA256SUMS.txt` over both tarballs and the disk image,
-   and creates the release as latest.
+   It requires a successful run whose bundles carry that tag, and one successful
+   job for each qualify shard in the workflow at the built commit plus both
+   builds, so it refuses a run whose shards were skipped or missing. It refuses a
+   tag that points elsewhere, writes `SHA256SUMS.txt` over both tarballs and the
+   disk image, and creates the release as latest.
+
+`bash deploy/test-release-helpers.sh` checks the qualify matrix guard and the
+publish gate against stub `gh` and `git` commands, without reaching GitHub.
