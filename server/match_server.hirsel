@@ -941,7 +941,7 @@ fn send_control_on_socket(
     if list.len(ctrl_tx_buf) == 0u64 {
         return false
     }
-    match netcode_io.udp.udp_send_one(
+    match udp_send_dscp_or_default(
         mut sock,
         to,
         SERVER_MAX_DATAGRAM_BYTES,
@@ -2576,17 +2576,17 @@ pub fn ingest_plain_datagram(
 fn flush_single_unit_batch(
     mut udp: NativeUdp,
     mut gw_opt: Option[GatewayIngress],
-    batch: DatagramBatch,
+    mut batch: DatagramBatch,
 ) -> u64 waits {
     if let Some(take gw0) = replace(mut gw_opt, None) {
         let mut gw = take gw0
         let mut gw_sock = replace(mut gw.sock, None)
-        let sent = flush_batch_routed(mut udp.sock, mut gw_sock, batch)
+        let sent = flush_batch_routed_dscp_or_default(mut udp.sock, mut gw_sock, mut batch)
         gw.sock = take gw_sock
         gw_opt = Some(take gw)
         return sent
     }
-    flush_batch(mut udp.sock, batch)
+    flush_batch_dscp_or_default(mut udp.sock, mut batch)
 }
 
 fn send_ingress_reply(
@@ -2612,7 +2612,7 @@ fn send_ingress_reply(
         VoiceRelay => {
             srv
                 .stats
-                .voip_packets_relayed += flush_single_unit_batch(mut udp, mut gw_opt, srv.batch)
+                .voip_packets_relayed += flush_single_unit_batch(mut udp, mut gw_opt, mut srv.batch)
         },
     }
 }
@@ -5884,6 +5884,70 @@ fn merge_viewer_output(mut srv: MatchServer, viewers: List[ViewerOutput], count:
     }
 }
 
+fn batch_has_nonzero_dscp(batch: DatagramBatch) -> bool noalloc {
+    for i in 0u64 .. batch.packet_count {
+        let UdpTx(dscp: dscp, ..) = batch.packets[i]
+        if dscp != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn batch_clear_dscp(mut batch: DatagramBatch) -> bool noalloc {
+    let mut cleared = false
+    for i in 0u64 .. batch.packet_count {
+        let UdpTx(to, at, len, ecn, dscp) = batch.packets[i]
+        if dscp != 0u8 {
+            batch.packets[i] = UdpTx(to: to, at: at, len: len, ecn: ecn, dscp: 0u8)
+            cleared = true
+        }
+    }
+    cleared
+}
+
+fn flush_batch_dscp_or_default(mut sock: UdpSocket, mut batch: DatagramBatch) -> u64 waits {
+    if batch.packet_count == 0u64 {
+        return 0u64
+    }
+    match host.udp_send(
+        mut sock,
+        list.slice(batch.data, 0u64, batch.data_len),
+        list.slice(batch.packets, 0u64, batch.packet_count),
+        Never,
+    ) {
+        Ok(n) => n,
+        Error(Denied) => {
+            if !batch_clear_dscp(mut batch) {
+                return 0u64
+            }
+            match host.udp_send(
+                mut sock,
+                list.slice(batch.data, 0u64, batch.data_len),
+                list.slice(batch.packets, 0u64, batch.packet_count),
+                Never,
+            ) {
+                Ok(n) => n,
+                Error(_) => 0u64,
+            }
+        },
+        Error(_) => 0u64,
+    }
+}
+
+fn flush_batch_routed_dscp_or_default(
+    mut public_sock: UdpSocket,
+    mut gateway_sock: Option[UdpSocket],
+    mut batch: DatagramBatch,
+) -> u64 waits {
+    let sent = flush_batch_routed(mut public_sock, mut gateway_sock, batch)
+    if sent == 0u64 && batch_clear_dscp(mut batch) {
+        flush_batch_routed(mut public_sock, mut gateway_sock, batch)
+    } else {
+        sent
+    }
+}
+
 fn flush_batch(mut sock: UdpSocket, batch: DatagramBatch) -> u64 waits {
     if batch.packet_count == 0u64 {
         return 0u64
@@ -5895,6 +5959,25 @@ fn flush_batch(mut sock: UdpSocket, batch: DatagramBatch) -> u64 waits {
         Never,
     ) {
         Ok(n) => n,
+        Error(Denied) if batch_has_nonzero_dscp(batch) => {
+            let mut fallback: List[UdpTx] = list.with_capacity(batch.packet_count)
+            for i in 0u64 .. batch.packet_count {
+                let UdpTx(to, at, len, ecn, ..) = batch.packets[i]
+                assert(list.push_within(
+                    mut fallback,
+                    UdpTx(to: to, at: at, len: len, ecn: ecn, dscp: 0u8),
+                ))
+            }
+            match host.udp_send(
+                mut sock,
+                list.slice(batch.data, 0u64, batch.data_len),
+                fallback,
+                Never,
+            ) {
+                Ok(n) => n,
+                Error(_) => 0u64,
+            }
+        },
         Error(_) => 0u64,
     }
 }
@@ -6235,7 +6318,7 @@ fn send_single_unit_tick(
         let flush_start = native_timing_ns(timing, 0u64)
         let mut udp = take_native_udp(mut srv)
         let mut gw_opt = replace(mut srv.gateway, None)
-        let sent = flush_single_unit_batch(mut udp, mut gw_opt, srv.batch)
+        let sent = flush_single_unit_batch(mut udp, mut gw_opt, mut srv.batch)
         srv.udp = Some(take udp)
         srv.gateway = take gw_opt
         let sent_ns = native_timing_ns(timing, flush_start)
