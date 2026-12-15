@@ -109,6 +109,8 @@ pub type ControlState {
     /// One bit per binding slot whose key or button is down (`slot = action * 2 + n`).
     held: u64,
     weapon_slot: u8,
+    can_build: bool,
+    blueprint: Option[server.Blueprint],
     look: LookAim,
     settings: PlayerSettings,
     optic_gain: f32,
@@ -182,6 +184,8 @@ pub fn new_controls() -> ControlState {
         taps: 0u16,
         held: 0u64,
         weapon_slot: game_rules.SLOT_PRIMARY,
+        can_build: false,
+        blueprint: None,
         look: LookAim(
             yaw: 0i64,
             pitch: 0i64,
@@ -502,6 +506,30 @@ fn hold_or_toggle(
 /// Applies one action's level (either slot down) and its fresh press. Returns true for a fresh
 /// fire press, which the shell queues with its aim for subtick fire.
 fn input_action(mut input: ControlState, action: u64, held: bool, pressed: bool) -> bool noalloc {
+    if option.is_some(input.blueprint) {
+        if action == ACT_FIRE {
+            if pressed {
+                input.taps |= server.BTN_FIRE_PRESS
+            }
+            return false
+        }
+        if action == ACT_AIM {
+            if pressed {
+                cancel_build(mut input)
+            }
+            return false
+        }
+        if pressed
+            && (
+                action == ACT_PRIMARY
+                    || action == ACT_SECONDARY
+                    || action == ACT_GADGET
+                    || action == ACT_REPAIR
+                    || action == ACT_GRENADE
+            ) {
+            cancel_build(mut input)
+        }
+    }
     match action {
         0u64 => {
             input.movement = set_bit(input.movement, KEY_FORWARD, held)
@@ -630,6 +658,7 @@ fn input_action(mut input: ControlState, action: u64, held: bool, pressed: bool)
 /// Toggles the carried firearm between primary and sidearm (used by `ACT_CYCLE_WEAPON` and mouse
 /// wheel scrolling on foot and in firing passenger seats).
 fn cycle_carried_weapon(mut input: ControlState) noalloc {
+    cancel_build(mut input)
     input.weapon_slot = if input.weapon_slot == game_rules.SLOT_PRIMARY {
         game_rules.SLOT_SECONDARY
     } else {
@@ -877,6 +906,15 @@ pub fn track_seat_look(
     iv: InterpView,
     now: u64,
 ) -> bool noalloc {
+    input
+        .can_build = own.class_id == game_rules.CLASS_ENGINEER
+        && own.life_state == game_rules.LIFE_ALIVE
+        && own.vehicle_id == 0u16
+        && own.air.state == server.AIR_NONE
+        && !soldier_is_vaulting(own)
+    if !input.can_build {
+        cancel_build(mut input)
+    }
     let toggled = replace(mut input.camera_toggled, false)
     let Some(role) = own_seat_role(own, iv) else {
         if input.seat_look.vehicle_id != 0u16 {
@@ -928,7 +966,13 @@ pub fn look_turn_rad(input: ControlState, look: LookAim) -> f32 noalloc {
     float.abs(yaw) + float.abs(pitch)
 }
 
+fn cancel_build(mut input: ControlState) noalloc {
+    input.blueprint = None
+    input.taps &= ~server.BTN_FIRE_PRESS
+}
+
 pub fn reset_game_buttons(mut input: ControlState) noalloc {
+    cancel_build(mut input)
     input.buttons = 0u16
     input.movement = 0u16
     input.taps = 0u16
@@ -991,6 +1035,7 @@ fn capture_bound_edge(
 pub fn capture_key(mut input: ControlState, key: u32, down: bool, active: bool) noalloc {
     let index: u64 = int.widen(key)
     let mut blocked = false
+    let repeat = index < 128u64 && input.held_keys[index]
     if index < 128u64 {
         blocked = input.blocked_keys[index]
         input.held_keys[index] = down
@@ -999,6 +1044,24 @@ pub fn capture_key(mut input: ControlState, key: u32, down: bool, active: bool) 
         }
     }
     if active && !blocked {
+        // Evdev 7 is the number-row 6. Respect an explicit custom binding.
+        if key == 7u32 && input.can_build {
+            if option.is_none(binding_owner(input.settings.bindings, 255u8, 7u16)) {
+                if down && !repeat {
+                    input.blueprint = Some(
+                        match input.blueprint {
+                            None | Some(server.EmergencyPlank) => server.SandbagWall,
+                            Some(server.SandbagWall) => server.BreachRamp,
+                            Some(server.BreachRamp) => server.EmergencyPlank,
+                        },
+                    )
+                    input.fires = empty_fire_queue()
+                    input.buttons &= ~(netcode.types.BTN_FIRE | netcode.types.BTN_ADS)
+                    input.taps &= ~(netcode.types.BTN_FIRE | netcode.types.BTN_ADS)
+                }
+                return
+            }
+        }
         capture_bound_edge(mut input, key_binding(key), down, None)
     }
 }
@@ -1071,7 +1134,12 @@ pub fn input_levels(input: ControlState) -> netcode.types.InputCmd noalloc {
 
 pub fn input_command(input: ControlState) -> netcode.types.InputCmd noalloc {
     let mut command = input_levels(input)
-    command.buttons |= input.taps
+    command.buttons |= input.taps & ~server.BTN_FIRE_PRESS
+    if input.taps & server.BTN_FIRE_PRESS != 0u16 {
+        if let Some(kind) = input.blueprint {
+            command.weapon_slot = server.build_slot(kind)
+        }
+    }
     command
 }
 
@@ -1122,8 +1190,14 @@ pub fn neutral_control_command() -> ControlCommand noalloc {
 
 /// The command for the controls as they stand; active only while `locked` and captured.
 pub fn control_command(input: ControlState, locked: bool) -> ControlCommand noalloc {
+    // Carry the selection as a level, and the confirm as a tap. A desktop
+    // clock resync can send levels alone without repeating a placement.
+    let mut levels = input_levels(input)
+    if let Some(kind) = input.blueprint {
+        levels.weapon_slot = server.build_slot(kind)
+    }
     ControlCommand(
-        levels: input_levels(input),
+        levels: levels,
         taps: input.taps,
         fires: input.fires,
         capture: input.capture_sequence,
@@ -1178,6 +1252,9 @@ pub fn merge_control_command(
     if pending.fires.count + incoming.fires.count > FIRE_QUEUE_CAPACITY {
         return Error("Desktop fire input queue lost its baseline. Join again.")
     }
+    if pending.levels.weapon_slot != incoming.levels.weapon_slot {
+        pending.taps &= ~server.BTN_FIRE_PRESS
+    }
     pending.levels = incoming.levels
     pending.taps |= incoming.taps
     pending.jump_held = incoming.jump_held
@@ -1216,6 +1293,7 @@ pub fn tick_command(
     observed_ns: u64,
 ) -> (netcode.types.InputCmd, Option[server.FireSample]) noalloc {
     let mut cmd = pending.levels
+    let building = option.is_some(server.build_blueprint(cmd.weapon_slot))
     let mut action: Option[server.FireSample] = None
     if !pending.active {
         cmd.move_x = 0i8
@@ -1233,7 +1311,7 @@ pub fn tick_command(
         pending.seat_request = None
         pending.weapon_cycle = false
     } else {
-        cmd.buttons |= pending.taps & ~netcode.types.BTN_FIRE
+        cmd.buttons |= pending.taps & ~(netcode.types.BTN_FIRE | server.BTN_FIRE_PRESS)
         if vm.vehicle.embarked {
             // While embarked, Jump is held for Heli collective climb and ground vehicle handbrake,
             // 1-4 select seats, and Q / mouse wheel cycle primary <-> sidearm in firing seats.
@@ -1305,6 +1383,15 @@ pub fn tick_command(
         if vm.revive_prompt && cmd.buttons & netcode.types.BTN_USE_SEAT != 0u16 {
             cmd.buttons = (cmd.buttons & ~netcode.types.BTN_USE_SEAT) | server.BTN_REVIVE
         }
+    }
+    if building && pending.active && !vm.vehicle.embarked {
+        if pending.taps & server.BTN_FIRE_PRESS == 0u16
+            || vm.class_id != game_rules.CLASS_ENGINEER
+            || vm.life_state != game_rules.LIFE_ALIVE {
+            cmd.weapon_slot = vm.active_slot
+        }
+        cmd.buttons &= ~(netcode.types.BTN_FIRE | netcode.types.BTN_ADS)
+        action = None
     }
     pending.taps = 0u16
     (cmd, action)

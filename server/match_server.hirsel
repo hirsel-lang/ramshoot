@@ -288,6 +288,9 @@ pub type MatchServer {
     use_fow: bool,
     fow_world_dirty: bool,
     carve_journal: List[voxel.VoxelCarveCmd],
+    // One round ledger, kept off the MatchServer stack along with the tick's confirms.
+    placements: List[PlacementState],
+    confirms: List[Inline[Option[BuildRequest], 254]],
     deferred_explosions: List[DeferredExplosion],
     // Breaching charges placed and not yet set off.
     charges: PlacedCharges,
@@ -550,11 +553,10 @@ fn build_match(
     list.fill(mut viewer_motions, SERVER_MAX_PLAYERS, None)
     let mut eyes: List[math3d.Vec3] = list.with_capacity(SERVER_MAX_PLAYERS)
     list.fill(mut eyes, SERVER_MAX_PLAYERS, math3d.vec3.zero())
-    // Every journal record removes at least one voxel. The map never adds voxels, so its
-    // total volume bounds the journal even when every clear affects just one voxel.
-    let carve_capacity: u64 = int.narrow(
-        conquest_map.MAP_SIZE_X * conquest_map.MAP_SIZE_Y * conquest_map.MAP_SIZE_Z,
-    )
+    let mut placements: List[PlacementState] = list.with_capacity(1u64)
+    list.push(mut placements, new_placement_state())
+    let mut confirms: List[Inline[Option[BuildRequest], 254]] = list.with_capacity(1u64)
+    list.push(mut confirms, [None; 254])
     let mut voip_recv_talkers: List[Inline[u16, 6]] = list.with_capacity(SERVER_MAX_PLAYERS)
     let mut voip_recv_ticks: List[Inline[u32, 6]] = list.with_capacity(SERVER_MAX_PLAYERS)
     for _ in 0u64 .. SERVER_MAX_PLAYERS {
@@ -695,7 +697,9 @@ fn build_match(
         fow_entities: take fow_entities,
         use_fow: cfg.enable_fow,
         fow_world_dirty: false,
-        carve_journal: list.with_capacity(carve_capacity),
+        carve_journal: list.with_capacity(conquest_map.TERRAIN_JOURNAL_CAPACITY),
+        placements: take placements,
+        confirms: take confirms,
         deferred_explosions: list.with_capacity(16u64 * SERVER_MAX_PLAYERS),
         charges: new_placed_charges(),
         carve_cursors: [new_carve_cursor(); 254],
@@ -4273,6 +4277,7 @@ fn prepare_movement(mut srv: MatchServer) {
     srv.tick_shots.count = 0u64
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         srv.movement[pid] = None
+        srv.confirms[0][pid] = None
         srv.peer_fired_this_tick[pid] = false
         let pid16: u16 = int.truncate(pid)
         let mut press: Option[FireSample] = None
@@ -4281,6 +4286,24 @@ fn prepare_movement(mut srv: MatchServer) {
             netcode.clock.record_queue_depth(mut srv.peers[pid].queue_mon, cons.queue_depth_ticks)
             if !cons.starved {
                 srv.peer_ack_input_tick[pid] = cons.cmd.tick
+                // The authenticated input ring is reset on each life. Never repeat
+                // a confirm from starvation's held command or a redundant bundle.
+                if let Some(kind) = build_blueprint(cons.cmd.weapon_slot) {
+                    if cons.cmd.buttons
+                        & (BTN_FIRE_PRESS | netcode.types.BTN_FIRE | netcode.types.BTN_USE_SEAT)
+                        == 0u16 {
+                        srv.confirms[0][
+                            pid
+                        ] = Some(BuildRequest(
+                            generation: srv.peer_generation[pid],
+                            life: srv.rules.combatants.life_sequence[pid],
+                            input_tick: cons.cmd.tick,
+                            sequence: cons.cmd.tick,
+                            blueprint: kind,
+                            rotation: build_rotation(cons.cmd.yaw_q16),
+                        ))
+                    }
+                }
                 let at = (int.widen(cons.cmd.tick) : u64) & netcode.types.RING_MASK
                 // The view of the bundle that first delivered this command; a later redundant
                 // bundle never rewrites it.
@@ -5142,6 +5165,13 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             srv.stats.rubble_cubes_spawned += int.widen(spawned)
         }
     }
+    // Both sources commit through the same arbiter after the solve, lifetimes
+    // and destruction drain, before recording this tick's journal frontier.
+    let mut placements = replace(mut srv.placements, list.new())
+    let confirms = replace(mut srv.confirms, list.new())
+    let _ = step_placements(mut srv, mut placements[0], confirms[0])
+    srv.placements = take placements
+    srv.confirms = take confirms
     let carves_emitted: u32 = int.truncate(list.len(srv.carve_journal) - carve_start)
     srv.stats.carves_recorded = list.len(srv.carve_journal)
     // 6. Enqueue Ch 0 combat/flag events + Conquest ticket/flag progress + scoreboard deltas.
@@ -5226,7 +5256,8 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             flags: cflags,
             actor_id: ta_u16,
             target_id: tb_u16,
-            param_a: prog_u32,
+            // Signed Q8 flag progress below, remaining overtime ticks above.
+            param_a: prog_u32 | (game_rules.conquest_overtime_ticks(srv.rules.conquest) << 16u32),
             param_b: tick,
         )
         if queue_ch0_to_active_peers(mut srv, cq_ev, 2u8) > 0u32 {

@@ -27,6 +27,7 @@ pub fn downed_view_sway_rad(tick: u32, tick_hz: u32) -> (f32, f32) noalloc {
 pub type ViewCamera {
     eye_height_m: f32,
     eye_updated_ns: Option[u64],
+    step_eye: StepEyeSmoother,
     correction: math3d.Vec3,
     correction_ns: u64,
     reset_sequence: u64,
@@ -47,6 +48,7 @@ pub fn new_view_camera() -> ViewCamera noalloc {
     ViewCamera(
         eye_height_m: server.PLAYER_EYE_HEIGHT_M,
         eye_updated_ns: None,
+        step_eye: STEP_EYE_SMOOTHER_ZERO,
         correction: math3d.vec3.zero(),
         correction_ns: 0u64,
         reset_sequence: 0u64,
@@ -66,6 +68,31 @@ pub fn soldier_is_vaulting(own: PredictedFrame) -> bool noalloc {
 /// Whether the command's primary fire button is held.
 pub fn fire_button_held(cmd: netcode.types.InputCmd) -> bool noalloc {
     cmd.buttons & netcode.types.BTN_FIRE != 0u16
+}
+
+// Build rays use the consumed stance and raw aim. Step smoothing, correction
+// and kick only affect the projection of the preview.
+pub fn preview_aim(
+    own: PredictedFrame,
+    stance: u8,
+    input: ControlState,
+) -> Option[server.BuildAim] noalloc {
+    let Some(kind) = input.blueprint else {
+        return None
+    }
+    if !input.can_build || !input.captured {
+        return None
+    }
+    let mut eye = own.capsule.position
+    eye.y += server.stance_eye_height_m(stance)
+    let yaw: u16 = int.narrow(input.look.yaw)
+    Some(server.BuildAim(
+        eye: eye,
+        yaw: yaw,
+        pitch: int.narrow(input.look.pitch),
+        blueprint: kind,
+        rotation: server.build_rotation(yaw),
+    ))
 }
 
 /// The player's presented optic projection and sensitivity gain for the current shown match.
@@ -114,6 +141,17 @@ pub fn own_view_aim(
 /// The view's yaw and pitch: the player's look, turned toward the killer while the death camera
 /// holds on them (`death_focus`).
 pub fn view_aim(
+    frame: PredictedFrame,
+    hz: u32,
+    yaw_q16: u16,
+    pitch_q16: i16,
+    focus: Option[(u16, i16, f32)],
+) -> (f32, f32) noalloc {
+    let (yaw, pitch) = unshaken_view_aim(frame, hz, yaw_q16, pitch_q16, focus)
+    (yaw + frame.view_kick.y, pitch + frame.view_kick.x)
+}
+
+pub fn unshaken_view_aim(
     frame: PredictedFrame,
     hz: u32,
     yaw_q16: u16,
@@ -276,16 +314,22 @@ pub fn camera_eye_at(
     }
     if let Some(previous) = camera.eye_updated_ns {
         let elapsed_s = (float.from_int(now - order.min(now, previous)) : f32) * 0.000000001f32
+        camera.step_eye = smooth_step_eye(camera.step_eye, own.step_eye, elapsed_s)
         let max_step = EYE_SPEED_M_PER_S * elapsed_s
         camera.eye_height_m += std.float.clamp(target - camera.eye_height_m, -max_step, max_step)
     } else {
         camera.eye_height_m = target
+        camera.step_eye.consumed = own.step_eye
     }
     camera.eye_updated_ns = Some(now)
     let position = own.capsule.position
     let stance_eye = math3d.vec3.new(position.x, position.y + target, position.z)
     let offset = camera_correction_at(camera, now)
-    let eye_offset = math3d.vec3.new(offset.x, offset.y + camera.eye_height_m - target, offset.z)
+    let eye_offset = math3d.vec3.new(
+        offset.x,
+        offset.y + camera.step_eye.residual_m + camera.eye_height_m - target,
+        offset.z,
+    )
     clip_presentation_eye(world, stance_eye, eye_offset)
 }
 
@@ -305,6 +349,7 @@ pub type ClientView: send {
     own: PredictedFrame,
     camera: ViewCamera,
     vm: HudViewModel,
+    build_beacons: server.BuildBeacons,
     iv: InterpView,
     clock_est: ServerClockEstimate,
     deploy_seq: u8,
@@ -351,7 +396,17 @@ pub fn publish_client_view_core(
     let voip = session.voip
     session.voip.in_head = (session.voip.in_head + session.voip.in_count) & 7u64
     session.voip.in_count = 0u64
+    let mut beacons = server.no_build_beacons()
+    if session.hud.vm.class_id == game_rules.CLASS_ENGINEER {
+        for i in 0u64 .. SQUAD_SYNC_SLOTS {
+            let sq = session.hud.squad_syncs[i]
+            if sq.valid && sq.beacon {
+                beacons.positions[i] = Some(math3d.vec3.new(sq.beacon_x, sq.beacon_y, sq.beacon_z))
+            }
+        }
+    }
     ClientView(
+        build_beacons: beacons,
         map_seed: session.map_seed,
         client_id: session.client_id,
         conn_id: session.conn_id,
