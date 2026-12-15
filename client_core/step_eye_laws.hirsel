@@ -63,12 +63,12 @@ fn law_step_eye_skipped_publications_and_resets() -> Result[(), String] {
     let both = accumulate_step_eye(first, 2u32, middle, high, false)
     let eye = smooth_step_eye(STEP_EYE_SMOOTHER_ZERO, both, 0.0f32)
     require(
-        float.eq(both.sum_m, 1.0f32) && float.eq(eye.residual_m, -0.50f32),
-        "missed publications must accumulate and clamp",
+        float.eq(both.sum_m, 1.0f32) && float.eq(eye.residual_m, -1.0f32),
+        "missed publications must preserve the whole offset",
     )?
     let down = accumulate_step_eye(both, 3u32, high, middle, false)
     require(
-        float.eq(smooth_step_eye(eye, down, 0.0f32).residual_m, 0.0f32),
+        float.eq(smooth_step_eye(eye, down, 0.0f32).residual_m, -0.50f32),
         "descent did not cancel pending rise",
     )?
     let mut seated = high
@@ -85,4 +85,204 @@ fn law_step_eye_skipped_publications_and_resets() -> Result[(), String] {
         )?
     }
     Ok(())
+}
+
+fn stair_checkpoint(f: PredictedFrame, snaps: u64) -> CameraCheckpoint noalloc {
+    CameraCheckpoint(
+        seeded: true,
+        step_eye: f.step_eye,
+        feet: f.capsule.position,
+        deploy_seq: 1u8,
+        life: f.life_state,
+        vehicle_id: 0u16,
+        seat_idx: 0u8,
+        reconciliations: snaps,
+        hard_resets: 0u64,
+    )
+}
+
+// A late position update delays the tread by one tick. The second publication
+// has the same tick as the first, while the camera is partway through the step.
+@test
+fn law_step_eye_replay_reverses_without_snap() -> Result[(), String] {
+    let map = conquest_map.generate_riverfront_map(14148u64)
+    let now = 1000000000u64
+    for down in [false, true] {
+        let mut p = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
+        let mut cmd = law_vault_cmd(1u32)
+        cmd.buttons = netcode.types.BTN_SPRINT
+        let (y, z, speed, sign) = if down {
+            (1.5f32, 63.18f32, 6.8f32, -1.0f32)
+        } else {
+            cmd.yaw_q16 = 49152u16
+            (1.0f32, 63.52f32, -6.8f32, 1.0f32)
+        }
+        let mut initial = p.current
+        initial.capsule = server.default_player_capsule(math3d.vec3.new(42.0f32, y, z), 0.0f32)
+        initial.capsule.velocity.z = speed
+        p.current = initial
+        p.seeded = true
+        let ack = predictor_step(mut p, map.world, cmd)
+        let mut camera = new_view_camera()
+        let base = camera_eye_at(mut camera, map.world, ack, game_rules.STANCE_STAND, now)
+        cmd.tick = 2u32
+        let step = predictor_step(mut p, map.world, cmd)
+        let at = now + 40000000u64
+        let mid = camera_eye_at(mut camera, map.world, step, game_rules.STANCE_STAND, at)
+        require(
+            float.lt(float.abs(mid.y - base.y - sign * 0.2f32), 0.001f32),
+            "fixture missed step",
+        )?
+        let mut own = own_from_frame(ack, 1u32)
+        own.pos_z_mm += round_i32(200.0f32 * sign)
+        let Ok(
+            Corrected(1u32),
+        ) = reconcile_bounded(
+            mut p,
+            map.world,
+            own,
+            aim_from_frame(ack),
+            motion_from_frame(ack),
+            2u32,
+        ) else {
+            return Error("did not replay stair correction")
+        }
+        camera_reconcile(
+            mut camera,
+            stair_checkpoint(step, 0u64),
+            stair_checkpoint(p.current, 1u64),
+            at,
+        )
+        let corrected = camera_eye_at(mut camera, map.world, p.current, game_rules.STANCE_STAND, at)
+        require(
+            float.eq(corrected.y, mid.y) && float.eq(p.current.capsule.position.y, y),
+            "same-tick correction popped the eye",
+        )?
+        let mut last = corrected.y
+        for i in 1u64 ..= 15u64 {
+            let eye = camera_eye_at(
+                mut camera,
+                map.world,
+                p.current,
+                game_rules.STANCE_STAND,
+                at + i * 10000000u64,
+            )
+            require(
+                float.ge((last - eye.y) * sign, 0.0f32)
+                    && float.ge((eye.y - base.y) * sign, 0.0f32),
+                "step reversal overshot",
+            )?
+            last = eye.y
+        }
+        require(float.eq(last, base.y), "corrected camera never settled")?
+    }
+    Ok(())
+}
+
+// Feed commands directly to the shared authoritative step as well as through
+// prediction. Compare unquantized values before reconciling the wire snapshot.
+@test
+fn law_stair_prediction_matches_authority() -> Result[(), String] {
+    let map = conquest_map.generate_riverfront_map(14148u64)
+    for hz in [60u32, 120u32] {
+        let mut p = new_movement_predictor(hz, game_rules.CLASS_ASSAULT)
+        let mut auth = p.current
+        auth
+            .capsule = server.default_player_capsule(
+            math3d.vec3.new(42.0f32, 1.0f32, 64.0f32),
+            0.0f32,
+        )
+        p.current = auth
+        p.seeded = true
+        for t in 1u32 ..= (3u32 * hz) {
+            let mut cmd = law_vault_cmd(t)
+            cmd.buttons = netcode.types.BTN_SPRINT
+            cmd.move_y = 127i8
+            if t <= hz * 13u32 / 10u32 {
+                cmd.yaw_q16 = 49152u16
+            }
+            let intent = server.traversal_intent_from_cmd(
+                server.character_input_from_cmd(cmd),
+                cmd,
+                true,
+                server.AIR_NONE,
+            )
+            let (
+                ch,
+                motion,
+            ) = server.step_traversal(
+                auth.capsule,
+                auth.motion,
+                intent,
+                map.world,
+                p.bodies,
+                server.soldier_gravity(),
+                hz,
+                p.dt_s,
+            )
+            let predicted = predictor_step(mut p, map.world, cmd)
+            auth = predicted
+            auth.capsule = ch
+            auth.motion = motion
+            require(
+                same_frame(auth, predicted) && step_eye_supported(ch),
+                "prediction diverged or lost support",
+            )?
+            let Ok(
+                InSync,
+            ) = reconcile_bounded(
+                mut p,
+                map.world,
+                own_from_frame(auth, t),
+                aim_from_frame(auth),
+                motion_from_frame(auth),
+                t,
+            ) else {
+                return Error("predicted stair required correction")
+            }
+            if t == hz * 13u32 / 10u32 {
+                require(float.eq(ch.position.y, 4.0f32), "did not ascend canal")?
+            }
+            if t > 2u32 * hz && float.ge(ch.position.z, 63.8f32) {
+                break
+            }
+        }
+        let y = float.to_bits32(auth.capsule.position.y)
+        let z = round_i32(auth.capsule.position.z * 1000.0f32)
+        let snaps = p.stats.snaps
+        require(
+            float.eq(auth.capsule.position.y, 1.0f32)
+                && p.stats.snaps
+                    == 0u64, "did not descend cleanly hz=\(hz) y bits=\(y) z mm=\(z) snaps=\(snaps)",
+        )?
+    }
+    Ok(())
+}
+
+@test
+fn law_step_eye_vault_arc() -> Result[(), String] {
+    let now = 1000000000u64
+    let mut camera = new_view_camera()
+    let world = voxel.world_new()
+    let mut own = empty_predicted_frame()
+    let mut ch = own.capsule
+    ch.position = math3d.vec3.new(10.0f32, 40.0f32, 10.0f32)
+    ch.ground_state = Vaulting
+    ch.vault_start = ch.position
+    ch.vault_end = math3d.vec3.new(10.0f32, 41.0f32, 11.5f32)
+    own.capsule = ch
+    own.life_state = game_rules.LIFE_ALIVE
+    let start = camera_eye_at(mut camera, world, own, game_rules.STANCE_CROUCH, now)
+    own.capsule.vault_t = 0.5f32
+    let mid = camera_eye_at(mut camera, world, own, game_rules.STANCE_CROUCH, now)
+    own.capsule.vault_t = 1.0f32
+    let end = camera_eye_at(mut camera, world, own, game_rules.STANCE_CROUCH, now)
+    require(
+        float.eq(start.y, end.y)
+            && float.eq(start.z, end.z)
+            && float.eq(mid.x, start.x)
+            && float.lt(float.abs(mid.z - start.z - 0.075f32), 0.0001f32)
+            && float.lt(float.abs(mid.y - start.y - 0.045f32), 0.0001f32),
+        "vault camera must arc along travel and return without drift",
+    )
 }
