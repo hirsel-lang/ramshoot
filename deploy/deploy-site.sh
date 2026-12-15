@@ -7,6 +7,8 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 HIRSEL=${HIRSEL:-/workspace/code/ramshoot-toolchain/CURRENT/hirsel}
 site=target/site
 "$HIRSEL" run site_build --locked -- --out "$site/srv"
+# Hirsel writes owner-only files; the image runs the server as nobody, so open the tree for reading.
+chmod -R a+rX,go-w "$site/srv"
 "$HIRSEL" build site_server --locked --release --target x86_64-unknown-linux-gnu -o "$site/ramshoot-site"
 install -m644 deploy/site/Dockerfile deploy/site/fly.toml "$site/"
 cd "$site"
