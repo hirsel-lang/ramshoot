@@ -52,17 +52,22 @@ HIRSEL=${HIRSEL:-hirsel}
 mkdir -p target
 "$HIRSEL" build client_app --locked --release --target x86_64-unknown-linux-gnu -o target/ramshoot-client
 "$HIRSEL" build server_app --locked --release --target x86_64-unknown-linux-gnu -o target/ramshoot-server
-./target/ramshoot-client --solo
+"$HIRSEL" launcher run target/ramshoot-client -- --solo
 ```
 
-To run a dedicated match and the local interactive homepage, start the server and open `http://127.0.0.1:8080/`. Join the match with the client from another terminal; `--connect` takes the lobby URL, mints a join ticket there and plays at the UDP endpoint the lobby returns.
+Start the client through `hirsel launcher run`, as the installed game does: its network grant needs the launcher's resolver, so the bare executable refuses to start. Arguments after `--` go to the game. Run it from the repository root, which the client's `Dir(".")` grant resolves to and where it finds `assets/`.
+
+To run a dedicated match and the local interactive homepage, start the server and open `http://127.0.0.1:8080/`. The server runs directly, without the launcher.
 
 ```sh
 ./target/ramshoot-server --bind 127.0.0.1:27015 --http-bind 127.0.0.1:8080
 ```
 
+Join the match with the client from another terminal at the repository root; `--connect` takes the lobby URL, mints a join ticket there and plays at the UDP endpoint the lobby returns.
+
 ```sh
-./target/ramshoot-client --connect http://127.0.0.1:8080
+HIRSEL=${HIRSEL:-hirsel}
+"$HIRSEL" launcher run target/ramshoot-client -- --connect http://127.0.0.1:8080
 ```
 
 Build the landing page and icons into `target/site/srv`, then serve that directory on port 8080:
