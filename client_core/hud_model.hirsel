@@ -757,6 +757,8 @@ pub type MapContact {
     team: u8,
 }
 
+pub const PASSENGER_ARC_RAD: f32 = vehicles.PASSENGER_ARC_RAD
+
 pub type VehicleHud {
     embarked: bool,
     kind: u8,
@@ -765,6 +767,18 @@ pub type VehicleHud {
     seat: u8,
     seats: u8,
     occupied_mask: u8,
+    speed_mps: f32,
+    vertical_mps: f32,
+    altitude_agl_m: f32,
+    pitch_rad: f32,
+    roll_rad: f32,
+    hull_yaw_rad: f32,
+    // Physics turret yaw turns toward local +X (left), opposite the compass.
+    turret_rel_yaw_rad: f32,
+    turret_pitch_rad: f32,
+    cannon_reload_frac: f32,
+    collective: f32,
+    rotor_warning: bool,
 }
 
 pub type NearbyVehicleHud {
@@ -961,6 +975,8 @@ pub type HudViewModel {
     overtime_s: u32,
     build_ghost: Option[(server.Blueprint, server.BuildPlan)],
     // Combat feedback, squad, minimap & 254p scoreboard
+    live_grade: LiveGrade,
+    hit_sequence: u32,
     hit_marker: HitMarker,
     damage: Inline[DamageTick, 8],
     squad: Inline[SquadSlot, 4],
@@ -998,6 +1014,8 @@ pub type HudModel {
     own_seat_idx: u8,
     // Each replicated hull's kind by slot, kept while it is live, so a wreck's feed row names it.
     vehicle_kinds: Inline[u8, 8],
+    cannon_left: Inline[u32, 8],
+    gunner_fired: Inline[bool, 8],
     reload_total_ticks: u16,
     // Server tick of the newest own state applied.
     server_tick: u32,
@@ -1093,7 +1111,37 @@ pub fn empty_vehicle_hud() -> VehicleHud noalloc {
         seat: 0u8,
         seats: 0u8,
         occupied_mask: 0u8,
+        speed_mps: 0.0f32,
+        vertical_mps: 0.0f32,
+        altitude_agl_m: 0.0f32,
+        pitch_rad: 0.0f32,
+        roll_rad: 0.0f32,
+        hull_yaw_rad: 0.0f32,
+        turret_rel_yaw_rad: 0.0f32,
+        turret_pitch_rad: 0.0f32,
+        cannon_reload_frac: 1.0f32,
+        collective: 0.0f32,
+        rotor_warning: false,
     )
+}
+
+pub fn seated_vehicle_hud(
+    kind: u8,
+    hp: u16,
+    max_hp: u16,
+    seat: u8,
+    seats: u8,
+    mask: u8,
+) -> VehicleHud noalloc {
+    let mut v = empty_vehicle_hud()
+    v.embarked = true
+    v.kind = kind
+    v.hull_hp = hp
+    v.hull_max = max_hp
+    v.seat = seat
+    v.seats = seats
+    v.occupied_mask = mask
+    v
 }
 
 pub fn empty_nearby_vehicle_hud() -> NearbyVehicleHud noalloc {
@@ -1300,6 +1348,8 @@ pub fn new_hud_model(
         },
         overtime_s: 0u32,
         build_ghost: None,
+        live_grade: clear_live_grade(),
+        hit_sequence: 0u32,
         hit_marker: empty_hit_marker(),
         damage: [empty_damage_tick(); 8],
         squad: [empty_squad_slot(); 4],
@@ -1350,6 +1400,8 @@ pub fn new_hud_model(
         own_vehicle_id: 0u16,
         own_seat_idx: 0u8,
         vehicle_kinds: [0u8; 8],
+        cannon_left: [0u32; 8],
+        gunner_fired: [false; 8],
         reload_total_ticks: 0u16,
         server_tick: 0u32,
         kills: [0u32; 254],
@@ -1871,6 +1923,7 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
                         && previous.target_id == ev.target_id
                         && previous.ttl_ticks == ttl
                 )
+            h.vm.hit_sequence = int.wrapping_add(h.vm.hit_sequence, 1u32)
             h
                 .vm
                 .hit_marker = HitMarker(
@@ -1948,6 +2001,7 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
         if ev.actor_id == h.local_id
             && (is_vehicle || ev.target_id != h.local_id)
             && !lethal_showing {
+            h.vm.hit_sequence = int.wrapping_add(h.vm.hit_sequence, 1u32)
             h
                 .vm
                 .hit_marker = HitMarker(
@@ -2104,6 +2158,9 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
 // Per-tick decay of transient HUD state (hit marker, directional damage ticks, feed rows and the
 // death camera's hold).
 pub fn hud_tick(mut h: HudModel) noalloc {
+    for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
+        h.cannon_left[vi] = int.saturating_sub(h.cannon_left[vi], 1u32)
+    }
     let hz: f32 = float.from_int(h.tick_hz)
     for i in 0u64 .. SQUAD_MARKS {
         if h.squad_marks[i].valid {
@@ -2277,10 +2334,17 @@ pub fn hud_set_minimap(
     let mut ccount: u64 = 0u64
     let mut tags: u64 = 0u64
     h.vm.squad_tags = [empty_squad_tag(); 4]
+    let mut fired = [false; 8]
     let mut medic_d2: f32 = -1.0f32
     let count: u64 = int.widen(iv.count)
     for i in 0u64 .. count {
         let e = iv.entities[i]
+        if e.fired && e.seat_idx == 1u8 && e.vehicle_id >= server.SERVER_VEHICLE_ENTITY_BASE {
+            let slot: u64 = int.widen(e.vehicle_id - server.SERVER_VEHICLE_ENTITY_BASE)
+            if slot < MAX_REPLICATED_VEHICLES {
+                fired[slot] = true
+            }
+        }
         if e.entity_id != h.local_id
             && e.team == h.local_team
             && e.class_id == game_rules.CLASS_MEDIC
@@ -2391,6 +2455,12 @@ pub fn hud_set_minimap(
     h.vm.vehicle = empty_vehicle_hud()
     for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
         let v = iv.vehicles[vi]
+        if v.destroyed || v.kind != 1u8 {
+            h.cannon_left[vi] = 0u32
+        } else if fired[vi] && !h.gunner_fired[vi] {
+            h.cannon_left[vi] = vehicles.tank_he_reload_ticks(h.tick_hz)
+        }
+        h.gunner_fired[vi] = fired[vi]
         if !v.active {
             continue
         }
@@ -2409,18 +2479,31 @@ pub fn hud_set_minimap(
             )
             ccount += 1u64
         }
-        if h.own_vehicle_id == expected_vid {
-            h
-                .vm
-                .vehicle = VehicleHud(
-                embarked: true,
-                kind: v.kind,
-                hull_hp: v.hp,
-                hull_max: v.max_hp,
-                seat: h.own_seat_idx,
-                seats: v.seats,
-                occupied_mask: v.occupied_mask,
+        if h.own_vehicle_id == expected_vid && !v.destroyed {
+            let mut instruments = seated_vehicle_hud(
+                v.kind,
+                v.hp,
+                v.max_hp,
+                h.own_seat_idx,
+                v.seats,
+                v.occupied_mask,
             )
+            let vel = v.velocity_mps
+            instruments.speed_mps = float.sqrt(vel.x * vel.x + vel.z * vel.z)
+            instruments.vertical_mps = vel.y
+            instruments.hull_yaw_rad = hull_heading_rad(v.rotation)
+            instruments.turret_rel_yaw_rad = v.turret_yaw_rad
+            instruments.turret_pitch_rad = v.turret_pitch_rad
+            let forward = physics.math.q_rotate(v.rotation, physics.math.VEC3_AXIS_Z)
+            let left = physics.math.q_rotate(v.rotation, physics.math.VEC3_AXIS_X)
+            let up = physics.math.q_rotate(v.rotation, physics.math.VEC3_AXIS_Y)
+            instruments
+                .pitch_rad = std.float.atan2_f32(
+                forward.y,
+                float.sqrt(forward.x * forward.x + forward.z * forward.z),
+            )
+            instruments.roll_rad = std.float.atan2_f32(left.y, up.y)
+            h.vm.vehicle = instruments
         }
     }
     h.vm.minimap_count = int.truncate(n)

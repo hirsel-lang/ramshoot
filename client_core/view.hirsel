@@ -172,10 +172,12 @@ pub fn unshaken_view_aim(
     (yaw + shortest * w, pitch + (to_pitch - pitch) * w)
 }
 
-/// A gunner watching from the chase camera sees the crosshair where their fire lands.
+/// Chase cameras and both views of the slewing tank cannon track the projected aim point.
 pub fn chase_aim_mark(shown: ShownMatch, input: ControlState) -> Option[math3d.Vec3] noalloc {
     if !input.seat_look.chase {
-        return None
+        let Some(CannonGunner) = own_seat_role(shown.view.own, shown.view.iv) else {
+            return None
+        }
     }
     gunner_aim_point(shown, input.seat_look)
 }
@@ -523,6 +525,10 @@ pub fn adopt_client_view(mut shown: ShownMatch, take incoming: ClientView) {
     }
     next.voip = shown.view.voip
     camera_adopt(mut shown.camera, next.camera)
+    if next.deploy_seq != shown.view.deploy_seq
+        || next.own.life_state != shown.view.own.life_state {
+        shown.kick = new_view_kick()
+    }
     let feet = next.own.capsule.position
     let eye = math3d.vec3.new(feet.x, feet.y + shown.camera.eye_height_m, feet.z)
     view_kick_observe(
@@ -580,6 +586,16 @@ const E_F32: f32 = 2.7182817f32
 /// their rates as of `at_ns`, and the peaks of kicks observed since. Only the shown camera reads
 /// it: aim, prediction and every replicated angle are untouched.
 pub type ViewKick {
+    live: LiveGrade,
+    pending_flash: f32,
+    pending_bearing: f32,
+    pending_suppression: f32,
+    suppression_left_s: f32,
+    pending_blast: f32,
+    blast_deg: f32,
+    blast_rate: f32,
+    motion_deg: f32,
+    motion_rate: f32,
     angle: math3d.Vec3,
     rate: math3d.Vec3,
     pending: math3d.Vec3,
@@ -588,6 +604,16 @@ pub type ViewKick {
 
 pub fn new_view_kick() -> ViewKick noalloc {
     ViewKick(
+        live: clear_live_grade(),
+        pending_flash: 0.0f32,
+        pending_bearing: 0.0f32,
+        pending_suppression: 0.0f32,
+        suppression_left_s: 0.0f32,
+        pending_blast: 0.0f32,
+        blast_deg: 0.0f32,
+        blast_rate: 0.0f32,
+        motion_deg: 0.0f32,
+        motion_rate: 0.0f32,
         angle: math3d.vec3.zero(),
         rate: math3d.vec3.zero(),
         pending: math3d.vec3.zero(),
@@ -640,10 +666,20 @@ pub fn view_kick_observe(
             continue
         }
         match event {
+            EvNearMiss(_, supersonic) => {
+                let pressure = if supersonic {
+                    0.48f32
+                } else {
+                    0.24f32
+                }
+                kick.pending_suppression += pressure
+            },
             EvExplosion(_, at, radius) => {
                 let reach = std.float.max_f32(4.0f32 * radius, KICK_BLAST_MIN_REACH_M)
                 let s = kick_falloff(eye, at, reach)
                 if float.gt(s, 0.0f32) {
+                    kick.pending_suppression += s
+                    kick.pending_blast = std.float.max_f32(kick.pending_blast, s)
                     kick_from(mut kick, KICK_BLAST_RAD * s, kick_rel(eye, at, yaw_rad))
                 }
             },
@@ -658,6 +694,10 @@ pub fn view_kick_observe(
             EvHurt(damage, bearing) => {
                 let dmg: f32 = float.from_int(damage)
                 let share = std.float.clamp(dmg / 50.0f32, 0.3f32, 1.0f32)
+                if float.ge(share, kick.pending_flash) {
+                    kick.pending_flash = share
+                    kick.pending_bearing = bearing
+                }
                 kick_from(
                     mut kick,
                     KICK_HURT_RAD * share,
@@ -682,13 +722,122 @@ fn kick_rate(peak: f32) -> f32 noalloc {
     peak * KICK_OMEGA_RAD_S * E_F32
 }
 
-/// The kick at `now` (pitch, yaw, roll in radians, each within `KICK_MAX_RAD`), springing the
-/// pending kicks from their observed peaks. Allocation-free, once per presented frame.
-pub fn view_kick_at(mut kick: ViewKick, now: u64) -> math3d.Vec3 noalloc {
-    let t = match kick.at_ns {
+// Display-only envelopes. Bearing stays in world space until the camera is known.
+pub type LiveGrade: cross {
+    flash: f32,
+    bearing_rad: f32,
+    low_hp: f32,
+    suppression: f32,
+    smoke: f32,
+    dust: f32,
+}
+
+pub fn clear_live_grade() -> LiveGrade noalloc {
+    LiveGrade(
+        flash: 0.0f32,
+        bearing_rad: 0.0f32,
+        low_hp: 0.0f32,
+        suppression: 0.0f32,
+        smoke: 0.0f32,
+        dust: 0.0f32,
+    )
+}
+
+fn eye_haze(iv: InterpView, eye: math3d.Vec3) -> (f32, f32) noalloc {
+    let (x, y, z) = voxel_cell(eye)
+    let cell = server.PlumeCell(x: x, y: y, z: z)
+    let mut dust = 0.0f32
+    for i in 0u64 .. MAX_VIEWED_PLUMES {
+        let slot = iv.plumes.slots[i]
+        if plume_drawn_cells(iv, i) > 0u64 && server.plume_slot_cell_occupied(slot, cell) {
+            if slot.kind == server.PLUME_KIND_SMOKE {
+                return (1.0f32, 0.0f32)
+            }
+            dust = 1.0f32
+        }
+    }
+    (0.0f32, dust)
+}
+
+fn kick_dt(kick: ViewKick, now: u64) -> f32 noalloc {
+    match kick.at_ns {
         Some(at) => (float.from_int(now - order.min(now, at)) : f32) / 1000000000.0f32,
         None => 0.0f32,
     }
+}
+
+// Advance on the presentation clock, just before view_kick_at stamps this frame. Pending
+// events arrive once per publication, even if several frames show the same snapshot.
+pub fn live_feedback_at(
+    mut k: ViewKick,
+    own: PredictedFrame,
+    health: u8,
+    iv: InterpView,
+    eye: math3d.Vec3,
+    now: u64,
+) -> f32 noalloc {
+    let t = kick_dt(k, now)
+    let mut g = k.live
+    g.flash *= std.float.exp_f32(-t / 0.22f32)
+    if float.gt(k.pending_flash, 0.0f32) {
+        g.flash = k.pending_flash
+        g.bearing_rad = k.pending_bearing
+    }
+    k.pending_flash = 0.0f32
+    if float.gt(k.suppression_left_s, 0.0f32) {
+        let left = std.float.max_f32(0.0f32, k.suppression_left_s - t)
+        g.suppression *= left / k.suppression_left_s
+        k.suppression_left_s = left
+    }
+    if float.gt(k.pending_suppression, 0.0f32) {
+        g.suppression = std.float.min_f32(1.0f32, g.suppression + k.pending_suppression)
+        k.suppression_left_s = 1.6f32
+        k.pending_suppression = 0.0f32
+    }
+    let low = if health <= 30u8 {
+        1.0f32 - (float.from_int(health) : f32) / 45.0f32
+    } else {
+        0.0f32
+    }
+    g.low_hp += (low - g.low_hp) * (1.0f32 - std.float.exp_f32(-t * 6.0f32))
+    let (smoke, dust) = eye_haze(iv, eye)
+    let blend = 1.0f32 - std.float.exp_f32(-t * 12.0f32)
+    g.smoke += (smoke - g.smoke) * blend
+    g.dust += (dust - g.dust) * blend
+    k.live = g
+
+    let vel = own.capsule.velocity
+    let target = if own.vehicle_id != 0u16 {
+        0.0f32
+    } else if own.motion.slide_ticks > 0u8 {
+        3.5f32
+    } else if own.cmd.buttons & netcode.types.BTN_SPRINT != 0u16
+        && float.gt(
+            vel.x * vel.x + vel.z * vel.z,
+            server.SOLDIER_CONFIG.walk_speed * server.SOLDIER_CONFIG.walk_speed,
+        ) {
+        2.5f32
+    } else {
+        0.0f32
+    }
+    let (offset, rate) = kick_axis(k.motion_deg - target, k.motion_rate, t)
+    k.motion_deg = target + offset
+    k.motion_rate = rate
+    let (blast, speed) = kick_axis(k.blast_deg, k.blast_rate, t)
+    k.blast_deg = blast
+    k
+        .blast_rate = std.float.max_f32(
+        -kick_rate(2.0f32),
+        speed - kick_rate(2.0f32 * k.pending_blast),
+    )
+    k.pending_blast = 0.0f32
+    (k.motion_deg + std.float.max_f32(-2.0f32, blast)) * (1.0f32 - own.weapon.ads_blend)
+}
+
+/// The kick at `now` (pitch, yaw, roll in radians, each within `KICK_MAX_RAD`), springing the
+/// pending kicks from their observed peaks. Allocation-free, once per presented frame.
+pub fn view_kick_at(mut kick: ViewKick, now: u64) -> math3d.Vec3 noalloc {
+    let t = kick_dt(kick, now)
     let (px, pv) = kick_axis(kick.angle.x, kick.rate.x, t)
     let (yx, yv) = kick_axis(kick.angle.y, kick.rate.y, t)
     let (rx, rv) = kick_axis(kick.angle.z, kick.rate.z, t)
