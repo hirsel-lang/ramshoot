@@ -157,18 +157,33 @@ pub const FREE_LOOK_PITCH_RAD: f32 = 1.2217305f32
 
 pub const FREE_LOOK_SNAP_NS: u64 = 150000000u64
 
+/// A pilot's mouse deflects the cyclic fully over the motion that would turn the view this far
+/// at the player's sensitivity. Once the mouse rests the stick halves its deflection every
+/// `PILOT_CYCLIC_HALF_LIFE_NS`, so steady motion holds a steady pitch or bank and stopping
+/// levels out.
+pub const PILOT_CYCLIC_FULL_DEG: f32 = 15.0f32
+
+pub const PILOT_CYCLIC_HALF_LIFE_NS: f32 = 120000000.0f32
+
 /// The view of the seat the player sits in. A driver or pilot looks along the hull's heading
-/// turned by `yaw_rad` and `pitch_rad`: the mouse turns it in chase view and while free look is
-/// held, and never turns the aim. Every other seat aims with the mouse as on foot.
+/// turned by `yaw_rad` and `pitch_rad`, and never turns the aim. A driver's mouse turns the view
+/// in chase view and while free look is held; a pilot's mouse flies the cyclic unless free look
+/// is held. Every other seat aims with the mouse as on foot.
 pub type SeatLook: cross {
     vehicle_id: u16,
     seat_idx: u8,
     hull_seat: bool,
+    pilot: bool,
     chase: bool,
     yaw_rad: f32,
     pitch_rad: f32,
     /// The offset and host time free look was let go at, while the view eases back.
     snap: Option[(f32, f32, u64)],
+    /// A pilot's cyclic in [-1, 1]: nose down (toward forward flight) and bank right positive.
+    cyclic_forward: f32,
+    cyclic_right: f32,
+    /// Host time the cyclic last eased toward centre.
+    cyclic_ns: Option[u64],
 }
 
 pub fn on_foot_seat_look() -> SeatLook noalloc {
@@ -176,10 +191,14 @@ pub fn on_foot_seat_look() -> SeatLook noalloc {
         vehicle_id: 0u16,
         seat_idx: 0u8,
         hull_seat: false,
+        pilot: false,
         chase: false,
         yaw_rad: 0.0f32,
         pitch_rad: 0.0f32,
         snap: None,
+        cyclic_forward: 0.0f32,
+        cyclic_right: 0.0f32,
+        cyclic_ns: None,
     )
 }
 
@@ -250,7 +269,7 @@ pub const ACT_SPRINT: u64 = 5u64
 
 pub const ACT_CROUCH: u64 = 6u64
 
-/// In a driver or pilot seat, turns a helicopter's nose left (pedals) instead.
+/// In a driver or pilot seat, never goes prone; a pilot turns the nose left on it.
 pub const ACT_PRONE: u64 = 7u64
 
 pub const ACT_FIRE: u64 = 8u64
@@ -280,7 +299,7 @@ pub const ACT_TELEMETRY: u64 = 19u64
 /// Held, talks to the squad only. Without a squad it sends nothing.
 pub const ACT_SQUAD_TALK: u64 = 20u64
 
-/// In a driver or pilot seat, turns a helicopter's nose right (pedals) instead.
+/// In a driver or pilot seat, never flips the fire mode; a pilot turns the nose right on it.
 pub const ACT_FIRE_MODE: u64 = 21u64
 
 pub const ACT_CONTROLS: u64 = 22u64
@@ -904,16 +923,69 @@ pub fn turn_look(
     }
 }
 
-/// One pointer motion. A driver or pilot's mouse turns the seat view in chase view or while free
-/// look is held, and does nothing else; every other soldier turns the aim.
+/// One pointer motion. Held free look turns a driver or pilot's seat view; otherwise a pilot's
+/// mouse moves the cyclic and a driver's turns the view only in chase view. Every other soldier
+/// turns the aim.
 pub fn input_mouse(mut input: ControlState, dx_fp16: i64, dy_fp16: i64) noalloc {
     if input.seat_look.hull_seat {
-        if input.seat_look.chase || input.free_look {
+        if input.free_look || (input.seat_look.chase && !input.seat_look.pilot) {
             turn_seat_look(mut input.seat_look, input.settings, dx_fp16, dy_fp16)
+        } else if input.seat_look.pilot {
+            push_cyclic(mut input.seat_look, input.settings, dx_fp16, dy_fp16)
         }
         return
     }
     turn_look(mut input.look, input.settings, input.optic_gain, dx_fp16, dy_fp16)
+}
+
+/// Deflects a pilot's cyclic by one pointer motion: right banks right, and pushing the mouse
+/// away raises the nose as it raises the view on foot (Invert Y flips it).
+fn push_cyclic(mut look: SeatLook, settings: PlayerSettings, dx_fp16: i64, dy_fp16: i64) noalloc {
+    let per_fp16 = settings.sensitivity_deg_per_count / (65536.0f32 * PILOT_CYCLIC_FULL_DEG)
+    let dx: f32 = float.from_int(dx_fp16)
+    let dy: f32 = float.from_int(dy_fp16)
+    let pitch_sign = if settings.invert_y {
+        -1.0f32
+    } else {
+        1.0f32
+    }
+    look
+        .cyclic_forward = std.float.clamp(
+        look.cyclic_forward + pitch_sign * dy * per_fp16,
+        -1.0f32,
+        1.0f32,
+    )
+    look.cyclic_right = std.float.clamp(look.cyclic_right + dx * per_fp16, -1.0f32, 1.0f32)
+}
+
+/// Eases a pilot's cyclic toward centre for the time since it last did, reaching exact centre once
+/// it rounds to no stick at all.
+fn settle_cyclic(mut look: SeatLook, now: u64) noalloc {
+    if let Some(since) = look.cyclic_ns {
+        if now > since {
+            let elapsed: f32 = float.from_int(now - since)
+            let keep = std.float.exp2_f32(-elapsed / PILOT_CYCLIC_HALF_LIFE_NS)
+            look.cyclic_forward = centred_cyclic(look.cyclic_forward * keep)
+            look.cyclic_right = centred_cyclic(look.cyclic_right * keep)
+        }
+    }
+    look.cyclic_ns = Some(now)
+}
+
+fn centred_cyclic(v: f32) -> f32 noalloc {
+    if float.lt(float.abs(v), 0.5f32 / 127.0f32) {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+fn cyclic_axis(v: f32) -> i8 noalloc {
+    let scaled = float.round(std.float.clamp(v, -1.0f32, 1.0f32) * 127.0f32)
+    match (float.to_int(scaled) : Result[i64, FloatError]) {
+        Ok(n) => int.narrow(n),
+        Error(_) => 0i8,
+    }
 }
 
 /// Turns a hull seat's view by one pointer motion at the player's sensitivity. Chase view orbits
@@ -947,10 +1019,10 @@ pub fn turn_seat_look(
     look.snap = None
 }
 
-/// Eases a first-person hull seat's view back to the hull's heading once free look is let go,
-/// over `FREE_LOOK_SNAP_NS` from the first frame it is seen released.
+/// Eases a first-person hull seat's view, and a pilot's chase view, back to the hull's heading
+/// once free look is let go, over `FREE_LOOK_SNAP_NS` from the first frame it is seen released.
 pub fn settle_seat_look(mut look: SeatLook, free_look: bool, now: u64) noalloc {
-    if !look.hull_seat || look.chase || free_look {
+    if !look.hull_seat || (look.chase && !look.pilot) || free_look {
         look.snap = None
         return
     }
@@ -1007,8 +1079,9 @@ pub fn own_seat_role(own: PredictedFrame, iv: InterpView) -> Option[vehicles.Sea
 }
 
 /// Follows the seat the soldier sits in: a new seat starts in the view its role was last left in,
-/// looking along the hull; the camera key flips that role's view and returns the settings to
-/// save; and a released free look eases back.
+/// looking along the hull with a centred cyclic; the camera key flips that role's view and
+/// returns the settings to save; a released free look eases back; and a pilot's cyclic eases
+/// toward centre.
 pub fn track_seat_look(
     mut input: ControlState,
     own: PredictedFrame,
@@ -1041,6 +1114,7 @@ pub fn track_seat_look(
     let moved = input.seat_look.vehicle_id != own.vehicle_id
         || input.seat_look.seat_idx != own.seat_idx
     if moved || saved {
+        let prior = input.seat_look
         input
             .seat_look = SeatLook(
             vehicle_id: own.vehicle_id,
@@ -1049,13 +1123,28 @@ pub fn track_seat_look(
                 Driver | Pilot => true,
                 _ => false,
             },
+            pilot: match role {
+                Pilot => true,
+                _ => false,
+            },
             chase: input.settings.chase_roles & bit != 0u8,
             yaw_rad: 0.0f32,
             pitch_rad: 0.0f32,
             snap: None,
+            cyclic_forward: 0.0f32,
+            cyclic_right: 0.0f32,
+            cyclic_ns: None,
         )
+        if !moved {
+            input.seat_look.cyclic_forward = prior.cyclic_forward
+            input.seat_look.cyclic_right = prior.cyclic_right
+            input.seat_look.cyclic_ns = prior.cyclic_ns
+        }
     }
     settle_seat_look(mut input.seat_look, input.free_look, now)
+    if input.seat_look.pilot {
+        settle_cyclic(mut input.seat_look, now)
+    }
     saved
 }
 
@@ -1095,6 +1184,8 @@ pub fn reset_game_buttons(mut input: ControlState) noalloc {
     input.controls_overlay = false
     input.seat_slot = None
     input.free_look = false
+    input.seat_look.cyclic_forward = 0.0f32
+    input.seat_look.cyclic_right = 0.0f32
     input.camera_toggled = false
     input.weapon_cycle = false
     input.pings = 0u8
@@ -1219,25 +1310,54 @@ fn move_axis(movement: u16, positive: u16, negative: u16) -> i8 noalloc {
     pos - neg
 }
 
-/// The held buttons a command carries. A driver or pilot cannot go prone; the prone and fire
-/// mode keys are their pedals, which turn a helicopter's nose left and right.
+/// The held buttons a command carries. A driver or pilot cannot go prone, and the prone and fire
+/// mode keys are their pedals. A pilot climbs on Forward or Jump, descends on Back or Crouch and
+/// turns the nose on Left and Right or the pedals, each pair cancelling when both are held.
 fn held_buttons(input: ControlState) -> u16 noalloc {
     let buttons = input.buttons & ~(netcode.types.BTN_JUMP | netcode.types.BTN_GRENADE)
     if !input.seat_look.hull_seat {
         return buttons
     }
     let mut pedals = buttons & ~netcode.types.BTN_PRONE
+    if input.seat_look.pilot {
+        let up = action_held(input, ACT_FORWARD) || action_held(input, ACT_JUMP)
+        let down = action_held(input, ACT_BACK) || action_held(input, ACT_CROUCH)
+        let left = action_held(input, ACT_LEFT) || action_held(input, ACT_PRONE)
+        let right = action_held(input, ACT_RIGHT) || action_held(input, ACT_FIRE_MODE)
+        pedals = set_bit(pedals, netcode.types.BTN_JUMP, up && !down)
+        pedals = set_bit(pedals, netcode.types.BTN_CROUCH, down && !up)
+        // The flight model yaws the nose to the right on lean left.
+        pedals = set_bit(pedals, netcode.types.BTN_LEAN_L, right && !left)
+        return set_bit(pedals, netcode.types.BTN_LEAN_R, left && !right)
+    }
     pedals = set_bit(pedals, netcode.types.BTN_LEAN_L, action_held(input, ACT_PRONE))
     set_bit(pedals, netcode.types.BTN_LEAN_R, action_held(input, ACT_FIRE_MODE))
 }
 
+/// A pilot's lift travels only as the held level above, never as a jump tap.
+fn seat_taps(input: ControlState) -> u16 noalloc {
+    if input.seat_look.pilot {
+        input.taps & ~netcode.types.BTN_JUMP
+    } else {
+        input.taps
+    }
+}
+
 pub fn input_levels(input: ControlState) -> netcode.types.InputCmd noalloc {
+    let (move_x, move_y) = if input.seat_look.pilot {
+        (cyclic_axis(input.seat_look.cyclic_right), cyclic_axis(input.seat_look.cyclic_forward))
+    } else {
+        (
+            move_axis(input.movement, KEY_LEFT, KEY_RIGHT),
+            move_axis(input.movement, KEY_FORWARD, KEY_BACK),
+        )
+    }
     netcode.types.InputCmd(
         tick: 0u32,
         yaw_q16: int.narrow(input.look.yaw),
         pitch_q16: int.narrow(input.look.pitch),
-        move_x: move_axis(input.movement, KEY_LEFT, KEY_RIGHT),
-        move_y: move_axis(input.movement, KEY_FORWARD, KEY_BACK),
+        move_x: move_x,
+        move_y: move_y,
         buttons: held_buttons(input),
         weapon_slot: input.weapon_slot,
         subtick_fire: 0u8,
@@ -1246,7 +1366,7 @@ pub fn input_levels(input: ControlState) -> netcode.types.InputCmd noalloc {
 
 pub fn input_command(input: ControlState) -> netcode.types.InputCmd noalloc {
     let mut command = input_levels(input)
-    command.buttons |= input.taps & ~server.BTN_FIRE_PRESS
+    command.buttons |= seat_taps(input) & ~server.BTN_FIRE_PRESS
     if input.taps & server.BTN_FIRE_PRESS != 0u16 {
         if let Some(kind) = input.blueprint {
             command.weapon_slot = server.build_slot(kind)
@@ -1312,11 +1432,11 @@ pub fn control_command(input: ControlState, locked: bool) -> ControlCommand noal
     }
     ControlCommand(
         levels: levels,
-        taps: input.taps,
+        taps: seat_taps(input),
         fires: input.fires,
         capture: input.capture_sequence,
         active: locked && input.captured,
-        jump_held: (input.buttons & netcode.types.BTN_JUMP) != 0u16,
+        jump_held: !input.seat_look.pilot && (input.buttons & netcode.types.BTN_JUMP) != 0u16,
         semi_auto: input.semi_auto,
         seat_request: input.seat_slot,
         weapon_cycle: input.weapon_cycle,

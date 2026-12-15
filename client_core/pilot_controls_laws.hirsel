@@ -1,0 +1,493 @@
+// Laws for a helicopter pilot's controls, driven through the same key, pointer, seat and command
+// path both shells use and, for the flight law, through the server's command mapping into the
+// flight model.
+const PILOT_FRAME_NS: u64 = 16666666u64
+
+const PILOT_SLOT: u32 = 0u32
+
+const PILOT_KEY_W: u32 = 17u32
+
+const PILOT_KEY_S: u32 = 31u32
+
+const PILOT_KEY_A: u32 = 30u32
+
+const PILOT_KEY_D: u32 = 32u32
+
+const PILOT_KEY_SPACE: u32 = 57u32
+
+const PILOT_KEY_CTRL: u32 = 29u32
+
+const PILOT_KEY_ALT: u32 = 56u32
+
+const PILOT_KEY_Z: u32 = 44u32
+
+const PILOT_KEY_X: u32 = 45u32
+
+const PILOT_MOUSE_COUNT: i64 = 65536i64
+
+fn pilot_hull_view(kind: u8) -> InterpView {
+    let mut iv = new_interp_view()
+    iv.vehicles[
+        0
+    ] = VehicleRender(
+        active: true,
+        destroyed: false,
+        slot: 0u8,
+        kind: kind,
+        team: game_rules.TEAM_A_U8,
+        x: 64.0f32,
+        y: 40.0f32,
+        z: 64.0f32,
+        rotation: math3d.quat.identity(),
+        velocity_mps: math3d.vec3.zero(),
+        turret_yaw_rad: 0.0f32,
+        turret_pitch_rad: 0.0f32,
+        rotor_angle_rad: 0.0f32,
+        rotor_step_rad: 0.0f32,
+        hp: 800u16,
+        max_hp: 800u16,
+        seats: 4u8,
+        occupied_mask: 1u8,
+        sample_tick: 1u32,
+        rig: empty_rig_pose(),
+    )
+    iv
+}
+
+fn pilot_seat(seat: u8) -> PredictedFrame {
+    let mut own = empty_predicted_frame()
+    own.vehicle_id = server.SERVER_VEHICLE_ENTITY_BASE
+    own.seat_idx = seat
+    own
+}
+
+fn pilot_vm(kind: u8, seat: u8) -> HudViewModel {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let mut hm = new_hud_model(1u16, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, 60u32, layout)
+    hm.vm.vehicle = seated_vehicle_hud(kind, 800u16, 800u16, seat, 4u8, 1u8)
+    hm.vm
+}
+
+/// One frame as a shell runs it: the seat is followed, the hand-off taken and merged, and the tick
+/// spanning the frame built from it.
+fn pilot_frame(
+    mut input: ControlState,
+    mut prior: ControlCommand,
+    mut pending: ControlCommand,
+    own: PredictedFrame,
+    iv: InterpView,
+    vm: HudViewModel,
+    frame: u64,
+) -> Result[netcode.types.InputCmd, String] {
+    let begin = frame * PILOT_FRAME_NS
+    let _ = track_seat_look(mut input, own, iv, begin)
+    let cmd = control_command(input, true)
+    if take_control_command(mut input, mut prior, cmd) {
+        merge_control_command(mut pending, cmd)?
+    }
+    let (
+        tick,
+        _,
+    ) = tick_command(mut pending, vm, begin, begin + PILOT_FRAME_NS, begin + PILOT_FRAME_NS)
+    Ok(tick)
+}
+
+fn pilot_lift(cmd: netcode.types.InputCmd) -> i32 {
+    let up = cmd.buttons & netcode.types.BTN_JUMP != 0u16
+    let down = cmd.buttons & netcode.types.BTN_CROUCH != 0u16
+    if up && !down {
+        1i32
+    } else if down && !up {
+        -1i32
+    } else {
+        0i32
+    }
+}
+
+fn pilot_pedals(cmd: netcode.types.InputCmd) -> u16 {
+    cmd.buttons & (netcode.types.BTN_LEAN_L | netcode.types.BTN_LEAN_R)
+}
+
+/// Flies a fresh heli from a hover for `frames` frames with `keys` held and the mouse moving
+/// `dx`, `dy` counts each frame, and returns its start and end position, end forward, up and
+/// velocity.
+fn pilot_flight(
+    vm: HudViewModel,
+    keys: Inline[u32, 2],
+    dx: i64,
+    dy: i64,
+    invert_y: bool,
+    frames: u64,
+) -> Result[(math3d.Vec3, math3d.Vec3, math3d.Vec3, math3d.Vec3, math3d.Vec3), String] {
+    let grid = voxel.world_new()
+    let mut bf = vehicles.new_battlefield()
+    let Some(
+        slot,
+    ) = vehicles.spawn_vehicle_at(
+        mut bf,
+        grid,
+        conquest_map.Heli,
+        game_rules.TeamA,
+        math3d.vec3.new(64.0f32, 40.0f32, 64.0f32),
+        0.0f32,
+    ) else {
+        return Error("setup: the heli did not spawn")
+    }
+    require(slot == PILOT_SLOT, "setup: the heli must take slot 0")?
+    require(vehicles.enter_seat(mut bf, slot, 1u16, 0u64) == vehicles.Seated, "setup: pilot seat")?
+    let iv = pilot_hull_view(2u8)
+    let own = pilot_seat(0u8)
+    let mut input = new_controls()
+    input.captured = true
+    if invert_y {
+        require(edit_settings(mut input.settings, SetInvertY(true)), "setup: invert Y")?
+    }
+    let mut prior = neutral_control_command()
+    let mut pending = neutral_control_command()
+    let start = vehicles.vehicle_position_m(bf, slot)
+    for k in keys {
+        if k != 0u32 {
+            capture_key(mut input, k, true, true)
+        }
+    }
+    for f in 0u64 .. frames {
+        input_mouse(mut input, dx * PILOT_MOUSE_COUNT, dy * PILOT_MOUSE_COUNT)
+        let cmd = pilot_frame(mut input, mut prior, mut pending, own, iv, vm, f)?
+        let fly = server.vehicle_input_from_cmd(bf, slot, cmd)
+        require(vehicles.set_drive_input(mut bf, slot, 1u16, fly), "the pilot must fly")?
+        vehicles.step_battlefield(mut bf, grid, 1.0f32 / 60.0f32)
+    }
+    Ok((
+        start,
+        vehicles.vehicle_position_m(bf, slot),
+        vehicles.vehicle_forward(bf, slot),
+        vehicles.vehicle_up(bf, slot),
+        vehicles.vehicle_velocity_mps(bf, slot),
+    ))
+}
+
+/// bug: a pilot key or mouse direction reaches the flight model mirrored or not at all (the
+///      server names the yaw bits and roll sign in its own frame), or the cyclic never recentres.
+/// oracle: the screen's right is forward x up in this right-handed, Y-up world, as the client's
+///         chase and squad cameras build it; each control is flown from a hover through the real
+///         client path and the server mapping, and the motion is measured against that right.
+@test
+fn law_pilot_keys_and_mouse_fly_the_heli_the_way_they_point() -> Result[(), String] {
+    let vm = pilot_vm(2u8, 0u8)
+    let up0 = math3d.vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let (_, _, fwd0, _, _) = pilot_flight(vm, [0u32, 0u32], 0i64, 0i64, false, 1u64)?
+    let right0 = math3d.vec3.normalize(math3d.vec3.cross(fwd0, up0))
+    let (
+        hover_start,
+        hover_end,
+        _,
+        _,
+        _,
+    ) = pilot_flight(vm, [0u32, 0u32], 0i64, 0i64, false, 60u64)?
+    let hover_dy = hover_end.y - hover_start.y
+    for climb in [PILOT_KEY_W, PILOT_KEY_SPACE] {
+        let (s, e, _, _, _) = pilot_flight(vm, [climb, 0u32], 0i64, 0i64, false, 60u64)?
+        require(float.gt(e.y - s.y, hover_dy + 0.5f32), "W and Space must climb above a hover")?
+    }
+    for sink in [PILOT_KEY_S, PILOT_KEY_CTRL] {
+        let (s, e, _, _, _) = pilot_flight(vm, [sink, 0u32], 0i64, 0i64, false, 60u64)?
+        require(float.lt(e.y - s.y, hover_dy - 0.5f32), "S and Ctrl must descend below a hover")?
+    }
+    let (
+        ws_s,
+        ws_e,
+        _,
+        _,
+        _,
+    ) = pilot_flight(vm, [PILOT_KEY_W, PILOT_KEY_S], 0i64, 0i64, false, 60u64)?
+    require(
+        float.lt(float.abs((ws_e.y - ws_s.y) - hover_dy), 0.05f32),
+        "W and S held together must hover",
+    )?
+    for (
+        turn,
+        sign,
+    ) in [
+        (PILOT_KEY_D, 1.0f32),
+        (PILOT_KEY_X, 1.0f32),
+        (PILOT_KEY_A, -1.0f32),
+        (PILOT_KEY_Z, -1.0f32),
+    ] {
+        let (_, _, fwd, _, _) = pilot_flight(vm, [turn, 0u32], 0i64, 0i64, false, 60u64)?
+        require(
+            float.gt(sign * math3d.vec3.dot(fwd, right0), 0.1f32),
+            "D and X must turn the nose right, A and Z left",
+        )?
+    }
+    for (dx, sign) in [(6i64, 1.0f32), (-6i64, -1.0f32)] {
+        let (_, _, _, up, vel) = pilot_flight(vm, [0u32, 0u32], dx, 0i64, false, 45u64)?
+        require(
+            float.gt(sign * math3d.vec3.dot(up, right0), 0.05f32)
+                && float.gt(sign * math3d.vec3.dot(vel, right0), 0.0f32),
+            "the mouse moving right must bank and slide right, and left, left",
+        )?
+    }
+    let (_, _, nose_up, _, _) = pilot_flight(vm, [0u32, 0u32], 0i64, -6i64, false, 45u64)?
+    require(float.gt(nose_up.y, 0.05f32), "pushing the mouse away must raise the nose")?
+    let (_, _, nose_down, _, _) = pilot_flight(vm, [0u32, 0u32], 0i64, 6i64, false, 45u64)?
+    require(float.lt(nose_down.y, -0.05f32), "pulling the mouse back must lower the nose")?
+    let (_, _, inverted, _, _) = pilot_flight(vm, [0u32, 0u32], 0i64, -6i64, true, 45u64)?
+    require(float.lt(inverted.y, -0.05f32), "with Invert Y, pushing the mouse away must dive")?
+    Ok(())
+}
+
+/// bug: a pilot's held key, mouse deflection or free look outlives its release, a seat change,
+///      death or a lost capture; a rebound key is ignored or the default still flies; Space taps
+///      a jump; crouch toggle latches a descent; or the pilot path leaks into a driver's seat.
+/// oracle: the pilot mapping (W/Space climb, S/Ctrl descend, A/D and Z/X pedals, mouse cyclic)
+///         and the command each frame carries, read from the tick a shell would send.
+@test
+fn law_pilot_controls_follow_holds_bindings_and_seats() -> Result[(), String] {
+    let heli = pilot_hull_view(2u8)
+    let pilot = pilot_seat(0u8)
+    let vm = pilot_vm(2u8, 0u8)
+    let mut input = new_controls()
+    input.captured = true
+    require(edit_settings(mut input.settings, SetCrouchToggle(true)), "setup: crouch toggle")?
+    let mut prior = neutral_control_command()
+    let mut pending = neutral_control_command()
+    let mut f: u64 = 0u64
+    let rest = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+    require(
+        input.seat_look.pilot && pilot_lift(rest) == 0i32 && pilot_pedals(rest) == 0u16,
+        "a pilot starts hovering with the pedals centred",
+    )?
+    // Every lift and pedal key holds for as long as it is down and lets go on release.
+    let lean_l = netcode.types.BTN_LEAN_L
+    let lean_r = netcode.types.BTN_LEAN_R
+    let cases: Inline[
+        (u32, i32, u16),
+        8,
+    ] = [
+        (PILOT_KEY_W, 1i32, 0u16),
+        (PILOT_KEY_SPACE, 1i32, 0u16),
+        (PILOT_KEY_S, -1i32, 0u16),
+        (PILOT_KEY_CTRL, -1i32, 0u16),
+        (PILOT_KEY_A, 0i32, lean_r),
+        (PILOT_KEY_Z, 0i32, lean_r),
+        (PILOT_KEY_D, 0i32, lean_l),
+        (PILOT_KEY_X, 0i32, lean_l),
+    ]
+    for (key, lift, pedal) in cases {
+        capture_key(mut input, key, true, true)
+        for _ in 0u64 .. 3u64 {
+            f += 1u64
+            let held = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+            require(
+                pilot_lift(held) == lift
+                    && pilot_pedals(held) == pedal
+                    && held.move_x == 0i8
+                    && held.move_y == 0i8,
+                "a held pilot key must hold its one lift or pedal every tick and move no stick",
+            )?
+        }
+        capture_key(mut input, key, false, true)
+        f += 1u64
+        let released = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+        require(
+            pilot_lift(released) == 0i32 && pilot_pedals(released) == 0u16,
+            "a released pilot key must return to a hover with the pedals centred",
+        )?
+    }
+    for (a, b) in [(PILOT_KEY_W, PILOT_KEY_CTRL), (PILOT_KEY_A, PILOT_KEY_X)] {
+        capture_key(mut input, a, true, true)
+        capture_key(mut input, b, true, true)
+        f += 1u64
+        let both = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+        require(
+            pilot_lift(both) == 0i32 && pilot_pedals(both) == 0u16,
+            "opposing pilot keys held together must cancel",
+        )?
+        capture_key(mut input, a, false, true)
+        capture_key(mut input, b, false, true)
+    }
+    // Rebound movement keys fly the heli and the defaults no longer do.
+    require(
+        edit_settings(mut input.settings, Bind(int.narrow(ACT_FORWARD * 2u64), 23u16))
+            && edit_settings(mut input.settings, Bind(int.narrow(ACT_LEFT * 2u64), 36u16)),
+        "setup: rebind Forward to I and Left to J",
+    )?
+    capture_key(mut input, 23u32, true, true)
+    capture_key(mut input, 36u32, true, true)
+    f += 1u64
+    let rebound = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+    capture_key(mut input, 23u32, false, true)
+    capture_key(mut input, 36u32, false, true)
+    capture_key(mut input, PILOT_KEY_W, true, true)
+    capture_key(mut input, PILOT_KEY_A, true, true)
+    f += 1u64
+    let old_keys = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+    capture_key(mut input, PILOT_KEY_W, false, true)
+    capture_key(mut input, PILOT_KEY_A, false, true)
+    require(
+        pilot_lift(rebound) == 1i32
+            && pilot_pedals(rebound) == lean_r
+            && pilot_lift(old_keys) == 0i32
+            && pilot_pedals(old_keys) == 0u16,
+        "rebound Forward and Left must climb and turn, and W and A must then do nothing",
+    )?
+    // A mouse sweep deflects the cyclic; once the mouse rests the stick is centred within 1 s.
+    input_mouse(mut input, 40i64 * PILOT_MOUSE_COUNT, -40i64 * PILOT_MOUSE_COUNT)
+    f += 1u64
+    let swept = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+    require(
+        swept.move_x > 0i8 && swept.move_y < 0i8 && float.eq(input.seat_look.yaw_rad, 0.0f32),
+        "a pilot's mouse must move the cyclic and not the view",
+    )?
+    let mut centred_at: Option[u64] = None
+    for k in 1u64 .. 61u64 {
+        f += 1u64
+        let cmd = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+        if option.is_none(centred_at) && cmd.move_x == 0i8 && cmd.move_y == 0i8 {
+            centred_at = Some(k)
+        }
+        if let Some(_) = centred_at {
+            require(
+                cmd.move_x == 0i8 && cmd.move_y == 0i8,
+                "a centred cyclic must stay centred while the mouse rests",
+            )?
+        }
+    }
+    require(option.is_some(centred_at), "the cyclic must centre within 1 s of the mouse resting")?
+    // Held free look turns the view and leaves the stick centred; let go, the view eases back.
+    capture_key(mut input, PILOT_KEY_ALT, true, true)
+    input_mouse(mut input, 40i64 * PILOT_MOUSE_COUNT, -40i64 * PILOT_MOUSE_COUNT)
+    f += 1u64
+    let looking = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+    require(
+        looking.move_x == 0i8
+            && looking.move_y == 0i8
+            && float.gt(input.seat_look.yaw_rad, 0.0f32)
+            && float.gt(input.seat_look.pitch_rad, 0.0f32),
+        "free look must turn the pilot's view and leave the cyclic centred",
+    )?
+    capture_key(mut input, PILOT_KEY_ALT, false, true)
+    for _ in 0u64 .. 12u64 {
+        f += 1u64
+        let _ = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+    }
+    require(
+        float.eq(input.seat_look.yaw_rad, 0.0f32) && float.eq(input.seat_look.pitch_rad, 0.0f32),
+        "a released free look must be back on the heading within 0.2 s",
+    )?
+    // A deflected stick and a held key never follow the pilot into another seat, and come back
+    // centred.
+    capture_key(mut input, PILOT_KEY_W, true, true)
+    input_mouse(mut input, 40i64 * PILOT_MOUSE_COUNT, 0i64)
+    let gunner = pilot_seat(1u8)
+    f += 1u64
+    let at_gun = pilot_frame(mut input, mut prior, mut pending, gunner, heli, vm, f)?
+    require(
+        !input.seat_look.hull_seat
+            && at_gun.move_x == 0i8
+            && at_gun.buttons & netcode.types.BTN_JUMP == 0u16,
+        "a door gunner must not carry the pilot's stick or lift",
+    )?
+    capture_key(mut input, PILOT_KEY_W, false, true)
+    f += 1u64
+    let back = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+    require(
+        input.seat_look.pilot
+            && back.move_x == 0i8
+            && back.move_y == 0i8
+            && pilot_lift(back) == 0i32,
+        "a pilot back in the seat must start with a centred stick and a hover",
+    )?
+    // Death leaves the seat, and the stick goes with it.
+    input_mouse(mut input, 40i64 * PILOT_MOUSE_COUNT, 0i64)
+    let mut dead = pilot
+    dead.life_state = game_rules.LIFE_DOWNED
+    f += 1u64
+    let _ = pilot_frame(mut input, mut prior, mut pending, dead, heli, vm, f)?
+    require(
+        !input.seat_look.pilot && float.eq(input.seat_look.cyclic_right, 0.0f32),
+        "a downed pilot must be out of the seat with no stick",
+    )?
+    f += 1u64
+    let alive = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+    require(alive.move_x == 0i8, "a pilot reseated after death must start with a centred stick")?
+    // A lost capture centres everything, and a key held across it stays blocked until released.
+    capture_key(mut input, PILOT_KEY_W, true, true)
+    input_mouse(mut input, 40i64 * PILOT_MOUSE_COUNT, 0i64)
+    reset_capture(mut input)
+    input.captured = true
+    f += 1u64
+    let recaptured = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+    require(
+        recaptured.move_x == 0i8 && recaptured.move_y == 0i8 && pilot_lift(recaptured) == 0i32,
+        "a lost capture must leave a centred stick and a hover",
+    )?
+    capture_key(mut input, PILOT_KEY_W, false, true)
+    // Crouch toggle never latches a descent: a tapped Ctrl descends only while it is down.
+    capture_key(mut input, PILOT_KEY_CTRL, true, true)
+    capture_key(mut input, PILOT_KEY_CTRL, false, true)
+    f += 1u64
+    let tapped = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+    require(
+        pilot_lift(tapped) == 0i32,
+        "a tapped Ctrl must not latch a descent with crouch toggle",
+    )?
+    // Space never taps a jump: a press and release inside one frame carries no lift at all.
+    capture_key(mut input, PILOT_KEY_SPACE, true, true)
+    capture_key(mut input, PILOT_KEY_SPACE, false, true)
+    f += 1u64
+    let hopped = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, f)?
+    require(pilot_lift(hopped) == 0i32, "a Space tap shorter than a frame must not lift the heli")?
+    // A jeep driver keeps the old mapping: W drives, the mouse moves no axis, Z and X are pedals.
+    let jeep = pilot_hull_view(0u8)
+    let jeep_vm = pilot_vm(0u8, 0u8)
+    let mut drive = new_controls()
+    drive.captured = true
+    let mut drive_prior = neutral_control_command()
+    let mut drive_pending = neutral_control_command()
+    capture_key(mut drive, PILOT_KEY_W, true, true)
+    capture_key(mut drive, PILOT_KEY_Z, true, true)
+    input_mouse(mut drive, 40i64 * PILOT_MOUSE_COUNT, 40i64 * PILOT_MOUSE_COUNT)
+    let driving = pilot_frame(
+        mut drive,
+        mut drive_prior,
+        mut drive_pending,
+        pilot,
+        jeep,
+        jeep_vm,
+        1u64,
+    )?
+    require(
+        !drive.seat_look.pilot
+            && driving.move_y == 127i8
+            && driving.move_x == 0i8
+            && pilot_pedals(driving) == lean_l
+            && driving.buttons & netcode.types.BTN_JUMP == 0u16,
+        "a jeep driver's W must drive, Z stay its left pedal and the mouse move no axis",
+    )?
+    Ok(())
+}
+
+/// bug: the pilot's mouse or seat bookkeeping allocates on the frame path.
+/// oracle: `bound bytes 0` refuses any allocation.
+@test
+fn law_pilot_frame_path_does_not_allocate() -> Result[(), String] {
+    let heli = pilot_hull_view(2u8)
+    let pilot = pilot_seat(0u8)
+    let mut input = new_controls()
+    input.captured = true
+    let _ = track_seat_look(mut input, pilot, heli, 0u64)
+    capture_key(mut input, PILOT_KEY_W, true, true)
+    let res = bound bytes 0 {
+        for f in 1u64 .. 120u64 {
+            input_mouse(mut input, 3i64 * PILOT_MOUSE_COUNT, -2i64 * PILOT_MOUSE_COUNT)
+            let _ = track_seat_look(mut input, pilot, heli, f * PILOT_FRAME_NS)
+            let _ = control_command(input, true)
+        }
+        input_levels(input).move_x
+    }
+    match res {
+        Ok(x) => require(x > 0i8, "the frame path must still fly the stick"),
+        Error(_) => Error("the pilot frame path allocated under bound bytes 0"),
+    }
+}
