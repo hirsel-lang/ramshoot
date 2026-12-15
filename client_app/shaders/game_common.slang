@@ -184,16 +184,39 @@ public float3 sky_sun_linear() {
 }
 
 [ForceInline]
+public bool frame_is_night(FrameUbo160 frame) {
+    return (frame.counts_and_buf_ids1.x & 65536u) != 0u;
+}
+
+[ForceInline]
+public uint frame_map_id(FrameUbo160 frame) {
+    return (frame.counts_and_buf_ids1.x >> 8u) & 255u;
+}
+
+[ForceInline]
 public float3 sky_tint(FrameUbo160 frame) {
+    if (frame_is_night(frame)) {
+        return float3(0.18, 0.24, 0.36);
+    }
     // Relative to the original daylight palette, which has unit gain.
     return frame.sun_color_and_intensity.rgb / float3(1.0, 0.92, 0.78)
          * (frame.sun_color_and_intensity.w / 1.05);
 }
 
 [ForceInline]
+public float3 sky_horizon_for(FrameUbo160 frame) {
+    if (frame_is_night(frame)) {
+        return srgb_decode(float3(18.0 / 255.0, 29.0 / 255.0, 48.0 / 255.0));
+    }
+    return sky_horizon_linear() * sky_tint(frame);
+}
+
+[ForceInline]
 public float3 eval_sky_gradient(float3 ray, FrameUbo160 frame) {
-    float3 h = sky_horizon_linear() * sky_tint(frame);
-    float3 z = sky_zenith_linear() * sky_tint(frame);
+    float3 h = sky_horizon_for(frame);
+    float3 z = frame_is_night(frame)
+        ? srgb_decode(float3(6.0 / 255.0, 10.0 / 255.0, 20.0 / 255.0))
+        : (sky_zenith_linear() * sky_tint(frame));
     if (ray.y >= 0.0) {
         return lerp(h, z, pow(saturate(ray.y), 0.52));
     }
@@ -216,7 +239,7 @@ public float3 apply_aerial_fog(float3 rgb, float3 from_eye, FrameUbo160 frame) {
     float3 ray = from_eye / max(dist_m, 1e-4);
     float fog_density = frame.map_and_fog.w;
     float f = min(0.22, 1.0 - exp(-fog_density * max(dist_m - 20.0, 0.0)));
-    return lerp(rgb, sky_horizon_linear() * sky_tint(frame) + 0.48 * sun_haze(ray, frame), f);
+    return lerp(rgb, sky_horizon_for(frame) + 0.48 * sun_haze(ray, frame), f);
 }
 
 // Dense 512 KiB L0 occupancy lookup (8 x 2 x 8 chunks, chunk = cx + 8*(cy + 2*cz), word = (ly<<5)|lx, bit lz).
@@ -361,6 +384,27 @@ public float3 combat_light(RWByteAddressBuffer lights, uint count, float3 p, flo
     float3 sum = 0;
     for (uint j = 0; j < min(count & 255u,8u); ++j) {
         float4 center = lights.Load<float4>(j * 32);
+        if (center.w < 0.0) {
+            // Clipped directional flashlight cone: center.w = -clipped_range_m,
+            // color.xyz = unit forward direction, color.w = luminous intensity.
+            float range = -center.w;
+            float3 from_light = p - center.xyz;
+            float d2 = dot(from_light, from_light);
+            float dist = sqrt(max(d2, 1e-5));
+            if (dist > range + 0.65) continue;
+            float4 dir_int = lights.Load<float4>(j * 32 + 16);
+            float3 ldir = normalize(dir_int.xyz);
+            float3 to_p = from_light / dist;
+            float cone = smoothstep(0.898, 0.966, dot(to_p, ldir));
+            if (cone <= 0.0) continue;
+            float u = saturate(dist / max(range + 0.65, 0.5));
+            float fall = 1.0 - u * u;
+            float clip_fade = 1.0 - smoothstep(range + 0.15, range + 0.65, dist);
+            float ndotl = lerp(saturate(dot(n, -to_p)), 1.0, wrap);
+            sum += float3(1.0, 0.96, 0.88) * dir_int.w * cone * fall * fall * clip_fade / max(d2, 0.35) * ndotl;
+            continue;
+        }
+        if (center.w <= 0.0) continue;
         float3 delta = center.xyz - p;
         float d2 = dot(delta,delta), u = d2 / (center.w * center.w);
         if (u >= 1) continue;

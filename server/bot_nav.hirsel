@@ -25,7 +25,10 @@ const NAV_FIELDS: u64 = 10u64
 
 const NAV_TOP_SURFACE_VOXEL: i32 = 15i32
 
-const NAV_SCAN_TOP_VOXEL: i32 = 20i32
+// Hard 64-cell world ceiling minus 4-voxel standing headroom: no map band may exceed this.
+const NAV_WORLD_MAX_VOXEL: i32 = 63i32
+
+const NAV_MAX_SURFACE_VOXEL: i32 = 60i32
 
 const NAV_HEADROOM_VOXELS: i32 = 4i32
 
@@ -55,6 +58,9 @@ const NAV_PHASE_IDLE: u64 = 12u64
 
 type BotNav {
     ready: bool,
+    // Map-authored per-column upper search bounds and route bands.
+    profile: conquest_map.MapNavProfile,
+    col_top: List[u8],
     // Standing voxel height per node, or NAV_BLOCKED.
     height: List[u8],
     vehicle_ok: List[bool],
@@ -82,6 +88,8 @@ type BotNav {
 fn new_bot_nav() -> BotNav noalloc {
     BotNav(
         ready: false,
+        profile: conquest_map.default_nav_profile(),
+        col_top: list.new(),
         height: list.new(),
         vehicle_ok: list.new(),
         fields: list.new(),
@@ -102,6 +110,35 @@ fn new_bot_nav() -> BotNav noalloc {
         work_z0: 1i64,
         work_z1: 0i64,
     )
+}
+
+fn nav_bake_column_bounds(mut nav: BotNav) {
+    let cols: u64 = int.narrow(NAV_SIDE_VOXELS * NAV_SIDE_VOXELS)
+    if list.len(nav.col_top) < cols {
+        list.fill(mut nav.col_top, cols, conquest_map.NAV_DEFAULT_TOP_VOXEL)
+    }
+    for vz in 0i32 .. int.narrow(NAV_SIDE_VOXELS) {
+        let row: u64 = int.narrow(vz) * 256u64
+        for vx in 0i32 .. int.narrow(NAV_SIDE_VOXELS) {
+            let cap = order.min(
+                conquest_map.nav_column_ceiling(nav.profile, vx, vz),
+                NAV_MAX_SURFACE_VOXEL,
+            )
+            nav.col_top[row + int.narrow(vx)] = int.narrow(cap)
+        }
+    }
+}
+
+fn nav_col_ceiling(nav: BotNav, vx: i32, vz: i32) -> i32 noalloc {
+    if vx < 0i32 || vz < 0i32 || vx >= 256i32 || vz >= 256i32 {
+        return NAV_TOP_SURFACE_VOXEL
+    }
+    let idx: u64 = int.narrow(vz) * 256u64 + int.narrow(vx)
+    if idx < list.len(nav.col_top) {
+        order.min(int.widen(nav.col_top[idx]), NAV_MAX_SURFACE_VOXEL)
+    } else {
+        order.min(conquest_map.nav_column_ceiling(nav.profile, vx, vz), NAV_MAX_SURFACE_VOXEL)
+    }
 }
 
 fn nav_cell(x: i64, z: i64) -> u64 noalloc {
@@ -196,13 +233,17 @@ fn nav_cell_center(nav: BotNav, node: u64) -> math3d.Vec3 noalloc {
 }
 
 // The highest voxel a player can stand on in one column at or below `ceiling`: solid below and
-// four voxels of air above. None when the column has no such surface.
+// four voxels of air above, bounded strictly by the 64-cell world height. None when absent.
 fn nav_column_surface(world: voxel.World, vx: i32, vz: i32, ceiling: i32) -> Option[i32] noalloc {
+    let clamped = order.min(ceiling, NAV_MAX_SURFACE_VOXEL)
+    if clamped < 1i32 {
+        return None
+    }
     let mut air: i32 = 0i32
-    let mut y = order.min(NAV_SCAN_TOP_VOXEL, ceiling + NAV_HEADROOM_VOXELS - 1i32)
+    let mut y = order.min(NAV_WORLD_MAX_VOXEL, clamped + NAV_HEADROOM_VOXELS - 1i32)
     while y >= 0i32 {
         if voxel.world_is_solid(world, vx, y, vz) {
-            if air >= NAV_HEADROOM_VOXELS && y + 1i32 <= ceiling {
+            if air >= NAV_HEADROOM_VOXELS && y + 1i32 <= clamped {
                 return Some(y + 1i32)
             }
             air = 0i32
@@ -252,13 +293,11 @@ fn nav_step_fits(world: voxel.World, fx: i32, fz: i32, tx: i32, tz: i32, y0: i32
     }
 }
 
-// A cell's two layers. The top layer stands at the highest of its four columns' surfaces at or
-// below the bridge decks. The under layer stands on each column's surface beneath its top one, or
-// on the top one where nothing lies beneath, and exists only where some column has a surface
-// beneath: the bed under a deck, under its railings and beside its edge is one floor. Each layer
-// is blocked when any column has no surface in it, its columns differ by more than one voxel, or
-// any of its four columns lacks full standing headroom above the layer's standing height.
-fn nav_cell_surfaces(world: voxel.World, x: i64, z: i64) -> (u8, u8) noalloc {
+// A cell's two layers using map-authored per-column upper search bounds (`nav.col_top`).
+// The top layer stands at the highest of its four columns' surfaces at or below each column's
+// authored ceiling (excluding decorative roofs). The under layer stands on the next surface
+// beneath that one, retaining the exact two-layer representation and headroom guarantees.
+fn nav_cell_surfaces(nav: BotNav, world: voxel.World, x: i64, z: i64) -> (u8, u8) noalloc {
     let vx0: i32 = int.narrow(x * 2i64)
     let vz0: i32 = int.narrow(z * 2i64)
     let mut lo: i32 = 1000i32
@@ -268,9 +307,8 @@ fn nav_cell_surfaces(world: voxel.World, x: i64, z: i64) -> (u8, u8) noalloc {
     let mut overhead = false
     for dz in 0i32 .. 2i32 {
         for dx in 0i32 .. 2i32 {
-            let Some(
-                top,
-            ) = nav_column_surface(world, vx0 + dx, vz0 + dz, NAV_TOP_SURFACE_VOXEL) else {
+            let ceiling = nav_col_ceiling(nav, vx0 + dx, vz0 + dz)
+            let Some(top) = nav_column_surface(world, vx0 + dx, vz0 + dz, ceiling) else {
                 return (NAV_BLOCKED, NAV_BLOCKED)
             }
             lo = order.min(lo, top)
@@ -529,7 +567,7 @@ fn nav_work(
                 nav.cursor = 0u64
                 return
             }
-            let (top, under) = nav_cell_surfaces(world, x, z)
+            let (top, under) = nav_cell_surfaces(nav, world, x, z)
             nav.height[nav_cell(x, z)] = top
             nav.height[NAV_CELLS + nav_cell(x, z)] = under
             nav.cursor += 1u64
@@ -616,12 +654,15 @@ fn step_bot_nav(
 fn build_bot_nav(
     mut nav: BotNav,
     world: voxel.World,
-    flags: Inline[conquest_map.FlagSpec, 5],
+    layout: conquest_map.ConquestMapLayout,
     journal_len: u64,
 ) {
     if nav.ready {
         return
     }
+    let flags = layout.flags
+    nav.profile = conquest_map.map_nav_profile(layout.spec.map_id)
+    nav_bake_column_bounds(mut nav)
     list.fill(mut nav.height, NAV_NODES, NAV_BLOCKED)
     list.fill(mut nav.vehicle_ok, NAV_NODES, false)
     list.fill(mut nav.fields, NAV_FIELDS * NAV_NODES, NAV_UNREACHED)
@@ -817,13 +858,14 @@ fn nav_escape(
             if vx < 0i64 || vz < 0i64 || vx >= NAV_SIDE_VOXELS || vz >= NAV_SIDE_VOXELS {
                 continue
             }
+            let col_cap = nav_col_ceiling(nav, int.narrow(vx), int.narrow(vz))
             let Some(
                 h,
             ) = nav_column_surface(
                 world,
                 int.narrow(vx),
                 int.narrow(vz),
-                order.min(NAV_TOP_SURFACE_VOXEL, h_at + NAV_CLIMB_VOXELS),
+                order.min(col_cap, h_at + NAV_CLIMB_VOXELS),
             ) else {
                 continue
             }
@@ -925,4 +967,149 @@ fn nav_escape_lead(
         ),
         climb: climb,
     )
+}
+
+@test
+fn law_bot_nav_alpine_viaduct_upper_bounds_and_span_loss_reroute() -> Result[(), String] {
+    let spec = game_rules.MatchSpec(
+        map_id: game_rules.MAP_ALPINE_VIADUCT,
+        generator_version: game_rules.ALPINE_GENERATOR_VERSION,
+        mode: game_rules.MODE_CONQUEST,
+        atmosphere: game_rules.ATMOS_DAYLIGHT,
+        seed: 0x14162u64,
+    )
+    let mut g = conquest_map.generate_map_for_spec(spec)
+    let mut nav = new_bot_nav()
+    build_bot_nav(mut nav, g.world, g.layout, 0u64)
+    // 1. High viaduct at Flag C (128, 34, 128 => cell 64, 64) must stand on layer 0 at y = 34 (17 m)
+    //    with the low service channel beneath it on layer 1 at y = 6 (3 m)!
+    let c_cell = nav_cell(64i64, 64i64)
+    if nav.height[c_cell] != 34u8 || nav.height[NAV_CELLS + c_cell] != 6u8 {
+        return Error("alpine viaduct cell must have top layer 34 (17 m) and under layer 6 (3 m)")
+    }
+    // 2. Decorative Dam Hall roofs (x = 46..60, z = 44..68, roof y = 27) must be excluded:
+    //    their authored ceiling is 20, so nav stays on the floor at y = 18.
+    let hall_cell = nav_cell(26i64, 28i64)
+    if nav.height[hall_cell] > 20u8 && nav.height[hall_cell] != NAV_BLOCKED {
+        return Error("decorative dam hall roof leaked into alpine bot nav")
+    }
+    // 3. Every Team A and Team B HQ spawn & Breakthrough sector fallback reaches all 5 flags (including
+    //    17 m Flag C) on foot!
+    for si in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
+        for team in 0u64 .. 2u64 {
+            let sp = if team == 0u64 {
+                g.layout.team_a_spawns[si]
+            } else {
+                g.layout.team_b_spawns[si]
+            }
+            let Some(cell) = nav_cell_of(sp.pos.x, sp.pos.z) else {
+                return Error("alpine HQ spawn off nav grid")
+            }
+            let node = nav_node_at(nav, cell, conquest_map.meters_to_voxel_floor(sp.pos.y))
+            for field in 0u64 .. NAV_FLAGS {
+                if nav_distance(nav, field, node) == NAV_UNREACHED {
+                    return Error("alpine HQ spawn \(team):\(si) cannot reach flag \(field)")
+                }
+            }
+        }
+    }
+    // 4. Vehicle routes connect Team A Tank pad (188, 18, 20) to Team B flags D/E via the lower bypass.
+    let tank_a = g.layout.vehicle_pads[1].pos
+    let Some(tcell) = nav_cell_of(tank_a.x, tank_a.z) else {
+        return Error("alpine tank pad off nav grid")
+    }
+    let tnode = nav_node_at(nav, tcell, conquest_map.meters_to_voxel_floor(tank_a.y))
+    if !nav.vehicle_ok[tnode] || nav_distance(nav, NAV_FLAGS + 3u64, tnode) == NAV_UNREACHED {
+        return Error("alpine tank pad lacks vehicle route across the lower gorge bypass")
+    }
+    // 5. Destroy the central viaduct span (z = 116..140, y = 32..36) via carve journal commands
+    //    and step the incremental 96-cell dirty refresh strictly under `bound bytes 0`!
+    let mut journal: List[voxel.VoxelCarveCmd] = list.with_capacity(8u64)
+    let cut = voxel.make_box_carve_cmd(120i16, 32i16, 116i16, 16u8, 4u8, 24u8, 1u16)
+    let _ = conquest_map.apply_map_carve(mut g.world, cut)
+    list.push(mut journal, cut)
+    let refreshed = bound bytes 0 {
+        for _ in 0u32 .. 256u32 {
+            step_bot_nav(mut nav, g.world, g.layout.flags, journal)
+            if nav.phase == NAV_PHASE_IDLE && nav.dirty_x0 > nav.dirty_x1 {
+                break
+            }
+        }
+        nav.phase == NAV_PHASE_IDLE
+    }
+    let Ok(true) = refreshed else {
+        return Error("alpine dirty nav refresh allocated or failed to converge after span loss")
+    }
+    // Top layer of blown center span drops to channel floor (y = 6), and Team A HQ still reaches
+    // enemy flags D & E across the persistent lower bypass and stairs!
+    if nav.height[c_cell] != 6u8 {
+        return Error("blown viaduct span did not refresh to lower service channel y = 6")
+    }
+    let sp_a = g.layout.team_a_spawns[0]
+    let node_a = nav_node_at(
+        nav,
+        option.unwrap(nav_cell_of(sp_a.pos.x, sp_a.pos.z)),
+        conquest_map.meters_to_voxel_floor(sp_a.pos.y),
+    )
+    if nav_distance(nav, 3u64, node_a) == NAV_UNREACHED
+        || nav_distance(nav, 4u64, node_a) == NAV_UNREACHED {
+        return Error("alpine Team A lost route to D/E after central viaduct span destruction")
+    }
+    Ok(())
+}
+
+@test
+fn law_bot_nav_night_yard_gantry_and_roof_exclusion() -> Result[(), String] {
+    let spec = game_rules.MatchSpec(
+        map_id: game_rules.MAP_NIGHT_YARD,
+        generator_version: game_rules.NIGHT_YARD_GENERATOR_VERSION,
+        mode: game_rules.MODE_CONQUEST,
+        atmosphere: game_rules.ATMOS_NIGHT,
+        seed: 0x14162u64,
+    )
+    let g = conquest_map.generate_map_for_spec(spec)
+    let mut nav = new_bot_nav()
+    build_bot_nav(mut nav, g.world, g.layout, 0u64)
+    // 1. Raised crossing at (102, 17, 128 => cell 51, 64) has gantry top layer y = 17 and ground y = 8!
+    let gantry_cell = nav_cell(51i64, 64i64)
+    if nav.height[gantry_cell] != 17u8 || nav.height[NAV_CELLS + gantry_cell] != 8u8 {
+        return Error("night yard raised crossing must have gantry layer 17 and ground layer 8")
+    }
+    // 2. Freight shed roof (x = 52..88, z = 84..110, roof y = 18) and Concourse C canopy (y = 22)
+    //    must be excluded by default_top_voxel = 12 (floor stays y = 8).
+    let shed_cell = nav_cell(35i64, 48i64)
+    let concourse_cell = nav_cell(64i64, 64i64)
+    if nav.height[shed_cell] != 8u8 || nav.height[concourse_cell] != 8u8 {
+        return Error("night yard decorative shed or concourse roof leaked into bot nav")
+    }
+    // 3. All Team A & Team B HQ spawns reach all 5 flags on foot, and vehicles reach Flag C.
+    for si in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
+        for team in 0u64 .. 2u64 {
+            let sp = if team == 0u64 {
+                g.layout.team_a_spawns[si]
+            } else {
+                g.layout.team_b_spawns[si]
+            }
+            let node = nav_node_at(
+                nav,
+                option.unwrap(nav_cell_of(sp.pos.x, sp.pos.z)),
+                conquest_map.meters_to_voxel_floor(sp.pos.y),
+            )
+            for field in 0u64 .. NAV_FLAGS {
+                if nav_distance(nav, field, node) == NAV_UNREACHED {
+                    return Error("night yard HQ spawn \(team):\(si) cannot reach flag \(field)")
+                }
+            }
+        }
+    }
+    let tank_a = g.layout.vehicle_pads[1].pos
+    let tnode = nav_node_at(
+        nav,
+        option.unwrap(nav_cell_of(tank_a.x, tank_a.z)),
+        conquest_map.meters_to_voxel_floor(tank_a.y),
+    )
+    if !nav.vehicle_ok[tnode] || nav_distance(nav, NAV_FLAGS + 2u64, tnode) == NAV_UNREACHED {
+        return Error("night yard tank pad cannot route to station concourse C")
+    }
+    Ok(())
 }

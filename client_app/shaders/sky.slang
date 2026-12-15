@@ -44,11 +44,15 @@ float ridge(float azimuth, float peaks) {
 float3 horizon(float3 sky, float3 ray, FrameUbo160 frame) {
     float y = ray.y;
     float aa = max(fwidth(y), .00025);
-    if (y < -.04 || y > .14) return sky;
+    uint map_id = frame_map_id(frame);
+    bool alpine = (map_id == 2u);
+    bool night_yard = (map_id == 3u);
+    float max_y = alpine ? .24 : .14;
+    if (y < -.04 || y > max_y) return sky;
     float a = atan2(ray.z, ray.x) / 6.2831853;
     float high = ridge(a, 21) * .069 + ridge(a + .27, 57) * .027 + ridge(a, 173) * .012;
     float low = ridge(a + .61, 31) * .041 + ridge(a, 101) * .014;
-    bool quarry = (frame.counts_and_buf_ids1.x & 256u) != 0u;
+    bool quarry = (map_id == 1u);
     float far_h = .024 + high;
     float near_h = .002 + low;
     float3 rock = float3(.105, .159, .218);
@@ -57,6 +61,24 @@ float3 horizon(float3 sky, float3 ray, FrameUbo160 frame) {
         far_h = .028 + floor(min(.09, high * 1.25) * 70) / 70;
         near_h = .004 + floor(low * 90) / 90;
         rock = float3(.442, .286, .133);
+    } else if (alpine) {
+        // Distant Alpine mountains for scale: tall jagged ridges with snow-dusted upper faces.
+        far_h = .048 + high * 1.65;
+        near_h = .014 + low * 1.25;
+        float snow = smoothstep(far_h - .022, far_h - .004, y);
+        rock = lerp(float3(.125, .165, .225), float3(.78, .84, .90), snow * .65);
+    } else if (night_yard) {
+        // Industrial freight yard skyline: stepped warehouses, cranes, and rail stacks.
+        far_h = .018 + high * .55;
+        near_h = .006 + low * .45;
+        float block = frac(a * 32);
+        float site = ridge_hash(floor(frac(a) * 32));
+        if (site > .35 && block < .76) {
+            float roof = .024 + site * .018 + (block < .32 ? .010 : 0);
+            if (abs(block - .16) < .014 || abs(block - .62) < .010) roof += .028;
+            near_h = max(near_h, roof);
+        }
+        rock = float3(.055, .075, .110);
     } else {
         // Occasional stepped sheds and paired stacks on the valley floor.
         float block = frac(a * 24);
@@ -68,7 +90,7 @@ float3 horizon(float3 sky, float3 ray, FrameUbo160 frame) {
         }
     }
     float3 stone = rock * sky_tint(frame);
-    float3 mist = sky_horizon_linear() * sky_tint(frame);
+    float3 mist = sky_horizon_for(frame);
     float3 layers = lerp(sky, lerp(stone, mist, .61), 1 - smoothstep(far_h-aa, far_h+aa, y));
     layers = lerp(layers, lerp(stone, mist, .34), 1 - smoothstep(near_h-aa, near_h+aa, y));
     return lerp(sky, layers, smoothstep(-.04, .002, y));
@@ -83,15 +105,17 @@ float4 fs_sky(SkyVsOut i) : SV_Target0 {
     float3 world_near = wp.xyz / wp.w;
     float3 ray = normalize(world_near - cam.cam_eye.xyz);
 
+    bool night = frame_is_night(frame);
     float3 sky = horizon(eval_sky_gradient(ray, frame), ray, frame) + .13 * sun_haze(ray, frame);
 
     float3 L = frame.sun_dir_and_span.xyz;
     float angle = atan2(length(cross(ray, L)), dot(ray, L));
     float aa = max(fwidth(angle), 1.5e-4);
-    float disc = 1.0 - smoothstep(0.00465 - aa, 0.00465 + aa, angle);
-    float glow = 0.045 * exp(-(angle * angle) / 0.0016);
-    float3 sun_col = sky_sun_linear() * sky_tint(frame);
+    float disc_r = night ? 0.0085 : 0.00465;
+    float disc = 1.0 - smoothstep(disc_r - aa, disc_r + aa, angle);
+    float glow = (night ? 0.065 : 0.045) * exp(-(angle * angle) / (night ? 0.0045 : 0.0016));
+    float3 sun_col = night ? float3(0.68, 0.78, 0.96) : (sky_sun_linear() * sky_tint(frame));
 
-    float3 rgb = lerp(sky, sun_col * 1.35, disc) + sun_col * glow;
+    float3 rgb = lerp(sky, sun_col * (night ? 1.15 : 1.35), disc) + sun_col * glow;
     return float4(finish_opaque_srgb(rgb, i.clip_pos.xy), 1.0);
 }

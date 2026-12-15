@@ -113,7 +113,11 @@ float4 fs_voxel_main(VoxelMainVsOut i) : SV_Target0 {
     uint mat_slot = i.mat_id & 15u;
     MaterialEntry16 mat = g_heap.buffers[NonUniformResourceIndex(frame.tex_and_buf_ids0.z)]
                               .Load<MaterialEntry16>(mat_slot * 16u);
-    float3 albedo = unpack_srgb_rgba8(mat.base_rgba8).rgb;
+    bool warm_lamp = (mat_slot == 13u);
+    bool cool_lamp = (mat_slot == 14u);
+    float3 albedo = warm_lamp
+        ? srgb_decode(float3(1.0, 0.84, 0.52))
+        : (cool_lamp ? srgb_decode(float3(0.76, 0.90, 1.0)) : unpack_srgb_rgba8(mat.base_rgba8).rgb);
 
     float3 n_geo = i.n_geo;
     float3 p_rel = i.p_rel;
@@ -319,8 +323,11 @@ float4 fs_voxel_main(VoxelMainVsOut i) : SV_Target0 {
     float sky_share = openness * saturate(.62 + .38 * n_geo.y);
     float3 concrete = srgb_decode(float3(214,199,178) / 255.0);
     float3 skylight = srgb_decode(float3(116,150,189) / 255.0);
-    // Keep enclosed surfaces legible and preserve open-sky luminance.
-    float3 bounce = lerp(concrete * .19, skylight * 1.16, sky_share);
+    // Keep enclosed surfaces legible and preserve open-sky luminance (cool moonlit floor at night).
+    bool night = frame_is_night(frame);
+    float3 bounce = night
+        ? lerp(concrete * .065, srgb_decode(float3(56, 86, 134) / 255.0) * .42, sky_share)
+        : lerp(concrete * .19, skylight * 1.16, sky_share);
     bounce *= ao * (1.0 + .04 * (abs(n_geo.x) - abs(n_geo.z)));
     if (n_geo.y < -0.5) bounce *= .65;
 
@@ -333,6 +340,11 @@ float4 fs_voxel_main(VoxelMainVsOut i) : SV_Target0 {
     float sun_diff = sun_vis * sun_fade * max(dot(n_shade, L), 0.0);
 
     float3 lit_rgb = albedo * (combat_light(g_heap.buffers[NonUniformResourceIndex(frame.tex_and_buf_ids0.y)],frame.counts_and_buf_ids1.x,i.p_rel,n_shade,0) + bounce + sun_diff * frame.sun_color_and_intensity.rgb * frame.sun_color_and_intensity.w);
+    if (warm_lamp) {
+        lit_rgb += float3(1.15, 0.66, 0.22) * (night ? 1.35 : 0.75);
+    } else if (cool_lamp) {
+        lit_rgb += float3(0.48, 0.76, 1.10) * (night ? 1.25 : 0.70);
+    }
 
     // Projected canal-wall caustics in a 0.35 m band above the y=2.2 m waterline.
     if (frame.map_and_fog.x > 0.0 && p_abs.z >= 56.5 && p_abs.z <= 71.5 && p_abs.y >= 2.2 && p_abs.y <= 2.55 && abs(n_geo.y) < 0.5 && sun_vis > 0.0) {

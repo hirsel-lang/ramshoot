@@ -144,7 +144,8 @@ float4 fs_fx(FxVertex i) : SV_Target0 {
         float fade = smoothstep(0,.045,i.age) * (1-smoothstep(.78,1,i.age));
         alpha *= (1-smoothstep(.19,.89,edge)) * fade;
         float3 n = normalize(-cam.cam_forward.xyz+cam.cam_right.xyz*i.uv.x+cam.cam_up.xyz*i.uv.y);
-        rgb *= .63 + .37*f.sun_color_and_intensity.rgb*f.sun_color_and_intensity.w*saturate(dot(n,f.sun_dir_and_span.xyz)) +
+        float amb = frame_is_night(f) ? .22 : .63;
+        rgb *= amb + .37*f.sun_color_and_intensity.rgb*f.sun_color_and_intensity.w*saturate(dot(n,f.sun_dir_and_span.xyz)) +
             combat_light(g_heap.buffers[NonUniformResourceIndex(f.tex_and_buf_ids0.y)],f.counts_and_buf_ids1.x,i.pos,n,.35);
     } else {
         rgb *= .6+.4*abs(dot(normalize(cross(ddx(i.pos),ddy(i.pos))),f.sun_dir_and_span.xyz));

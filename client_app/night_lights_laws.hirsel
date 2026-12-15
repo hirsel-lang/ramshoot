@@ -1,1 +1,196 @@
-// Wave 4 — reserved for night_lights laws.
+// Laws for Forward Night Lighting (`night_lights.hirsel`), Atmosphere 3 (`Night`),
+// bounded 8-light `fx_light` selection (lamps, flares, switchable flashlight cone),
+// 1-query CPU DDA wall clipping, and zero extra render passes.
+@test
+fn law_night_atmosphere_and_zero_extra_render_passes() -> Result[(), String] {
+    let spec = game_rules.MatchSpec(
+        map_id: game_rules.MAP_NIGHT_YARD,
+        generator_version: game_rules.NIGHT_YARD_GENERATOR_VERSION,
+        mode: game_rules.MODE_CONQUEST,
+        atmosphere: game_rules.ATMOS_NIGHT,
+        seed: 0x14162u64,
+    )
+    let map = conquest_map.generate_map_for_spec(spec)
+    let mut pool = client_render.new_chunk_page_pool(
+        client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED,
+    )
+    let _ = client_render.pool_mesh_all_world_chunks(mut pool, map.world, map.mats, true)
+    let iv = client_core.new_interp_view()
+    let hud = client_hud.new_hud_renderer()
+    let wp = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
+    let row = client_core.weapon_predictor_row(wp)
+    let mut sb = client_render.new_scene_buffers()
+    let res = client_render.default_resource_ids()
+    let mut fe = client_render.new_frame_encoder(res)
+    let cam = client_render.CameraParams(
+        pos_m: math3d.vec3.new(64.0f32, 6.0f32, 64.0f32),
+        yaw_rad: 0.0f32,
+        pitch_rad: 0.0f32,
+        fov_y_deg: 90.0f32,
+        aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1f32,
+        z_far: 512.0f32,
+        cull_widen_rad: 0.08f32,
+    )
+    let mut fx = new_effects()
+    night_lights_set_flashlight(mut fx, true)
+    let encoded = bound bytes 0 {
+        night_lights_sync(mut fx, pool, cam, map.layout, 1.0f32)
+        fx_prepare_view(mut fx, pool, cam, sb, iv, 1.0f32)
+        fe.light_count = fx.light_count
+        client_render.encode_frame(
+            mut fe,
+            pool,
+            mut sb,
+            cam,
+            iv,
+            row,
+            map.layout,
+            hud.ctx.draw_list,
+            1280u16,
+            720u16,
+        )
+    }
+    let Ok(n) = encoded else {
+        return Error("night forward lighting or frame encoding allocated")
+    }
+    let Ok(stream) = client_render.validate_hgfx_stream(fe.cmd_buf) else {
+        return Error("invalid night frame command stream")
+    }
+    // Sun/moon shadow pass + main 4x MSAA forward pass = 2 passes with empty HUD (zero extra passes!).
+    if n == 0u64 || stream.render_passes != 2u32 {
+        return Error("night lighting added unexpected render passes: \(stream.render_passes)")
+    }
+    let packed: u32 = list.word_le(fe.frame_bytes, 144u64)
+    let map_bits = (packed >> 8u32) & 255u32
+    let night_bit = packed & 65536u32
+    if map_bits != int.widen(game_rules.MAP_NIGHT_YARD) || night_bit == 0u32 {
+        return Error("FrameUbo160 missing Night Yard map ID or Night flag")
+    }
+    if fx.light_count == 0u32 || fx.light_count > 8u32 {
+        return Error("night light selection overflowed or produced zero lights")
+    }
+    // Slot 0 in GPU lights buffer must hold the active local flashlight (negative clipped range).
+    let slot0_w = float.from_bits32(list.word_le(fx.lights, 12u64))
+    if !float.lt(slot0_w, 0.0f32) {
+        return Error("active local flashlight cone must occupy bounded slot 0 with negative range")
+    }
+    Ok(())
+}
+
+@test
+fn law_flashlight_dda_clips_to_wall_and_flares_respect_visibility() -> Result[(), String] {
+    let mut world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    // Build a solid wall at x = 20 (10.0 m), y = 0..12, z = 16..24.
+    for y in 0i32 .. 12i32 {
+        for z in 16i32 .. 24i32 {
+            let _ = voxel.world_set_voxel(mut world, 20i32, y, z, conquest_map.MAT_CONCRETE)
+        }
+    }
+    let mut pool = client_render.new_chunk_page_pool(64u32, 16u64)
+    let _ = client_render.pool_mesh_chunk(
+        mut pool,
+        world,
+        voxel.voxel_to_chunk(20i32, 4i32, 20i32),
+        mats,
+        false,
+    )
+    let origin = math3d.vec3.new(6.0f32, 2.0f32, 10.0f32)
+    let toward_wall = math3d.vec3.unit_x()
+    let away_wall = math3d.vec3.new(-1.0f32, 0.0f32, 0.0f32)
+    let proof = bound bytes 0 {
+        let hit_d = flashlight_clip_range_m(pool, origin, toward_wall, FLASHLIGHT_MAX_RANGE_M)
+        let open_d = flashlight_clip_range_m(pool, origin, away_wall, FLASHLIGHT_MAX_RANGE_M)
+        (hit_d, open_d)
+    }
+    let Ok((hit_d, open_d)) = proof else {
+        return Error("flashlight DDA wall query allocated")
+    }
+    // Wall starts at x = 20 voxels = 10.0 m, origin is at x = 6.0 m -> hit distance must be ~4.0 m!
+    if !float.ge(hit_d, 3.85f32) || !float.le(hit_d, 4.15f32) {
+        return Error("flashlight DDA failed to clip at wall distance 4.0 m (got \(hit_d))")
+    }
+    if !float.eq(open_d, FLASHLIGHT_MAX_RANGE_M) {
+        return Error("unobstructed flashlight did not reach max range")
+    }
+    // Verify switchable toggle, flares, and visible-only remote flashlights strictly inside bound bytes 0.
+    let mut fx = new_effects()
+    let scene = client_render.new_scene_buffers()
+    let mut iv = client_core.new_interp_view()
+    iv.count = 1u8
+    iv.entities[0] = client_core.empty_remote_render()
+    iv.entities[0].entity_id = 7u16
+    iv.entities[0].life_state = game_rules.LIFE_ALIVE
+    iv.entities[0].x = 8.0f32
+    iv.entities[0].y = 1.0f32
+    iv.entities[0].z = 10.0f32
+    let mut actors = game_rules.VisibleActors(
+        count: 2u8,
+        rows: [
+            game_rules.VisibleActor(
+                player: 7u8,
+                generation: 1u32,
+                primary: 0u8,
+                optic: 0u8,
+                parts: game_rules.Parts(muzzle: 0u8, grip: 0u8, extended: false),
+                flags: game_rules.ACTOR_FLASHLIGHT,
+                partner: game_rules.WAVE_NONE,
+                rope: game_rules.WAVE_NONE,
+            ); 6
+        ],
+    )
+    // Player 99 is NOT in `iv` (not visible / occluded) -> must not emit any flashlight!
+    actors.rows[1].player = 99u8
+    let mut utilities = game_rules.UtilitySet(
+        count: 1u8,
+        rows: [
+            game_rules.UtilityObject(
+                slot: 3u8,
+                generation: 1u16,
+                kind: game_rules.ObjectFlare,
+                owner: 7u8,
+                flags: game_rules.OBJECT_ACTIVE,
+                p0: game_rules.WavePoint(x: 90i16, y: 20i16, z: 100i16),
+                p1: game_rules.WavePoint(x: 0i16, y: 0i16, z: 0i16),
+                end_tick: 300u32,
+            ); 4
+        ],
+    )
+    let cam = client_render.CameraParams(
+        pos_m: origin,
+        yaw_rad: 0.0f32,
+        pitch_rad: 0.0f32,
+        fov_y_deg: 90.0f32,
+        aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1f32,
+        z_far: 200.0f32,
+        cull_widen_rad: 0.0f32,
+    )
+    let layout = conquest_map.build_riverfront_layout(1u64)
+    let check = bound bytes 0 {
+        let on = night_lights_toggle_flashlight(mut fx)
+        night_lights_sync(mut fx, pool, cam, layout, 2.0f32)
+        night_lights_sync_utilities(mut fx, utilities, 2.0f32, 120u32, 60u32)
+        night_lights_sync_visible_actors(mut fx, pool, actors, iv, 2.0f32)
+        fx_prepare(mut fx, pool, cam, scene, 2.0f32)
+        let count_on = fx.light_count
+        let local_range = -float.from_bits32(list.word_le(fx.lights, 12u64))
+        let off = night_lights_toggle_flashlight(mut fx)
+        night_lights_sync(mut fx, pool, cam, layout, 2.0f32)
+        fx_prepare(mut fx, pool, cam, scene, 2.0f32)
+        let count_off = fx.light_count
+        on
+            && !off
+            && count_on == 3u32
+            && count_off == 2u32
+            && float.ge(local_range, 3.85f32)
+            && float.le(local_range, 4.15f32)
+            && float.eq(fx.candidates[FX_LIGHT_FLASHLIGHT_BASE + 2u64].life, 0.0f32)
+    }
+    let Ok(true) = check else {
+        return Error("switchable flashlight, flare light, or visible-only remote light diverged")
+    }
+    Ok(())
+}

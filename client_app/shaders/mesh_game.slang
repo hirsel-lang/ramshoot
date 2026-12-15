@@ -113,7 +113,10 @@ float4 fs_mesh_main(MeshMainVsOut i) : SV_Target0 {
     float3 n = normalize(i.normal);
     float3 p_abs = i.p_rel + frame.origin_and_time.xyz;
     float openness = eval_enclosure_openness(roof_buf, p_abs, n);
-    float3 bounce = lerp(float3(0.12, 0.088, 0.070), float3(0.42, 0.36, 0.30), openness);
+    bool night = frame_is_night(frame);
+    float3 bounce = night
+        ? lerp(float3(0.045, 0.056, 0.080), float3(0.115, 0.148, 0.215), openness)
+        : lerp(float3(0.12, 0.088, 0.070), float3(0.42, 0.36, 0.30), openness);
     if (n.y < -0.5) {
         bounce *= 0.65;
     }
@@ -147,7 +150,7 @@ float4 fs_mesh_main(MeshMainVsOut i) : SV_Target0 {
     if (i.rim > 0.5) {
         float3 V = normalize(cam.cam_eye.xyz - i.p_rel);
         float fres = pow(1.0 - saturate(abs(dot(n, V))), 2.0);
-        lit_rgb = lit_rgb * (1.0 + 0.24 * fres) + albedo * (0.05 * fres);
+        lit_rgb = lit_rgb * (1.0 + 0.24 * fres) + albedo * ((night ? 0.08 : 0.05) * fres + (night ? 0.035 : 0.0));
     }
     // Viewmodel (mode == 2) skips distant aerial perspective fog.
     if (i.mode != 2u) {
