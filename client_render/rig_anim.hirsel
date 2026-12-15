@@ -897,6 +897,55 @@ pub fn held_fov_y_deg(weapon_id: u8, optic: u8, ads_blend: f32) -> f32 noalloc {
     HELD_HIP_FOV_Y_DEG + (ads_fov - HELD_HIP_FOV_Y_DEG) * t
 }
 
+// Recon scoped hold-breath parameters: 4 s steady pool, 5 s recovery, 25% lockout after emptying.
+pub const HOLD_BREATH_DURATION_S: f32 = 4.0f32
+
+pub const HOLD_BREATH_RECOVER_S: f32 = 5.0f32
+
+pub const HOLD_BREATH_EXHAUST_FRAC: f32 = 0.25f32
+
+// Maximum lateral strafe roll cant (±1.5 deg in radians).
+pub const STRAFE_CANT_MAX_RAD: f32 = 0.02617994f32
+
+const STRAFE_REF_MPS: f32 = 4.5f32
+
+pub fn scope_breath_eligible(weapon_id: u8, optic: u8, ads_blend: f32) -> bool noalloc {
+    (weapon_id == game_rules.WPN_SNIPER_RIFLE || weapon_id == game_rules.WPN_DMR)
+        && client_core.optic_scoped(weapon_id, optic, ads_blend)
+}
+
+// Smooth organic breathing sway (yaw, pitch) in radians while scoped on Sniper/DMR.
+// Holding breath (`steady_blend -> 1.0`) cuts sway by 85%; exhaustion adds a brief exhale heave.
+pub fn scope_sway_rad(
+    weapon_id: u8,
+    time_s: f32,
+    steady_blend: f32,
+    exhausted: bool,
+) -> (f32, f32) noalloc {
+    let (base_yaw, base_pitch) = if weapon_id == game_rules.WPN_SNIPER_RIFLE {
+        (0.0024f32, 0.0032f32)
+    } else if weapon_id == game_rules.WPN_DMR {
+        (0.0016f32, 0.0022f32)
+    } else {
+        return (0.0f32, 0.0f32)
+    }
+    let steady = 1.0f32 - 0.85f32 * anim_saturate(steady_blend)
+    let gasp = if exhausted {
+        1.20f32
+    } else {
+        1.0f32
+    }
+    let scale = steady * gasp
+    let (s1, _) = std.float.sin_cos_f32(time_s * 1.15f32)
+    let (s2, _) = std.float.sin_cos_f32(time_s * 2.30f32)
+    let (p1, _) = std.float.sin_cos_f32(time_s * 1.65f32)
+    let (p2, _) = std.float.sin_cos_f32(time_s * 3.10f32)
+    (
+        base_yaw * scale * (0.72f32 * s1 + 0.28f32 * s2),
+        base_pitch * scale * (0.68f32 * p1 + 0.32f32 * p2),
+    )
+}
+
 pub type HeldAnimInput: cross {
     generation: u64,
     weapon_id: u8,
@@ -913,6 +962,12 @@ pub type HeldAnimInput: cross {
     look_yaw_delta: f32,
     look_pitch_delta: f32,
     speed_mps: f32,
+    // Vertical velocity (+ up, - falling), ground contact, and camera-right strafe speed (m/s).
+    vertical_vel_mps: f32,
+    grounded: bool,
+    strafe_mps: f32,
+    // Sprint/Shift held while scoped on Sniper/DMR to steady scope sway.
+    hold_breath: bool,
     shot_sequence: Option[u32],
     // Normalized RPG raise, grenade throw or C4 placement progress.
     equipment_action: f32,
@@ -944,6 +999,22 @@ pub opaque type HeldAnimState {
     bob_phase: f32,
     // How far a vault has the weapon lowered, 0 to 1, eased so it dips and comes back up.
     vault_drop: f32,
+    // Critically damped vertical landing/jump inertia dip spring (metres, negative = downward).
+    land_dip: HeldSpring,
+    has_ground: bool,
+    was_grounded: bool,
+    prev_vel_y: f32,
+    air_min_vel_y: f32,
+    // Smoothed lateral strafe roll cant (radians, clamped to ±1.5 deg).
+    strafe_roll: f32,
+    // Recon scoped hold-breath stamina & breathing sway state.
+    breath_s: f32,
+    breath_exhausted: bool,
+    breath_holding: bool,
+    breath_blend: f32,
+    scope_sway_t: f32,
+    scope_sway_yaw: f32,
+    scope_sway_pitch: f32,
 }
 
 pub type AnimatedHeldPose: cross {
@@ -971,11 +1042,53 @@ pub fn new_held_anim_state() -> HeldAnimState noalloc {
         sway_roll: 0.0f32,
         bob_phase: 0.0f32,
         vault_drop: 0.0f32,
+        land_dip: rest,
+        has_ground: false,
+        was_grounded: true,
+        prev_vel_y: 0.0f32,
+        air_min_vel_y: 0.0f32,
+        strafe_roll: 0.0f32,
+        breath_s: HOLD_BREATH_DURATION_S,
+        breath_exhausted: false,
+        breath_holding: false,
+        breath_blend: 0.0f32,
+        scope_sway_t: 0.0f32,
+        scope_sway_yaw: 0.0f32,
+        scope_sway_pitch: 0.0f32,
     )
 }
 
-fn held_spring_step(mut spring: HeldSpring, impulse: f32, cap: f32, dt: f32) noalloc {
-    let omega = 26.0f32
+pub fn held_scope_sway_rad(state: HeldAnimState) -> (f32, f32) noalloc {
+    (state.scope_sway_yaw, state.scope_sway_pitch)
+}
+
+pub fn held_breath_stamina(state: HeldAnimState) -> f32 noalloc {
+    anim_saturate(state.breath_s / HOLD_BREATH_DURATION_S)
+}
+
+pub fn held_breath_active(state: HeldAnimState) -> bool noalloc {
+    state.breath_holding
+}
+
+pub fn held_breath_exhausted(state: HeldAnimState) -> bool noalloc {
+    state.breath_exhausted
+}
+
+pub fn held_land_dip_m(state: HeldAnimState) -> f32 noalloc {
+    state.land_dip.displacement
+}
+
+pub fn held_strafe_roll_rad(state: HeldAnimState) -> f32 noalloc {
+    state.strafe_roll
+}
+
+fn held_spring_step_omega(
+    mut spring: HeldSpring,
+    impulse: f32,
+    omega: f32,
+    cap: f32,
+    dt: f32,
+) noalloc {
     let v = spring.velocity + impulse
     let x = spring.displacement
     let b = v + omega * x
@@ -986,6 +1099,10 @@ fn held_spring_step(mut spring: HeldSpring, impulse: f32, cap: f32, dt: f32) noa
     if float.gt(float.abs(next), cap) && float.gt(spring.velocity * next, 0.0f32) {
         spring.velocity = 0.0f32
     }
+}
+
+fn held_spring_step(mut spring: HeldSpring, impulse: f32, cap: f32, dt: f32) noalloc {
+    held_spring_step_omega(mut spring, impulse, 26.0f32, cap, dt)
 }
 
 // Socket points are authored in joint space. Walk the parent chain up to model space.
@@ -1376,14 +1493,110 @@ pub fn held_animation_pose(
             ads_rotation = math3d.quat.nlerp(ads_rotation, aim_rotation, ads)
         }
     }
+    // Recon scoped hold-breath: 4 s steady stamina pool while holding Shift on Sniper/DMR.
+    let scope_eligible = scope_breath_eligible(input.weapon_id, input.optic, input.ads_blend)
+    let recover_rate = HOLD_BREATH_DURATION_S / HOLD_BREATH_RECOVER_S
+    if scope_eligible {
+        state.scope_sway_t += dt
+        if input.hold_breath && !state.breath_exhausted && float.gt(state.breath_s, 0.0f32) {
+            state.breath_holding = true
+            state.breath_s = std.float.max_f32(0.0f32, state.breath_s - dt)
+            if float.le(state.breath_s, 0.0001f32) {
+                state.breath_s = 0.0f32
+                state.breath_exhausted = true
+                state.breath_holding = false
+            }
+        } else {
+            state.breath_holding = false
+            state
+                .breath_s = std.float.min_f32(
+                HOLD_BREATH_DURATION_S,
+                state.breath_s + dt * recover_rate,
+            )
+            if state.breath_exhausted
+                && float.ge(state.breath_s, HOLD_BREATH_DURATION_S * HOLD_BREATH_EXHAUST_FRAC) {
+                state.breath_exhausted = false
+            }
+        }
+        state.breath_blend = if state.breath_holding {
+            std.float.min_f32(1.0f32, state.breath_blend + dt / 0.12f32)
+        } else {
+            std.float.max_f32(0.0f32, state.breath_blend - dt / 0.12f32)
+        }
+        let scope_w = client_core.optic_scope(input.weapon_id, input.optic, input.ads_blend)
+        let (
+            sy,
+            sp,
+        ) = scope_sway_rad(
+            input.weapon_id,
+            state.scope_sway_t,
+            state.breath_blend,
+            state.breath_exhausted,
+        )
+        state.scope_sway_yaw = sy * scope_w
+        state.scope_sway_pitch = sp * scope_w
+    } else {
+        state.breath_holding = false
+        state
+            .breath_s = std.float.min_f32(
+            HOLD_BREATH_DURATION_S,
+            state.breath_s + dt * recover_rate,
+        )
+        if state.breath_exhausted
+            && float.ge(state.breath_s, HOLD_BREATH_DURATION_S * HOLD_BREATH_EXHAUST_FRAC) {
+            state.breath_exhausted = false
+        }
+        state.breath_blend = std.float.max_f32(0.0f32, state.breath_blend - dt / 0.10f32)
+        state.scope_sway_t = 0.0f32
+        state.scope_sway_yaw = 0.0f32
+        state.scope_sway_pitch = 0.0f32
+    }
+    // Critically damped vertical landing/jump weapon inertia dip spring.
+    let mut land_impulse = 0.0f32
+    if !state.has_ground {
+        state.has_ground = true
+        state.was_grounded = input.grounded
+        state.prev_vel_y = input.vertical_vel_mps
+        state.air_min_vel_y = if input.grounded {
+            0.0f32
+        } else {
+            std.float.min_f32(0.0f32, input.vertical_vel_mps)
+        }
+    } else {
+        if !input.grounded {
+            state.air_min_vel_y = std.float.min_f32(state.air_min_vel_y, input.vertical_vel_mps)
+        }
+        if state.was_grounded && !input.grounded && float.gt(input.vertical_vel_mps, 1.0f32) {
+            // Jump takeoff: subtle downward inertia lag as the body accelerates upward.
+            let jump_scale = anim_clamp(input.vertical_vel_mps / 5.0f32, 0.30f32, 1.0f32)
+            land_impulse = -0.35f32 * jump_scale
+        } else if !state.was_grounded && input.grounded {
+            // Touchdown: weighty downward inertia dip proportional to peak fall speed.
+            let fall = std.float.max_f32(0.0f32 - state.air_min_vel_y, 0.0f32 - state.prev_vel_y)
+            if float.gt(fall, 0.5f32) {
+                let impact = anim_clamp(fall / 6.0f32, 0.25f32, 1.6f32)
+                land_impulse = -0.85f32 * impact
+            }
+            state.air_min_vel_y = 0.0f32
+        }
+        state.was_grounded = input.grounded
+        state.prev_vel_y = input.vertical_vel_mps
+    }
+    held_spring_step_omega(mut state.land_dip, land_impulse, 16.0f32, 0.055f32, dt)
+    // Subtle ±1.5 deg lateral strafe roll cant (full at hip, damped cleanly in ADS).
+    let strafe_norm = anim_clamp(input.strafe_mps / STRAFE_REF_MPS, -1.0f32, 1.0f32)
+    let strafe_target = -strafe_norm * STRAFE_CANT_MAX_RAD
+    state.strafe_roll += (strafe_target - state.strafe_roll) * anim_filter(dt, 0.075f32)
+    let sway_damp = 1.0f32 - 0.85f32 * state.breath_blend
     let sway_limit = math3d.PI / 120.0f32
     let alpha = anim_filter(dt, 0.055f32)
-    let yaw_target = anim_clamp(-2.0f32 * input.look_yaw_delta, -sway_limit, sway_limit)
+    let yaw_target = anim_clamp(-2.0f32 * input.look_yaw_delta, -sway_limit, sway_limit) * sway_damp
     let roll_target = anim_clamp(
         -1.6f32 * input.look_yaw_delta - 0.5f32 * input.look_pitch_delta,
         -sway_limit,
         sway_limit,
     )
+        * sway_damp
     state.sway_yaw += (yaw_target - state.sway_yaw) * alpha
     state.sway_roll += (roll_target - state.sway_roll) * alpha
     // The hands pull in during a climb. Arc velocity is not a running
@@ -1402,7 +1615,7 @@ pub fn held_animation_pose(
     }
     state.bob_phase = anim_wrap(state.bob_phase + speed * dt * (ANIM_TAU / 1.50f32))
     let (s, c) = std.float.sin_cos_f32(state.bob_phase)
-    let bob = 0.012f32 * anim_saturate(speed / 5.0f32) * (1.0f32 - 0.85f32 * ads)
+    let bob = 0.012f32 * anim_saturate(speed / 5.0f32) * (1.0f32 - 0.85f32 * ads) * sway_damp
     // At full ADS, bob along the sight ray.
     let bob_offset = point(c * bob * (1.0f32 - ads), s * bob * (1.0f32 - ads), s * bob * ads)
     position = math3d.vec3.add(position, bob_offset)
@@ -1430,12 +1643,17 @@ pub fn held_animation_pose(
     let sprint_sway_x = 0.018f32 * c * sprint
     let sprint_sway_y = 0.014f32 * (2.0f32 * s * c) * sprint
     let sprint_sway_roll = 0.065f32 * c * sprint
+    let land_dip_y = state.land_dip.displacement * (0.35f32 + 0.65f32 * hip_weight)
+    let land_dip_pitch = state.land_dip.displacement * 1.4f32 * hip_weight
+    let strafe_cant = state.strafe_roll * (0.25f32 + 0.75f32 * hip_weight)
     let mut pitch = (input.base_pitch + state.recoil_pitch.displacement) * hip_weight
-        + reload.pitch -
+        + reload.pitch
+        + land_dip_pitch -
         0.50f32 * wall_drop -
         0.45f32 * equip -
         0.22f32 * sprint
     let mut roll = (state.sway_roll + state.recoil_roll.displacement) * hip_weight
+        + strafe_cant
         + reload.roll
         + 0.25f32 * wall_drop
         + 0.25f32 * equip
@@ -1448,7 +1666,11 @@ pub fn held_animation_pose(
             reload.pos_offset,
             point(
                 -0.06f32 * sprint + sprint_sway_x,
-                -0.17f32 * wall_drop - 0.18f32 * equip - 0.05f32 * sprint + sprint_sway_y,
+                -0.17f32 * wall_drop -
+                    0.18f32 * equip -
+                    0.05f32 * sprint
+                    + sprint_sway_y
+                    + land_dip_y,
                 wall * (0.01f32 + 0.07f32 * ads)
                     + 0.05f32 * equip
                     + 0.03f32 * sprint

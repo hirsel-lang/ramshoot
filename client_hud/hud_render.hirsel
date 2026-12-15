@@ -91,6 +91,12 @@ pub type HudRenderer {
     // only on a press made while downed.
     give_up_s: f32,
     give_up_armed: bool,
+    // Running HUD alert flash clock (seconds) for urgent prompts such as driverless vehicle takeover.
+    alert_clock_s: f32,
+    // Recon scoped hold-breath stamina (0..4 s), active state, and exhaustion lockout.
+    breath_s: f32,
+    breath_holding: bool,
+    breath_exhausted: bool,
     // Geometry of the last frame.
     layout: HudLayout,
 }
@@ -185,8 +191,114 @@ pub fn new_hud_renderer() -> HudRenderer {
         spawn_hint_s: 0.0f32,
         give_up_s: 0.0f32,
         give_up_armed: true,
+        alert_clock_s: 0.0f32,
+        breath_s: HUD_BREATH_MAX_S,
+        breath_holding: false,
+        breath_exhausted: false,
         layout: layout,
     )
+}
+
+// Recon scoped hold-breath stamina parameters (matches `client_render/rig_anim.hirsel`).
+pub const HUD_BREATH_MAX_S: f32 = 4.0f32
+
+const HUD_BREATH_RECOVER_S: f32 = 5.0f32
+
+const HUD_BREATH_EXHAUST_FRAC: f32 = 0.25f32
+
+/// True when the local player is alive and scoped through a Sniper or DMR optic.
+pub fn hud_scope_breath_eligible(vm: client_core.HudViewModel) -> bool noalloc {
+    vm.life_state == game_rules.LIFE_ALIVE
+        && (vm.weapon_id == game_rules.WPN_SNIPER_RIFLE || vm.weapon_id == game_rules.WPN_DMR)
+        && float.gt(vm.scope, 0.0f32)
+}
+
+/// Steps the HUD's 4 s Recon hold-breath stamina pool by `frame_ns` (strictly zero-alloc).
+pub fn step_hud_breath(
+    mut r: HudRenderer,
+    vm: client_core.HudViewModel,
+    shift_held: bool,
+    frame_ns: u64,
+) noalloc {
+    let dt: f32 = float.from_int(order.min(frame_ns, 250000000u64)) * 1.0e-9f32
+    let recover_rate = HUD_BREATH_MAX_S / HUD_BREATH_RECOVER_S
+    if hud_scope_breath_eligible(vm) {
+        if shift_held && !r.breath_exhausted && float.gt(r.breath_s, 0.0f32) {
+            r.breath_holding = true
+            r.breath_s = std.float.max_f32(0.0f32, r.breath_s - dt)
+            if float.le(r.breath_s, 0.0001f32) {
+                r.breath_s = 0.0f32
+                r.breath_exhausted = true
+                r.breath_holding = false
+            }
+        } else {
+            r.breath_holding = false
+            r.breath_s = std.float.min_f32(HUD_BREATH_MAX_S, r.breath_s + dt * recover_rate)
+            if r.breath_exhausted
+                && float.ge(r.breath_s, HUD_BREATH_MAX_S * HUD_BREATH_EXHAUST_FRAC) {
+                r.breath_exhausted = false
+            }
+        }
+    } else {
+        r.breath_holding = false
+        r.breath_s = std.float.min_f32(HUD_BREATH_MAX_S, r.breath_s + dt * recover_rate)
+        if r.breath_exhausted && float.ge(r.breath_s, HUD_BREATH_MAX_S * HUD_BREATH_EXHAUST_FRAC) {
+            r.breath_exhausted = false
+        }
+    }
+}
+
+pub fn hud_breath_stamina(r: HudRenderer) -> f32 noalloc {
+    clamp01(r.breath_s / HUD_BREATH_MAX_S)
+}
+
+/// True when the local player rides as a passenger in a vehicle whose driver/pilot seat (seat 0)
+/// is empty, warranting an urgent `[1] TAKE CONTROLS` prompt above the reticle.
+pub fn hud_driverless_takeover(vm: client_core.HudViewModel) -> bool noalloc {
+    vm.life_state == game_rules.LIFE_ALIVE
+        && !vm.scoreboard_open
+        && !vm.controls_open
+        && vm.vehicle.embarked
+        && vm.vehicle.seat != 0u8
+        && (vm.vehicle.occupied_mask & 1u8) == 0u8
+}
+
+/// Screen rect of the driverless takeover prompt above the reticle, or an empty rect when hidden.
+pub fn driverless_takeover_rect(
+    face: Typeface,
+    vm: client_core.HudViewModel,
+    b: Inline[u16, 58],
+    l: HudLayout,
+    vw: f32,
+    vh: f32,
+) -> ui_im.Rect noalloc {
+    if !hud_driverless_takeover(vm) {
+        return ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let u = l.u
+    let pad = sp(u, 12.0f32)
+    let body = ts_body_bold(u)
+    let cap = ts_caption(u)
+    let accent_w = std.float.max_f32(2.0f32, px(4.0f32 * u))
+    let is_heli = vm.vehicle.kind == 2u8
+    let key_w = bracket_key_width(face, body, bound_key(b, seat_action_for(0u64)))
+    let main_w = key_w + str_width(face, body, " TAKE CONTROLS")
+    let tag_w = if is_heli {
+        sp(u, 12.0f32) + str_width(face, cap, "NO PILOT")
+    } else {
+        0.0f32
+    }
+    let right_accent = if is_heli {
+        accent_w
+    } else {
+        0.0f32
+    }
+    let w = px(accent_w + pad * 2.0f32 + main_w + tag_w + right_accent)
+    let h = px(34.0f32 * u)
+    let c = reticle_center(vw, vh)
+    let min_y = l.contested.y + l.contested.h + sp(u, 8.0f32)
+    let top = px(std.float.max_f32(min_y, c.y - 108.0f32 * u))
+    ui_im.rect(px(c.x - w * 0.5f32), top, w, h)
 }
 
 /// Hands the HUD tab and the Accessibility palette to the HUD renderer, with the last frame
@@ -1476,12 +1588,14 @@ pub fn compose_match_hud(
         input.buttons & netcode.types.BTN_USE_SEAT != 0u16,
         frame_ns,
     )
+    let frame_dt: f32 = float.from_int(order.min(frame_ns, 250000000u64)) * 1.0e-9f32
+    hud.alert_clock_s = hud.alert_clock_s + frame_dt
+    step_hud_breath(mut hud, model, (input.buttons & netcode.types.BTN_SPRINT) != 0u16, frame_ns)
     if !hud.spawn_hint_seen && vm.life_state == game_rules.LIFE_ALIVE {
         hud.spawn_hint_seen = true
         hud.spawn_hint_s = SPAWN_HINT_DURATION_S
     } else if float.gt(hud.spawn_hint_s, 0.0f32) {
-        let dt: f32 = float.from_int(order.min(frame_ns, 250000000u64)) * 1.0e-9f32
-        hud.spawn_hint_s = std.float.max_f32(0.0f32, hud.spawn_hint_s - dt)
+        hud.spawn_hint_s = std.float.max_f32(0.0f32, hud.spawn_hint_s - frame_dt)
     }
     if !float.gt(model.spawn_hint_s, 0.0f32) {
         model.spawn_hint_s = hud.spawn_hint_s
@@ -1569,7 +1683,20 @@ pub fn render_hud_frame(
             draw_bleed_edge_tint(mut r.ctx, vm, vw, vh)
         }
         let tint = reticle_tint(r.reticle_colour, r.reticle_brightness)
-        draw_scope_view(mut r.ctx, l.u, vm.scope, vm.optic, tint, vw, vh)
+        draw_scope_view(
+            mut r.ctx,
+            mut r.text,
+            r.face,
+            l.u,
+            vm,
+            r.bindings,
+            hud_breath_stamina(r),
+            r.breath_holding,
+            r.breath_exhausted,
+            tint,
+            vw,
+            vh,
+        )
         draw_open_sight_reticle(mut r.ctx, vm, tint, vw, vh)
         if !vm.scoreboard_open && !vm.controls_open {
             draw_build_ghost(mut r.ctx, r.face, l.u, vm, vw, vh)
@@ -1618,6 +1745,17 @@ pub fn render_hud_frame(
         vh,
         r.crosshair,
         crosshair_colour(r.crosshair_colour),
+    )
+    draw_driverless_takeover(
+        mut r.ctx,
+        mut r.text,
+        r.face,
+        l,
+        vm,
+        r.bindings,
+        r.alert_clock_s,
+        vw,
+        vh,
     )
     draw_killer_marker(mut r.ctx, mut r.text, r.face, pal, l, vm, vw, vh)
     draw_death_card(mut r.ctx, mut r.text, r.face, pal, l, vm)
@@ -2294,15 +2432,100 @@ fn draw_squad_tags(
     }
 }
 
+fn draw_scope_breath_bar(
+    mut ctx: ui_im.UiContext,
+    mut t: Bytes,
+    face: Typeface,
+    u: f32,
+    c: math3d.Vec2,
+    r: f32,
+    mark: f32,
+    b: Inline[u16, 58],
+    breath_frac: f32,
+    holding: bool,
+    exhausted: bool,
+) {
+    let cap = ts_caption(u)
+    let bar_w = px(124.0f32 * u)
+    let bar_h_px = std.float.max_f32(3.0f32, px(4.0f32 * u))
+    let pad_x = sp(u, 8.0f32)
+    let pad_y = sp(u, 5.0f32)
+    let lbl_h = px(15.0f32 * u)
+    list.clear(mut t)
+    if exhausted {
+        append_str(mut t, "RECOVERING")
+    } else if holding {
+        append_str(mut t, "STEADY")
+    } else {
+        append_key_bracket(mut t, bound_key(b, client_core.ACT_SPRINT))
+        append_str(mut t, " HOLD BREATH")
+    }
+    let text_w = text_width(face, cap, t)
+    let inner_w = std.float.max_f32(bar_w, px(text_w))
+    let plate_w = inner_w + pad_x * 2.0f32
+    let plate_h = pad_y * 2.0f32 + lbl_h + sp(u, 4.0f32) + bar_h_px
+    let plate_x = px(c.x - plate_w * 0.5f32)
+    let plate_y = px(c.y + r * 0.62f32)
+    ui_im.draw.rect_filled(
+        mut ctx,
+        ui_im.rect(plate_x, plate_y, plate_w, plate_h),
+        ui_im.color_scale_alpha(col_plate(), 0.78f32 * mark),
+    )
+    let label_col = if exhausted {
+        ui_im.color_scale_alpha(col_ochre(), mark)
+    } else if holding {
+        ui_im.color_scale_alpha(col_paper(), mark)
+    } else {
+        ui_im.color_scale_alpha(col_paper_muted(), mark)
+    }
+    let _ = draw_text(
+        mut ctx,
+        face,
+        cap,
+        t,
+        c.x,
+        baseline_in(plate_y + pad_y, lbl_h, cap),
+        ALIGN_CENTER,
+        label_col,
+    )
+    let fill_col = if exhausted || float.lt(breath_frac, 0.25f32) {
+        ui_im.color_scale_alpha(col_ochre(), mark)
+    } else if holding {
+        ui_im.color_scale_alpha(col_paper(), mark)
+    } else {
+        ui_im.color_scale_alpha(col_paper_muted(), mark)
+    }
+    let bar_rect = ui_im.rect(
+        px(c.x - inner_w * 0.5f32),
+        plate_y + pad_y + lbl_h + sp(u, 4.0f32),
+        inner_w,
+        bar_h_px,
+    )
+    ui_im.draw.progress_bar(
+        mut ctx,
+        bar_rect,
+        clamp01(breath_frac),
+        ui_im.color_scale_alpha(ui_im.color_with_alpha(col_paper(), 44u8), mark),
+        fill_col,
+    )
+}
+
 fn draw_scope_view(
     mut ctx: ui_im.UiContext,
+    mut t: Bytes,
+    face: Typeface,
     u: f32,
-    scope: f32,
-    optic: u8,
+    vm: client_core.HudViewModel,
+    b: Inline[u16, 58],
+    breath_frac: f32,
+    breath_holding: bool,
+    breath_exhausted: bool,
     tint: ui_im.Color,
     vw: f32,
     vh: f32,
 ) {
+    let scope = vm.scope
+    let optic = vm.optic
     let shade = clamp01(scope * 2.0f32)
     if float.le(shade, 0.004f32) {
         return
@@ -2329,37 +2552,52 @@ fn draw_scope_view(
     let thin = 2.0f32 * std.float.max_f32(1.0f32, px(u))
     if optic == game_rules.OPTIC_RANGER {
         draw_ranger_reticle(mut ctx, c, r, thin, ink, ui_im.color_scale_alpha(tint, mark), vw, vh)
-        return
+    } else {
+        let thick = thin * 3.0f32
+        let span = r * 2.0f32
+        crisp_rect(mut ctx, c, 0.0f32, 0.0f32, span, thin, vw, vh, ink)
+        crisp_rect(mut ctx, c, 0.0f32, 0.0f32, thin, span, vw, vh, ink)
+        let post = r * 0.5f32
+        let post_arm = ui_im.hud.crosshair_arm(post, post, thick)
+        ui_im.hud.crosshair_arms(
+            mut ctx,
+            c,
+            ui_im.hud.CrosshairArmsConfig(
+                left: post_arm,
+                right: post_arm,
+                top: post_arm,
+                bottom: post_arm,
+                spread_px: 0.0f32,
+                dot_size: 0.0f32,
+                outline_px: 0.0f32,
+                color: ink,
+                outline_color: ink,
+            ),
+        )
+        // Mil ticks every tenth of the radius out to the posts, both sides and below for holdover.
+        for k in 1u64 .. 5u64 {
+            let d = r * 0.1f32 * (float.from_int(k) : f32)
+            crisp_rect(mut ctx, c, -d, 0.0f32, thin, thick * 2.0f32, vw, vh, ink)
+            crisp_rect(mut ctx, c, d, 0.0f32, thin, thick * 2.0f32, vw, vh, ink)
+            crisp_rect(mut ctx, c, 0.0f32, d, thick * 2.0f32, thin, vw, vh, ink)
+        }
+        ui_im.draw.circle_filled(mut ctx, c, thin, ui_im.color_scale_alpha(col_signal_red(), mark))
     }
-    let thick = thin * 3.0f32
-    let span = r * 2.0f32
-    crisp_rect(mut ctx, c, 0.0f32, 0.0f32, span, thin, vw, vh, ink)
-    crisp_rect(mut ctx, c, 0.0f32, 0.0f32, thin, span, vw, vh, ink)
-    let post = r * 0.5f32
-    let post_arm = ui_im.hud.crosshair_arm(post, post, thick)
-    ui_im.hud.crosshair_arms(
-        mut ctx,
-        c,
-        ui_im.hud.CrosshairArmsConfig(
-            left: post_arm,
-            right: post_arm,
-            top: post_arm,
-            bottom: post_arm,
-            spread_px: 0.0f32,
-            dot_size: 0.0f32,
-            outline_px: 0.0f32,
-            color: ink,
-            outline_color: ink,
-        ),
-    )
-    // Mil ticks every tenth of the radius out to the posts, both sides and below for holdover.
-    for k in 1u64 .. 5u64 {
-        let d = r * 0.1f32 * (float.from_int(k) : f32)
-        crisp_rect(mut ctx, c, -d, 0.0f32, thin, thick * 2.0f32, vw, vh, ink)
-        crisp_rect(mut ctx, c, d, 0.0f32, thin, thick * 2.0f32, vw, vh, ink)
-        crisp_rect(mut ctx, c, 0.0f32, d, thick * 2.0f32, thin, vw, vh, ink)
+    if vm.weapon_id == game_rules.WPN_SNIPER_RIFLE || vm.weapon_id == game_rules.WPN_DMR {
+        draw_scope_breath_bar(
+            mut ctx,
+            mut t,
+            face,
+            u,
+            c,
+            r,
+            mark,
+            b,
+            breath_frac,
+            breath_holding,
+            breath_exhausted,
+        )
     }
-    ui_im.draw.circle_filled(mut ctx, c, thin, ui_im.color_scale_alpha(col_signal_red(), mark))
 }
 
 // The Ranger's 2.75x glass: fine ink stadia from the lens edge toward the centre and a heavier
@@ -4275,6 +4513,83 @@ fn draw_downed_panel(
         ui_im.color_with_alpha(col_paper(), 40u8),
         col_paper(),
     )
+}
+
+// Driverless vehicle takeover alert above the reticle: flashes a crisp Safety Ochre
+// `[1] TAKE CONTROLS` banner whenever a passenger rides with seat 0 empty (extra urgent in a Heli).
+fn draw_driverless_takeover(
+    mut ctx: ui_im.UiContext,
+    mut t: Bytes,
+    face: Typeface,
+    l: HudLayout,
+    vm: client_core.HudViewModel,
+    b: Inline[u16, 58],
+    alert_clock_s: f32,
+    vw: f32,
+    vh: f32,
+) {
+    let p = driverless_takeover_rect(face, vm, b, l, vw, vh)
+    if !float.gt(p.w, 0.0f32) {
+        return
+    }
+    let u = l.u
+    let pad = sp(u, 12.0f32)
+    let body = ts_body_bold(u)
+    let cap = ts_caption(u)
+    let accent_w = std.float.max_f32(2.0f32, px(4.0f32 * u))
+    let is_heli = vm.vehicle.kind == 2u8
+    let clock = if float.gt(alert_clock_s, 0.0f32) {
+        alert_clock_s
+    } else {
+        vm.match_clock_s
+    }
+    let freq = if is_heli {
+        22.0f32
+    } else {
+        11.0f32
+    }
+    let (s, _) = std.float.sin_cos_f32(clock * freq)
+    let pulse = 0.5f32 + 0.5f32 * s
+    let fill = ui_im.color_scale_alpha(col_ochre(), 0.78f32 + 0.22f32 * pulse)
+    let accent = if is_heli && float.gt(pulse, 0.5f32) {
+        col_signal_red()
+    } else {
+        col_ink()
+    }
+    ui_im.draw.rect_filled(mut ctx, p, fill)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(p.x, p.y, accent_w, p.h), accent)
+    if is_heli {
+        ui_im.draw.rect_filled(
+            mut ctx,
+            ui_im.rect(p.x + p.w - accent_w, p.y, accent_w, p.h),
+            accent,
+        )
+    }
+    list.clear(mut t)
+    append_key_bracket(mut t, bound_key(b, seat_action_for(0u64)))
+    append_str(mut t, " TAKE CONTROLS")
+    let main_w = draw_text(
+        mut ctx,
+        face,
+        body,
+        t,
+        p.x + accent_w + pad,
+        baseline_in(p.y, p.h, body),
+        ALIGN_LEFT,
+        col_ink(),
+    )
+    if is_heli {
+        let _ = draw_str(
+            mut ctx,
+            face,
+            cap,
+            "NO PILOT",
+            p.x + accent_w + pad + main_w + sp(u, 12.0f32),
+            baseline_in(p.y, p.h, cap),
+            ALIGN_LEFT,
+            col_ink(),
+        )
+    }
 }
 
 // Snapshots have stopped: an ink plate above the reticle with a signal-red rule. It names the stall
