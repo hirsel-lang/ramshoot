@@ -101,7 +101,7 @@ float4 fs_clouds(CloudVsOut i) : SV_Target0 {
     }
 
     float fade = smoothstep(410.0, 480.0, i.horiz_dist);
-    float3 sky_rgb = eval_sky_gradient(normalize(i.ray_dir));
-    float3 rgb = lerp(cloud_rgb, sky_rgb, fade);
+    float3 sky_rgb = eval_sky_gradient(normalize(i.ray_dir), frame);
+    float3 rgb = lerp(cloud_rgb * sky_tint(frame), sky_rgb, fade);
     return float4(finish_opaque_srgb(rgb, i.clip_pos.xy), 1.0);
 }

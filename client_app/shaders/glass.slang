@@ -76,8 +76,8 @@ float4 fs_glass(GlassVsOut i) : SV_Target0 {
     float open = eval_enclosure_openness(roof_buf, p_abs, N);
 
     float3 refl_dir = reflect(-V, N);
-    float3 sky_refl = eval_sky_gradient(float3(refl_dir.x, max(refl_dir.y, 0.02), refl_dir.z));
-    float3 interior = sky_horizon_linear() * 0.16;
+    float3 sky_refl = eval_sky_gradient(float3(refl_dir.x, max(refl_dir.y, 0.02), refl_dir.z), frame);
+    float3 interior = sky_horizon_linear() * sky_tint(frame) * 0.16;
     float3 env = lerp(interior, sky_refl * (0.55 + 0.45 * sun_vis), open);
 
     // Pale cool green-blue body (#9EC2CC), lit by sky and a little direct sun.
@@ -88,6 +88,6 @@ float4 fs_glass(GlassVsOut i) : SV_Target0 {
     float3 spec = frame.sun_color_and_intensity.rgb * (0.9 * sun_vis * pow(saturate(dot(N, H)), 240.0));
 
     float3 premul = haze * (0.28 * (1.0 - fresnel)) + env * fresnel + spec;
-    float3 rgb = apply_aerial_fog(premul / max(alpha, 1e-3), dist, frame.map_and_fog.w);
+    float3 rgb = apply_aerial_fog(premul / max(alpha, 1e-3), dist, frame);
     return float4(finish_opaque_srgb(rgb, i.clip_pos.xy), alpha);
 }

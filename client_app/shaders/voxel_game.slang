@@ -330,7 +330,7 @@ float4 fs_voxel_main(VoxelMainVsOut i) : SV_Target0 {
     float3 lit_rgb = albedo * (combat_light(g_heap.buffers[NonUniformResourceIndex(frame.tex_and_buf_ids0.y)],frame.counts_and_buf_ids1.x,i.p_rel,n_shade,0) + bounce + sun_diff * frame.sun_color_and_intensity.rgb * frame.sun_color_and_intensity.w);
 
     // Projected canal-wall caustics in a 0.35 m band above the y=2.2 m waterline.
-    if (p_abs.z >= 56.5 && p_abs.z <= 71.5 && p_abs.y >= 2.2 && p_abs.y <= 2.55 && abs(n_geo.y) < 0.5 && sun_vis > 0.0) {
+    if (frame.map_and_fog.x > 0.0 && p_abs.z >= 56.5 && p_abs.z <= 71.5 && p_abs.y >= 2.2 && p_abs.y <= 2.55 && abs(n_geo.y) < 0.5 && sun_vis > 0.0) {
         float t = frame.origin_and_time.w;
         float ca = pow(saturate(1.0 - abs(sin(4.1 * p_abs.x + 0.7 * t) + 0.64 * sin(5.3 * p_abs.z - 1.1 * t))), 8.0);
         float band = 1.0 - smoothstep(2.2, 2.55, p_abs.y);
@@ -338,6 +338,6 @@ float4 fs_voxel_main(VoxelMainVsOut i) : SV_Target0 {
     }
 
     float dist = length(p_rel - cam.cam_eye.xyz);
-    lit_rgb = apply_aerial_fog(lit_rgb, dist, frame.map_and_fog.w);
+    lit_rgb = apply_aerial_fog(lit_rgb, dist, frame);
     return float4(finish_opaque_srgb(lit_rgb, i.clip_pos.xy), 1.0);
 }

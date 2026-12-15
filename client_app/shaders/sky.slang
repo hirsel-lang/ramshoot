@@ -37,14 +37,14 @@ float4 fs_sky(SkyVsOut i) : SV_Target0 {
     float3 world_near = wp.xyz / wp.w;
     float3 ray = normalize(world_near - cam.cam_eye.xyz);
 
-    float3 sky = eval_sky_gradient(ray);
+    float3 sky = eval_sky_gradient(ray, frame);
 
     float3 L = frame.sun_dir_and_span.xyz;
     float angle = atan2(length(cross(ray, L)), dot(ray, L));
     float aa = max(fwidth(angle), 1.5e-4);
     float disc = 1.0 - smoothstep(0.00465 - aa, 0.00465 + aa, angle);
     float glow = 0.045 * exp(-(angle * angle) / 0.0016);
-    float3 sun_col = sky_sun_linear();
+    float3 sun_col = sky_sun_linear() * sky_tint(frame);
 
     float3 rgb = lerp(sky, sun_col * 1.35, disc) + sun_col * glow;
     return float4(finish_opaque_srgb(rgb, i.clip_pos.xy), 1.0);

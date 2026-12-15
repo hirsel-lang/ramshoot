@@ -83,7 +83,7 @@ float4 fs_water(WaterVsOut i) : SV_Target0 {
     // Schlick Fresnel reflection of the sunlit sky dome (modulated in bridge shade so under-deck stays dark).
     float fresnel = 0.02 + 0.98 * pow(1.0 - saturate(dot(V, N)), 5.0);
     float3 refl_dir = reflect(-V, N);
-    float3 sky_refl = eval_sky_gradient(float3(refl_dir.x, max(refl_dir.y, 0.02), refl_dir.z));
+    float3 sky_refl = eval_sky_gradient(float3(refl_dir.x, max(refl_dir.y, 0.02), refl_dir.z), frame);
     float body_mult = 0.55 + 0.45 * sun_vis;
     float refl_mult = 0.40 + 0.60 * sun_vis;
     float3 rgb = lerp(water_base * body_mult, sky_refl * refl_mult, fresnel);
@@ -149,6 +149,6 @@ float4 fs_water(WaterVsOut i) : SV_Target0 {
     }
 
     float dist = length(p_rel - cam.cam_eye.xyz);
-    rgb = apply_aerial_fog(rgb, dist, frame.map_and_fog.w);
+    rgb = apply_aerial_fog(rgb, dist, frame);
     return float4(finish_opaque_srgb(rgb, i.clip_pos.xy), 1.0);
 }

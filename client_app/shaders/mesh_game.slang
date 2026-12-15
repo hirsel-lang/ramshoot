@@ -152,7 +152,7 @@ float4 fs_mesh_main(MeshMainVsOut i) : SV_Target0 {
     // Viewmodel (mode == 2) skips distant aerial perspective fog.
     if (i.mode != 2u) {
         float dist = length(i.p_rel - cam.cam_eye.xyz);
-        lit_rgb = apply_aerial_fog(lit_rgb, dist, frame.map_and_fog.w);
+        lit_rgb = apply_aerial_fog(lit_rgb, dist, frame);
     }
     return float4(finish_opaque_srgb(lit_rgb, i.clip_pos.xy), 1.0);
 }

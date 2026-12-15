@@ -38,7 +38,7 @@ public struct FrameUbo160 {
     public float4   origin_and_time;         // offset 64:  world origin xyz (m), time (s)
     public float4   sun_dir_and_span;        // offset 80:  unit L toward sun xyz, ortho depth span (m)
     public float4   sun_color_and_intensity; // offset 96:  warm sun linear RGB, scalar intensity
-    public float4   map_and_fog;             // offset 112: map_width_m, inv_shadow_res, voxel_size_m, fog_density
+    public float4   map_and_fog;             // offset 112: canal_width_m, inv_shadow_res, voxel_size_m, fog_density
     public uint4    tex_and_buf_ids0;        // offset 128: shadow_tex, light_buf, material_buf, sign_atlas_tex
     public uint4    counts_and_buf_ids1;     // offset 144: active_lights, occupancy_buf, roof_buf, sign_table_buf
 };
@@ -184,9 +184,16 @@ public float3 sky_sun_linear() {
 }
 
 [ForceInline]
-public float3 eval_sky_gradient(float3 ray) {
-    float3 h = sky_horizon_linear();
-    float3 z = sky_zenith_linear();
+public float3 sky_tint(FrameUbo160 frame) {
+    // Relative to the original daylight palette, which has unit gain.
+    return frame.sun_color_and_intensity.rgb / float3(1.0, 0.92, 0.78)
+         * (frame.sun_color_and_intensity.w / 1.05);
+}
+
+[ForceInline]
+public float3 eval_sky_gradient(float3 ray, FrameUbo160 frame) {
+    float3 h = sky_horizon_linear() * sky_tint(frame);
+    float3 z = sky_zenith_linear() * sky_tint(frame);
     if (ray.y >= 0.0) {
         return lerp(h, z, pow(saturate(ray.y), 0.52));
     }
@@ -194,9 +201,10 @@ public float3 eval_sky_gradient(float3 ray) {
 }
 
 [ForceInline]
-public float3 apply_aerial_fog(float3 rgb, float dist_m, float fog_density) {
+public float3 apply_aerial_fog(float3 rgb, float dist_m, FrameUbo160 frame) {
+    float fog_density = frame.map_and_fog.w;
     float f = min(0.22, 1.0 - exp(-fog_density * max(dist_m - 20.0, 0.0)));
-    return lerp(rgb, sky_horizon_linear(), f);
+    return lerp(rgb, sky_horizon_linear() * sky_tint(frame), f);
 }
 
 // Dense 512 KiB L0 occupancy lookup (8 x 2 x 8 chunks, chunk = cx + 8*(cy + 2*cz), word = (ly<<5)|lx, bit lz).

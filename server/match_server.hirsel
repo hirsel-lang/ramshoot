@@ -27,7 +27,7 @@ pub const TANK_HE_SPLASH_RADIUS_M: f32 = 7.0f32
 
 pub type MatchServerConfig: send + codec {
     match_id: u64,
-    seed: u64,
+    spec: game_rules.MatchSpec,
     zone: String,
     tick_hz: u32,
     // Zero selects the default. One runs on the lead unit. Two through eight spawn workers.
@@ -175,7 +175,7 @@ pub type NativeUdp {
 pub type MatchServer {
     match_id: u64,
     match_epoch: u64,
-    map_seed: u64,
+    spec: game_rules.MatchSpec,
     zone: String,
     map_name: String,
     tick_hz: u32,
@@ -206,7 +206,7 @@ pub type MatchServer {
     // Every present player's name, bots included; `NO_NAME` for an empty slot.
     peer_name: Inline[PackedName, 254],
     peer_deploy_seq: Inline[u8, 254],
-    peer_admission: Inline[Option[PeerAdmission], 254],
+    peer_admission: List[Option[PeerAdmission]],
     peer_loadout: Inline[Option[LoadoutResult], 254],
     peer_last_udp_ns: Inline[u64, 254],
     last_human_udp_ns: u64,
@@ -352,8 +352,12 @@ pub fn configured_match_epoch(cfg: MatchServerConfig) -> u64 {
         cfg.cookie_k0,
         cfg.cookie_k1,
         cfg.match_id,
-        cfg.seed,
-        0x52414d45504f4348u64,
+        cfg.spec.seed,
+        0x52414d45504f4348u64
+            ^ int.widen(cfg.spec.map_id)
+            ^ (int.widen(cfg.spec.generator_version) << 8u64)
+            ^ (int.widen(cfg.spec.mode) << 16u64)
+            ^ (int.widen(cfg.spec.atmosphere) << 24u64),
     )
 }
 
@@ -381,7 +385,7 @@ pub fn new_match_server(
     } else {
         cfg.shards
     }
-    if shards > DEFAULT_MATCH_SHARDS {
+    if shards > DEFAULT_MATCH_SHARDS || !game_rules.match_spec_valid(cfg.spec) {
         return Error(Refused)
     }
     let mut shard_sockets: List[Option[UdpSocket]] = list.with_capacity(shards)
@@ -426,7 +430,7 @@ pub fn new_match_server(
                     }
                 )
             let slice = netcode.types.ViewerSlice(start: start, end: start + span)
-            match new_match_shard(tasks, clk, cfg.seed, hz, slice, i, shards) {
+            match new_match_shard(tasks, clk, cfg.spec, hz, slice, i, shards) {
                 Ok(take worker) => list.push(mut workers, take worker),
                 Error(e) => {
                     close_match_shards(take workers)
@@ -452,7 +456,7 @@ pub fn new_match_server(
 // with `server_step_tick_at` and drains what it sends into a `LocalQueue`. Sharded matches are
 // native only.
 pub fn new_match_core(cfg: MatchServerConfig, start_ns: u64) -> Result[MatchServer, NetError] {
-    if cfg.shards != 1u64 {
+    if cfg.shards != 1u64 || !game_rules.match_spec_valid(cfg.spec) {
         return Error(Refused)
     }
     Ok(build_match(cfg, start_ns, cfg.bind_addr, None, list.new()))
@@ -493,15 +497,18 @@ fn build_match(
         list.push(mut openers, None)
         list.push(mut lobby_players, "")
     }
-    let map = conquest_map.generate_riverfront_map(cfg.seed)
+    let map = conquest_map.generate_map_for_spec(cfg.spec)
     let destruction = conquest_map.new_destruction_state(map.world, map.mats)
     let mut rules = game_rules.new_conquest_match(
-        cfg.seed,
+        cfg.spec.seed,
         hz,
         0u32,
         game_rules.DEFAULT_ROUND_TICKS,
     )
-    rules.conquest = conquest_map.init_riverfront_match(cfg.seed, hz)
+    rules.conquest = conquest_map.init_match_from_layout(map.layout, hz)
+    if cfg.spec.mode == game_rules.MODE_BREAKTHROUGH {
+        game_rules.start_breakthrough(mut rules.conquest)
+    }
     rules.friendly_fire = cfg.friendly_fire
     // Clear pre-populated dummy squads and mark all 254 combatant slots inactive until JoinTicket.
     rules.squads = game_rules.new_squad_manager()
@@ -566,14 +573,18 @@ fn build_match(
     let rx_cap: u64 = int.widen(SERVER_UDP_SLOTS) * int.widen(SERVER_UDP_SLOT_BYTES)
     let mut press_history: List[Inline[InputFire, 64]] = list.with_capacity(SERVER_MAX_PLAYERS)
     list.fill(mut press_history, SERVER_MAX_PLAYERS, [empty_input_fire(); 64])
+    // A cached admission includes the whole response. Allocate once at boot
+    // instead of multiplying its stack cost by every possible player.
+    let mut admissions: List[Option[PeerAdmission]] = list.with_capacity(SERVER_MAX_PLAYERS)
+    list.fill(mut admissions, SERVER_MAX_PLAYERS, None)
     let mut shot_receipts: List[ShotReceiptQueue] = list.with_capacity(SERVER_MAX_PLAYERS)
     list.fill(mut shot_receipts, SERVER_MAX_PLAYERS, empty_shot_receipt_queue())
     MatchServer(
         match_id: cfg.match_id,
         match_epoch: configured_match_epoch(cfg),
-        map_seed: cfg.seed,
+        spec: cfg.spec,
         zone: clone(cfg.zone),
-        map_name: SERVER_MAP_DISPLAY_NAME,
+        map_name: conquest_map.map_display_name(map.layout.meta),
         tick_hz: hz,
         tick_dt_ns: dt_ns,
         match_start_ns: start_ns,
@@ -601,7 +612,7 @@ fn build_match(
         lobby_players: take lobby_players,
         peer_name: [NO_NAME; 254],
         peer_deploy_seq: [0u8; 254],
-        peer_admission: [None; 254],
+        peer_admission: take admissions,
         peer_loadout: [None; 254],
         peer_last_udp_ns: [0u64; 254],
         last_human_udp_ns: 0u64,
@@ -1122,6 +1133,27 @@ fn supported_spawn(world: voxel.World, p: math3d.Vec3) -> Option[math3d.Vec3] {
 
 // Prefer a surviving apron at any of the team's pads; only then drop into the crater floors.
 fn hq_spawn(srv: MatchServer, team: u8, first: u64) -> Option[math3d.Vec3] {
+    if let Some(state) = srv.rules.conquest.breakthrough {
+        let Some(sectors) = srv.map.layout.meta.sectors else {
+            return None
+        }
+        if state.sector >= 3u8 {
+            return None
+        }
+        let front = sectors[int.widen(state.sector)]
+        for offset in 0u64 .. 2u64 {
+            let i = (first + offset) % 2u64
+            let pad = if team == game_rules.TEAM_A_U8 {
+                front.team_a[i]
+            } else {
+                front.team_b[i]
+            }
+            if let Some(p) = supported_spawn(srv.map.world, pad.pos) {
+                return Some(p)
+            }
+        }
+        return None
+    }
     for depth in 0i32 ..= conquest_map.GROUND_TOP_Y - 1i32 {
         for offset in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
             let i = (first + offset) % conquest_map.HQ_SPAWNS_PER_TEAM
@@ -1282,7 +1314,7 @@ fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reas
         client_id: 0u16,
         conn_id: 0u16,
         server_tick: srv.server_tick,
-        map_seed: 0u64,
+        spec: game_rules.default_match_spec(0u64),
         team: game_rules.TEAM_NONE_U8,
         class_id: game_rules.CLASS_ASSAULT,
     )
@@ -1572,7 +1604,7 @@ fn finalize_admitted_player(
         client_id: client_id,
         conn_id: conn_id,
         server_tick: srv.server_tick,
-        map_seed: srv.map_seed,
+        spec: srv.spec,
         team: srv.rules.combatants.team[slot],
         class_id: srv.rules.combatants.class_id[slot],
     )
@@ -1594,7 +1626,7 @@ fn rejected_connect_response(
         client_id: 0u16,
         conn_id: 0u16,
         server_tick: srv.server_tick,
-        map_seed: 0u64,
+        spec: game_rules.default_match_spec(0u64),
         team: game_rules.TEAM_NONE_U8,
         class_id: game_rules.CLASS_ASSAULT,
     )
@@ -2031,6 +2063,20 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
         }
         supported
     }
+    // Also restrict squad, beacon and vehicle targets after resolving their
+    // supported positions. Neither side can deploy beyond the current front.
+    if let Some(state) = srv.rules.conquest.breakthrough {
+        let Some(sectors) = srv.map.layout.meta.sectors else {
+            return LOADOUT_SPAWN_DENIED
+        }
+        if state.result != game_rules.BtLive || state.sector >= 3u8 {
+            return LOADOUT_SPAWN_DENIED
+        }
+        let front = sectors[int.widen(state.sector)]
+        if float.lt(pos.x, front.team_a[0].pos.x) || float.gt(pos.x, front.team_b[0].pos.x) {
+            return LOADOUT_SPAWN_DENIED
+        }
+    }
     let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     if srv.rules.combatants.class_id[slot] != req.class_id {
@@ -2147,6 +2193,11 @@ fn handle_squad_mark(mut srv: MatchServer, slot: u64, now_ns: u64) {
         let count = srv.rules.conquest.point_count
         for fi in 0u64 .. int.widen(count) {
             let p = srv.rules.conquest.points[fi]
+            if let Some(state) = srv.rules.conquest.breakthrough {
+                if !game_rules.bt_can_order_flag(state, p.id) {
+                    continue
+                }
+            }
             let (fx, fz) = (req.x - p.px, req.z - p.pz)
             if p.active == 0u8 || !float.le(fx * fx + fz * fz, p.radius * p.radius) {
                 continue
@@ -5015,7 +5066,12 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         }
     }
     // 3. Step authoritative Conquest rules, weapons, bleeding, and flag capture transitions.
-    game_rules.step_conquest_tick(mut srv.rules)
+    let breakthrough = srv.spec.mode == game_rules.MODE_BREAKTHROUGH
+    if breakthrough {
+        game_rules.step_players_and_flags(mut srv.rules)
+    } else {
+        game_rules.step_conquest_tick(mut srv.rules)
+    }
     // 4. Resolve Tank HE cannon shots + infantry explosive/ballistic shots against rewound PoseRing
     //    and `SWISS WORKS` voxels.
     let mut explosions_triggered: u32 = 0u32
@@ -5138,6 +5194,11 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     explosions_triggered += step_charges(mut srv, tick)
     step_bullets(mut srv)
     explosions_triggered += step_rounds(mut srv)
+    // Include all final deaths in this tick before awarding a sector bonus
+    // or deciding depletion. Conquest retains its original phase timing.
+    if breakthrough && game_rules.finish_breakthrough_tick(mut srv.rules) {
+        reset_sector_goals(mut srv)
+    }
     // 5. Advance structural collapse, record voxel changes and spawn Box3D rubble.
     if conquest_map.collapse_active(srv.destruction) {
         let collapse = conquest_map.step_destruction(
@@ -5250,14 +5311,23 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         let prog_i16: i16 = result.unwrap_or(prog_r, 0i16)
         let prog_u16: u16 = int.truncate(prog_i16)
         let prog_u32: u32 = int.widen(prog_u16)
+        // Breakthrough never has overtime. Send its monotonic sector revision
+        // and remaining seconds with every point so late join is self-contained.
+        let clock = if let Some(state) = srv.rules.conquest.breakthrough {
+            let seconds = (srv.rules.conquest.round_ticks_remaining + srv.tick_hz - 1u32)
+                / srv.tick_hz
+            state.sector_revision | (seconds << 2u32)
+        } else {
+            game_rules.conquest_overtime_ticks(srv.rules.conquest)
+        }
         let cq_ev = netcode.types.ControlEvent(
             seq: next_aux_ch0_seq(mut srv),
             kind: CH0_EV_CONQUEST_SYNC,
             flags: cflags,
             actor_id: ta_u16,
             target_id: tb_u16,
-            // Signed Q8 flag progress below, remaining overtime ticks above.
-            param_a: prog_u32 | (game_rules.conquest_overtime_ticks(srv.rules.conquest) << 16u32),
+            // Signed Q8 progress below, mode-specific clock above.
+            param_a: prog_u32 | (clock << 16u32),
             param_b: tick,
         )
         if queue_ch0_to_active_peers(mut srv, cq_ev, 2u8) > 0u32 {
