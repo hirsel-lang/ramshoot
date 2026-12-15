@@ -339,9 +339,21 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
                 mut radio_accum,
             )
         }
-        let Ok(Ok(6u64)) = mixed else {
+        // Each talker waits one block for a second frame before it starts playing.
+        let Ok(Ok(playing)) = mixed else {
             return Error("all six Opus voices must render without allocating")
         }
+        require(
+            playing
+                == (
+                    if block == 0u32 {
+                        0u64
+                    } else {
+                        6u64
+                    }
+                ),
+            "six talkers must start together one block after their first frame",
+        )?
         let rendered = bound bytes 0 {
             engine_mix_block(mut eng, spatial_accum, radio_accum, mut master)
         }
@@ -394,33 +406,41 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     let decoded_total = vp.frames_decoded
     let squad_total = vp.squad_frames_mixed
     let prox_total = vp.proximity_frames_mixed
-    clear_pcm_bytes(mut spatial_accum)
-    clear_pcm_bytes(mut radio_accum)
-    let next = bound bytes 0 {
-        voip_drain_and_mix(
-            mut vp,
-            mut hook,
-            mut eng,
-            g.world,
-            g.mats,
-            mut spatial_accum,
-            mut radio_accum,
-        )
-    }
-    let Ok(Ok(1u64)) = next else {
-        return Error("a burst must keep the second packet for the next playback block")
+    let mut tail: Inline[u64, 2] = [0u64; 2]
+    let concealed = vp.plc_frames
+    for i in 0u64 .. 2u64 {
+        clear_pcm_bytes(mut spatial_accum)
+        clear_pcm_bytes(mut radio_accum)
+        let next = bound bytes 0 {
+            voip_drain_and_mix(
+                mut vp,
+                mut hook,
+                mut eng,
+                g.world,
+                g.mats,
+                mut spatial_accum,
+                mut radio_accum,
+            )
+        }
+        let Ok(Ok(played)) = next else {
+            return Error("draining the queued voice must not allocate")
+        }
+        tail[i] = played
     }
     require(
-        float.gt(stereo_rms(radio_accum, AUDIO_BLOCK_FRAMES), 0.01f64)
-            && float.eq(stereo_rms(spatial_accum, AUDIO_BLOCK_FRAMES), 0.0f64),
+        tail[0] == 6u64 && tail[1] == 1u64 && vp.plc_frames - concealed == 5u64,
+        "a burst must keep the second packet for its own block while the others conceal",
+    )?
+    require(
+        float.gt(stereo_rms(radio_accum, AUDIO_BLOCK_FRAMES), 0.01f64),
         "the second squad packet must be audible on the voice bus in its own block",
     )?
     destroy_voip_pipeline(take vp)
     miniaudio.close_device(take playback)
     require(total_pushed == AUDIO_BLOCK_FRAMES * 4u64, "expected 3840 frames pushed")?
     require(
-        decoded_total == 24u64 && squad_total == 12u64 && prox_total == 12u64,
-        "expected 24 decoded frames (12 squad + 12 proximity)",
+        decoded_total == 18u64 && squad_total == 9u64 && prox_total == 9u64,
+        "expected 18 decoded frames (9 squad + 9 proximity) after one priming block",
     )?
     require(stats.playback_overruns == 0u64, "zero playback overruns expected")?
     require(
@@ -431,6 +451,156 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     require(
         float.gt(last_block_rms, 0.01) && float.gt(consumed_rms, 0.01),
         "pumped 6-talker VoIP + SFX stereo PCM must have non-silent RMS energy (> 0.01)",
+    )
+}
+
+fn jitter_arrival_block(seq: u64) -> u64 {
+    if seq == 30u64 {
+        32u64
+    } else if seq == 31u64 {
+        32u64
+    } else if seq % 5u64 == 3u64 {
+        seq + 1u64
+    } else {
+        seq
+    }
+}
+
+// One squad talker sends 40 frames, 20 ms apart. The network delivers them with up to 40 ms of
+// jitter, out of order within a block, loses seq 25, and holds 30..31 back to arrive as a burst of
+// three. Playout must start one block after the first frame, play every frame that arrived, cover the
+// loss and the stall with sound, and fall silent within two blocks of the last frame. The talker shows
+// as heard only while its frames mix; a nearby talker 36 m away decodes but is never heard.
+@test
+fn law_live_voice_rides_jitter_loss_and_bursts_without_gaps(
+    opus_f: Foreign[opus_dnn.Opus],
+    out: Stdout,
+) -> Result[(), String] waits {
+    let g = conquest_map.generate_riverfront_map(0x14216u64)
+    let Ok(take eng0) = create_audio_engine() else {
+        return Error("create_audio_engine failed")
+    }
+    let mut eng = take eng0
+    let Ok(take vp0) = create_voip_pipeline(opus_f) else {
+        return Error("create_voip_pipeline failed")
+    }
+    let mut vp = take vp0
+    let mut hook = client_core.new_voip_hook_state(100u16)
+    let mut sent: Inline[client_core.VoipFrame, 40] = [client_core.empty_voip_frame(); 40]
+    let mut far: Inline[client_core.VoipFrame, 40] = [client_core.empty_voip_frame(); 40]
+    for seq in 0u64 .. 40u64 {
+        let pcm = synth_voice_tone_f32(260.0, 0.45, VOIP_FRAME_SAMPLES)
+        let Ok(frame) = voip_encode_frame(mut vp, 7u16, int.truncate(seq), true, pcm) else {
+            destroy_voip_pipeline(take vp)
+            return Error("voip_encode_frame failed")
+        }
+        sent[seq] = frame
+        let Ok(distant) = voip_encode_frame(mut vp, 9u16, int.truncate(seq), false, pcm) else {
+            destroy_voip_pipeline(take vp)
+            return Error("voip_encode_frame failed")
+        }
+        far[seq] = distant
+    }
+    eng.dsp.listener_pos = math3d.vec3.zero()
+    voip_set_speaker_position(mut vp, 9u16, math3d.vec3.new(0.0f32, 0.0f32, 36.0f32))
+    let mut shown_early = false
+    let mut hidden_while_playing = 0u64
+    let mut far_shown = false
+    let mut spatial_accum = alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 2u64 * 4u64)
+    let mut radio_accum = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut first_audible = 99u64
+    let mut last_real = 0u64
+    let mut gaps = 0u64
+    let mut tail = 0u64
+    let mut final_rms: f64 = 1.0
+    for block in 0u64 .. 48u64 {
+        if block < 40u64 {
+            require(
+                client_core.voip_ingest_inbound(mut hook, far[block], int.truncate(block + 1u64)),
+                "the hook must accept the distant talker",
+            )?
+        }
+        let mut seq = 40u64
+        while seq > 0u64 {
+            seq -= 1u64
+            if seq != 25u64 && jitter_arrival_block(seq) == block {
+                require(
+                    client_core.voip_ingest_inbound(
+                        mut hook,
+                        sent[seq],
+                        int.truncate(block + 1u64),
+                    ),
+                    "the hook must accept every delivered frame",
+                )?
+            }
+        }
+        clear_pcm_bytes(mut spatial_accum)
+        clear_pcm_bytes(mut radio_accum)
+        let decoded = vp.squad_frames_mixed
+        let mixed = bound bytes 0 {
+            voip_drain_and_mix(
+                mut vp,
+                mut hook,
+                mut eng,
+                g.world,
+                g.mats,
+                mut spatial_accum,
+                mut radio_accum,
+            )
+        }
+        let Ok(Ok(_)) = mixed else {
+            destroy_voip_pipeline(take vp)
+            return Error("live voice playout must not allocate")
+        }
+        final_rms = stereo_rms(radio_accum, AUDIO_BLOCK_FRAMES)
+        let audible = float.gt(final_rms, 0.003f64)
+        let heard = voip_speaker_heard(vp, 7u16)
+        far_shown = far_shown || voip_speaker_heard(vp, 9u16)
+        if vp.squad_frames_mixed > decoded {
+            last_real = block
+            if !heard {
+                hidden_while_playing += 1u64
+            }
+        } else if block == 0u64 && heard {
+            shown_early = true
+        }
+        if audible && first_audible == 99u64 {
+            first_audible = block
+        }
+        if first_audible != 99u64 && vp.squad_frames_mixed < 39u64 && !audible {
+            gaps += 1u64
+        }
+        if vp.squad_frames_mixed == 39u64 && vp.squad_frames_mixed == decoded && audible {
+            tail += 1u64
+        }
+    }
+    let mut line = "live_voice: first_audible_block="
+    string.push(mut line, "\(first_audible)")
+    string.push(mut line, " last_real_block=")
+    string.push(mut line, "\(last_real)")
+    string.push(mut line, " played=")
+    string.push(mut line, "\(vp.squad_frames_mixed)")
+    string.push(mut line, "/39 gaps=")
+    string.push(mut line, "\(gaps)")
+    string.push(mut line, " concealed=")
+    string.push(mut line, "\(vp.plc_frames)")
+    string.push(mut line, " tail_blocks=")
+    string.push(mut line, "\(tail)")
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    let played = vp.squad_frames_mixed
+    let shown_after = voip_speaker_heard(vp, 7u16)
+    destroy_voip_pipeline(take vp)
+    require(first_audible <= 1u64, "playout must start within one block of the first frame")?
+    require(played == 39u64, "every delivered frame must play")?
+    require(gaps == 0u64, "jitter, the lost frame and the stall must not open a silent block")?
+    require(
+        last_real <= 41u64 && tail <= 2u64 && float.eq(final_rms, 0.0f64),
+        "the burst must drain within two blocks of slack and the voice must then fall silent",
+    )?
+    require(
+        !shown_early && hidden_while_playing == 0u64 && !shown_after && !far_shown,
+        "a talker shows exactly while its voice mixes, never for buffered or unplaceable frames",
     )
 }
 

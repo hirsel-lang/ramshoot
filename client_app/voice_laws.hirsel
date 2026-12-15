@@ -1,0 +1,252 @@
+fn voice_burst_config(key: Bytes, bots: u16) -> server.MatchServerConfig {
+    server.MatchServerConfig(
+        match_id: MATCH_ID,
+        spec: game_rules.default_match_spec(MAP_SEED),
+        zone: "solo",
+        tick_hz: 60u32,
+        shards: 1u64,
+        bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+        cookie_k0: 811u64 + int.widen(bots),
+        cookie_k1: 822u64,
+        ticket_key: clone(key),
+        enable_fow: true,
+        max_slots_per_source: 254u16,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+}
+
+fn voice_rendered_blocks(bridge: AudioBridge) -> u64 noalloc {
+    (bridge.frames_played + client_audio.AUDIO_BLOCK_FRAMES - bridge.block_offset)
+        / client_audio.AUDIO_BLOCK_FRAMES
+}
+
+// Open mic gates each 20 ms frame on its own power. An utterance whose syllables dip under the
+// threshold for 80 ms, and whose last word decays for 160 ms, must still go out whole; the gate
+// may close only after a held silence (300 ms here).
+@test
+fn law_open_mic_carries_a_whole_utterance(
+    audio: Foreign[miniaudio.Audio],
+    opus: Foreign[opus_dnn.Opus],
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut bridge = open_audio(audio, opus, true)?
+    let (
+        take requests,
+        take rx,
+    ): (Sender[SessionRequest], Receiver[SessionRequest]) = channel.new(16u64)
+    let mut input = client_core.new_controls()
+    input.settings.mic.mode = OpenMic
+    input.settings.voice.open_near = true
+    let mut phase = 0u64
+    let mut now = 1000000000u64
+    let mut speech = 0u64
+    let mut tail = 0u64
+    let mut silence = 0u64
+    let mut last_sent_step = 0u64
+    for step in 0u64 .. 61u64 {
+        let amplitude = if step <= 15u64 || (step >= 20u64 && step <= 34u64) {
+            0.2f32
+        } else if step <= 42u64 {
+            0.03f32
+        } else {
+            0.0f32
+        }
+        let (
+            frames,
+            _,
+        ) = voice_law_pump_step(
+            mut bridge,
+            requests,
+            rx,
+            input,
+            game_rules.LIFE_ALIVE,
+            game_rules.UNASSIGNED_SQUAD,
+            true,
+            now,
+            960u64,
+            mut phase,
+            amplitude,
+        )?
+        let n = list.len(frames)
+        if n > 0u64 {
+            last_sent_step = step
+        }
+        if step <= 34u64 {
+            speech += n
+        } else if step <= 42u64 {
+            tail += n
+        } else {
+            silence += n
+        }
+        now += 20000000u64
+    }
+    let mut line = "open_mic: speech_frames="
+    string.push(mut line, "\(speech)")
+    string.push(mut line, "/34 tail_frames=")
+    string.push(mut line, "\(tail)")
+    string.push(mut line, "/8 silence_frames=")
+    string.push(mut line, "\(silence)")
+    string.push(mut line, " last_sent_step=")
+    string.push(mut line, "\(last_sent_step)")
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    close_audio_bridge(take bridge)
+    require(
+        speech == 34u64 && tail == 8u64 && last_sent_step <= 57u64,
+        "open mic must carry the dip between syllables and the decaying word tail",
+    )
+}
+
+// Two authenticated desktop sessions on a real loopback MatchServer: the speaker holds squad talk
+// for one second at 60 presenter frames per second, the listener presents at the same cadence.
+// Every encoded frame must reach the listener's mixer and play as one unbroken burst.
+@test
+fn law_loopback_squad_burst_plays_whole_and_gapless(
+    network: Net,
+    clk: Clock,
+    tasks: Tasks,
+    audio: Foreign[miniaudio.Audio],
+    opus: Foreign[opus_dnn.Opus],
+    out: Stdout,
+) -> Result[(), String] waits {
+    let key = b"ramshoot-scratch-voice-burst-key"
+    let config = voice_burst_config(key, 0u16)
+    let epoch = server.configured_match_epoch(config)
+    let (peer, take worker) = start_practice_server(network, clk, tasks, take config, 0u16)?
+    let (
+        take a,
+        take source,
+    ) = voice_law_client(network, clk, tasks, peer, key, epoch, 2801u64, "burst-a")?
+    let (
+        take b,
+        take joined,
+    ) = voice_law_client(network, clk, tasks, peer, key, epoch, 2802u64, "burst-b")?
+    require(
+        source.vm.local_squad == joined.vm.local_squad,
+        "two solo joiners on one team must share a squad",
+    )?
+    let mut game = new_live_match(take b, None, take joined)
+    let mut sender = open_audio(audio, opus, true)?
+    let mut receiver = open_audio(audio, opus, true)?
+    tick_menu_audio_bridge(
+        mut receiver,
+        MatchMusic,
+        client_core.default_mixer_volumes(),
+        host.mono_ns(clk),
+    )?
+    start_primed_bridge(mut receiver)?
+    let map = conquest_map.generate_map_for_spec(game.shown.view.spec)
+    let cam = client_render.CameraParams(
+        pos_m: math3d.vec3.new(12.0f32, 4.0f32, 20.0f32),
+        yaw_rad: 0.0f32,
+        pitch_rad: 0.0f32,
+        fov_y_deg: 70.0f32,
+        aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1f32,
+        z_far: 256.0f32,
+        cull_widen_rad: 0.20f32,
+    )
+    let input = client_core.new_controls()
+    let voice = client_core.default_voice_prefs()
+    let mut sample = 0u64
+    let frame_ns = 16666667u64
+    let encoded_before = sender.voip.frames_encoded
+    let mixed_before = receiver.voip.squad_frames_mixed
+    let mut first_send_ns = 0u64
+    let mut first_mix_ns = 0u64
+    let mut blocks_since_first = 0u64
+    let mut span_blocks = 0u64
+    let mut max_queue = 0u64
+    let mut max_rms = 0.0f64
+    let start = host.mono_ns(clk)
+    for step in 0u64 .. 150u64 {
+        host.sleep_until(clk, start + (step + 1u64) * frame_ns)
+        let now = host.mono_ns(clk)
+        if step < 60u64 {
+            let before = sender.voip.frames_encoded
+            let _ = queue_bridge_voice(
+                mut sender.capture,
+                mut sender.voip,
+                a.requests,
+                input.settings.mic,
+                true,
+                true,
+                scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+                    Ok(voice_law_fill_tone(mut pcm, 800u64, mut sample, 0.3f32))
+                },
+            )?
+            if first_send_ns == 0u64 && sender.voip.frames_encoded > before {
+                first_send_ns = now
+            }
+        }
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            client_core.adopt_client_view(mut game.shown, take incoming)
+            let _ = channel.try_send(game.session.demand, true)
+        }
+        sync_live_voice_listening(mut game, voice)
+        max_queue = order.max(max_queue, game.shown.view.voip.in_count)
+        let mixed_at = receiver.voip.squad_frames_mixed
+        let blocks_at = voice_rendered_blocks(receiver)
+        tick_match_audio(
+            mut receiver,
+            map,
+            game.shown.view.client_id,
+            game.shown.view.own,
+            game.shown.view.vm,
+            game.shown.view.iv,
+            mut game.shown.view.audio,
+            mut game.shown.view.voip,
+            cam,
+            MatchMusic,
+            client_core.default_mixer_volumes(),
+            now,
+            600u64,
+        )?
+        let m = receiver.voip.squad_frames_mixed - mixed_at
+        let k = voice_rendered_blocks(receiver) - blocks_at
+        if first_mix_ns == 0u64 && m > 0u64 {
+            first_mix_ns = host.mono_ns(clk)
+        }
+        if first_mix_ns != 0u64 {
+            blocks_since_first += k
+            if m > 0u64 {
+                span_blocks = blocks_since_first
+            }
+        }
+        max_rms = std.float.max(
+            max_rms,
+            client_audio.stereo_rms(receiver.game.radio, client_audio.AUDIO_BLOCK_FRAMES),
+        )
+    }
+    let sent = sender.voip.frames_encoded - encoded_before
+    let mixed = receiver.voip.squad_frames_mixed - mixed_before
+    let gaps = span_blocks - order.min(span_blocks, mixed)
+    let latency_ms = (first_mix_ns - order.min(first_mix_ns, first_send_ns)) / 1000000u64
+    let mut line = "burst: sent="
+    string.push(mut line, "\(sent)")
+    string.push(mut line, " mixed=")
+    string.push(mut line, "\(mixed)")
+    string.push(mut line, " span_blocks=")
+    string.push(mut line, "\(span_blocks)")
+    string.push(mut line, " gap_blocks=")
+    string.push(mut line, "\(gaps)")
+    string.push(mut line, " first_mix_latency_ms=")
+    string.push(mut line, "\(latency_ms)")
+    string.push(mut line, " max_presented_queue=")
+    string.push(mut line, "\(max_queue)")
+    string.push(mut line, " shown_dropped=")
+    string.push(mut line, "\(game.shown.view.voip.dropped_frames)")
+    string.push(mut line, " radio_rms_max=")
+    string.push(mut line, "\(max_rms)")
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    close_audio_bridge(take receiver)
+    close_audio_bridge(take sender)
+    close_live_match(take game)
+    close_desktop_session(take a)
+    let _ = std.task.cancel_join(take worker)
+    require(sent >= 45u64 && float.gt(max_rms, 0.003f64), "speaker burst never became audible")?
+    require(mixed == sent, "every frame of the burst must reach the listener's mixer")?
+    require(gaps == 0u64, "a continuous talk burst must play without silent blocks")
+}
