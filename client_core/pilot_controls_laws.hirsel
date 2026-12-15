@@ -491,3 +491,184 @@ fn law_pilot_frame_path_does_not_allocate() -> Result[(), String] {
         Error(_) => Error("the pilot frame path allocated under bound bytes 0"),
     }
 }
+
+/// bug: leaving the pilot seat on foot carries the stick, a lift or pedal, or a frozen aim; held
+///      W and A keep climbing and turning instead of walking; or re-entry inherits the old stick.
+/// oracle: the on-foot mapping (W forward, A left, mouse turns the aim) and a pilot's fresh seat
+///         (centred stick, hover), read from the tick a shell would send.
+@test
+fn law_pilot_exit_to_foot_carries_nothing_and_reenters_centred() -> Result[(), String] {
+    let heli = pilot_hull_view(2u8)
+    let pilot = pilot_seat(0u8)
+    let foot = empty_predicted_frame()
+    let vm = pilot_vm(2u8, 0u8)
+    let mut input = new_controls()
+    input.captured = true
+    let mut prior = neutral_control_command()
+    let mut pending = neutral_control_command()
+    let _ = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, 0u64)?
+    capture_key(mut input, PILOT_KEY_W, true, true)
+    capture_key(mut input, PILOT_KEY_A, true, true)
+    input_mouse(mut input, 400i64 * PILOT_MOUSE_COUNT, -400i64 * PILOT_MOUSE_COUNT)
+    let flying = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, 1u64)?
+    require(
+        flying.move_x > 100i8
+            && pilot_lift(flying) == 1i32
+            && pilot_pedals(flying) == netcode.types.BTN_LEAN_R,
+        "setup: stick deflected, W climbing and A turning",
+    )?
+    let yaw = input.look.yaw
+    let walking = pilot_frame(mut input, mut prior, mut pending, foot, heli, vm, 2u64)?
+    require(
+        !input.seat_look.hull_seat
+            && walking.move_y == 127i8
+            && walking.move_x == 127i8
+            && walking.buttons
+                & (
+                    netcode.types.BTN_JUMP
+                        | netcode.types.BTN_CROUCH
+                        | netcode.types.BTN_LEAN_L
+                        | netcode.types.BTN_LEAN_R
+                )
+                == 0u16
+            && input.look.yaw == yaw,
+        "W and A held through the exit must walk forward-left with no stick, lift, pedal or turn",
+    )?
+    capture_key(mut input, PILOT_KEY_W, false, true)
+    capture_key(mut input, PILOT_KEY_A, false, true)
+    input_mouse(mut input, 50i64 * PILOT_MOUSE_COUNT, 0i64)
+    let standing = pilot_frame(mut input, mut prior, mut pending, foot, heli, vm, 3u64)?
+    require(
+        input.look.yaw != yaw && standing.move_x == 0i8 && standing.move_y == 0i8,
+        "on foot the mouse must turn the aim and the released keys stop",
+    )?
+    let back = pilot_frame(mut input, mut prior, mut pending, pilot, heli, vm, 4u64)?
+    require(
+        input.seat_look.pilot
+            && back.move_x == 0i8
+            && back.move_y == 0i8
+            && pilot_lift(back) == 0i32
+            && pilot_pedals(back) == 0u16,
+        "a re-entered pilot starts centred and hovering",
+    )?
+    Ok(())
+}
+
+/// Flies a fresh heli for 1.6 s while the mouse moves `deg` of view right, evenly over `motion_ns`
+/// from 0.1 s. Render frames every `frame_ns` from `phase_ns` take the motion since the last
+/// frame, settle the seat and hand off the command as a shell does; a fixed 60 Hz tick builds
+/// its command from the hand-off and flies it. Returns the stick-seconds the ticks sent and the
+/// heli's slide to the right.
+fn pilot_cadence_flight(
+    frame_ns: u64,
+    phase_ns: u64,
+    deg: f32,
+    motion_ns: u64,
+) -> Result[(f32, f32), String] {
+    let grid = voxel.world_new()
+    let mut bf = vehicles.new_battlefield()
+    let Some(
+        slot,
+    ) = vehicles.spawn_vehicle_at(
+        mut bf,
+        grid,
+        conquest_map.Heli,
+        game_rules.TeamA,
+        math3d.vec3.new(64.0f32, 40.0f32, 64.0f32),
+        0.0f32,
+    ) else {
+        return Error("setup: the heli did not spawn")
+    }
+    require(vehicles.enter_seat(mut bf, slot, 1u16, 0u64) == vehicles.Seated, "setup: pilot seat")?
+    let iv = pilot_hull_view(2u8)
+    let own = pilot_seat(0u8)
+    let vm = pilot_vm(2u8, 0u8)
+    let mut input = new_controls()
+    input.captured = true
+    let mut prior = neutral_control_command()
+    let mut pending = neutral_control_command()
+    let right = math3d
+        .vec3
+        .normalize(math3d.vec3.cross(vehicles.vehicle_forward(bf, slot), math3d.vec3.unit_y()))
+    let start = vehicles.vehicle_position_m(bf, slot)
+    let total_f: f32 = deg / input.settings.sensitivity_deg_per_count * 65536.0f32
+    let total: i64 = match (float.to_int(float.round(total_f)) : Result[i64, FloatError]) {
+        Ok(n) => n,
+        Error(_) => 0i64,
+    }
+    let motion_from = 100000000u64
+    let span: i64 = int.narrow(motion_ns)
+    let mut sent = 0i64
+    let mut frame_at = phase_ns
+    let mut tick_end = PILOT_FRAME_NS
+    let mut tick_begin = 0u64
+    let mut ticks = 1u64
+    let mut stick = 0.0f32
+    while ticks <= 96u64 {
+        if frame_at <= tick_end {
+            let moved: i64 = int.narrow(
+                order.min(frame_at, motion_from + motion_ns) - order.min(frame_at, motion_from),
+            )
+            let cum = total * moved / span
+            input_mouse(mut input, cum - sent, 0i64)
+            sent = cum
+            let _ = track_seat_look(mut input, own, iv, frame_at)
+            let cmd = control_command(input, true)
+            if take_control_command(mut input, mut prior, cmd) {
+                merge_control_command(mut pending, cmd)?
+            }
+            frame_at += frame_ns
+        } else {
+            let (tick, _) = tick_command(mut pending, vm, tick_begin, tick_end, tick_end)
+            let x: f32 = float.from_int(tick.move_x)
+            stick = stick + x / 127.0f32 * vehicles.TICK_DT
+            let fly = server.vehicle_input_from_cmd(bf, slot, tick)
+            require(vehicles.set_drive_input(mut bf, slot, 1u16, fly), "the pilot must fly")?
+            vehicles.step_battlefield(mut bf, grid, vehicles.TICK_DT)
+            ticks += 1u64
+            tick_begin = tick_end
+            tick_end = ticks * 1000000000u64 / 60u64
+        }
+    }
+    let slide = math3d.vec3.dot(
+        math3d.vec3.sub(vehicles.vehicle_position_m(bf, slot), start),
+        right,
+    )
+    Ok((stick, slide))
+}
+
+/// bug: the pilot's stick depends on the render rate: settling a frame's pointer motion as if it
+///      all arrived at the previous frame flies a 30 fps pilot about 10 % short, and snapping each
+///      frame's small push to centre swallows slow, steady motion at high frame rates.
+/// oracle: the documented cyclic in continuous time: motion of `deg` deflects `deg` / 15 and
+///         decays with a 0.12 s half-life, so the fixed 60 Hz ticks must send `deg` / 15 x 0.12 /
+///         ln 2 stick-seconds at every frame rate and phase, and the heli must slide alike.
+@test
+fn law_pilot_cyclic_flies_alike_at_every_frame_rate() -> Result[(), String] {
+    for (deg, motion_ns) in [(10.0f32, 80000000u64), (5.0f32, 600000000u64)] {
+        let ideal = deg
+            / PILOT_CYCLIC_FULL_DEG
+            * PILOT_CYCLIC_HALF_LIFE_NS
+            / 1000000000.0f32
+            / 0.6931472f32
+        let mut least = 1000.0f32
+        let mut most = -1000.0f32
+        for frame_ns in [33333333u64, 16666667u64, 8333333u64, 4166667u64] {
+            for phase_ns in [0u64, frame_ns / 2u64] {
+                let (stick, slide) = pilot_cadence_flight(frame_ns, phase_ns, deg, motion_ns)?
+                if float.gt(float.abs(stick - ideal), 0.03f32 * ideal) {
+                    return Error(
+                        "\(deg) deg over \(motion_ns) ns at \(frame_ns) ns frames, phase \(phase_ns): \(stick) stick-seconds, documented \(ideal)",
+                    )
+                }
+                least = std.float.min_f32(least, slide)
+                most = std.float.max_f32(most, slide)
+            }
+        }
+        require(
+            float.gt(least, 0.0f32) && float.lt(most, 1.04f32 * least),
+            "the heli must slide alike at 30 to 240 fps",
+        )?
+    }
+    Ok(())
+}
