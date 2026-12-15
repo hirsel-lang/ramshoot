@@ -13304,24 +13304,37 @@ fn voice_law_drain(
     Ok(seen)
 }
 
-// Nearby voice reaches only a listener whose snapshots hold the speaker: an enemy 20 m away that
-// fog of war hides is neither relayed nor named, and is once fog shows it. Squad radio still
-// reaches a squadmate 100 m off, and the nearby range stays 35 m.
-@test
-fn law_nearby_voice_reaches_only_listeners_holding_the_speaker(
-    clk: Clock,
-    network: Net,
-    tasks: Tasks,
-) -> Result[(), String] waits {
-    let key = b"ramshoot-proximity-voice-fixture"
-    let mut cfg = default_test_server_cfg(14217u64, 0x14217a01u64, true)
-    cfg.ticket_key = clone(key)
+// A real loopback server's config for the nearby voice laws, with the ticket key their joins sign.
+fn voice_law_cfg(match_id: u64, seed: u64) -> MatchServerConfig {
+    let mut cfg = default_test_server_cfg(match_id, seed, true)
+    cfg.ticket_key = clone(b"ramshoot-proximity-voice-fixture")
     cfg.max_slots_per_source = 4u16
-    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    cfg
+}
+
+// An enemy listener `a`, a speaker `b` and `b`'s squadmate `c`, joined over real UDP.
+type VoiceLawTrio {
+    a: TestUdpClient,
+    b: TestUdpClient,
+    c: TestUdpClient,
+    ai: u64,
+    bi: u64,
+    ci: u64,
+}
+
+// Joins the trio to `srv` and stands all three alive on the open fixture row: the listener at the
+// row origin, the speaker 20 m east and the squadmate 120 m east.
+fn voice_law_join(
+    network: Net,
+    clk: Clock,
+    mut srv: MatchServer,
+    match_id: u64,
+) -> Result[VoiceLawTrio, String] waits {
+    let key = b"ramshoot-proximity-voice-fixture"
     let now = host.wall_ms(clk)
     let la = fleet_control.sign_join_ticket(
         key,
-        14217u64,
+        match_id,
         0u64,
         "listener",
         "Tester",
@@ -13331,7 +13344,7 @@ fn law_nearby_voice_reaches_only_listeners_holding_the_speaker(
     )
     let sb = fleet_control.sign_join_ticket(
         key,
-        14217u64,
+        match_id,
         976u64,
         "speaker",
         "Tester",
@@ -13341,7 +13354,7 @@ fn law_nearby_voice_reaches_only_listeners_holding_the_speaker(
     )
     let mc = fleet_control.sign_join_ticket(
         key,
-        14217u64,
+        match_id,
         976u64,
         "mate",
         "Tester",
@@ -13349,7 +13362,7 @@ fn law_nearby_voice_reaches_only_listeners_holding_the_speaker(
         30000u64,
         law_grant_context(srv.match_epoch, 15u8),
     )
-    let mut a = handshake_one_client(
+    let a = handshake_one_client(
         network,
         clk,
         mut srv,
@@ -13359,7 +13372,7 @@ fn law_nearby_voice_reaches_only_listeners_holding_the_speaker(
         game_rules.CLASS_ASSAULT,
         now,
     )?
-    let mut b = handshake_one_client(
+    let b = handshake_one_client(
         network,
         clk,
         mut srv,
@@ -13369,7 +13382,7 @@ fn law_nearby_voice_reaches_only_listeners_holding_the_speaker(
         game_rules.CLASS_ASSAULT,
         now,
     )?
-    let mut c = handshake_one_client(
+    let c = handshake_one_client(
         network,
         clk,
         mut srv,
@@ -13389,25 +13402,59 @@ fn law_nearby_voice_reaches_only_listeners_holding_the_speaker(
             && srv.rules.combatants.squad_id[bi] != game_rules.UNASSIGNED_SQUAD,
         "fixture needs an enemy listener and a speaker with a squadmate",
     )?
+    for pid in [ai, bi, ci] {
+        srv.rules.combatants.life_state[pid] = game_rules.LIFE_ALIVE
+    }
+    voice_law_place(mut srv, ai, 0.0f32)
+    voice_law_place(mut srv, bi, 20.0f32)
+    voice_law_place(mut srv, ci, 120.0f32)
+    Ok(VoiceLawTrio(a: a, b: b, c: c, ai: ai, bi: bi, ci: ci))
+}
+
+// Stands `pid` on the open fixture row `east_m` metres east of its origin cell's centre.
+fn voice_law_place(mut srv: MatchServer, pid: u64, east_m: f32) {
     let half = conquest_map.VOXEL_SIZE_M
     let ground_y = float.from_int(conquest_map.GROUND_TOP_Y) * half
     let z = (96.0f32 + 0.5f32) * half
     let x0 = (236.0f32 + 0.5f32) * half
-    for pid in [ai, bi, ci] {
-        srv.rules.combatants.life_state[pid] = game_rules.LIFE_ALIVE
-    }
-    place_law_capsule(mut srv, ai, default_player_capsule(math3d.vec3.new(x0, ground_y, z), 0.0f32))
     place_law_capsule(
         mut srv,
-        bi,
-        default_player_capsule(math3d.vec3.new(x0 + 20.0f32, ground_y, z), 0.0f32),
+        pid,
+        default_player_capsule(math3d.vec3.new(x0 + east_m, ground_y, z), 0.0f32),
     )
-    place_law_capsule(
-        mut srv,
-        ci,
-        default_player_capsule(math3d.vec3.new(x0 + 120.0f32, ground_y, z), 0.0f32),
-    )
-    let a16: u16 = int.truncate(ai)
+}
+
+// Sends one voice frame from `from` and reports whether `to` received it.
+fn voice_law_heard(
+    mut srv: MatchServer,
+    clk: Clock,
+    mut from: TestUdpClient,
+    mut to: TestUdpClient,
+    squad: bool,
+    seq: u64,
+) -> Result[bool, String] waits {
+    let _ = voice_law_drain(mut to, clk, host.mono_ns(clk))?
+    voice_law_send(mut from, srv.bound_addr, squad, seq)?
+    let _ = server_poll_udp(mut srv, clk, host.wall_ms(clk), 50000000u64, 4u64)
+    let got = voice_law_drain(mut to, clk, host.mono_ns(clk))?
+    Ok(option.is_some(got.voice_from) && got.voice_squad == squad)
+}
+
+// Nearby voice reaches only a listener whose snapshots hold the speaker: an enemy 20 m away that
+// fog of war hides is neither relayed nor named, and is once fog shows it. Squad radio still
+// reaches a squadmate 100 m off, and the nearby range stays 35 m.
+@test
+fn law_nearby_voice_reaches_only_listeners_holding_the_speaker(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut srv = result
+        .unwrap(new_match_server(network, clk, tasks, voice_law_cfg(14217u64, 0x14217a01u64)))
+    let now = host.wall_ms(clk)
+    let mut t = voice_law_join(network, clk, mut srv, 14217u64)?
+    let bi = t.bi
+    let a16: u16 = int.truncate(t.ai)
     let b16: u16 = int.truncate(bi)
     let mut seq = 2u64
 
@@ -13415,44 +13462,40 @@ fn law_nearby_voice_reaches_only_listeners_holding_the_speaker(
     netcode.fow.vis_set(mut srv.fow_engine.matrix, a16, b16, false)
     netcode.fow.vis_set(mut srv.fow_engine.matrix, b16, a16, false)
     let _ = server_step_and_send_tick(mut srv, clk)
-    let _ = voice_law_drain(mut a, clk, host.mono_ns(clk))?
-    let hidden_scope = a.net_cli.baselines.entities[bi].in_scope
-    voice_law_send(mut b, srv.bound_addr, false, seq)?
+    let _ = voice_law_drain(mut t.a, clk, host.mono_ns(clk))?
+    let hidden_scope = t.a.net_cli.baselines.entities[bi].in_scope
+    voice_law_send(mut t.b, srv.bound_addr, false, seq)?
     seq += 1u64
     let _ = server_poll_udp(mut srv, clk, now, 50000000u64, 4u64)
-    let hidden_voice = voice_law_drain(mut a, clk, host.mono_ns(clk))?
+    let hidden_voice = voice_law_drain(mut t.a, clk, host.mono_ns(clk))?
 
     // 2. The hidden speaker's squad radio reaches the squadmate 100 m away, never the enemy.
-    let _ = voice_law_drain(mut c, clk, host.mono_ns(clk))?
-    voice_law_send(mut b, srv.bound_addr, true, seq)?
+    let _ = voice_law_drain(mut t.c, clk, host.mono_ns(clk))?
+    voice_law_send(mut t.b, srv.bound_addr, true, seq)?
     seq += 1u64
     let _ = server_poll_udp(mut srv, clk, now, 50000000u64, 4u64)
-    let squad_mate = voice_law_drain(mut c, clk, host.mono_ns(clk))?
-    let squad_enemy = voice_law_drain(mut a, clk, host.mono_ns(clk))?
+    let squad_mate = voice_law_drain(mut t.c, clk, host.mono_ns(clk))?
+    let squad_enemy = voice_law_drain(mut t.a, clk, host.mono_ns(clk))?
 
     // 3. Fog shows the enemy: scope and voice follow together.
     netcode.fow.vis_set(mut srv.fow_engine.matrix, a16, b16, true)
     netcode.fow.vis_set(mut srv.fow_engine.matrix, b16, a16, true)
     let _ = server_step_and_send_tick(mut srv, clk)
-    let _ = voice_law_drain(mut a, clk, host.mono_ns(clk))?
-    let shown_scope = a.net_cli.baselines.entities[bi].in_scope
-    voice_law_send(mut b, srv.bound_addr, false, seq)?
+    let _ = voice_law_drain(mut t.a, clk, host.mono_ns(clk))?
+    let shown_scope = t.a.net_cli.baselines.entities[bi].in_scope
+    voice_law_send(mut t.b, srv.bound_addr, false, seq)?
     seq += 1u64
     let _ = server_poll_udp(mut srv, clk, now, 50000000u64, 4u64)
-    let shown_voice = voice_law_drain(mut a, clk, host.mono_ns(clk))?
+    let shown_voice = voice_law_drain(mut t.a, clk, host.mono_ns(clk))?
 
     // 4. The visible enemy at either side of 35 m.
     let mut range_ok = true
     for (d, expect) in [(34.5f32, true), (35.5f32, false)] {
-        place_law_capsule(
-            mut srv,
-            bi,
-            default_player_capsule(math3d.vec3.new(x0 + d, ground_y, z), 0.0f32),
-        )
-        voice_law_send(mut b, srv.bound_addr, false, seq)?
+        voice_law_place(mut srv, bi, d)
+        voice_law_send(mut t.b, srv.bound_addr, false, seq)?
         seq += 1u64
         let _ = server_poll_udp(mut srv, clk, now, 50000000u64, 4u64)
-        let got = voice_law_drain(mut a, clk, host.mono_ns(clk))?
+        let got = voice_law_drain(mut t.a, clk, host.mono_ns(clk))?
         let heard = option.is_some(got.voice_from)
         range_ok = range_ok && heard == expect
     }
@@ -13471,4 +13514,173 @@ fn law_nearby_voice_reaches_only_listeners_holding_the_speaker(
         option.is_none(hidden_voice.voice_from),
         "nearby voice from a fog-hidden enemy was relayed to a listener holding no entity for it",
     )
+}
+
+// Steps one tick and reports whether the listener's decoded snapshots hold soldier `e`.
+fn voice_law_tick(
+    mut srv: MatchServer,
+    clk: Clock,
+    mut listener: TestUdpClient,
+    e: u64,
+) -> Result[bool, String] waits {
+    let _ = server_step_and_send_tick(mut srv, clk)
+    let _ = voice_law_drain(mut listener, clk, host.mono_ns(clk))?
+    Ok(listener.net_cli.baselines.entities[e].in_scope)
+}
+
+fn voice_law_expect(mut wrong: String, case: String, expect: bool, got: bool) {
+    if expect != got {
+        wrong = "\(wrong) \(case) heard=\(got);"
+    }
+}
+
+fn voice_law_down(mut srv: MatchServer, pid: u64) {
+    srv.rules.combatants.life_state[pid] = game_rules.LIFE_DOWNED
+    srv.rules.combatants.hp[pid] = 0i32
+    srv.rules.combatants.downed_ticks[
+        pid
+    ] = game_rules.seconds_to_ticks(game_rules.DOWNED_DURATION_S, srv.tick_hz)
+}
+
+fn voice_law_revive(mut srv: MatchServer, pid: u64, east_m: f32) {
+    srv.rules.combatants.life_state[pid] = game_rules.LIFE_ALIVE
+    srv.rules.combatants.hp[pid] = 100i32
+    voice_law_place(mut srv, pid, east_m)
+}
+
+// Nearby voice is relayed only where the client can play it: speaker and listener both alive by
+// the server's life state and strictly inside the 35 m playback range. A downed or dead speaker,
+// or a downed or dead listener, gets no nearby voice even while snapshots still hold the speaker;
+// squad radio keeps reaching a downed squadmate from a downed speaker, cross-team nearby stays
+// open while both are alive, and a smoke-hidden enemy is dropped from scope and voice together.
+@test
+fn law_nearby_voice_needs_living_ends_inside_playable_range(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut srv = result
+        .unwrap(new_match_server(network, clk, tasks, voice_law_cfg(14219u64, 0x14219a01u64)))
+    let mut t = voice_law_join(network, clk, mut srv, 14219u64)?
+    let ai = t.ai
+    let bi = t.bi
+    let ci = t.ci
+    let a16: u16 = int.truncate(ai)
+    let b16: u16 = int.truncate(bi)
+    netcode.fow.vis_set(mut srv.fow_engine.matrix, a16, b16, true)
+    netcode.fow.vis_set(mut srv.fow_engine.matrix, b16, a16, true)
+    let mut seq = 2u64
+    let mut wrong = ""
+    let mut scope_lost = ""
+
+    // 1. Both alive 20 m apart across teams: nearby is heard; squad radio reaches the mate.
+    if !voice_law_tick(mut srv, clk, mut t.a, bi)? {
+        scope_lost = "\(scope_lost) alive"
+    }
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.a, false, seq)?
+    seq += 1u64
+    voice_law_expect(mut wrong, "alive-enemy-near", true, heard)
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.c, true, seq)?
+    seq += 1u64
+    voice_law_expect(mut wrong, "alive-squad", true, heard)
+
+    // 2. Downed speaker: squad only.
+    voice_law_down(mut srv, bi)
+    let downed_scope = voice_law_tick(mut srv, clk, mut t.a, bi)?
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.a, false, seq)?
+    seq += 1u64
+    voice_law_expect(mut wrong, "downed-speaker-near", false, heard)
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.c, true, seq)?
+    seq += 1u64
+    voice_law_expect(mut wrong, "downed-speaker-squad", true, heard)
+
+    // 3. Dead speaker: no nearby voice.
+    game_rules.finalize_death(mut srv.rules, bi)
+    let _ = voice_law_tick(mut srv, clk, mut t.a, bi)?
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.a, false, seq)?
+    seq += 1u64
+    voice_law_expect(mut wrong, "dead-speaker-near", false, heard)
+
+    // 4. Back alive: nearby again.
+    voice_law_revive(mut srv, bi, 20.0f32)
+    if !voice_law_tick(mut srv, clk, mut t.a, bi)? {
+        scope_lost = "\(scope_lost) back"
+    }
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.a, false, seq)?
+    seq += 1u64
+    voice_law_expect(mut wrong, "back-speaker-near", true, heard)
+
+    // 5. Downed listener: no nearby voice; a downed squadmate still hears squad radio.
+    voice_law_down(mut srv, ai)
+    voice_law_down(mut srv, ci)
+    let downed_listener_scope = voice_law_tick(mut srv, clk, mut t.a, bi)?
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.a, false, seq)?
+    seq += 1u64
+    voice_law_expect(mut wrong, "downed-listener-near", false, heard)
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.c, true, seq)?
+    seq += 1u64
+    voice_law_expect(mut wrong, "downed-mate-squad", true, heard)
+
+    // 6. Dead listener, then back alive.
+    game_rules.finalize_death(mut srv.rules, ai)
+    let _ = voice_law_tick(mut srv, clk, mut t.a, bi)?
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.a, false, seq)?
+    seq += 1u64
+    voice_law_expect(mut wrong, "dead-listener-near", false, heard)
+    voice_law_revive(mut srv, ai, 0.0f32)
+    voice_law_revive(mut srv, ci, 120.0f32)
+    if !voice_law_tick(mut srv, clk, mut t.a, bi)? {
+        scope_lost = "\(scope_lost) listener-back"
+    }
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.a, false, seq)?
+    seq += 1u64
+    voice_law_expect(mut wrong, "back-listener-near", true, heard)
+
+    // 7. The client plays nearby voice strictly inside 35 m.
+    for (d, expect) in [(34.5f32, true), (35.0f32, false), (35.5f32, false)] {
+        voice_law_place(mut srv, bi, d)
+        let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.a, false, seq)?
+        seq += 1u64
+        voice_law_expect(mut wrong, "range-\(d)", expect, heard)
+    }
+
+    // 8. Smoke between the two drops the enemy from scope and nearby voice together; squad
+    // radio is untouched.
+    voice_law_place(mut srv, bi, 20.0f32)
+    let smoke_before = voice_law_tick(mut srv, clk, mut t.a, bi)?
+    let cell = PlumeCell(x: 256i32, y: conquest_map.GROUND_TOP_Y + 2i32, z: 96i32)
+    let spawned = option
+        .is_some(plumes_spawn_smoke(
+        mut srv.plumes,
+        srv.map.world,
+        cell,
+        srv.server_tick,
+        srv.tick_hz,
+    ))
+    let mut smoked_scope = true
+    for _ in 0u64 .. 60u64 {
+        smoked_scope = voice_law_tick(mut srv, clk, mut t.a, bi)?
+        if !smoked_scope {
+            break
+        }
+    }
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.a, false, seq)?
+    seq += 1u64
+    voice_law_expect(mut wrong, "smoked-enemy-near", false, heard)
+    let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.c, true, seq)?
+    voice_law_expect(mut wrong, "smoked-squad", true, heard)
+    let refusals = srv.stats.bound_zero_refusals
+    close_match_server(take srv)
+    require(refusals == 0u64, "the voice relay refused bound bytes 0 \(refusals) times")?
+    require(
+        scope_lost == ""
+            && downed_scope
+            && downed_listener_scope, "the listener's snapshots lost the living or downed speaker:\(scope_lost)",
+    )?
+    require(
+        smoke_before
+            && spawned
+            && !smoked_scope, "smoke control failed: in scope before \(smoke_before), plume \(spawned), still in scope \(smoked_scope)",
+    )?
+    require(wrong == "", "nearby voice eligibility is wrong for:\(wrong)")
 }
