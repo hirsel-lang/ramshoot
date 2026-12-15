@@ -6,19 +6,23 @@
 /// Idle, a press waiting for the frame's predicted state, the frag coming up (the slot to return
 /// to, when it started, the predicted tick of the last reload tap), the press sent (the slot to
 /// return to, when it was sent, whether another press asked for a second throw, and the predicted
-/// tick it went out after), or a throw, quick or by hand, waiting on the server's state (the
-/// predicted tick of its press).
+/// tick it went out after), a sent press given up before its shot showed (when it was sent, the
+/// tick it went out after), or a quick throw waiting on the server's state (the predicted tick of
+/// its press).
 pub type QuickThrow: cross =
     ThrowIdle
     | ThrowAsked
     | ThrowReadying(u8, u64, Option[u32])
     | ThrowSent(u8, u64, bool, u32)
+    | ThrowWithdrawn(u64, u32)
     | ThrowLanding(u32)
 
 /// What a frame's picture says about the soldier's own shots: the predicted tick of the newest
-/// shot this life, and the newest tick of the server's state behind the prediction.
+/// shot this life and the weapon it left, and the newest tick of the server's state behind the
+/// prediction.
 pub type ShotWitness {
     shot_tick: Option[u32],
+    shot_weapon: u8,
     server_tick: Option[u32],
 }
 
@@ -28,6 +32,7 @@ pub fn shot_witness(picture: ClientView) -> ShotWitness noalloc {
             Some((tick, _)) => Some(tick),
             None => None,
         },
+        shot_weapon: picture.predicted_shot_weapon,
         server_tick: if picture.clock_est.valid {
             Some(picture.clock_est.newest_tick)
         } else {
@@ -57,19 +62,29 @@ pub fn request_quick_throw(mut input: ControlState) noalloc {
     }
 }
 
-/// Drops a pending throw without touching the selected slot: the player chose a weapon.
+/// Drops a pending quick throw without touching the selected slot: the player chose a weapon. A
+/// frag already fired by hand stays checked.
 pub fn cancel_quick_throw(mut input: ControlState) noalloc {
-    input.quick_throw = ThrowIdle
+    input.quick_throw = withdrawn(input.quick_throw)
 }
 
-/// Drops a pending throw and brings back the weapon held before it.
+/// Drops a pending quick throw and brings back the weapon held before it.
 pub fn abandon_quick_throw(mut input: ControlState) noalloc {
     match input.quick_throw {
         ThrowReadying(prior, _, _) => restore_slot(mut input, prior),
         ThrowSent(prior, _, _, _) => restore_slot(mut input, prior),
         _ => {},
     }
-    input.quick_throw = ThrowIdle
+    input.quick_throw = withdrawn(input.quick_throw)
+}
+
+// A press already sent still makes its shot; that shot is the given-up throw's, not one by hand.
+fn withdrawn(state: QuickThrow) -> QuickThrow noalloc {
+    match state {
+        ThrowSent(_, since, _, after) => ThrowWithdrawn(since, after),
+        ThrowWithdrawn(since, after) => ThrowWithdrawn(since, after),
+        _ => ThrowIdle,
+    }
 }
 
 fn restore_slot(mut input: ControlState, prior: u8) noalloc {
@@ -82,6 +97,7 @@ fn restore_slot(mut input: ControlState, prior: u8) noalloc {
 pub fn quick_throw_pending(input: ControlState) -> bool noalloc {
     match input.quick_throw {
         ThrowIdle => false,
+        ThrowWithdrawn(_, _) => false,
         ThrowLanding(_) => false,
         _ => true,
     }
@@ -95,12 +111,47 @@ fn refuse_quick_throw(mut input: ControlState) noalloc {
     input.throw_refusals = int.wrapping_add(input.throw_refusals, 1u16)
 }
 
+fn shot_after(witness: ShotWitness, after: u32) -> Option[u32] noalloc {
+    match witness.shot_tick {
+        Some(tick) => if tick != after && tick_reached(tick, after) {
+            Some(tick)
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+// Whether a throw pressed at `at` is settled: the server's state reached its tick. One the server
+// did not keep shows no fire cooldown then, and counts one refusal and one rollback.
+fn settle_throw(
+    mut input: ControlState,
+    own: PredictedFrame,
+    witness: ShotWitness,
+    at: u32,
+) -> bool noalloc {
+    let Some(tick) = witness.server_tick else {
+        return false
+    }
+    if !tick_reached(tick, at) {
+        return false
+    }
+    if own.weapon.fire_cooldown_ticks == 0u16
+        && int.wrapping_sub(own.tick, at) < THROW_SETTLE_TICKS {
+        refuse_quick_throw(mut input)
+        input.throw_rollback_ticks[(int.widen(input.throw_rollbacks) : u64) & 3u64] = at
+        input.throw_rollbacks = int.wrapping_add(input.throw_rollbacks, 1u16)
+    }
+    true
+}
+
 /// Advances a quick throw against the frame's predicted soldier, before the frame's command is
 /// taken. Only a living soldier on foot whose gadget is a frag throws; a press with no frag left
 /// counts a refusal for the HUD. Leaving the ground rules (death, a seat, another class) or a
-/// deadline brings the old weapon back. A predicted throw, quick or fired by hand from the frag
-/// slot, that the server's state does not keep, once that state reaches its tick, counts one
-/// refusal and one rollback; leaving the ground rules or choosing a weapon first forgets it.
+/// deadline brings the old weapon back. A predicted throw, quick or fired by hand, that the
+/// server's state does not keep, once that state reaches its tick, counts one refusal and one
+/// rollback. Leaving the ground rules forgets either; choosing a weapon first forgets only a quick
+/// throw.
 pub fn track_quick_throw(
     mut input: ControlState,
     own: PredictedFrame,
@@ -122,15 +173,32 @@ pub fn track_quick_throw(
         None => None,
     }
     input.seen_shot = witness.shot_tick
+    let grounded = afoot && input.frag_class && option.is_some(witness.shot_tick)
+    if let Some(at) = input.manual_throw {
+        if !grounded || settle_throw(mut input, own, witness, at) {
+            input.manual_throw = None
+        }
+    }
+    if let Some(at) = fresh {
+        if grounded && witness.shot_weapon == game_rules.WPN_FRAG_GRENADE {
+            match input.quick_throw {
+                ThrowSent(_, _, _, _) => {},
+                ThrowWithdrawn(_, after) => if option.is_none(shot_after(witness, after)) {
+                    input.manual_throw = Some(at)
+                },
+                _ => {
+                    input.manual_throw = Some(at)
+                },
+            }
+        }
+    }
     match input.quick_throw {
-        ThrowIdle => {
-            if let Some(at) = fresh {
-                if afoot
-                    && input.frag_class
-                    && input.weapon_slot == game_rules.SLOT_GADGET
-                    && row.active_slot == game_rules.SLOT_GADGET {
-                    input.quick_throw = ThrowLanding(at)
-                }
+        ThrowIdle => {},
+        ThrowWithdrawn(since, after) => {
+            if option.is_some(shot_after(witness, after))
+                || !afoot
+                || now - order.min(now, since) > THROW_CONFIRM_NS {
+                input.quick_throw = ThrowIdle
             }
         },
         ThrowAsked => {
@@ -197,14 +265,7 @@ pub fn track_quick_throw(
             }
             // A shot predicted after the press went out is the throw, even when a snapshot
             // already took it back before this frame.
-            let shot = match witness.shot_tick {
-                Some(tick) => if tick != after && tick_reached(tick, after) {
-                    Some(tick)
-                } else {
-                    None
-                },
-                None => None,
-            }
+            let shot = shot_after(witness, after)
             if thrown
                 || option.is_some(shot)
                 || !afoot
@@ -218,19 +279,8 @@ pub fn track_quick_throw(
             }
         },
         ThrowLanding(at) => {
-            if !afoot || !input.frag_class || option.is_none(witness.shot_tick) {
+            if !grounded || settle_throw(mut input, own, witness, at) {
                 input.quick_throw = ThrowIdle
-                return
-            }
-            if let Some(tick) = witness.server_tick {
-                if tick_reached(tick, at) {
-                    input.quick_throw = ThrowIdle
-                    if row.fire_cooldown_ticks == 0u16
-                        && int.wrapping_sub(own.tick, at) < THROW_SETTLE_TICKS {
-                        refuse_quick_throw(mut input)
-                        input.throw_rollbacks = int.wrapping_add(input.throw_rollbacks, 1u16)
-                    }
-                }
             }
         },
     }

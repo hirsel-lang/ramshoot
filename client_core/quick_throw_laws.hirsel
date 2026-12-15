@@ -29,7 +29,7 @@ fn throw_rig(gadget_id: u8, mag: u16, reserve: u16) -> ThrowRig {
         prior: neutral_control_command(),
         pending: neutral_control_command(),
         own: own,
-        witness: ShotWitness(shot_tick: None, server_tick: None),
+        witness: ShotWitness(shot_tick: None, shot_weapon: 0u8, server_tick: None),
         vm: new_hud_model(1u16, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, 60u32, layout).vm,
         now: 0u64,
     )
@@ -252,6 +252,10 @@ type LiveHand {
     holding: u64,
     stalling: u64,
     held: List[Bytes],
+    // Pictures whose last own shot is a frag, and those of them naming another tick than the
+    // press's.
+    frag_pictures: u64,
+    misnamed: u64,
 }
 
 type LiveCase {
@@ -262,8 +266,11 @@ type LiveCase {
     // The throw key stays down, repeating, for the whole case.
     held_key: bool,
     // 0: nothing, 1: choose the first weapon, 2: take a seat, 3: go down, in the frame after
-    // the press while its outcome is unknown.
+    // the press while its outcome is unknown; 4: choose the first weapon a frame later, once a
+    // picture has shown the press.
     reset: u8,
+    // Mouse 1 held from the chosen weapon on.
+    fire_after: bool,
     // An ammo box pulse gives the server one frag, half a second before the press.
     pulse: bool,
     // The frag slot chosen with 3, a frag readied with R if the hand is empty and thrown with
@@ -279,6 +286,10 @@ type LiveOutcome {
     slot: u8,
     // A refusal counted before the server's state reached the press.
     early: bool,
+    // Every rollback counted names the press's own tick, and every picture showing our frag shot
+    // named it too.
+    own_tick: bool,
+    named: bool,
     // Frags the server, the prediction and the HUD hold just before the press.
     server_before: u16,
     predicted_before: u16,
@@ -293,6 +304,7 @@ fn live_case(lose: u64, hold: u64, reverse: bool) -> LiveCase {
         stall: 0u64,
         held_key: false,
         reset: 0u8,
+        fire_after: false,
         pulse: false,
         by_hand: false,
     )
@@ -312,6 +324,19 @@ fn live_frame(
     hand.tick += 1u64
     let now = e2e_now(hand.tick)
     let picture = publish_client_view_core(mut a, new_view_camera(), mut hand.revisions, now)
+    let mut frag_shot = false
+    for i in 0u64 .. picture.audio.count {
+        let at = (picture.audio.head + i) % AUDIO_EVENT_CAPACITY
+        if let Some(EvLocalShot(weapon, _, _)) = picture.audio.slots[at] {
+            frag_shot = weapon == game_rules.WPN_FRAG_GRENADE
+        }
+    }
+    if frag_shot {
+        hand.frag_pictures += 1u64
+        if shot_witness(picture).shot_tick != Some(hand.press_tick) {
+            hand.misnamed += 1u64
+        }
+    }
     track_quick_throw(mut hand.input, picture.own, shot_witness(picture), now)
     let cmd = control_command(hand.input, true)
     if take_control_command(mut hand.input, mut hand.prior, cmd) {
@@ -332,7 +357,9 @@ fn live_frame(
         let mut out: Bytes = list.new()
         let (_, sent) = session_core_build_local_input(mut a, now, raw, press, mut out)?
         if option.is_some(press) {
-            hand.press_tick = sent.tick
+            if hand.press_tick == 0u32 {
+                hand.press_tick = sent.tick
+            }
             hand.presses += 1u64
         }
         let lost = hand.losing != 0u64
@@ -448,6 +475,8 @@ fn live_throws(cases: List[LiveCase], port: u16) -> Result[List[LiveOutcome], St
         holding: 0u64,
         stalling: 0u64,
         held: list.new(),
+        frag_pictures: 0u64,
+        misnamed: 0u64,
     )
     for _ in 0u64 .. 90u64 {
         live_frame(mut host, mut a, mut b, mut hand)?
@@ -478,6 +507,8 @@ fn live_throws(cases: List[LiveCase], port: u16) -> Result[List[LiveOutcome], St
         let refusals_before = hand.input.throw_refusals
         let rollbacks_before = hand.input.throw_rollbacks
         let presses_before = hand.presses
+        let frag_pictures_before = hand.frag_pictures
+        let misnamed_before = hand.misnamed
         if case.by_hand {
             ready_frag_by_hand(mut host, mut a, mut b, mut hand)?
             capture_button(mut hand.input, BIND_MOUSE, true, true, None)
@@ -486,6 +517,12 @@ fn live_throws(cases: List[LiveCase], port: u16) -> Result[List[LiveOutcome], St
         }
         let mut early = false
         let mut reset_done = false
+        let mut since_press = 0u64
+        let reset_at: u64 = if case.reset == 4u8 {
+            2u64
+        } else {
+            1u64
+        }
         for _ in 0u64 .. 240u64 {
             let refusals = hand.input.throw_refusals
             live_frame(mut host, mut a, mut b, mut hand)?
@@ -498,16 +535,26 @@ fn live_throws(cases: List[LiveCase], port: u16) -> Result[List[LiveOutcome], St
                 early = true
             }
             if case.by_hand {
-                capture_button(mut hand.input, BIND_MOUSE, false, true, None)
+                capture_button(
+                    mut hand.input,
+                    BIND_MOUSE,
+                    case.fire_after && reset_done,
+                    true,
+                    None,
+                )
             } else if case.held_key {
                 input_key(mut hand.input, G, true)
             } else {
                 input_key(mut hand.input, G, false)
             }
-            if hand.press_tick != 0u32 && !reset_done {
+            if hand.press_tick != 0u32 {
+                since_press += 1u64
+            }
+            if since_press == reset_at && !reset_done {
                 reset_done = true
                 match case.reset {
                     1u8 => input_key(mut hand.input, 2u32, true),
+                    4u8 => input_key(mut hand.input, 2u32, true),
                     2u8 => {
                         let _ = e2e_seat_pilot(mut host, a_id)?
                     },
@@ -529,6 +576,14 @@ fn live_throws(cases: List[LiveCase], port: u16) -> Result[List[LiveOutcome], St
         require(list.len(hand.held) == 0u64, "setup: snapshots were still held at the end")?
         let refusals = hand.input.throw_refusals - refusals_before
         let rollbacks = hand.input.throw_rollbacks - rollbacks_before
+        let mut own_tick = true
+        for k in 0u16 .. rollbacks {
+            let n: u64 = int.widen(rollbacks_before + k)
+            own_tick = own_tick && hand.input.throw_rollback_ticks[n & 3u64] == hand.press_tick
+        }
+        if case.fire_after {
+            capture_button(mut hand.input, BIND_MOUSE, false, true, None)
+        }
         if case.by_hand {
             input_key(mut hand.input, 2u32, true)
             for _ in 0u64 .. 60u64 {
@@ -545,6 +600,9 @@ fn live_throws(cases: List[LiveCase], port: u16) -> Result[List[LiveOutcome], St
                 presses: hand.presses - presses_before,
                 slot: hand.prior.levels.weapon_slot,
                 early: early,
+                own_tick: own_tick,
+                named: hand.frag_pictures > frag_pictures_before
+                    && hand.misnamed == misnamed_before,
                 server_before: server_before,
                 predicted_before: predicted_before,
                 hud_before: hud_before,
@@ -555,7 +613,7 @@ fn live_throws(cases: List[LiveCase], port: u16) -> Result[List[LiveOutcome], St
 }
 
 fn live_text(o: LiveOutcome) -> String {
-    "landed=\(o.landed) refusals=\(o.refusals) rollbacks=\(o.rollbacks) presses=\(o.presses) slot=\(o.slot) early=\(o.early) server=\(o.server_before) predicted=\(o.predicted_before) hud=\(o.hud_before)"
+    "landed=\(o.landed) refusals=\(o.refusals) rollbacks=\(o.rollbacks) presses=\(o.presses) slot=\(o.slot) early=\(o.early) own_tick=\(o.own_tick) named=\(o.named) server=\(o.server_before) predicted=\(o.predicted_before) hud=\(o.hud_before)"
 }
 
 @test
@@ -764,4 +822,63 @@ fn law_a_frag_thrown_by_hand_settles_like_a_quick_throw() -> Result[(), String] 
             && o[1].presses
                 == 1u64, "after it the prediction and HUD must hold both frags and a throw by hand land once: \(live_text(o[1]))",
     )
+}
+
+// 0: 1 pressed before a picture shows the throw, 1: after, 2: with its snapshots held and
+// delivered newest first, 3: with Mouse 1 then held on the rifle.
+fn chosen_after_hand_case(lose: u64, variant: u16) -> LiveCase {
+    let mut case = live_case(lose, 0u64, false)
+    case.by_hand = true
+    case.reset = if variant == 1u16 {
+        4u8
+    } else {
+        1u8
+    }
+    if variant == 2u16 {
+        case.hold = 30u64
+        case.reverse = true
+    }
+    case.fire_after = variant == 3u16
+    case
+}
+
+// A weapon chosen right after a frag thrown by hand, before or after a picture shows the throw,
+// late or reordered snapshots, or the rifle firing next: a lost press still counts one refusal and
+// one rollback of that very press once its tick is in, and a kept one neither. The choice stands.
+@test
+fn law_a_weapon_chosen_after_a_throw_by_hand_still_settles_it() -> Result[(), String] {
+    for variant in 0u16 .. 4u16 {
+        let o = live_throws(
+            [chosen_after_hand_case(1u64, variant), chosen_after_hand_case(0u64, variant)],
+            42200u16 + variant * 4u16,
+        )?
+        let fired: u64 = if variant == 3u16 {
+            1u64
+        } else {
+            0u64
+        }
+        require(
+            o[0].landed == 0u16
+                && o[0].refusals == 1u16
+                && o[0].rollbacks == 1u16
+                && o[0].own_tick
+                && o[0].named
+                && o[0].presses == 1u64 + fired
+                && !o[0].early
+                && o[0].slot
+                    == game_rules
+                        .SLOT_PRIMARY, "a lost throw by hand with a weapon chosen next must count one refusal and one rollback of its press: variant=\(variant) \(live_text(o[0]))",
+        )?
+        require(
+            o[1].landed == 1u16
+                && o[1].refusals == 0u16
+                && o[1].rollbacks == 0u16
+                && o[1].named
+                && o[1].presses == 1u64 + fired
+                && o[1].slot
+                    == game_rules
+                        .SLOT_PRIMARY, "a kept throw by hand with a weapon chosen next must count neither: variant=\(variant) \(live_text(o[1]))",
+        )?
+    }
+    Ok(())
 }

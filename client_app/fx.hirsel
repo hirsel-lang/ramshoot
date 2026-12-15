@@ -107,7 +107,19 @@ pub type FxEvent: cross {
     hi: math3d.Vec3,
     cells: u32,
     seed: u32,
+    // FX_LOCAL_FIRE only: the predicted tick of the shot, when the picture shows which it was.
+    shot_tick: Option[u32],
 }
+
+// One of our predicted frags in flight: its shot's predicted tick, its legs' seed and the shot's
+// time.
+type LocalFrag: cross {
+    tick: u32,
+    seed: u32,
+    shot_s: f32,
+}
+
+const FX_LOCAL_FRAGS: u64 = 4u64
 
 const FX_LIGHT_WRECK_BASE: u64 = 0u64
 
@@ -147,9 +159,10 @@ pub type Effects {
     tick_hz: u32,
     // Switchable player flashlight cone state (clipped via 1 CPU DDA query per frame).
     flashlight_on: bool,
-    // The newest predicted frag's flight (its legs' seed and the shot's time), and the throws the
-    // server did not keep that were already taken back.
-    local_frag: Option[(u32, f32)],
+    // Our newest predicted frags in flight, the next one to replace, and the throws the server
+    // did not keep that were already taken back.
+    local_frags: Inline[Option[LocalFrag], 4],
+    local_frag_next: u64,
     rollbacks: u16,
 }
 
@@ -234,7 +247,8 @@ pub fn new_effects() -> Effects {
         dropped: 0u64,
         tick_hz: 120u32,
         flashlight_on: false,
-        local_frag: None,
+        local_frags: [None; 4],
+        local_frag_next: 0u64,
         rollbacks: 0u16,
     )
 }
@@ -251,10 +265,33 @@ fn fx_queue_weapon(
     t: f32,
     weapon_id: u8,
 ) noalloc {
+    fx_queue_shot(mut fx, kind, pos, dir, t, weapon_id, None)
+}
+
+fn fx_queue_shot(
+    mut fx: Effects,
+    kind: u32,
+    pos: math3d.Vec3,
+    dir: math3d.Vec3,
+    t: f32,
+    weapon_id: u8,
+    shot_tick: Option[u32],
+) noalloc {
     let zero = math3d.vec3.zero()
     if !list.push_within(
         mut fx.events,
-        FxEvent(kind, pos, dir, time_s: t, weapon_id, lo: zero, hi: zero, cells: 0u32, seed: 0u32),
+        FxEvent(
+            kind,
+            pos,
+            dir,
+            time_s: t,
+            weapon_id,
+            lo: zero,
+            hi: zero,
+            cells: 0u32,
+            seed: 0u32,
+            shot_tick: shot_tick,
+        ),
     ) {
         fx.dropped += 1u64
     }
@@ -280,6 +317,7 @@ fn fx_queue_explosion(
             hi: zero,
             cells: 0u32,
             seed: 0u32,
+            shot_tick: None,
         ),
     ) {
         fx.dropped += 1u64
@@ -299,6 +337,7 @@ fn fx_queue_impact(mut fx: Effects, hit: client_core.ShotImpact, t: f32) noalloc
             hi: hit.pos,
             cells: int.widen(hit.material),
             seed: 0u32,
+            shot_tick: None,
         ),
     ) {
         fx.dropped += 1u64
@@ -318,6 +357,7 @@ fn fx_queue_glass(mut fx: Effects, glass: client_core.GlassBreak, t: f32) noallo
             hi: glass.hi,
             cells: glass.cells,
             seed: glass.seed,
+            shot_tick: None,
         ),
     ) {
         fx.dropped += 1u64
@@ -621,26 +661,44 @@ const FX_FRAG_COLOR: u32 = 0xff2c3238u32
 // The longest frag flight `tracer_path` draws: 16 legs of 1/8 s.
 const FX_FRAG_FLIGHT_S: f32 = 2.0f32
 
-/// Takes the newest predicted frag's flight off screen once for each throw the server did not
-/// keep, so it never flies on beside the frag back in hand.
-pub fn fx_take_throw_rollbacks(mut fx: Effects, rollbacks: u16) noalloc {
-    if rollbacks == fx.rollbacks {
-        return
+/// Takes each predicted frag the server did not keep off screen once, so it never flies on beside
+/// the frag back in hand. `ticks` holds the press tick of each of the newest four rollbacks at its
+/// count modulo four; only the flight of that very shot goes.
+pub fn fx_take_throw_rollbacks(mut fx: Effects, rollbacks: u16, ticks: Inline[u32, 4]) noalloc {
+    let behind = int.wrapping_sub(rollbacks, fx.rollbacks)
+    let mut k = if behind > 4u16 {
+        behind - 4u16
+    } else {
+        0u16
+    }
+    while k < behind {
+        let n = int.wrapping_add(fx.rollbacks, k)
+        fx_take_local_frag(mut fx, ticks[(int.widen(n) : u64) & 3u64])
+        k += 1u16
     }
     fx.rollbacks = rollbacks
-    let Some((seed, shot_s)) = fx.local_frag else {
-        return
-    }
-    fx.local_frag = None
-    for i in 0u64 .. FX_COMBAT {
-        let p = fx.particles[i]
-        if p.kind == FX_TRACER
-            && p.color == FX_FRAG_COLOR
-            && p.seed == seed
-            && float.ge(p.birth, shot_s)
-            && float.le(p.birth, shot_s + FX_FRAG_FLIGHT_S) {
-            fx.particles[i].life = 0.0f32
+}
+
+fn fx_take_local_frag(mut fx: Effects, tick: u32) noalloc {
+    for j in 0u64 .. FX_LOCAL_FRAGS {
+        let Some(frag) = fx.local_frags[j] else {
+            continue
         }
+        if frag.tick != tick {
+            continue
+        }
+        fx.local_frags[j] = None
+        for i in 0u64 .. FX_COMBAT {
+            let p = fx.particles[i]
+            if p.kind == FX_TRACER
+                && p.color == FX_FRAG_COLOR
+                && p.seed == frag.seed
+                && float.ge(p.birth, frag.shot_s)
+                && float.le(p.birth, frag.shot_s + FX_FRAG_FLIGHT_S) {
+                fx.particles[i].life = 0.0f32
+            }
+        }
+        return
     }
 }
 
@@ -1717,7 +1775,12 @@ fn fx_prepare(
             if event.weapon_id == game_rules.WPN_FRAG_GRENADE {
                 // A seed no other spawn shares tags our frag's legs.
                 let _ = fx_rand(mut fx)
-                fx.local_frag = Some((fx.seed, event.time_s))
+                if let Some(tick) = event.shot_tick {
+                    fx.local_frags[
+                        fx.local_frag_next % FX_LOCAL_FRAGS
+                    ] = Some(LocalFrag(tick: tick, seed: fx.seed, shot_s: event.time_s))
+                    fx.local_frag_next += 1u64
+                }
                 fx_spawn_from_pool(mut fx, event, pool, cam.pos_m)
                 let _ = fx_rand(mut fx)
                 continue
@@ -1976,11 +2039,21 @@ fn fx_observe_events(
     tick_hz: u32,
     stance: u8,
     client_tick: u32,
+    shot_tick: Option[u32],
 ) {
     let received = ring.count + ring.dropped - previous
     let n = order.min(received, ring.count)
     let t = float.narrow(estimated_tick) / (float.from_int(tick_hz) : f32)
     fx.tick_hz = tick_hz
+    // The picture names its newest predicted shot, so only the last local shot it carries is
+    // known to be that one.
+    let mut last_local = n
+    for i in 0u64 .. n {
+        let at = (ring.head + ring.count - n + i) % client_core.AUDIO_EVENT_CAPACITY
+        if let Some(client_core.EvLocalShot(..)) = ring.slots[at] {
+            last_local = i
+        }
+    }
     for i in 0u64 .. n {
         let at = (ring.head + ring.count - n + i) % client_core.AUDIO_EVENT_CAPACITY
         let Some(event) = ring.slots[at] else {
@@ -1990,7 +2063,12 @@ fn fx_observe_events(
             EvLocalShot(weapon_id, pos, dir) => {
                 let eye = math3d.vec3.new(pos.x, pos.y + server.stance_eye_height_m(stance), pos.z)
                 scene.shot_sequence = Some(client_tick)
-                fx_queue_weapon(mut fx, FX_LOCAL_FIRE, eye, dir, t, weapon_id)
+                let tick = if i == last_local {
+                    shot_tick
+                } else {
+                    None
+                }
+                fx_queue_shot(mut fx, FX_LOCAL_FIRE, eye, dir, t, weapon_id, tick)
             },
             EvRemoteShot(
                 _,
@@ -2038,6 +2116,7 @@ fn law_weapon_fx_emit_distinct_particles() -> Result[(), String] {
             hi: eye,
             cells: 0u32,
             seed: 0u32,
+            shot_tick: None,
         )
         if let Error(_) = bound bytes 0 {
             fx_spawn_from_pool(mut fx, event, pool, eye)
@@ -2090,8 +2169,9 @@ fn live_frag_legs(fx: Effects) -> u64 noalloc {
     legs
 }
 
-// Our frag the server never threw leaves the sky once, at its rollback. A remote frag thrown in
-// the same frame keeps flying, and so does a later frag of ours until its own rollback.
+// Our frag the server never threw leaves the sky once, at the rollback of its own press. A remote
+// frag thrown in the same frame keeps flying, and so do a newer frag of ours, one whose press the
+// picture could not name, and every frag when the rolled-back press was never shown.
 @test
 fn law_a_rolled_back_frag_leaves_the_sky_and_others_keep_flying() -> Result[(), String] {
     let mut fx = new_effects()
@@ -2112,30 +2192,63 @@ fn law_a_rolled_back_frag_leaves_the_sky_and_others_keep_flying() -> Result[(), 
     )
     let dir = math3d.vec3.unit_x()
     let away = math3d.vec3.new(6.0f32, 2.25f32, 2.25f32)
+    let mut ticks = [0u32; 4]
     fx_queue_weapon(mut fx, FX_FLASH, away, dir, 1.0f32, game_rules.WPN_FRAG_GRENADE)
     fx_prepare_view(mut fx, pool, cam, scene, iv, 1.0f32)
     let remote = live_frag_legs(fx)
     fx_queue_weapon(mut fx, FX_FLASH, away, dir, 1.0f32, game_rules.WPN_FRAG_GRENADE)
-    fx_queue_weapon(mut fx, FX_LOCAL_FIRE, eye, dir, 1.0f32, game_rules.WPN_FRAG_GRENADE)
+    fx_queue_shot(
+        mut fx,
+        FX_LOCAL_FIRE,
+        eye,
+        dir,
+        1.0f32,
+        game_rules.WPN_FRAG_GRENADE,
+        Some(100u32),
+    )
     fx_prepare_view(mut fx, pool, cam, scene, iv, 1.0f32)
     let thrown = live_frag_legs(fx)
-    fx_take_throw_rollbacks(mut fx, 1u16)
+    ticks[0u64] = 100u32
+    fx_take_throw_rollbacks(mut fx, 1u16, ticks)
     let kept = live_frag_legs(fx)
     if remote == 0u64 || thrown <= 2u64 * remote || kept != 2u64 * remote {
         return Error(
             "a rollback must take back only our frag: remote=\(remote) thrown=\(thrown) kept=\(kept)",
         )
     }
-    fx_queue_weapon(mut fx, FX_LOCAL_FIRE, eye, dir, 1.0f32, game_rules.WPN_FRAG_GRENADE)
+    let ours = thrown - kept
+    fx_queue_shot(
+        mut fx,
+        FX_LOCAL_FIRE,
+        eye,
+        dir,
+        1.0f32,
+        game_rules.WPN_FRAG_GRENADE,
+        Some(200u32),
+    )
     fx_prepare_view(mut fx, pool, cam, scene, iv, 1.0f32)
     let again = live_frag_legs(fx)
-    fx_take_throw_rollbacks(mut fx, 1u16)
+    fx_take_throw_rollbacks(mut fx, 1u16, ticks)
     let once = live_frag_legs(fx)
-    fx_take_throw_rollbacks(mut fx, 2u16)
-    let second = live_frag_legs(fx)
-    if again != thrown || once != thrown || second != kept {
+    fx_queue_shot(mut fx, FX_LOCAL_FIRE, eye, dir, 1.0f32, game_rules.WPN_FRAG_GRENADE, None)
+    fx_prepare_view(mut fx, pool, cam, scene, iv, 1.0f32)
+    let unnamed = live_frag_legs(fx)
+    ticks[1u64] = 150u32
+    fx_take_throw_rollbacks(mut fx, 2u16, ticks)
+    let unshown = live_frag_legs(fx)
+    if again != thrown || once != thrown || unnamed != thrown + ours || unshown != unnamed {
         return Error(
-            "each rollback must take back one frag once: again=\(again) once=\(once) second=\(second)",
+            "a rollback must take back no other frag, nor one already taken: again=\(again) once=\(once) unnamed=\(unnamed) unshown=\(unshown)",
+        )
+    }
+    ticks[2u64] = 200u32
+    fx_take_throw_rollbacks(mut fx, 3u16, ticks)
+    let second = live_frag_legs(fx)
+    fx_take_throw_rollbacks(mut fx, 3u16, ticks)
+    let still = live_frag_legs(fx)
+    if second != thrown || still != thrown {
+        return Error(
+            "each rollback must take back its own frag once: second=\(second) still=\(still)",
         )
     }
     Ok(())
