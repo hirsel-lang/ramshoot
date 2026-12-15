@@ -22,6 +22,101 @@ pub fn host_tick(
     (server.server_step_and_send_tick(mut srv, clk), now)
 }
 
+// One cadence window, normally one second. The last window of a bounded run may be shorter.
+type TickStats: cross {
+    samples: u64,
+    p50_ns: u64,
+    p99_ns: u64,
+    max_ns: u64,
+    overruns: u64,
+    max_lateness_ns: u64,
+    max_datagram_bytes: u64,
+    max_movement_ns: u64,
+    max_movement_worker_ns: u64,
+    max_gameplay_ns: u64,
+    max_snapshots_ns: u64,
+    max_snapshot_worker_ns: u64,
+    max_udp_ns: u64,
+}
+
+fn empty_tick_stats() -> TickStats noalloc {
+    TickStats(
+        samples: 0u64,
+        p50_ns: 0u64,
+        p99_ns: 0u64,
+        max_ns: 0u64,
+        overruns: 0u64,
+        max_lateness_ns: 0u64,
+        max_datagram_bytes: 0u64,
+        max_movement_ns: 0u64,
+        max_movement_worker_ns: 0u64,
+        max_gameplay_ns: 0u64,
+        max_snapshots_ns: 0u64,
+        max_snapshot_worker_ns: 0u64,
+        max_udp_ns: 0u64,
+    )
+}
+
+type TickWindow {
+    durations: List[u64],
+    stats: TickStats,
+}
+
+fn tick_window(hz: u64) -> TickWindow {
+    TickWindow(durations: list.with_capacity(hz), stats: empty_tick_stats())
+}
+
+// As in the UDP soak, completion after the next cadence slot counts as a missed deadline.
+// Include wake-up delay in lateness, but measure work only from the actual start.
+fn record_tick(
+    mut window: TickWindow,
+    report: server.HotTickReport,
+    started: u64,
+    finished: u64,
+    next_deadline: u64,
+) noalloc {
+    assert(list.push_within(mut window.durations, finished - started))
+    if finished > next_deadline {
+        window.stats.overruns += 1u64
+        record_peak(mut window.stats.max_lateness_ns, finished - next_deadline)
+    }
+    record_peak(mut window.stats.max_datagram_bytes, report.max_datagram_bytes)
+    record_peak(mut window.stats.max_movement_ns, report.movement_ns)
+    record_peak(mut window.stats.max_movement_worker_ns, report.movement_worker_ns)
+    record_peak(mut window.stats.max_gameplay_ns, report.gameplay_ns)
+    record_peak(mut window.stats.max_snapshots_ns, report.snapshots_ns)
+    record_peak(mut window.stats.max_snapshot_worker_ns, report.snapshot_worker_ns)
+    record_peak(mut window.stats.max_udp_ns, report.udp_ns)
+}
+
+fn record_peak(mut peak: u64, value: u64) noalloc {
+    peak = order.max(peak, value)
+}
+
+fn finish_window(mut window: TickWindow) -> TickStats {
+    list.sort_ordered(mut window.durations)
+    let n = list.len(window.durations)
+    let mut stats = replace(mut window.stats, empty_tick_stats())
+    stats.samples = n
+    stats.p50_ns = window.durations[(n - 1u64) / 2u64]
+    stats.p99_ns = window.durations[(n * 99u64 + 99u64) / 100u64 - 1u64]
+    stats.max_ns = window.durations[n - 1u64]
+    list.clear(mut window.durations)
+    stats
+}
+
+type RoomPublisher: send {
+    slot: Latest[Option[MatchSnapshot]],
+    listed: bool,
+}
+
+type MatchSnapshot: cross {
+    listed: bool,
+    match_id: u64,
+    status: server.MatchStatus,
+    stats: TickStats,
+}
+
 // Budget of a match hosted on its own task: one lead unit, no shard workers, up to 30 humans and
 // 30 population. A 30/30 match does not start at 128 MiB.
 pub const MATCH_HOST_BYTES: u64 = 201326592u64
@@ -70,6 +165,7 @@ type HostJob: send {
     stop: Receiver[()],
     status: Latest[server.MatchStatus],
     ready: Sender[Result[HostOpened, String]],
+    telemetry: Option[RoomPublisher],
 }
 
 fn drive_hosted_match(take job: HostJob) waits {
@@ -85,6 +181,7 @@ fn drive_hosted_match(take job: HostJob) waits {
         stop: take stop,
         status: take status,
         ready: take ready,
+        telemetry: take telemetry,
     ) = take job
     let mut srv = match server.new_match_server(network, clock, tasks, take config) {
         Ok(take opened) => take opened,
@@ -118,6 +215,7 @@ fn drive_hosted_match(take job: HostJob) waits {
     )
     let _ = take ready
     let hz: u64 = int.widen(srv.tick_hz)
+    let mut window = tick_window(hz)
     let start = host.mono_ns(clock)
     let mut tick = 0u64
     loop {
@@ -126,15 +224,36 @@ fn drive_hosted_match(take job: HostJob) waits {
             _ => break,
         }
         tick += 1u64
-        let (report, _) = host_tick(mut srv, seats, gateway, clock, tick_deadline(start, tick, hz))
+        let (
+            report,
+            now,
+        ) = host_tick(mut srv, seats, gateway, clock, tick_deadline(start, tick, hz))
         if !report.bound_zero_ok {
             break
         }
+        record_tick(
+            mut window,
+            report,
+            now,
+            host.mono_ns(clock),
+            tick_deadline(start, tick + 1u64, hz),
+        )
         // A vanished human frees its seat, as on the primary match. The lobby reads the counts
         // once a second, off the tick.
         if tick % hz == 0u64 {
             server.expire_idle_peers(mut srv, host.mono_ns(clock), PEER_IDLE_NS)
-            latest.publish(status, arc.new(server.match_status(srv)))
+            let live = server.match_status(srv)
+            latest.publish(status, arc.new(live))
+            let stats = finish_window(mut window)
+            if let Some(publisher) = telemetry {
+                let snapshot = MatchSnapshot(
+                    listed: publisher.listed,
+                    match_id: srv.match_id,
+                    status: live,
+                    stats: stats,
+                )
+                latest.publish(publisher.slot, arc.new(Some(snapshot)))
+            }
         }
     }
     server.close_match_server(take srv)
@@ -171,6 +290,18 @@ pub fn spawn_hosted_match(
     policy: server.SeatPolicy,
     bots: u16,
 ) -> Result[HostStart, String] {
+    spawn_match(network, clk, tasks, take config, policy, bots, None)
+}
+
+fn spawn_match(
+    network: Net,
+    clk: Clock,
+    tasks: Tasks,
+    take config: server.MatchServerConfig,
+    policy: server.SeatPolicy,
+    bots: u16,
+    take telemetry: Option[RoomPublisher],
+) -> Result[HostStart, String] {
     let (
         take seat_calls,
         take seat_inbox,
@@ -200,6 +331,7 @@ pub fn spawn_hosted_match(
         stop: take stopped,
         status: latest.handle(status),
         ready: take ready,
+        telemetry: take telemetry,
     )
     let Ok(
         take worker,

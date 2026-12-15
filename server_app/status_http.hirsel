@@ -18,8 +18,13 @@ type LobbyPolicy {
 
 const SQUAD_IDLE_MS: u64 = 1800000u64
 
+type StatusSnapshot: shareable + send {
+    primary: MatchSnapshot,
+    rooms: List[MatchSnapshot],
+}
+
 type StatusState: send {
-    snapshot: Latest[server.MatchStatus],
+    snapshot: Latest[StatusSnapshot],
     identity: Arc[StatusIdentity],
     lobby: Sender[LobbyMessage],
     trust_fly_client_ip: fn(Ip) -> bool,
@@ -38,7 +43,8 @@ type StatusJob: send {
 
 type StatusHttp {
     addr: Addr,
-    snapshot: Latest[server.MatchStatus],
+    snapshot: Latest[StatusSnapshot],
+    room_ticks: List[Latest[Option[MatchSnapshot]]],
     activity: Receiver[()],
     lobby_calls: Sender[LobbyMessage],
     job: Task[()],
@@ -142,7 +148,8 @@ fn append_match_fields(
 // Opens the server list with the official match as its first row; the lobby adds its rooms and
 // closes the list.
 fn append_official_server(mut json: String, state: StatusState) {
-    let live = latest.read(state.snapshot)
+    let snapshot = latest.read(state.snapshot)
+    let live = snapshot.primary.status
     string.push(
         mut json,
         "{\"servers\":[{\"name\":\"RAMSHOOT OFFICIAL #1\",\"mode\":\"CONQUEST\",\"status\":\"online\",",
@@ -154,13 +161,44 @@ fn append_official_server(mut json: String, state: StatusState) {
     string.push(mut json, "}")
 }
 
+fn append_tick_stats(mut json: String, stats: TickStats) {
+    string.push(mut json, ",\"tick_stats\":{")
+    json_number(mut json, "samples", stats.samples)
+    string.push(mut json, ",")
+    json_number(mut json, "p50_ns", stats.p50_ns)
+    string.push(mut json, ",")
+    json_number(mut json, "p99_ns", stats.p99_ns)
+    string.push(mut json, ",")
+    json_number(mut json, "max_ns", stats.max_ns)
+    string.push(mut json, ",")
+    json_number(mut json, "overruns", stats.overruns)
+    string.push(mut json, ",")
+    json_number(mut json, "max_lateness_ns", stats.max_lateness_ns)
+    string.push(mut json, ",")
+    json_number(mut json, "max_datagram_bytes", stats.max_datagram_bytes)
+    string.push(mut json, ",")
+    json_number(mut json, "max_movement_ns", stats.max_movement_ns)
+    string.push(mut json, ",")
+    json_number(mut json, "max_movement_worker_ns", stats.max_movement_worker_ns)
+    string.push(mut json, ",")
+    json_number(mut json, "max_gameplay_ns", stats.max_gameplay_ns)
+    string.push(mut json, ",")
+    json_number(mut json, "max_snapshots_ns", stats.max_snapshots_ns)
+    string.push(mut json, ",")
+    json_number(mut json, "max_snapshot_worker_ns", stats.max_snapshot_worker_ns)
+    string.push(mut json, ",")
+    json_number(mut json, "max_udp_ns", stats.max_udp_ns)
+    string.push(mut json, "}")
+}
+
 fn status_route(
     _req: std.http.Request,
     _scratch: Region,
     mut _body: std.http.Responder,
     state: StatusState,
 ) -> Result[std.http.Outcome, std.http.HandlerError] {
-    let live = latest.read(state.snapshot)
+    let snapshot = latest.read(state.snapshot)
+    let live = snapshot.primary.status
     let mut json = string.from("{\"app\":\"ramshoot\",")
     append_match_fields(mut json, state.identity, listing(state, live), live)
     string.push(mut json, ",")
@@ -169,7 +207,24 @@ fn status_route(
     string.push(mut json, "\(live.tickets_a)")
     string.push(mut json, ",\"tickets_b\":")
     string.push(mut json, "\(live.tickets_b)")
-    string.push(mut json, "}")
+    append_tick_stats(mut json, snapshot.primary.stats)
+    string.push(mut json, ",\"rooms\":[")
+    for i in 0u64 .. list.len(snapshot.rooms) {
+        if i != 0u64 {
+            string.push(mut json, ",")
+        }
+        let room = snapshot.rooms[i]
+        string.push(mut json, "{")
+        // Unlisted rooms contribute timings without disclosing their match IDs.
+        if room.listed {
+            json_number(mut json, "match_id", room.match_id)
+            string.push(mut json, ",")
+        }
+        json_number(mut json, "server_tick", int.widen(room.status.tick))
+        append_tick_stats(mut json, room.stats)
+        string.push(mut json, "}")
+    }
+    string.push(mut json, "]}")
     json_reply(200u16, take json)
 }
 
@@ -289,7 +344,15 @@ fn start_status_http(
     ) = host.listen(network, addr, int.narrow(STATUS_CONNECTIONS)) else {
         return Error("could not bind the status HTTP listener")
     }
+    let mut room_ticks: List[Latest[Option[MatchSnapshot]]] = list.new()
+    let mut publishers: List[Latest[Option[MatchSnapshot]]] = list.new()
+    for _ in opts.room_ports {
+        let slot: Latest[Option[MatchSnapshot]] = latest.new(arc.new(None))
+        list.push(mut publishers, latest.handle(slot))
+        list.push(mut room_ticks, take slot)
+    }
     let rooms = RoomConfig(
+        telemetry: take publishers,
         ports: clone(opts.room_ports),
         bind_ip: opts.bind_addr.ip,
         endpoint_host: endpoint_host(endpoint),
@@ -321,7 +384,13 @@ fn start_status_http(
         take activity_tx,
     )?
     let lobby_calls = channel.sender(calls)
-    let snapshot = latest.new(arc.new(initial))
+    let primary = MatchSnapshot(
+        listed: true,
+        match_id: opts.match_id,
+        status: initial,
+        stats: empty_tick_stats(),
+    )
+    let snapshot = latest.new(arc.new(StatusSnapshot(primary: primary, rooms: list.new())))
     let identity = arc
         .new(StatusIdentity(
         site_region: clone(opts.site_region),
@@ -355,6 +424,7 @@ fn start_status_http(
     Ok(StatusHttp(
         addr: local_addr,
         snapshot: take snapshot,
+        room_ticks: take room_ticks,
         activity: take activity_rx,
         lobby_calls: take lobby_calls,
         job: take job,

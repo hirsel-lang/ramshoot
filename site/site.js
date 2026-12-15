@@ -42,15 +42,28 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)');
   poll();
 }
 
-// Release age, from the build-time stamp.
+// Keep the build stamp when GitHub is unavailable or hasn't published a newer release.
 {
-  const released = Date.parse($('released').dateTime);
-  if (released) {
+  const time = $('released'), stamp = Date.parse(time.dateTime) || 0;
+  const showAge = (released) => {
     const days = Math.round((Date.now() - released) / 864e5),
       rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
     $('age').textContent =
       days < 60 ? rtf.format(-days, 'day') : rtf.format(-Math.round(days / 30), 'month');
-  }
+  };
+  if (stamp) showAge(stamp);
+  fetch('https://api.github.com/repos/hirsel-lang/ramshoot/releases/latest')
+    .then((response) => response.ok && response.json())
+    .then(({ tag_name: tag, published_at: date }) => {
+      if (!tag || !(Date.parse(date) > stamp)) return;
+      const link = time.closest('a');
+      link.href = 'https://github.com/hirsel-lang/ramshoot/releases/tag/' + encodeURIComponent(tag);
+      link.querySelector('b').textContent = tag;
+      time.dateTime = date;
+      time.textContent = new Date(date).toLocaleDateString('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
+      showAge(Date.parse(date));
+    })
+    .catch(() => {});
 }
 
 // Install: one command for both systems; the tabs pick the direct download.
