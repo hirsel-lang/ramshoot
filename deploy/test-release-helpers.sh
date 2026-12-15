@@ -319,6 +319,135 @@ else
     cat "$work/q-fail-fast/out" >&2
 fi
 
+# --- 5. signed compile cache ---------------------------------------------------------
+# Only main's writer signs, the key never reaches argv or outlives the step, a key that is
+# not the named builder writes nothing, readers trust that builder alone, and a restored
+# depot that is not a bounded export of it is discarded before Hirsel reads it.
+cbin="$work/cbin"
+mkdir -p "$cbin"
+cat > "$cbin/hirsel" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_ARGV"
+cfg="$XDG_CONFIG_HOME/hirsel/config.hcfg"
+id=$(printf 'b%.0s' {1..64})
+case "$1 $2" in
+    "cache info")
+        grep -qF "trusted: [\"$STUB_PUB\"]" "$cfg" || id=$(printf 'c%.0s' {1..64})
+        signer=null
+        if key=$(sed -n 's/.*signing_key: Some("\(.*\)").*/\1/p' "$cfg") && [[ -n $key ]]; then
+            [[ $(cat "$key") == good-key ]] && signer="\"$id\"" || signer="\"$(printf 'd%.0s' {1..64})\""
+        fi
+        printf '{"v":2,"exit":0,"result":{"export_key":"hirsel-hpack-53-c0-k1","restore_prefix":"hirsel-hpack-53-c0-","signer":%s,"trusted_builders":["%s"]}}\n' "$signer" "$id" ;;
+    "cache export")
+        [[ $STUB_EXPORT == empty ]] && exit 0
+        mkdir -p "$3/m/p" "$3/m/c/$id"
+        printf pack > "$3/m/p/$(printf 'e%.0s' {1..64})"
+        printf cat > "$3/m/c/$id/$(printf 'f%.0s' {1..64})" ;;
+    "test "*) printf '{"v":2,"exit":0,"outcome":{"kind":"Linked"}}\n' ;;
+    *) exit 97 ;;
+esac
+SH
+chmod +x "$cbin/hirsel"
+pub=$(printf 'a%.0s' {1..64})
+builder=$(printf 'b%.0s' {1..64})
+good_b64=$(printf good-key | base64)
+# cache <case> <command> [VAR=value...]: runs release-cache.sh like its workflow step.
+cache() {
+    local name=$1 cmd=$2 dir="$work/c-$1"
+    shift 2
+    mkdir -p "$dir/tmp"
+    : > "$dir/argv"
+    touch "$dir/out" "$dir/summary"
+    (cd "$root" && env HIRSEL="$cbin/hirsel" STUB_ARGV="$dir/argv" STUB_PUB="$pub" STUB_EXPORT=full \
+        RAMSHOOT_CACHE_ROOT="$dir/root" RUNNER_TEMP="$dir/tmp" GITHUB_OUTPUT="$dir/out" \
+        GITHUB_STEP_SUMMARY="$dir/summary" RUNNER_OS=Linux RUNNER_ARCH=X64 GITHUB_RUN_ID=7 \
+        GITHUB_RUN_ATTEMPT=1 GITHUB_REPOSITORY=hirsel-lang/ramshoot GITHUB_EVENT_NAME=workflow_dispatch \
+        GITHUB_REF=refs/heads/main CACHE_ROW=fleet-control CACHE_PUBLIC_KEY="$pub" CACHE_TRUSTED="$builder" \
+        CACHE_EXPORT_KEY=hirsel-hpack-53-c0-k1 QUALIFY_SPECS=fleet_control CACHE_MATCHED_KEY=restored \
+        "$@" bash deploy/release-cache.sh "$cmd") > "$dir/log" 2>&1
+}
+out() { sed -n "s/^$2=//p" "$work/c-$1/out" | tail -1; }
+
+if cache reader configure && [[ $(out reader enabled) == true ]] &&
+   grep -qF "trusted: [\"$pub\"]," "$work/c-reader/root/reader/hirsel/config.hcfg" &&
+   grep -qxF '        signing_key: None,' "$work/c-reader/root/reader/hirsel/config.hcfg" &&
+   grep -qxF '        trusted_testers: [],' "$work/c-reader/root/reader/hirsel/config.hcfg" &&
+   grep -qxF '        trusted_checkers: [],' "$work/c-reader/root/reader/hirsel/config.hcfg"; then
+    pass 'readers trust only the named builder and hold no signing key'
+else
+    fail 'readers trust only the named builder and hold no signing key'; cat "$work/c-reader/log" >&2
+fi
+if cache injected configure CACHE_PUBLIC_KEY="$pub\"], trusted_testers: [\"$pub" &&
+   [[ $(out injected enabled) == false && ! -e $work/c-injected/root/reader ]]; then
+    pass 'a malformed public key turns the cache off'
+else
+    fail 'a malformed public key turns the cache off'
+fi
+for ref in refs/heads/feature refs/pull/1/merge; do
+    if ! cache "ref-${ref//\//-}" sign CACHE_SIGNING_KEY_B64="$good_b64" GITHUB_REF="$ref" &&
+       [[ ! -s $work/c-ref-${ref//\//-}/argv ]]; then
+        pass "$ref cannot sign the compile cache"
+    else
+        fail "$ref cannot sign the compile cache"
+    fi
+done
+if cache signed sign CACHE_SIGNING_KEY_B64="$good_b64" && [[ $(out signed saved) == true ]] &&
+   grep -q -- '--link-only' "$work/c-signed/argv" &&
+   ! grep -qF -e "$good_b64" -e good-key "$work/c-signed/argv" &&
+   [[ -z $(ls -A "$work/c-signed/tmp") ]]; then
+    pass 'main signs a link-only build without the key in argv or on disk afterwards'
+else
+    fail 'main signs a link-only build without the key in argv or on disk afterwards'; cat "$work/c-signed/log" >&2
+fi
+if cache impostor sign CACHE_SIGNING_KEY_B64="$(printf other-key | base64)" &&
+   [[ $(out impostor saved) == false ]] && ! grep -q -- '--link-only' "$work/c-impostor/argv" &&
+   [[ -z $(ls -A "$work/c-impostor/tmp") ]]; then
+    pass 'a key that is not the named builder writes nothing'
+else
+    fail 'a key that is not the named builder writes nothing'
+fi
+if cache unbounded sign CACHE_SIGNING_KEY_B64="$good_b64" STUB_EXPORT=empty &&
+   [[ $(out unbounded saved) == false ]]; then
+    pass 'an export the byte bound left empty is not saved'
+else
+    fail 'an export the byte bound left empty is not saved'
+fi
+
+# restored <case> [VAR=value...] < setup: a sound export, altered by the setup commands.
+restored() {
+    local name=$1 depot="$work/c-$1/root/depot"
+    shift
+    mkdir -p "$depot/m/p" "$depot/m/c/$builder"
+    printf pack > "$depot/m/p/$(printf 'e%.0s' {1..64})"
+    printf cat > "$depot/m/c/$builder/$(printf 'f%.0s' {1..64})"
+    (cd "$depot" && bash -e)
+    cache "$name" check "$@"
+}
+if restored sound <<< ':' && [[ -n $(ls -A "$work/c-sound/root/depot") ]]; then
+    pass 'a sound restored depot is kept'
+else
+    fail 'a sound restored depot is kept'
+fi
+discarded=(
+    "stray:printf x > m/p/notes"
+    "untrusted:mkdir m/c/$(printf 'c%.0s' {1..64}) && printf cat > m/c/$(printf 'c%.0s' {1..64})/$(printf 'f%.0s' {1..64})"
+    "symlink:ln -s /etc/passwd m/p/$(printf '0%.0s' {1..64})"
+    "packless:rm m/p/*"
+)
+for variant in "${discarded[@]}"; do
+    label=${variant%%:*}
+    if restored "$label" <<< "${variant#*:}" && [[ -z $(ls -A "$work/c-$label/root/depot") ]]; then
+        pass "a restored depot is discarded: $label"
+    else
+        fail "a restored depot is discarded: $label"
+    fi
+done
+if restored oversized RAMSHOOT_CACHE_MAX_BYTES=4 <<< ':' && [[ -z $(ls -A "$work/c-oversized/root/depot") ]]; then
+    pass 'a restored depot is discarded: oversized'
+else
+    fail 'a restored depot is discarded: oversized'
+fi
+
 if (( failures )); then
     printf '%d release helper law(s) failed\n' "$failures" >&2
     exit 1

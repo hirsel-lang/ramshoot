@@ -178,6 +178,20 @@ fi
 
 HIRSEL=$(command -v -- "${HIRSEL:-hirsel}")
 
+# Builds each spec's member laws in release mode without running them, for the signed
+# compile cache writer (deploy/release-cache.sh).
+if [[ "${1:-}" == "--link-only" ]]; then
+    shift
+    for spec in "$@"; do
+        if ! report=$("$HIRSEL" test "${spec%%:*}" "${COMMON_ARGS[@]}" --release --locked --link-only --json) ||
+           ! jq -e '.v == 2 and .exit == 0 and .outcome.kind == "Linked"' >/dev/null <<< "$report"; then
+            printf '%s\n%s link-only build failed\n' "$report" "$spec" >&2
+            exit 1
+        fi
+    done
+    exit 0
+fi
+
 # Parallel shards can draw HTTP 429 from the package registry while --list fetches the
 # closure, before any law runs. Only that refusal earns one more listing, after the
 # registry's retry delay when it gives one of at most LIST_RETRY_MAX_DELAY seconds, or a

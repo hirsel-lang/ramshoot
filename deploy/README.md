@@ -84,5 +84,47 @@ with the `VERSION` file inside the installed bundle to skip a current install.
 
 `bash deploy/test-release-helpers.sh` checks the qualify matrix guard, the
 publish gate, the fail-fast job matrix with and without macOS, the law run's
-release flags and unstarted-law report, and the listing retry, against stub `gh`, `git` and `hirsel` commands, without reaching GitHub
-or the registry.
+release flags and unstarted-law report, the listing retry and the signed compile
+cache's trust and key handling, against stub `gh`, `git` and `hirsel` commands,
+without reaching GitHub or the registry.
+
+### Signed compile cache
+
+Qualify rows marked `cache: true` (now `fleet-control` and `server-app`, the
+slowest members whose laws need no foreign grant) share release compile products
+through a Hirsel file depot kept in the Actions cache. `deploy/release-cache.sh`
+runs each stage. Every row restores the newest entry for its row, toolchain,
+lock and builder key. Hirsel then uses only entries signed by the one builder
+key the repository names. It trusts no tester or checker, so every law still
+runs fresh. A main `workflow_dispatch` row also runs a signed link-only build
+before qualification, exports the products (at most 1 GiB) and saves them under
+a new key. Signing happens only in that step, and the qualification step never
+sees the key. Each cache row's job summary reports the restored entry, the
+entries received from the builder, the export size and the step times. Compare
+those with earlier runs before marking more rows.
+
+It is off until the repository is configured:
+
+- Repository variable `RAMSHOOT_CACHE_PUBLIC_KEY`: the builder's Ed25519 public
+  key as 64 lowercase hex digits. Rows read the cache only while it is set.
+  Unset it to turn the cache off.
+- Environment `ramshoot-cache-main`, limited to the `main` branch with no
+  required reviewers, holding the secret `RAMSHOOT_CACHE_SIGNING_KEY_B64`: the
+  matching private key as base64 PKCS#8 DER. Only main's cache rows enter it.
+  Keep this key out of repository and organization secrets, and never use a
+  developer's `store.key`.
+
+To make or rotate a key pair, keep the private key off shared disks:
+
+```bash
+openssl genpkey -algorithm ed25519 -outform DER -out builder.pk8
+openssl pkey -inform DER -in builder.pk8 -pubout -outform DER | tail -c 32 | xxd -p -c 64
+base64 -w0 builder.pk8   # paste into the environment secret, then delete builder.pk8
+```
+
+A new key changes every cache key, so the next main dispatch starts cold. A
+missing, malformed or mismatched setting only produces a warning and a cold
+compile; it never fails qualification. A restored entry with unexpected files,
+an untrusted signer or more than 1 GiB is discarded. Hirsel rejects any product
+whose signature or digest does not check. To drop a bad entry, delete it under
+Actions → Caches (keys start `ramshoot-hpack-1-`).
