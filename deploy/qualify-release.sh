@@ -178,6 +178,33 @@ fi
 
 HIRSEL=$(command -v -- "${HIRSEL:-hirsel}")
 
+# Parallel shards can draw HTTP 429 from the package registry while --list fetches the
+# closure, before any law runs. Only that refusal earns one more listing, after the
+# registry's retry delay when it gives one of at most LIST_RETRY_MAX_DELAY seconds, or a
+# short jittered pause when it gives none. Prints the delay; fails for anything else.
+LIST_RETRY_MAX_DELAY=60
+registry_rate_limit_delay() {
+    jq -ser --argjson max "$LIST_RETRY_MAX_DELAY" --argjson jitter $((RANDOM % 11)) '
+        "^fetching https://pkg\\.hirsel\\.ai/c/[0-9a-f]{64}\\.zst: HTTP 429$" as $refusal |
+        select(length == 1) | .[0] |
+        select(
+            .v == 2 and .command == "test" and .exit == 2 and .exit_class == "invalid" and
+            .outcome == {kind: "Invalid", effect: "none"} and .result == null and
+            .error.code == "invalid_input" and .error.exit_class == "invalid" and
+            (.error.message | test($refusal)) and
+            (.diagnostics | length == 1) and
+            .diagnostics[0].severity == "error" and .diagnostics[0].kind == "input" and
+            .diagnostics[0].code == "invalid_input" and
+            .diagnostics[0].message == .error.message
+        ) |
+        .error.retry |
+        if .kind == "none" then 10 + $jitter
+        elif .kind == "after" and (.after_seconds | type == "number" and . >= 0 and . <= $max and floor == .)
+        then .after_seconds
+        else empty end
+    ' 2>/dev/null
+}
+
 run_member_laws() {
     local spec=$1
     local member=$spec shard_idx="" shard_total=""
@@ -193,8 +220,16 @@ run_member_laws() {
         fi
     fi
 
-    local list_json list_status=0
+    local list_json list_status=0 delay
     list_json=$("$HIRSEL" test "$member" "${COMMON_ARGS[@]}" --locked --list --json) || list_status=$?
+    if (( list_status != 0 )) && delay=$(registry_rate_limit_delay <<< "$list_json"); then
+        printf '%s\n' "$list_json" >&2
+        printf '%s listing was rate limited by the package registry; listing once more in %ds\n' \
+            "$spec" "$delay" >&2
+        sleep "$delay"
+        list_status=0
+        list_json=$("$HIRSEL" test "$member" "${COMMON_ARGS[@]}" --locked --list --json) || list_status=$?
+    fi
     if (( list_status != 0 )); then
         printf '%s\n' "$list_json" >&2
         printf '%s qualification failed while listing tests\n' "$spec" >&2

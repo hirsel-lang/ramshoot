@@ -63,7 +63,12 @@ with the `VERSION` file inside the installed bundle to skip a current install.
    run takes as long as its slowest shard, since the builds (measured at 5 to 10
    minutes) no longer wait for qualification. That is an estimated 30 minutes,
    projected from earlier runs' job timings rather than measured on a run with
-   this layout, and shard compile times vary between runs. The bundles upload before
+   this layout, and shard compile times vary between runs. The shards and builds
+   share one fail-fast matrix, so the first failed job cancels every running and
+   queued job and the run fails within minutes. If a shard gets HTTP 429 from
+   `pkg.hirsel.ai` while listing its laws, before any law has run, it lists once
+   more after a short pause (or after the registry's own delay, when that is at
+   most 60 seconds). Nothing else is retried. The bundles upload before
    the shards finish, so a run's artifacts are qualified only once the whole run
    has succeeded. The `version` input fills each bundle's `VERSION` file and the
    app's `CFBundleShortVersionString`; the macOS job also builds the
@@ -75,5 +80,7 @@ with the `VERSION` file inside the installed bundle to skip a current install.
    tag that points elsewhere, writes `SHA256SUMS.txt` over both tarballs and the
    disk image, and creates the release as latest.
 
-`bash deploy/test-release-helpers.sh` checks the qualify matrix guard and the
-publish gate against stub `gh` and `git` commands, without reaching GitHub.
+`bash deploy/test-release-helpers.sh` checks the qualify matrix guard, the
+publish gate, the fail-fast job matrix with and without macOS, and the listing
+retry, against stub `gh`, `git` and `hirsel` commands, without reaching GitHub
+or the registry.
