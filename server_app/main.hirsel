@@ -317,6 +317,7 @@ fn run_rotated_primary(
     match_id: u64,
     spec: game_rules.MatchSpec,
     endpoint: String,
+    stop: Receiver[()],
 ) -> Result[PrimaryTickExit, String] waits {
     let config = build_primary_config(opts, rnd, key, match_id, spec)
     let mut srv = match server.new_match_server(network, clk, tasks, config) {
@@ -359,7 +360,7 @@ fn run_rotated_primary(
                     )),
                 )
             }
-            run_ticks(mut srv, clk, out, opts, match_id, http, seat_inbox, gw_inbox)
+            run_ticks(mut srv, clk, out, opts, match_id, http, seat_inbox, gw_inbox, stop)
         },
         Error(take message) => Error(take message),
     }
@@ -375,6 +376,7 @@ fn run_server(
     tasks: Tasks,
     out: Stdout,
     err: Stderr,
+    stop: Receiver[()],
 ) -> Result[server.MatchStatus, String] waits {
     // Tickets are signed with a key random to this boot; only this server's lobby can mint them.
     let mut key: Bytes = list.with_capacity(32u64)
@@ -502,7 +504,7 @@ fn run_server(
     }
     string.push(mut line, "\n")
     let _ = stdout.write(out, line)
-    let first = run_ticks(mut srv, clk, out, opts, opts.match_id, http, seat_inbox, gw_inbox)
+    let first = run_ticks(mut srv, clk, out, opts, opts.match_id, http, seat_inbox, gw_inbox, stop)
     server.close_match_server(take srv)
     let mut current_id = opts.match_id
     let mut current_spec = initial_spec
@@ -548,6 +550,7 @@ fn run_server(
             current_id,
             current_spec,
             endpoint,
+            stop,
         ) {
             Ok(PrimaryRotate(status, rotated_spec, rotated_fallback)) => {
                 final_result = Ok(status)
@@ -582,6 +585,7 @@ fn run_ticks(
     http: Option[StatusHttp],
     seats: Receiver[server.SeatRequest],
     gateway: Receiver[server.GatewayRequest],
+    stop: Receiver[()],
 ) -> Result[PrimaryTickExit, String] waits {
     let hz: u64 = int.widen(opts.tick_hz)
     let mut window = tick_window(hz)
@@ -596,6 +600,10 @@ fn run_ticks(
         let (rep, now) = host_tick(mut srv, seats, gateway, clk, tick_deadline(start, tick, hz))
         if !rep.bound_zero_ok {
             return Error("match tick refused its allocation bound")
+        }
+        if let Ok(()) = channel.try_receive(stop) {
+            let _ = stdout.write(out, "stop signal received; stopping\n")
+            return Ok(PrimaryDone(server.match_status(srv)))
         }
         record_tick(mut window, rep, now, host.mono_ns(clk), tick_deadline(start, tick + 1u64, hz))
         let done = tick == opts.max_ticks
@@ -662,6 +670,17 @@ fn run_ticks(
     }
 }
 
+type HostStop: send {
+    process: Process,
+    to: Sender[()]
+}
+
+fn wait_for_host_stop(take stop: HostStop) -> () waits {
+    let HostStop(process: process, to: take to) = take stop
+    host.stopped(process)
+    let _ = channel.send(to, ())
+}
+
 fn print_error(err: Stderr, message: String) waits {
     let mut line = string.with_capacity(128u64)
     string.push(mut line, "ramshoot-server: ")
@@ -679,6 +698,7 @@ pub fn main(
     tasks: Tasks,
     out: Stdout,
     err: Stderr,
+    process: Process,
 ) -> Result[(), Exit] waits {
     if args.len(argv) == 1u64 && option.unwrap(args.get(argv, 0u64)) == "--help" {
         let _ = stdout.write(out, USAGE)
@@ -708,7 +728,17 @@ pub fn main(
             net.push_ip(mut opts.udp_ipv4, opts.bind_addr.ip)
         }
     }
-    match run_server(opts, network, clk, rnd, tasks, out, err) {
+    let (to, take stop): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let mut watcher = task.spawn(
+        tasks,
+        bytes 4096u64,
+        HostStop(process: process, to: take to),
+        wait_for_host_stop,
+    )
+    let outcome = run_server(opts, network, clk, rnd, tasks, out, err, stop)
+    task.cancel(mut watcher)
+    let _ = task.join(take watcher)
+    match outcome {
         Ok(_) => Ok(()),
         Error(message) => {
             print_error(err, message)
