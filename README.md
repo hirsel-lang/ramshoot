@@ -65,7 +65,15 @@ To run a dedicated match and the local interactive homepage, start the server an
 ./target/ramshoot-client --connect http://127.0.0.1:8080
 ```
 
-Run `python3 site/build.py` to build the landing page and icons into `target/site/srv`. Each push to `main` that touches the site deploys it with `.github/workflows/site.yml`; see `deploy/README.md`.
+Build the landing page and icons into `target/site/srv`, then serve that directory on port 8080:
+
+```sh
+hirsel run site_build --locked
+hirsel build site_server --locked -o target/site/ramshoot-site
+(cd target/site/srv && ../ramshoot-site --http-bind 127.0.0.1:8080)
+```
+
+Each push to `main` that touches the site deploys it with `.github/workflows/site.yml`; see `deploy/README.md`.
 
 On the Ramshoot build host, set `HIRSEL=/workspace/code/ramshoot-toolchain/CURRENT/hirsel`
 to use the pinned toolchain. Run the tests from the repository root.

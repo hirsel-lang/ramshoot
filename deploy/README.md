@@ -23,15 +23,21 @@ its dedicated IPv4 allocation.
 ## Site
 
 The landing page and icons are a separate Fly app, `hirsel-ramshoot-site`
-(Caddy, `deploy/site`). The game server answers every GET it does not route itself
-with `fly-replay: app=hirsel-ramshoot-site`, and Fly Proxy replays the request to
-the site app, so the site shares the `ramshoot.hirsel.ai` origin with the lobby
-and `/status.json`, and a site deploy never restarts a match. The page points
-players to the desktop downloads in the latest GitHub release.
+(`deploy/site`). `site_build` assembles the page, icons and `install.sh` into
+`target/site/srv`, and `site_server` serves that tree from a `scratch` image: it
+reads the tree once at startup and answers only exact paths from it, sends the
+page with `no-store` and its Content-Security-Policy, answers everything else
+with `must-revalidate` and an ETag, gzips text when the client accepts it, and
+redirects `/play` and everything below it to `/`. The game server answers every
+GET it does not route itself with `fly-replay: app=hirsel-ramshoot-site`, and Fly
+Proxy replays the request to the site app, so the site shares the
+`ramshoot.hirsel.ai` origin with the lobby and `/status.json`, and a site deploy
+never restarts a match. The page points players to the desktop downloads in the
+latest GitHub release.
 `.github/workflows/site.yml` runs `deploy/deploy-site.sh` on each push to `main`
-that touches `site/`, the brand assets or the site deploy files, using the
-`FLY_SITE_API_TOKEN` deploy token scoped to the site app, then checks that
-`ramshoot.hirsel.ai` serves the new `index.html` and `/install.sh`.
+that touches `site/`, the brand assets, the two site packages or the site deploy
+files, using the `FLY_SITE_API_TOKEN` deploy token scoped to the site app, then
+checks that `ramshoot.hirsel.ai` serves the new `index.html` and `/install.sh`.
 
 `deploy/site/install.sh` is the install and update command
 (`curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh`). It resolves the latest

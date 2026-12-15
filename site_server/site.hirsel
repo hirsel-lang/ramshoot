@@ -1,0 +1,306 @@
+// The landing page, icons and install.sh for hirsel-ramshoot-site. The game server
+// replays every page path it does not route itself to this app with fly-replay.
+//
+// The served tree is read once at startup. A request path is looked up by exact match
+// in that table and never joined to a filesystem path, so no request reaches a file
+// outside the tree.
+
+const SITE_CONNECTIONS: u64 = 256u64
+
+const FILE_MAX: u64 = 8388608u64
+
+// Content-Security-Policy for the landing page. connect-src admits /status.json and the
+// GitHub releases API.
+const PAGE_CSP: String =
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self' data:; manifest-src 'self'; connect-src 'self' https://api.github.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+type Asset: shareable + send {
+    path: String,
+    media: Bytes,
+    page: bool,
+    identity: Arc[Bytes],
+    identity_tag: Bytes,
+    gzip: Option[Arc[Bytes]],
+    gzip_tag: Bytes,
+}
+
+type Site: shareable + send {
+    assets: List[Asset],
+}
+
+fn media_type(path: String) -> Bytes {
+    let ext = match std.path.extension(path) {
+        Some(ext) => clone(ext),
+        None => string.from(""),
+    }
+    if path == "/install.sh" || ext == "txt" {
+        return b"text/plain; charset=utf-8"
+    }
+    match ext {
+        "html" => b"text/html; charset=utf-8",
+        "js" => b"text/javascript; charset=utf-8",
+        "css" => b"text/css; charset=utf-8",
+        "json" => b"application/json",
+        "webmanifest" => b"application/manifest+json",
+        "svg" => b"image/svg+xml",
+        "png" => b"image/png",
+        "ico" => b"image/x-icon",
+        _ => b"application/octet-stream",
+    }
+}
+
+fn compressible(media: Bytes) -> bool {
+    !std.http1.equal_ascii(media, b"image/png")
+        && !std.http1.equal_ascii(media, b"application/octet-stream")
+}
+
+fn entity_tag(data: Bytes, suffix: String) -> Bytes {
+    let digest = std.sha256.hash(data)
+    let mut tag: Bytes = list.with_capacity(24u64)
+    list.push(mut tag, 34u8)
+    std.hex.append_from(
+        mut tag,
+        8u64,
+        fn(i: u64) -> u8 {
+            digest[i]
+        },
+    )
+    list.append(mut tag, string.as_bytes(suffix))
+    list.push(mut tag, 34u8)
+    tag
+}
+
+// Adds one file at its request path ("/index.html", "/icons/favicon.svg"). A text asset
+// also keeps a gzip encoding when it saves at least a tenth of the bytes.
+pub fn add_asset(mut assets: List[Asset], take path: String, take data: Bytes) {
+    let media = media_type(path)
+    let page = path == "/index.html"
+    let identity_tag = entity_tag(data, "")
+    let mut gzip: Option[Arc[Bytes]] = None
+    if compressible(media) {
+        let mut packed: Bytes = list.with_capacity(list.len(data))
+        std.flate.encode(mut packed, Gzip, data, option.unwrap(std.flate.checked_level(9u8)))
+        if list.len(packed) * 10u64 <= list.len(data) * 9u64 {
+            gzip = Some(arc.new(take packed))
+        }
+    }
+    let gzip_tag = entity_tag(data, "-gz")
+    list.push(
+        mut assets,
+        Asset(
+            path: take path,
+            media: take media,
+            page: page,
+            identity: arc.new(take data),
+            identity_tag: take identity_tag,
+            gzip: take gzip,
+            gzip_tag: take gzip_tag,
+        ),
+    )
+}
+
+pub fn site(take assets: List[Asset]) -> Result[Site, String] {
+    if !list.any(
+        assets,
+        fn(a: Asset) -> bool {
+            a.path == "/index.html"
+        },
+    ) {
+        return Error("the site has no index.html")
+    }
+    Ok(Site(assets: take assets))
+}
+
+// Reads every regular file below root into the table. Links and other entries are
+// refused so the table holds exactly the published tree.
+pub fn load(root: Dir) -> Result[Site, String] waits {
+    let mut assets: List[Asset] = list.with_capacity(32u64)
+    let mut walker = std.dir.walk(root, None)
+    loop {
+        let entry = match std.dir.next(mut walker) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Error(_) => return Error("could not list the site directory"),
+        }
+        match entry.kind {
+            Directory => continue,
+            File => {},
+            _ => {
+                let mut message = string.from("refusing non-file site entry ")
+                string.push(mut message, entry.name)
+                return Error(message)
+            },
+        }
+        let mut data: Bytes = list.with_capacity(0u64)
+        if let Error(_) = std.file.read_bounded(root, mut data, entry.name, FILE_MAX) {
+            let mut message = string.from("could not read site file ")
+            string.push(mut message, entry.name)
+            return Error(message)
+        }
+        let mut path = string.from("/")
+        string.push(mut path, entry.name)
+        add_asset(mut assets, take path, take data)
+    }
+    site(take assets)
+}
+
+fn find(s: Site, path: String) -> Option[View[Asset]] in s {
+    for asset in s.assets {
+        if asset.path == path {
+            return Some(asset)
+        }
+    }
+    None
+}
+
+fn common_fields(mut reply: std.http.Response) -> Result[(), std.http.HandlerError] {
+    std.http.header(mut reply, b"Strict-Transport-Security", b"max-age=31536000")?
+    std.http.header(mut reply, b"X-Content-Type-Options", b"nosniff")?
+    std.http.header(mut reply, b"Referrer-Policy", b"no-referrer")?
+    Ok(())
+}
+
+fn not_found() -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.http.response(404u16, b"404 page not found\n", false)?
+    std.http.header(mut reply, b"Content-Type", b"text/plain; charset=utf-8")?
+    std.http.header(mut reply, b"Cache-Control", b"no-store")?
+    common_fields(mut reply)?
+    Ok(Reply(take reply))
+}
+
+fn redirect_home() -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.http.response(301u16, b"", false)?
+    std.http.header(mut reply, b"Location", b"/")?
+    std.http.header(mut reply, b"Cache-Control", b"public, max-age=3600")?
+    common_fields(mut reply)?
+    Ok(Reply(take reply))
+}
+
+fn wants_gzip(req: std.http.Request) -> bool {
+    let mut weights = std.http1.encoding_weights()
+    let mut i = 0u64
+    while let Some(value) = std.http.field_at(req, b"Accept-Encoding", i) {
+        std.http1.accept_encoding(mut weights, value)
+        i += 1u64
+    }
+    std.http1.wants_gzip(weights)
+}
+
+fn matches_tag(req: std.http.Request, tag: Bytes) -> bool {
+    let mut i = 0u64
+    while let Some(value) = std.http.field_at(req, b"If-None-Match", i) {
+        if std.http1.contains(value, tag) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn reply_asset(
+    req: std.http.Request,
+    asset: Asset,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let (body, tag, gzipped) = match asset.gzip {
+        Some(packed) if wants_gzip(req) => (arc.share(packed), clone(asset.gzip_tag), true),
+        _ => (arc.share(asset.identity), clone(asset.identity_tag), false),
+    }
+    let mut reply = if matches_tag(req, tag) {
+        std.http.response(304u16, b"", false)?
+    } else {
+        std.http.response_shared(200u16, take body, false)?
+    }
+    if std.http.response_status(reply) == 200u16 {
+        std.http.header(mut reply, b"Content-Type", clone(asset.media))?
+        if gzipped {
+            std.http.header(mut reply, b"Content-Encoding", b"gzip")?
+        }
+    }
+    if option.is_some(asset.gzip) {
+        std.http.header(mut reply, b"Vary", b"Accept-Encoding")?
+    }
+    std.http.header(mut reply, b"ETag", take tag)?
+    if asset.page {
+        std.http.header(mut reply, b"Cache-Control", b"no-store")?
+        std.http.header(
+            mut reply,
+            b"Content-Security-Policy",
+            string.into_bytes(string.from(PAGE_CSP)),
+        )?
+    } else {
+        std.http.header(mut reply, b"Cache-Control", b"public, max-age=0, must-revalidate")?
+    }
+    common_fields(mut reply)?
+    Ok(Reply(take reply))
+}
+
+pub fn respond(req: std.http.Request, s: Site) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let Ok(raw) = string.from_utf8(clone(std.http.path(req))) else {
+        return not_found()
+    }
+    if raw == "/play" || std.string.starts_with(raw, "/play/") {
+        return redirect_home()
+    }
+    let path = if raw == "/" {
+        "/index.html"
+    } else {
+        raw
+    }
+    match find(s, path) {
+        Some(asset) => reply_asset(req, asset),
+        None => not_found(),
+    }
+}
+
+fn site_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    s: Arc[Site],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    respond(req, s)
+}
+
+pub fn routes() -> std.router.Router[Arc[Site]] {
+    let mut builder: std.router.Builder[Arc[Site]] = std.router.builder()
+    result.unwrap(std.router.add(mut builder, "GET", "/", std.router.raw(site_route)))
+    result.unwrap(std.router.add(mut builder, "GET", "/{path...}", std.router.raw(site_route)))
+    result.unwrap(std.router.build(take builder))
+}
+
+pub fn listen(network: Net, addr: Addr) -> Result[(Listener, Addr), String] waits {
+    match host.listen(network, addr, int.narrow(SITE_CONNECTIONS)) {
+        Ok(bound) => Ok(bound),
+        Error(_) => Error("could not bind the site HTTP listener"),
+    }
+}
+
+pub fn serve(
+    take listener: Listener,
+    take s: Site,
+    clk: Clock,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let mut listeners: List[Listener] = list.with_capacity(1u64)
+    list.push(mut listeners, take listener)
+    let mut cfg = std.http.defaults()
+    cfg.sockets_max = SITE_CONNECTIONS
+    cfg.conns_max = SITE_CONNECTIONS
+    cfg.http_max = SITE_CONNECTIONS
+    cfg.ip_sockets_max = SITE_CONNECTIONS
+    cfg.body_max = 0u64
+    cfg.body_inline = 0u64
+    match std.http.serve(
+        Listeners(take listeners, None),
+        clk,
+        tasks,
+        err,
+        take cfg,
+        routes(),
+        arc.new(take s),
+    ) {
+        Ok(_) => Ok(()),
+        Error(_) => Error("the site HTTP listener stopped"),
+    }
+}

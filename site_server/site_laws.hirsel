@@ -1,0 +1,248 @@
+type LawReply {
+    status: u16,
+    // The head after the status line, ending in "\r\n", so a field is "\r\nName: value\r\n".
+    head: String,
+    body: Bytes,
+}
+
+type LawJob: send {
+    listener: Listener,
+    site: Site,
+    clock: Clock,
+    tasks: Tasks,
+    errors: Stderr,
+}
+
+fn law_serve(take job: LawJob) waits {
+    let LawJob(listener: take listener, site: take s, clock, tasks, errors) = take job
+    let _ = serve(take listener, take s, clock, tasks, errors)
+}
+
+fn law_index() -> Bytes {
+    let mut page = string.from("<!doctype html><title>Ramshoot</title>")
+    for _ in 0u64 .. 64u64 {
+        string.push(mut page, "<p>Breach the hall, hold the flag.</p>")
+    }
+    string.into_bytes(take page)
+}
+
+fn law_start(
+    network: Net,
+    clk: Clock,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(Addr, Task[()]), String] waits {
+    let mut assets: List[Asset] = list.with_capacity(4u64)
+    add_asset(mut assets, "/index.html", law_index())
+    add_asset(mut assets, "/install.sh", clone(b"#!/bin/sh\nset -eu\necho install\n"))
+    add_asset(mut assets, "/icons/mark.png", clone(b"\x89PNG\r\n\x1a\nnot compressed"))
+    let s = site(take assets)?
+    let (take listener, addr) = listen(network, Addr(ip: net.LOCALHOST_V4, port: 0u16))?
+    let job = task.spawn(
+        tasks,
+        bytes 67108864u64,
+        LawJob(listener: take listener, site: take s, clock: clk, tasks: tasks, errors: err),
+        law_serve,
+    )
+    Ok((addr, take job))
+}
+
+fn law_get(
+    network: Net,
+    clk: Clock,
+    addr: Addr,
+    path: String,
+    extra: String,
+) -> Result[LawReply, String] waits {
+    let mut request = string.from("GET ")
+    string.push(mut request, path)
+    string.push(mut request, " HTTP/1.1\r\nHost: ramshoot.hirsel.ai\r\nConnection: close\r\n")
+    string.push(mut request, extra)
+    string.push(mut request, "\r\n")
+    let deadline = At(clk, host.mono_ns(clk) + 5000000000u64)
+    let Ok(take sock) = host.connect(network, addr, deadline) else {
+        return Error("loopback connect failed")
+    }
+    let (take reader, take writer) = net.split(take sock)
+    let mut input = take reader
+    let mut output = take writer
+    let wire = string.as_bytes(request)
+    let mut sent = 0u64
+    while sent < list.len(wire) {
+        let Ok(
+            n,
+        ) = host.send_pair(mut output, list.slice(wire, sent, list.len(wire)), b"", deadline) else {
+            return Error("loopback send failed")
+        }
+        if n == 0u64 {
+            return Error("loopback closed while sending")
+        }
+        sent += n
+    }
+    let mut buf: Bytes = list.with_capacity(65536u64)
+    loop {
+        let Ok(n) = host.recv_bounded(mut input, mut buf, 65536u64 - list.len(buf), deadline) else {
+            return Error("loopback read failed")
+        }
+        if n == 0u64 {
+            break
+        }
+        if list.len(buf) >= 65536u64 {
+            return Error("loopback reply too large")
+        }
+    }
+    let mut at = 0u64
+    while at + 4u64 <= list.len(buf) && (list.word_le(buf, at) : u32) != 0x0a0d0a0du32 {
+        at += 1u64
+    }
+    if at + 4u64 > list.len(buf) || at < 12u64 {
+        return Error("loopback reply had no head")
+    }
+    let Ok(text) = string.from_utf8(clone(list.slice(buf, 0u64, at + 2u64))) else {
+        return Error("loopback head was not UTF-8")
+    }
+    let Ok(status) = (int.parse(string.slice(text, 9u64, 12u64)) : Result[u16, ParseError]) else {
+        return Error("loopback status line was invalid")
+    }
+    let Some(line_end) = std.string.find(text, 0u64, "\r\n") else {
+        return Error("loopback status line was unterminated")
+    }
+    Ok(LawReply(
+        status: status,
+        head: clone(string.slice(text, line_end, string.byte_len(text))),
+        body: clone(list.slice(buf, at + 4u64, list.len(buf))),
+    ))
+}
+
+fn law_field(reply: LawReply, line: String) -> bool {
+    let mut wanted = string.from("\r\n")
+    string.push(mut wanted, line)
+    string.push(mut wanted, "\r\n")
+    std.string.contains(reply.head, wanted)
+}
+
+fn law_field_value(reply: LawReply, name: String) -> String {
+    let mut prefix = string.from("\r\n")
+    string.push(mut prefix, name)
+    string.push(mut prefix, ": ")
+    let Some(start) = std.string.find(reply.head, 0u64, prefix) else {
+        return string.from("")
+    }
+    let from = start + string.byte_len(prefix)
+    let end = option.unwrap(std.string.find(reply.head, from, "\r\n"))
+    clone(string.slice(reply.head, from, end))
+}
+
+// The site's routing and fields: the page is never cached and carries
+// a CSP that admits /status.json and the GitHub releases API; install.sh renders as text in
+// a browser; /play and everything below it go home; nothing else is invented.
+@test
+fn law_site_routes_and_fields(
+    network: Net,
+    clk: Clock,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let (addr, take _server) = law_start(network, clk, tasks, err)?
+    for path in ["/", "/index.html"] {
+        let page = law_get(network, clk, addr, path, "")?
+        assert(
+            page.status == 200u16
+                && page.body == law_index()
+                && law_field(page, "Content-Type: text/html; charset=utf-8")
+                && law_field(page, "Cache-Control: no-store")
+                && law_field(page, "X-Content-Type-Options: nosniff")
+                && std.string.contains(
+                    law_field_value(page, "Content-Security-Policy"),
+                    "connect-src 'self' https://api.github.com;",
+                ),
+        )
+    }
+    let install = law_get(network, clk, addr, "/install.sh", "")?
+    assert(
+        install.status == 200u16
+            && install.body == b"#!/bin/sh\nset -eu\necho install\n"
+            && law_field(install, "Content-Type: text/plain; charset=utf-8")
+            && law_field(install, "Cache-Control: public, max-age=0, must-revalidate")
+            && law_field_value(install, "Content-Security-Policy") == "",
+    )
+    for path in ["/play", "/play/", "/play/index.html"] {
+        let moved = law_get(network, clk, addr, path, "")?
+        assert(moved.status == 301u16 && law_field(moved, "Location: /"))
+    }
+    for path in ["/playground", "/missing.html", "/icons", "/install.sh/"] {
+        let missing = law_get(network, clk, addr, path, "")?
+        assert(missing.status == 404u16)
+    }
+    Ok(())
+}
+
+// A request names a table entry, never a file: dot segments and their escapes reach no
+// asset, whichever layer refuses them.
+@test
+fn law_site_refuses_path_traversal(
+    network: Net,
+    clk: Clock,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let (addr, take _server) = law_start(network, clk, tasks, err)?
+    for path in [
+        "/../install.sh",
+        "/icons/../install.sh",
+        "/%2e%2e/install.sh",
+        "/icons/%2e%2e/install.sh",
+        "/icons/..%2finstall.sh",
+        "//install.sh",
+        "/./install.sh",
+    ] {
+        let reply = law_get(network, clk, addr, path, "")?
+        assert(reply.status == 400u16 || reply.status == 404u16)
+    }
+    Ok(())
+}
+
+// The gzip body inflates to the identity body, each encoding has its own validator, and a
+// validator only revalidates the encoding it names.
+@test
+fn law_site_encodings_and_revalidation(
+    network: Net,
+    clk: Clock,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let (addr, take _server) = law_start(network, clk, tasks, err)?
+    let plain = law_get(network, clk, addr, "/", "")?
+    let packed = law_get(network, clk, addr, "/", "Accept-Encoding: gzip, br\r\n")?
+    let mut inflated: Bytes = list.with_capacity(list.len(plain.body))
+    if let Error(_) = std.flate.decode(mut inflated, Gzip, packed.body, 1048576u64) {
+        return Error("gzip page did not inflate")
+    }
+    let plain_tag = law_field_value(plain, "ETag")
+    let packed_tag = law_field_value(packed, "ETag")
+    assert(
+        law_field(packed, "Content-Encoding: gzip")
+            && law_field(packed, "Vary: Accept-Encoding")
+            && !law_field(plain, "Content-Encoding: gzip")
+            && inflated == plain.body
+            && list.len(packed.body) < list.len(plain.body)
+            && plain_tag != packed_tag,
+    )
+    let mut same = string.from("If-None-Match: ")
+    string.push(mut same, plain_tag)
+    string.push(mut same, "\r\n")
+    let fresh = law_get(network, clk, addr, "/", same)?
+    assert(fresh.status == 304u16 && list.len(fresh.body) == 0u64)
+    let mut other = string.from("If-None-Match: ")
+    string.push(mut other, packed_tag)
+    string.push(mut other, "\r\n")
+    let stale = law_get(network, clk, addr, "/", other)?
+    assert(stale.status == 200u16 && stale.body == plain.body)
+    let image = law_get(network, clk, addr, "/icons/mark.png", "Accept-Encoding: gzip\r\n")?
+    assert(
+        image.status == 200u16
+            && law_field(image, "Content-Type: image/png")
+            && !law_field(image, "Content-Encoding: gzip"),
+    )
+    Ok(())
+}

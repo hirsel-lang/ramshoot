@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Build the static landing page, icons, and install.sh, then deploy to hirsel-ramshoot-site.
+# Build the static landing page, icons, install.sh, and the Hirsel site_server, then deploy to hirsel-ramshoot-site.
 # Match machines keep running: the game server replays page paths to this app (server_app/status_http.hirsel).
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+HIRSEL=${HIRSEL:-/workspace/code/ramshoot-toolchain/CURRENT/hirsel}
 site=target/site
-python3 site/build.py --out "$site/srv"
-install -m644 deploy/site/Caddyfile deploy/site/Dockerfile deploy/site/fly.toml "$site/"
+"$HIRSEL" run site_build --locked -- --out "$site/srv"
+"$HIRSEL" build site_server --locked --release --target x86_64-unknown-linux-gnu -o "$site/ramshoot-site"
+install -m644 deploy/site/Dockerfile deploy/site/fly.toml "$site/"
 cd "$site"
 flyctl deploy --config fly.toml --regions ams --remote-only --ha=false --yes
