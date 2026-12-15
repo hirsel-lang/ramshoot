@@ -4,7 +4,9 @@ pub const RIG_FOOT_IK_SLOTS: u64 = 24u64
 
 const RIG_VEHICLE_SLOTS: u64 = 8u64
 
-const SOLDIER_WALK_CYCLE_M: f32 = 1.50f32
+// How far a planted foot sweeps ahead of and behind the hip, whatever the step length. A foot
+// bears weight until the body has passed twice this, so a longer step is mostly in the air.
+const SOLDIER_FOOT_REACH_M: f32 = 0.375f32
 
 // Closest a foot centre may come to the body midline before the legs would cross.
 const SOLDIER_FOOT_LANE_M: f32 = 0.07f32
@@ -184,6 +186,8 @@ pub type SoldierAnimSample: cross {
     reloading: bool,
     vaulting: bool,
     fired: bool,
+    // Standing on the ground. Only grounded travel steps.
+    grounded: bool,
 }
 
 fn anim_has_seat(seat: Option[SoldierSeatPose]) -> bool noalloc {
@@ -225,6 +229,7 @@ pub fn remote_soldier_anim_sample(
         reloading: remote.reloading,
         vaulting: remote.vaulting,
         fired: remote.fired,
+        grounded: remote.grounded,
     )
 }
 
@@ -242,6 +247,8 @@ pub opaque type SoldierAnimState {
     accel_forward: f32,
     yaw_rate: f32,
     phase: f32,
+    // The feet carry the soldier: on the ground and not sliding.
+    stepping: bool,
     idle_time_s: f32,
     reload_time_s: f32,
     vault_time_s: f32,
@@ -338,6 +345,7 @@ fn empty_soldier_anim_state() -> SoldierAnimState noalloc {
         accel_forward: 0.0f32,
         yaw_rate: 0.0f32,
         phase: 0.0f32,
+        stepping: false,
         idle_time_s: 0.0f32,
         reload_time_s: 0.0f32,
         vault_time_s: 0.0f32,
@@ -478,14 +486,36 @@ fn soldier_downed_thigh(
         std.float.atan2_f32(b * sk, a + b * ck)
 }
 
-// A fixed per-soldier phase so gait and breathing never move in step across a squad.
+// A fixed per-soldier phase so breathing never moves in step across a squad.
 fn soldier_entity_phase(entity_id: u32) -> f32 noalloc {
     let offset: f32 = float.from_int(int.wrapping_mul(entity_id, 2654435761u32) >> 16u32)
     offset * (ANIM_TAU / 65536.0f32)
 }
 
+// Each foot touches down at its own one of these phases, a step apart. Gait phase advances half a
+// turn per step of ground covered.
+fn anim_footfall_phase(foot: u32) -> f32 noalloc {
+    math3d.FRAC_PI_2 + math3d.PI * float.from_int(foot & 1u32)
+}
+
+// Off its feet the stride eases onto the nearest footfall without passing it, so the first step
+// after a landing or a slide comes a whole step later, as its sound does.
+fn anim_settle_footfall(phase: f32, dt: f32) -> f32 noalloc {
+    let from_fall = phase - math3d.FRAC_PI_2
+    let nearest = math3d.PI * float.floor(from_fall / math3d.PI + 0.5f32)
+    anim_wrap(phase + (nearest - from_fall) * anim_filter(dt, 0.08f32))
+}
+
+fn anim_gait_phase(phase: f32, distance: f32, speed: f32, stepping: bool, dt: f32) -> f32 noalloc {
+    if stepping {
+        anim_wrap(phase + distance * (math3d.PI / client_core.gait_step_length_m(speed)))
+    } else {
+        anim_settle_footfall(phase, dt)
+    }
+}
+
 fn reset_soldier_sample(sample: SoldierAnimSample) -> SoldierAnimState noalloc {
-    let phase = soldier_entity_phase(sample.entity_id)
+    let phase = anim_footfall_phase(sample.entity_id)
     let downed = sample.life_state == game_rules.LIFE_DOWNED
     let prone = !downed && sample.stance == game_rules.STANCE_PRONE
     let crouch = !downed && sample.stance == game_rules.STANCE_CROUCH
@@ -505,6 +535,7 @@ fn reset_soldier_sample(sample: SoldierAnimSample) -> SoldierAnimState noalloc {
         accel_forward: 0.0f32,
         yaw_rate: 0.0f32,
         phase: phase,
+        stepping: sample.grounded,
         idle_time_s: 0.0f32,
         reload_time_s: 0.0f32,
         vault_time_s: 0.0f32,
@@ -570,7 +601,7 @@ fn advance_soldier(mut state: SoldierAnimState, sample: SoldierAnimSample) noall
     let inst_fwd = (delta.x * cy + delta.z * sy) / dt
     let inst_right = (-delta.x * sy + delta.z * cy) / dt
     let dir_dot = state.vel_forward * inst_fwd + state.vel_right * inst_right
-    if float.ge(distance, SOLDIER_WALK_CYCLE_M * 0.5f32)
+    if float.ge(distance, 2.0f32 * SOLDIER_FOOT_REACH_M)
         || (float.gt(distance, 0.002f32) && float.lt(dir_dot, -0.5f32)) {
         state.planted = [None; 2]
     }
@@ -584,7 +615,11 @@ fn advance_soldier(mut state: SoldierAnimState, sample: SoldierAnimSample) noall
     state.vel_forward += (inst_fwd - state.vel_forward) * alpha
     state.vel_right += (inst_right - state.vel_right) * alpha
     state.yaw_rate += (rate - state.yaw_rate) * alpha
-    state.phase = anim_wrap(state.phase + distance * (ANIM_TAU / SOLDIER_WALK_CYCLE_M))
+    let ground_speed = distance / dt
+    state
+        .stepping = sample.grounded
+        && !client_core.gait_sliding(sample.stance != game_rules.STANCE_STAND, ground_speed)
+    state.phase = anim_gait_phase(state.phase, distance, ground_speed, state.stepping, dt)
     state.idle_time_s = anim_advance_cycle(state.idle_time_s, dt)
     if sample.reloading {
         state.reload_time_s += dt
@@ -758,6 +793,33 @@ fn gait_step(wave: f32) -> f32 noalloc {
     wave / float.sqrt(0.5f32 + 0.5f32 * wave * wave)
 }
 
+// One foot's place in its stride: reach from -1 behind to 1 ahead, knee lift from 0 to 1 and
+// whether it bears weight. Its contact lasts while the body covers twice the foot's reach, the
+// rest of the stride it swings.
+fn soldier_foot_gait(phase: f32, foot: u64, speed: f32) -> (f32, f32, bool) noalloc {
+    let duty = std.float.min_f32(
+        0.5f32,
+        SOLDIER_FOOT_REACH_M / client_core.gait_step_length_m(speed),
+    )
+    let since = anim_wrap(phase - anim_footfall_phase(int.narrow(foot)))
+    let u = (
+        if float.lt(since, 0.0f32) {
+            since + ANIM_TAU
+        } else {
+            since
+        }
+    )
+        / ANIM_TAU
+    let down = float.lt(u, duty)
+    let warped = if down {
+        math3d.FRAC_PI_2 + math3d.PI * u / duty
+    } else {
+        3.0f32 * math3d.FRAC_PI_2 + math3d.PI * (u - duty) / (1.0f32 - duty)
+    }
+    let (wave, lift) = std.float.sin_cos_f32(warped)
+    (gait_step(wave), std.float.max_f32(0.0f32, lift), down)
+}
+
 fn soldier_travel_dir(state: SoldierAnimState) -> (f32, f32) noalloc {
     let len = float.sqrt(state.vel_right * state.vel_right + state.vel_forward * state.vel_forward)
     if float.gt(len, 0.12f32) {
@@ -776,7 +838,6 @@ pub fn soldier_foot_probes(pool: SoldierAnimPool, rank: u64) -> Option[SoldierFo
     let rotation = soldier_heading(state.yaw)
     let (move_x, move_z) = soldier_travel_dir(state)
     let speed_w = anim_saturate(state.speed / 0.35f32)
-    let swing = SOLDIER_WALK_CYCLE_M * 0.25f32 * gait_step(std.float.sin_f32(state.phase)) * speed_w
     let stance_w = 0.112f32 + 0.030f32 * float.abs(move_x) * speed_w
     let mut origins: Inline[math3d.Vec3, 2] = [math3d.vec3.zero(); 2]
     for foot in 0u64 .. 2u64 {
@@ -785,13 +846,14 @@ pub fn soldier_foot_probes(pool: SoldierAnimPool, rank: u64) -> Option[SoldierFo
         } else {
             1.0f32
         }
-        let leg_sign = -side
+        let (fore, _, _) = soldier_foot_gait(state.phase, foot, state.speed)
+        let swing = SOLDIER_FOOT_REACH_M * fore * speed_w
         // Sidestepping never brings a probe across the body midline.
         let lateral = std.float.max_f32(
-            stance_w + side * leg_sign * swing * move_x * 0.28f32,
+            stance_w + side * swing * move_x * 0.28f32,
             SOLDIER_FOOT_LANE_M + 0.02f32,
         )
-        let step = point(side * lateral, 0.42f32, leg_sign * swing * move_z)
+        let step = point(side * lateral, 0.42f32, swing * move_z)
         origins[foot] = math3d.vec3.add(state.position, math3d.quat.rotate_vec3(rotation, step))
     }
     Some(SoldierFootProbes(slot: slot, origins: origins, max_drop_m: 0.90f32))
@@ -1433,7 +1495,8 @@ pub fn soldier_animation_pose(
         } else {
             -1.0f32
         }
-        let support = has_ik && (float.lt(side * stride, 0.0f32) || float.lt(state.speed, 0.06f32))
+        let (fore, swing_lift, down) = soldier_foot_gait(state.phase, foot, state.speed)
+        let support = has_ik && state.stepping && (down || float.lt(state.speed, 0.06f32))
         let mut target: Option[math3d.Vec3] = None
         if support {
             if let Some(heights) = soldier_foot_probes(pool, rank) {
@@ -1450,9 +1513,8 @@ pub fn soldier_animation_pose(
         let (hip_x, hip_z, knee, ankle) = if seated {
             (1.45f32, 0.0f32, -1.5f32, 0.0f32)
         } else {
-            let walk_hip_x = 0.72f32 * crouch_w + (-move_z) * side * step * 0.52f32 * amplitude
-            let walk_hip_z = move_x * side * step * 0.24f32 * amplitude
-            let swing_lift = std.float.max_f32(0.0f32, side * stride)
+            let walk_hip_x = 0.72f32 * crouch_w + (-move_z) * fore * 0.52f32 * amplitude
+            let walk_hip_z = move_x * fore * 0.24f32 * amplitude
             let raw_walk_knee = -1.16f32 * crouch_w -
                 swing_lift * (0.85f32 * abs_z + 0.55f32 * abs_x) * amplitude
             let eff_hip_x = walk_hip_x + run_lean
@@ -1468,8 +1530,8 @@ pub fn soldier_animation_pose(
             let walk_knee = std.float.min_f32(raw_walk_knee, std.float.min_f32(0.0f32, floor_knee))
             let toe_clear = anim_ramp(swing_lift, 0.30f32, 0.75f32)
             let walk_ankle = (
-                -0.16f32 * toe_clear * (1.0f32 - std.float.max_f32(0.0f32, side * step))
-                    + 0.12f32 * std.float.max_f32(0.0f32, side * step)
+                -0.16f32 * toe_clear * (1.0f32 - std.float.max_f32(0.0f32, fore))
+                    + 0.12f32 * std.float.max_f32(0.0f32, fore)
             )
                 * amplitude
             // Downed, the bent leg's knee rises and both thighs reach the heels to the floor.
@@ -1701,6 +1763,8 @@ pub type HeldAnimInput: cross {
     vertical_vel_mps: f32,
     grounded: bool,
     strafe_mps: f32,
+    // Alive, on foot and on the ground without sliding: the soldier's own feet carry it.
+    stepping: bool,
     // Sprint/Shift held while scoped on Sniper/DMR to steady scope sway.
     hold_breath: bool,
     // The local accepted-discharge edge. It also starts a grenade throw, a charge placement or a
@@ -1799,7 +1863,7 @@ pub fn new_held_anim_state() -> HeldAnimState noalloc {
         sway_pitch: 0.0f32,
         sway_roll: 0.0f32,
         move_amp: 0.0f32,
-        bob_phase: 0.0f32,
+        bob_phase: anim_footfall_phase(0u32),
         idle_time_s: 0.0f32,
         air_float: 0.0f32,
         vault_drop: 0.0f32,
@@ -2678,7 +2742,7 @@ fn held_pose_rules(
         std.float.max_f32(target_move, state.move_amp - dt / 0.10f32)
     }
     state.idle_time_s = anim_advance_cycle(state.idle_time_s, dt)
-    state.bob_phase = anim_wrap(state.bob_phase + speed * dt * (ANIM_TAU / 1.50f32))
+    state.bob_phase = anim_gait_phase(state.bob_phase, speed * dt, speed, input.stepping, dt)
     let (s, c) = std.float.sin_cos_f32(state.bob_phase)
     // Busy hands steady the carry so a reload or throw stays readable on the move.
     let steady = 1.0f32 - 0.6f32 * busy
@@ -2726,7 +2790,7 @@ fn held_pose_rules(
         (-0.060f32, -0.050f32, 0.030f32, -0.22f32, 0.28f32, 0.42f32)
     }
     let sprint_sway_x = 0.018f32 * c * sprint
-    let sprint_sway_y = 0.014f32 * (2.0f32 * s * c) * sprint
+    let sprint_sway_y = -0.014f32 * (2.0f32 * s * s - 1.0f32) * sprint
     let sprint_sway_roll = 0.065f32 * c * sprint
     let land_dip_y = state.land_dip.displacement * (0.35f32 + 0.65f32 * hip_weight)
         + state.air_float * hip_weight
