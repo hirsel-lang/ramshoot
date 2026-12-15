@@ -140,6 +140,25 @@ pub fn voip_set_speaker_position(mut vp: VoipPipeline, speaker_id: u16, pos_m: m
     }
 }
 
+// Nearby voice is placed only within this squared distance (35 m) of the listener.
+const VOICE_NEAR_RANGE_SQ: f32 = 1225.0f32
+
+fn near_in_range(relative: math3d.Vec3) -> bool noalloc {
+    float.lt(math3d.vec3.length_squared(relative), VOICE_NEAR_RANGE_SQ)
+}
+
+/// Nearby voice from this speaker would reach the listener: its position is known and in range.
+pub fn voip_near_audible(vp: VoipPipeline, listener: math3d.Vec3, speaker_id: u16) -> bool noalloc {
+    let id: u64 = int.widen(speaker_id)
+    if id >= game_rules.MAX_PLAYERS {
+        return false
+    }
+    let Some(pos) = vp.speaker_positions[id] else {
+        return false
+    }
+    near_in_range(math3d.vec3.sub(pos, listener))
+}
+
 fn resolve_speaker_slot(mut vp: VoipPipeline, speaker_id: u16) -> u64 {
     vp.slot_clock += 1u64
     let mut free = VOIP_MAX_TALKERS
@@ -227,6 +246,11 @@ pub type VoiceCapture {
     burst: u16,
     seq: u16,
     audience: Option[VoiceAudience],
+    // Post-gain input level of the last 20 ms frames (linear RMS, instant attack, 0.85 per frame
+    // release), samples read since arming and consecutive frames below the silence floor.
+    meter: f32,
+    samples: u64,
+    quiet_frames: u16,
 }
 
 pub fn new_voice_capture() -> VoiceCapture {
@@ -241,6 +265,9 @@ pub fn new_voice_capture() -> VoiceCapture {
         burst: 0u16,
         seq: 0u16,
         audience: None,
+        meter: 0.0f32,
+        samples: 0u64,
+        quiet_frames: 0u16,
     )
 }
 
@@ -250,6 +277,41 @@ pub fn reset_voice_capture(mut capture: VoiceCapture) noalloc {
     capture.armed = false
     capture.gate = false
     capture.route = None
+    capture.meter = 0.0f32
+    capture.samples = 0u64
+    capture.quiet_frames = 0u16
+}
+
+// About -86 dBFS: below any working microphone's noise floor, so a run of such frames means the
+// device delivers digital silence (a denied or disconnected input).
+const VOICE_SILENCE_RMS: f32 = 0.00005f32
+
+/// 25 frames (0.5 s) of digital silence from an open microphone.
+pub const VOICE_NO_SIGNAL_FRAMES: u16 = 25u16
+
+/// Linear RMS to the 0..100 meter scale (square root, full at RMS 0.25, about -12 dBFS).
+pub fn voice_meter_level(rms: f32) -> u8 noalloc {
+    if !float.gt(rms, 0.0f32) {
+        return 0u8
+    }
+    let v = std.float.min_f32(float.sqrt(rms) * 200.0f32, 100.0f32)
+    let r: Result[u8, FloatError] = float.to_int(float.round(v))
+    result.unwrap_or(r, 0u8)
+}
+
+/// The open mic gate on the meter scale: frames pass above RMS `threshold` percent.
+pub fn voice_gate_level(threshold: u8) -> u8 noalloc {
+    voice_meter_level((float.from_int(threshold) : f32) * 0.01f32)
+}
+
+/// The capture's live input level on the meter scale.
+pub fn voice_capture_level(capture: VoiceCapture) -> u8 noalloc {
+    voice_meter_level(capture.meter)
+}
+
+/// The open microphone has delivered only digital silence for half a second.
+pub fn voice_capture_silent(capture: VoiceCapture) -> bool noalloc {
+    capture.quiet_frames >= VOICE_NO_SIGNAL_FRAMES
 }
 
 pub type MicError = MicDevice(miniaudio.Error) | MicCodec(opus_dnn.Error)
@@ -334,6 +396,7 @@ fn collect_routed_frames(
     let threshold = (float.from_int(settings.threshold) : f32) * 0.01f32
     let threshold_power = threshold * threshold * (float.from_int(VOIP_FRAME_SAMPLES) : f32)
     let mut sent = false
+    capture.samples += count
     for i in 0u64 .. count {
         let sample = std.float.clamp(read_f32_le(capture.input, i) * level, -1.0f32, 1.0f32)
         write_f32_le(mut capture.pcm, capture.filled, sample)
@@ -341,6 +404,13 @@ fn collect_routed_frames(
         capture.power += sample * sample
         if capture.filled == VOIP_FRAME_SAMPLES {
             let passes = !open || float.gt(capture.power, threshold_power)
+            let rms = float.sqrt(capture.power / (float.from_int(VOIP_FRAME_SAMPLES) : f32))
+            capture.meter = std.float.max_f32(rms, capture.meter * 0.85f32)
+            capture.quiet_frames = if float.lt(rms, VOICE_SILENCE_RMS) {
+                order.min(capture.quiet_frames + 1u16, VOICE_NO_SIGNAL_FRAMES)
+            } else {
+                0u16
+            }
             capture.filled = 0u64
             capture.power = 0.0f32
             if passes {
@@ -463,7 +533,7 @@ fn mix_decoded_voice(
         }
     } else if let Some(pos) = position {
         let relative = math3d.vec3.sub(pos, listener)
-        if float.lt(math3d.vec3.length_squared(relative), 1225.0f32) {
+        if near_in_range(relative) {
             let occ = occlusion(pos)
             let distance = std.float.max(1.5, float.widen(math3d.vec3.length(relative)))
             spatial_mix(

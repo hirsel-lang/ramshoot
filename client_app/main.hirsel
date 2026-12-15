@@ -25,6 +25,7 @@ type Options {
     capture_dir: Option[String],
     capture_ui: bool,
     capture_bleed: bool,
+    capture_voice: bool,
 }
 
 fn parse_endpoint(raw: String) -> Result[DirectEndpoint, String] {
@@ -88,6 +89,7 @@ fn parse_options(argv: Args) -> Result[Options, String] {
         capture_dir: None,
         capture_ui: false,
         capture_bleed: false,
+        capture_voice: false,
     )
     let mut solo = false
     let mut bots_given = false
@@ -133,6 +135,14 @@ fn parse_options(argv: Args) -> Result[Options, String] {
                 }
                 options.capture_dir = Some(clone(dir))
                 options.capture_bleed = true
+                i += 1u64
+            },
+            "--capture-voice" => {
+                let Some(dir) = args.get(argv, i) else {
+                    return Error("--capture-voice requires a directory")
+                }
+                options.capture_dir = Some(clone(dir))
+                options.capture_voice = true
                 i += 1u64
             },
             "--frames" => {
@@ -622,6 +632,7 @@ type LiveMatch {
     /// The controls changed while the session worker's hand-off queue was full.
     controls_pending: bool,
     voice_listening_synced: (bool, bool, u32, u32),
+    voice_squad: u8,
     skipped_replay: Option[u32],
     score_deploy_seq: Option[u8],
     /// The Deploy screen's preview camera, reset whenever the player's own camera is shown.
@@ -640,6 +651,7 @@ fn new_live_match(
         picture.voip.squad_epoch,
         picture.voip.proximity_epoch,
     )
+    let voice_squad = picture.vm.local_squad
     LiveMatch(
         session: take session,
         practice_worker: take practice_worker,
@@ -647,6 +659,7 @@ fn new_live_match(
         last_controls: client_core.neutral_control_command(),
         controls_pending: false,
         voice_listening_synced: synced,
+        voice_squad: voice_squad,
         skipped_replay: None,
         score_deploy_seq: None,
         deploy_cam: client_render.new_deploy_preview_camera_state(),
@@ -885,41 +898,87 @@ fn desktop_voice_intent(
     )
 }
 
-// What the player's own voice plate shows: the audience reached, or why nothing is sent.
+// An armed microphone that has delivered no samples for this long shows no signal.
+const VOICE_STALL_NS: u64 = 500000000u64
+
+// What the player's own mic plate shows: whether frames are leaving and on which channel, the live
+// input level, or why nothing is sent. It reads the capture the tick just ran and opens nothing.
 fn desktop_self_voice(
+    bridge: AudioBridge,
     input: client_core.ControlState,
     life: u8,
-    squad: u8,
     intent: client_core.VoiceChannelIntent,
-    sending: bool,
     captured: bool,
+    now: u64,
 ) -> client_hud.SelfVoice noalloc {
-    if let Some(route) = intent.route {
-        if !sending {
-            return client_hud.SelfQuiet
+    let mic = input.settings.mic
+    let open = mic.mode == OpenMic
+    let held = client_core.input_ptt(input)
+    let mut v = client_hud.quiet_self_voice()
+    if !captured || !(held || open) {
+        return v
+    }
+    v.open = open
+    v
+        .squad = client_core.input_squad_talk(input)
+        || (!client_core.input_near_talk(input) && !input.settings.voice.open_near)
+    if life != game_rules.LIFE_ALIVE && life != game_rules.LIFE_DOWNED {
+        if held {
+            v.status = MicDead
         }
-        return if route == game_rules.VoiceSquad {
-            client_hud.SelfSquad
+        return v
+    }
+    if mic.level == 0u8 {
+        if held {
+            v.status = MicMuted
+        }
+        return v
+    }
+    if bridge.mic_failed {
+        let missing = bridge.devices.probed
+            && bridge.devices.capture_count == 0u64
+            && !bridge.null_audio
+        v.status = if missing {
+            MicNoDevice
         } else {
-            client_hud.SelfNear
+            MicFailed
         }
+        return v
     }
-    let wants = intent.held || input.settings.mic.mode == OpenMic
-    if !captured
-        || !wants
-        || input.settings.mic.level == 0u8
-        || (life != game_rules.LIFE_ALIVE && life != game_rules.LIFE_DOWNED) {
-        return client_hud.SelfQuiet
+    let Some(route) = intent.route else {
+        v.status = if life == game_rules.LIFE_DOWNED && !v.squad {
+            MicSquadOnly
+        } else {
+            MicNoSquad
+        }
+        return v
     }
-    if squad == game_rules.UNASSIGNED_SQUAD {
-        client_hud.SelfNoSquad
+    v.squad = route == game_rules.VoiceSquad
+    v.gate = if open {
+        client_audio.voice_gate_level(mic.threshold)
     } else {
-        client_hud.SelfSquadOnly
+        0u8
     }
+    if !bridge.capture.armed {
+        v.status = MicOpening
+        return v
+    }
+    if client_audio.voice_capture_silent(bridge.capture)
+        || now > bridge.voice_heard_at + VOICE_STALL_NS {
+        v.status = MicNoSignal
+        return v
+    }
+    v.level = client_audio.voice_capture_level(bridge.capture)
+    v.status = if now < bridge.talking_until {
+        MicSending
+    } else {
+        MicListening
+    }
+    v
 }
 
 // Opens capture only for a chosen audience and sends on that channel alone; returns what the
-// player's own voice plate shows.
+// player's own mic plate shows.
 fn desktop_voice_tick(
     mut bridge: AudioBridge,
     audio_grant: Foreign[miniaudio.Audio],
@@ -940,10 +999,38 @@ fn desktop_voice_tick(
         intent.route == Some(game_rules.VoiceSquad),
         now,
     )
-    desktop_self_voice(input, life, squad, intent, now < bridge.talking_until, captured)
+    desktop_self_voice(bridge, input, life, intent, captured, now)
+}
+
+// Per talker slot, whether nearby voice from that speaker would play: the same placement and range
+// the voice mixer applies, so a nearby plate never shows for a voice that cannot be heard.
+fn near_talkers_audible(
+    bridge: AudioBridge,
+    talkers: Inline[client_core.VoipTalker, 6],
+) -> Inline[bool, 6] noalloc {
+    let mut audible: Inline[bool, 6] = [false; 6]
+    for i in 0u64 .. client_core.VOIP_TALKER_SLOTS {
+        let tk = talkers[i]
+        audible[
+            i
+        ] = tk.active
+            && !tk.squad
+            && client_audio.voip_near_audible(
+                bridge.voip,
+                bridge.engine.dsp.listener_pos,
+                tk.player_id,
+            )
+    }
+    audible
 }
 
 fn sync_live_voice_listening(mut game: LiveMatch, voice: client_core.VoicePrefs) {
+    let squad = game.shown.view.vm.local_squad
+    if squad != game.voice_squad {
+        // A new squad is a new audience: drop the old squad's talkers and queued frames.
+        client_core.shown_set_voice_listening(mut game.shown, false, voice.hear_near)
+        game.voice_squad = squad
+    }
     client_core.shown_set_voice_listening(mut game.shown, voice.hear_squad, voice.hear_near)
     let voip = view game.shown.view.voip
     let desired = (
@@ -2219,6 +2306,7 @@ fn start_practice_match(
         capture_dir: None,
         capture_ui: false,
         capture_bleed: false,
+        capture_voice: false,
     )
     match open_live_match_team(
         network,
@@ -2576,6 +2664,7 @@ fn run_desktop_lobby(
                 ) {
                     Ok(voice) => {
                         hud.self_voice = voice
+                        hud.near_audible = near_talkers_audible(bridge, game.shown.view.vm.talkers)
                         Ok(())
                     },
                     Error(take message) => Error(take message),
@@ -2584,7 +2673,8 @@ fn run_desktop_lobby(
                 if option.is_some(bridge.mic) || bridge.mic_started {
                     close_bridge_mic(mut bridge)
                 }
-                hud.self_voice = client_hud.SelfQuiet
+                hud.self_voice = client_hud.quiet_self_voice()
+                hud.near_audible = [false; 6]
                 tick_menu_audio_bridge(mut bridge, mode, input.game.settings.volumes, now)
             }
             lobby.flow.model.audio_underruns = bridge.underruns
@@ -2602,7 +2692,8 @@ fn run_desktop_lobby(
         }
         if let Error(take message) = take sound {
             disable_audio(mut audio)
-            hud.self_voice = client_hud.SelfQuiet
+            hud.self_voice = client_hud.quiet_self_voice()
+            hud.near_audible = [false; 6]
             lobby.flow.model.audio_notice = take message
         }
         let mut action: client_hud.LobbyAction = LobbyIdle
@@ -3010,6 +3101,14 @@ pub fn main(
     let result = if let Some(dir) = options.capture_dir {
         if options.capture_bleed {
             capture_bleed(
+                cwd,
+                dir,
+                graphics,
+                clk,
+                conquest_map.build_riverfront_layout(MAP_SEED ^ 2u64),
+            )
+        } else if options.capture_voice {
+            capture_voice(
                 cwd,
                 dir,
                 graphics,
