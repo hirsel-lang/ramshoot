@@ -1,1 +1,327 @@
-// Wave 4 — reserved for voice_policy.
+// One policy per authenticated occupant. Construct again on slot reuse. The host
+// supplies the last committed roster and pose, never coordinates from a packet.
+pub type VoicePeer: cross {
+    player: u16,
+    generation: u32,
+    life: u32,
+    state: u8,
+    team: u8,
+    squad: u8,
+    active: bool,
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+pub type VoiceLease: cross {
+    player: u16,
+    generation: u32,
+    tick: u32,
+}
+
+pub type VoiceCursor: cross {
+    seq: u16,
+    burst: u16,
+    life: u32,
+    route: game_rules.VoiceRoute,
+}
+
+pub type VoicePolicy: cross {
+    prefs: u8,
+    muted: Inline[u32, 254],
+    leases: Inline[VoiceLease, 6],
+    ready_ns: u64,
+    last: Option[VoiceCursor],
+    seen: u32,
+    final_life: Option[u32],
+    origin: Option[VoicePeer],
+    started: u32,
+    until_tick: u32,
+    cooldown: u32,
+    death_frames: u64,
+    rate_drops: u64,
+    slot_drops: u64,
+}
+
+fn empty_voice_lease() -> VoiceLease noalloc {
+    VoiceLease(player: game_rules.INVALID_PLAYER_ID, generation: 0u32, tick: 0u32)
+}
+
+pub fn new_voice_policy() -> VoicePolicy noalloc {
+    VoicePolicy(
+        prefs: game_rules.VOICE_PREFS_DEFAULT,
+        muted: [0u32; 254],
+        leases: [empty_voice_lease(); 6],
+        ready_ns: 0u64,
+        last: None,
+        seen: 0u32,
+        final_life: None,
+        origin: None,
+        started: 0u32,
+        until_tick: 0u32,
+        cooldown: 0u32,
+        death_frames: 0u64,
+        rate_drops: 0u64,
+        slot_drops: 0u64,
+    )
+}
+
+fn voice_peer_valid(p: VoicePeer) -> bool noalloc {
+    p.active
+        && p.player < 254u16
+        && p.generation != 0u32
+        && (p.team == game_rules.TEAM_A_U8 || p.team == game_rules.TEAM_B_U8)
+}
+
+pub fn voice_set_prefs(mut policy: VoicePolicy, prefs: u8) -> bool noalloc {
+    if prefs > game_rules.VOICE_PREFS_MASK {
+        return false
+    }
+    policy.prefs = prefs
+    if prefs & game_rules.VOICE_SEND_DEATH == 0u8 {
+        policy.origin = None
+    }
+    true
+}
+
+pub fn voice_set_mute(
+    mut policy: VoicePolicy,
+    target: VoicePeer,
+    generation: u32,
+    muted: bool,
+) -> bool noalloc {
+    if !voice_peer_valid(target) || generation != target.generation {
+        return false
+    }
+    policy.muted[int.widen(target.player)] = if muted {
+        generation
+    } else {
+        0u32
+    }
+    if muted {
+        for i in 0u64 .. game_rules.VOICE_TALKERS {
+            if policy.leases[i].player == target.player {
+                policy.leases[i] = empty_voice_lease()
+            }
+        }
+    }
+    true
+}
+
+// Called once at finalization. credited_enemy is the rules hook for a final
+// enemy elimination only (never a down, revive, give-up or redeploy). Consume
+// even a refused event so changing consent cannot resurrect the same death.
+pub fn voice_final_death(
+    mut policy: VoicePolicy,
+    peer: VoicePeer,
+    credited_enemy: bool,
+    playing: bool,
+    tick: u32,
+    hz: u32,
+) -> bool noalloc {
+    if peer.state != game_rules.LIFE_DEAD || policy.final_life == Some(peer.life) {
+        return false
+    }
+    policy.final_life = Some(peer.life)
+    policy.origin = None
+    if !voice_peer_valid(peer)
+        || !credited_enemy
+        || !playing
+        || policy.prefs & game_rules.VOICE_SEND_DEATH == 0u8
+        || (hz != 60u32 && hz != 120u32)
+        || int.wrapping_sub(tick, policy.started) < policy.cooldown {
+        return false
+    }
+    let deadline = int.wrapping_add(tick, hz * game_rules.VOICE_DEATH_SECONDS)
+    if deadline == 0u32 {
+        return false
+    }
+    policy.origin = Some(peer)
+    policy.started = tick
+    policy.until_tick = deadline
+    policy.cooldown = hz * game_rules.VOICE_DEATH_COOLDOWN_SECONDS
+    policy.death_frames = 0u64
+    true
+}
+
+// Also call on release, focus loss, spawn, disconnect and round transition.
+pub fn voice_close_death(mut policy: VoicePolicy) noalloc {
+    policy.origin = None
+}
+
+pub type VoiceDelivery: cross {
+    packet: WaveVoice,
+    source: VoicePeer,
+    tick: u32,
+}
+
+// Remember only sequence metadata for the last burst, accepting short reordering
+// without charging duplicates against the 100-frame allowance.
+fn voice_sequence_mask(policy: VoicePolicy, v: WaveVoice) -> u32 noalloc {
+    let Some(last) = policy.last else {
+        return 1u32
+    }
+    if last.life != v.life || game_rules.wave_newer_u16(v.burst, last.burst) {
+        return 1u32
+    }
+    if last.burst != v.burst || last.route != v.route {
+        return 0u32
+    }
+    if game_rules.wave_newer_u16(v.seq, last.seq) {
+        let shift = int.wrapping_sub(v.seq, last.seq)
+        if shift >= 32u16 {
+            return 1u32
+        }
+        return (policy.seen << (int.widen(shift) : u32)) | 1u32
+    }
+    let age = int.wrapping_sub(last.seq, v.seq)
+    if age >= 32u16 {
+        return 0u32
+    }
+    let bit = 1u32 << (int.widen(age) : u32)
+    if policy.seen & bit != 0u32 {
+        0u32
+    } else {
+        policy.seen | bit
+    }
+}
+
+// Once per ingress, before the recipient loop. Never charge per listener.
+pub fn voice_admit(
+    mut policy: VoicePolicy,
+    peer: VoicePeer,
+    v: WaveVoice,
+    playing: bool,
+    tick: u32,
+    now_ns: u64,
+) -> Option[VoiceDelivery] noalloc {
+    if !playing || !voice_peer_valid(peer) || peer.state != game_rules.LIFE_DEAD {
+        voice_close_death(mut policy)
+    }
+    if !playing
+        || !voice_peer_valid(peer)
+        || !wave_voice_valid(v, ToServer)
+        || peer.life != v.life {
+        return None
+    }
+    let mut source = peer
+    let mut packet = v
+    if v.route == game_rules.VoiceDeath {
+        let frozen = policy.origin?
+        if peer.state != game_rules.LIFE_DEAD
+            || frozen.life != peer.life
+            || frozen.player != peer.player
+            || frozen.generation != peer.generation
+            || policy.prefs & game_rules.VOICE_SEND_DEATH == 0u8
+            || int.wrapping_sub(tick, policy.started)
+                >= int.wrapping_sub(policy.until_tick, policy.started)
+            || policy.death_frames >= game_rules.VOICE_DEATH_FRAMES {
+            voice_close_death(mut policy)
+            return None
+        }
+        source = frozen
+        packet.until_tick = policy.until_tick
+    } else if v.route == game_rules.VoiceSquad {
+        if peer.squad == game_rules.UNASSIGNED_SQUAD
+            || (peer.state != game_rules.LIFE_ALIVE && peer.state != game_rules.LIFE_DOWNED) {
+            return None
+        }
+    } else if peer.state != game_rules.LIFE_ALIVE {
+        return None
+    }
+    let mask = voice_sequence_mask(policy, v)
+    if mask == 0u32 {
+        return None
+    }
+    let interval = 1000000000u64 / VOIP_SPEAKER_RATE_PPS
+    let ready = order.max(now_ns, policy.ready_ns)
+    if ready - now_ns > (VOIP_SPEAKER_BURST - 1u64) * interval {
+        policy.rate_drops += 1u64
+        return None
+    }
+    policy.ready_ns = ready + interval
+    let mut advance = true
+    if let Some(last) = policy.last {
+        advance = last.life != v.life
+            || last.burst != v.burst
+            || game_rules.wave_newer_u16(v.seq, last.seq)
+    }
+    if advance {
+        policy.last = Some(VoiceCursor(seq: v.seq, burst: v.burst, life: v.life, route: v.route))
+    }
+    policy.seen = mask
+    if v.route == game_rules.VoiceDeath {
+        policy.death_frames += 1u64
+    }
+    packet.speaker = peer.player
+    packet.generation = peer.generation
+    packet.life = peer.life
+    Some(VoiceDelivery(packet: packet, source: source, tick: tick))
+}
+
+pub fn voice_receive(
+    mut policy: VoicePolicy,
+    dst: VoicePeer,
+    delivery: VoiceDelivery,
+) -> bool noalloc {
+    let src = delivery.source
+    let route = delivery.packet.route
+    if !voice_peer_valid(dst)
+        || !voice_peer_valid(src)
+        || dst.player == src.player
+        || policy.muted[int.widen(src.player)] == src.generation {
+        return false
+    }
+    if route == game_rules.VoiceSquad {
+        if policy.prefs & game_rules.VOICE_RECEIVE_SQUAD == 0u8
+            || src.team != dst.team
+            || src.squad == game_rules.UNASSIGNED_SQUAD
+            || src.squad != dst.squad
+            || (dst.state != game_rules.LIFE_ALIVE && dst.state != game_rules.LIFE_DOWNED) {
+            return false
+        }
+    } else {
+        if dst.state != game_rules.LIFE_ALIVE {
+            return false
+        }
+        if route == game_rules.VoiceDeath {
+            if src.team == dst.team || policy.prefs & game_rules.VOICE_RECEIVE_DEATH == 0u8 {
+                return false
+            }
+        } else if policy.prefs & game_rules.VOICE_RECEIVE_NEAR == 0u8 {
+            return false
+        }
+        let dx = src.x - dst.x
+        let dy = src.y - dst.y
+        let dz = src.z - dst.z
+        if !float.le(
+            dx * dx + dy * dy + dz * dz,
+            VOIP_PROXIMITY_RADIUS_M * VOIP_PROXIMITY_RADIUS_M,
+        ) {
+            return false
+        }
+    }
+    let mut free = game_rules.VOICE_TALKERS
+    for i in 0u64 .. game_rules.VOICE_TALKERS {
+        let lease = policy.leases[i]
+        if lease.player == src.player {
+            free = i
+            break
+        }
+        if free == game_rules.VOICE_TALKERS
+            && (
+                lease.player == game_rules.INVALID_PLAYER_ID
+                    || int.wrapping_sub(delivery.tick, lease.tick) >= VOIP_TALKER_HOLD_TICKS
+            ) {
+            free = i
+        }
+    }
+    if free == game_rules.VOICE_TALKERS {
+        policy.slot_drops += 1u64
+        return false
+    }
+    policy.leases[
+        free
+    ] = VoiceLease(player: src.player, generation: src.generation, tick: delivery.tick)
+    true
+}

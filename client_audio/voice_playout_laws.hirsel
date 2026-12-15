@@ -1,1 +1,324 @@
-// Wave 4 — reserved for voice_playout laws.
+fn law_voice_stamp(
+    f: client_core.VoipFrame,
+    route: game_rules.VoiceRoute,
+) -> client_core.VoicePacket noalloc {
+    let mut p = client_core.voice_outgoing(f, route, 2u16, 4u32)
+    p.wire.speaker = f.speaker_id
+    p.wire.generation = 3u32
+    if route == game_rules.VoiceDeath {
+        p.wire.until_tick = 99u32
+    }
+    p
+}
+
+// The separate parser probe on opus_dnn 1.0.2 failed at line 519 with
+// Capacity(requested: 8, available: 0). Keep the zero bound on all decode,
+// concealment, spatialization and queue operations. Parsing is not qualified.
+@test
+fn law_voice_live_dred_two_deadlines_then_primary_and_plc(
+    opus: Foreign[opus_dnn.Opus],
+) -> Result[(), String] {
+    let Ok(take opened) = create_voip_pipeline(opus) else {
+        return Error("open DRED pipeline")
+    }
+    let mut vp = take opened
+    let Ok(take engine) = create_audio_engine() else {
+        return Error("open engine")
+    }
+    let mut eng = take engine
+    let map = conquest_map.generate_riverfront_map(14159u64)
+    let mut spatial = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut radio = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let tone = synth_voice_tone_f32(200.0, 0.45, VOIP_FRAME_SAMPLES)
+    let mut q = client_core.new_voice_queue()
+    for seq in 0u16 .. 16u16 {
+        let Ok(frame) = voip_encode_frame(mut vp, 7u16, seq, true, tone) else {
+            return Error("encode squad")
+        }
+        if seq == 13u16 || seq == 14u16 {
+            continue
+        }
+        assert(client_core.voice_queue_push(mut q, law_voice_stamp(frame, game_rules.VoiceSquad)))
+        voice_ingest(mut vp, mut q, 10u32)
+        let blocks = if seq == 15u16 {
+            3u64
+        } else {
+            1u64
+        }
+        for i in 0u64 .. blocks {
+            let proof = bound bytes 0 {
+                clear_pcm_bytes(mut spatial)
+                clear_pcm_bytes(mut radio)
+                voice_playout(mut vp, mut eng, map.world, map.mats, 10u32, mut spatial, mut radio)
+            }
+            let Ok(Ok(1u64)) = proof else {
+                return Error("voice deadline must decode under zero bound")
+            }
+            if seq == 15u16 {
+                assert(vp.dred_frames_recovered == order.min(i + 1u64, 2u64))
+                assert(
+                    vp.windows.slots[0].count
+                        == (
+                            if i < 2u64 {
+                                1u64
+                            } else {
+                                0u64
+                            }
+                        ),
+                )
+                assert(float.gt(stereo_rms(radio, AUDIO_BLOCK_FRAMES), 0.001))
+                assert(float.eq(stereo_rms(spatial, AUDIO_BLOCK_FRAMES), 0.0))
+            }
+        }
+    }
+    assert(vp.frames_decoded == 16u64 && vp.plc_frames == 0u64)
+    let Ok(f) = encode_voice_route(mut vp, 7u16, 0u16, game_rules.VoiceDeath, tone) else {
+        return Error("death")
+    }
+    let mut p = law_voice_stamp(f, game_rules.VoiceDeath)
+    p.wire.burst = 3u16
+    let proof = bound bytes 0 {
+        assert(client_core.voice_queue_push(mut q, p))
+        voice_ingest(mut vp, mut q, 20u32)
+        assert(result
+            .is_ok(voice_playout(
+            mut vp,
+            mut eng,
+            map.world,
+            map.mats,
+            20u32,
+            mut spatial,
+            mut radio,
+        )))
+        assert(vp.missing_pose == 1u64 && !vp.windows.slots[0].audible)
+        voip_set_speaker_position(mut vp, 7u16, eng.dsp.listener_pos)
+        p.wire.seq = 2u16
+        assert(client_core.voice_queue_push(mut q, p))
+        voice_ingest(mut vp, mut q, 21u32)
+        assert(result
+            .is_ok(voice_playout(
+            mut vp,
+            mut eng,
+            map.world,
+            map.mats,
+            21u32,
+            mut spatial,
+            mut radio,
+        )))
+        assert(vp.plc_frames == 1u64 && vp.windows.slots[0].audible)
+        p.wire.seq = 3u16
+        assert(client_core.voice_queue_push(mut q, p))
+        voice_local_mute(mut vp, mut q, mut eng, 7u16, 3u32, true)
+        assert(q.count == 0u64 && vp.windows.slots[0].count == 0u64 && !vp.windows.slots[0].audible)
+        assert(!client_core.voice_window_push(mut vp.windows, p, 22u32))
+    }
+    assert(result.is_ok(proof))
+    Ok(())
+}
+
+@test
+fn law_voice_isolated_encoders_and_death_without_dred(
+    opus: Foreign[opus_dnn.Opus],
+) -> Result[(), String] {
+    let Ok(take first) = create_voip_pipeline(opus) else {
+        return Error("open encoders")
+    }
+    let Ok(take second) = create_voip_pipeline(opus) else {
+        return Error("open reference")
+    }
+    let mut vp = take first
+    let mut reference = take second
+    let private = synth_voice_tone_f32(850.0, 0.65, VOIP_FRAME_SAMPLES)
+    let public = synth_voice_tone_f32(200.0, 0.4, VOIP_FRAME_SAMPLES)
+    for i in 0u16 .. 20u16 {
+        assert(result.is_ok(voip_encode_frame(mut vp, 0u16, i, true, private)))
+        for route in [game_rules.VoiceNear, game_rules.VoiceDeath] {
+            let Ok(actual) = encode_voice_route(mut vp, 0u16, i, route, public) else {
+                return Error("encode")
+            }
+            let Ok(expect) = encode_voice_route(mut reference, 0u16, i, route, public) else {
+                return Error("reference")
+            }
+            assert(actual.len == expect.len && actual.payload == expect.payload)
+            if route == game_rules.VoiceDeath {
+                voice_scratch(mut vp.pkt_scratch, law_voice_stamp(actual, route))
+                let Ok(
+                    span,
+                ) = opus_dnn.dred_parse(
+                    vp.dred_decoder,
+                    mut vp.dred_state,
+                    view vp.pkt_scratch,
+                    2880u64,
+                ) else {
+                    return Error("parse death")
+                }
+                assert(span.available == 0u64)
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_voice_smooth_edge_and_squelch_release() -> Result[(), String] {
+    let mut hdr = new_hdr()
+    let mut radio = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let proof = bound bytes 0 {
+        assert(float.eq(proximity_fade(29.0), 1.0) && float.eq(proximity_fade(30.0), 1.0))
+        assert(float.eq(proximity_fade(32.5), 0.5) && float.eq(proximity_fade(35.0), 0.0))
+        assert(float.gt(proximity_fade(31.0), 0.8) && float.lt(proximity_fade(34.0), 0.2))
+        for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+            add_panned(mut radio, i, 0.4, 0.0)
+        }
+        radio_filter(mut hdr, mut radio)
+        assert(
+            hdr.radio_open && float.eq(law_channel_rms(radio, 0u64), law_channel_rms(radio, 1u64)),
+        )
+        for i in 0u64 .. 3u64 {
+            clear_pcm_bytes(mut radio)
+            radio_filter(mut hdr, mut radio)
+            assert(hdr.radio_open == (i < 2u64))
+        }
+    }
+    assert(result.is_ok(proof))
+    Ok(())
+}
+
+fn law_wave_read(
+    mut vp: VoipPipeline,
+    mut capture: VoiceCapture,
+    mut q: client_core.VoiceQueue,
+    audience: VoiceAudience,
+    route: game_rules.VoiceRoute,
+    pcm: Bytes,
+    frames: u64,
+) -> bool {
+    let settings = client_core.MicSettings(mode: OpenMic, level: 100u8, threshold: 3u8)
+    let intent = client_core.VoiceChannelIntent(route: Some(route), held: true, prefs: 13u8)
+    let Ok(
+        sent,
+    ) = pump_wave_capture(
+        mut capture,
+        mut vp,
+        mut q,
+        settings,
+        intent,
+        audience,
+        scoped fn(mut data: Bytes) -> Result[u64, miniaudio.Error] {
+            for i in 0u64 .. (frames * 4u64) {
+                data[i] = pcm[i]
+            }
+            Ok(frames)
+        },
+    ) else {
+        fail("wave capture failed")
+    }
+    sent
+}
+
+@test
+fn law_voice_gate_route_and_partial_capture(opus: Foreign[opus_dnn.Opus]) -> Result[(), String] {
+    let Ok(take opened) = create_voip_pipeline(opus) else {
+        return Error("open encoders")
+    }
+    let mut vp = take opened
+    let mut capture = new_voice_capture()
+    let mut q = client_core.new_voice_queue()
+    let mut a = VoiceAudience(generation: 1u32, life: 5u32, squad: 2u8, membership: 3u32)
+    assert(result.is_ok(prepare_voice_audience(mut vp, mut capture, mut q, opus, a)))
+    let tone = synth_voice_tone_f32(440.0, 0.5, VOIP_FRAME_SAMPLES)
+    let silence = alloc_zero_bytes(VOIP_FRAME_SAMPLES * 4u64)
+    let near = game_rules.VoiceNear
+    let squad = game_rules.VoiceSquad
+    let proof = bound bytes 0 {
+        assert(!law_wave_read(mut vp, mut capture, mut q, a, squad, tone, 960u64))
+        assert(law_wave_read(mut vp, mut capture, mut q, a, squad, tone, 960u64))
+        assert(!law_wave_read(mut vp, mut capture, mut q, a, squad, tone, 480u64))
+        assert(q.count == 1u64 && capture.filled == 480u64)
+        assert(!law_wave_read(mut vp, mut capture, mut q, a, near, tone, 960u64))
+        assert(q.count == 0u64 && capture.filled == 0u64)
+        assert(law_wave_read(mut vp, mut capture, mut q, a, near, tone, 960u64))
+        assert(law_wave_read(mut vp, mut capture, mut q, a, near, tone, 960u64))
+        assert(!law_wave_read(mut vp, mut capture, mut q, a, near, silence, 960u64))
+        assert(law_wave_read(mut vp, mut capture, mut q, a, near, tone, 960u64))
+        let first = option.unwrap(q.packets[0]).wire
+        let last = option.unwrap(q.packets[2]).wire
+        assert(first.burst == 2u16 && first.route == near && first.seq == 0u16)
+        assert(first.life == a.life && first.speaker == 65535u16 && first.generation == 0u32)
+        assert(
+            option.unwrap(q.packets[1]).wire.seq == 1u16 && last.burst == 3u16 && last.seq == 0u16,
+        )
+        a.membership += 1u32
+        assert(!law_wave_read(mut vp, mut capture, mut q, a, near, tone, 960u64))
+        assert(!capture.armed && q.count == 0u64)
+    }
+    assert(result.is_ok(proof))
+    Ok(())
+}
+
+@test
+fn law_voice_six_sources_and_device_deadline(opus: Foreign[opus_dnn.Opus]) -> Result[(), String] {
+    let Ok(take opened) = create_voip_pipeline(opus) else {
+        return Error("open decoders")
+    }
+    let mut vp = take opened
+    let Ok(take engine) = create_audio_engine() else {
+        return Error("open engine")
+    }
+    let mut eng = take engine
+    let map = conquest_map.generate_riverfront_map(14159u64)
+    let mut spatial = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut radio = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut q = client_core.new_voice_queue()
+    for id in 0u16 .. 6u16 {
+        let Ok(take source) = create_voip_pipeline(opus) else {
+            return Error("open source")
+        }
+        let mut tx = take source
+        let tone = synth_voice_tone_f32(200.0 + 50.0 * float.from_int(id), 0.45, VOIP_FRAME_SAMPLES)
+        let route = if id < 3u16 {
+            game_rules.VoiceSquad
+        } else {
+            game_rules.VoiceNear
+        }
+        let Ok(f) = encode_voice_route(mut tx, id, 0u16, route, tone) else {
+            return Error("encode source")
+        }
+        assert(client_core.voice_queue_push(mut q, law_voice_stamp(f, route)))
+        voip_set_speaker_position(mut vp, id, math3d.vec3.new(2.0f32, 0.0f32, 0.0f32))
+    }
+    let death_pcm = synth_voice_tone_f32(400.0, 0.45, VOIP_FRAME_SAMPLES)
+    let clock = VoicePlaybackClock(tick: 80u32, hz: 120u32, queued: 6720u64)
+    let proof = bound bytes 0 {
+        stage_wave_playback(mut vp, mut q, clock)
+        assert(voice_device_tick(clock) == 99u32)
+        let Ok(
+            count,
+        ) = voice_playout(
+            mut vp,
+            mut eng,
+            map.world,
+            map.mats,
+            voice_device_tick(clock),
+            mut spatial,
+            mut radio,
+        ) else {
+            fail("mix")
+        }
+        assert(count == 6u64 && vp.squad_frames_mixed == 3u64 && vp.proximity_frames_mixed == 3u64)
+        assert(
+            float.gt(stereo_rms(spatial, AUDIO_BLOCK_FRAMES), 0.001)
+                && float.gt(stereo_rms(radio, AUDIO_BLOCK_FRAMES), 0.001),
+        )
+        let Ok(f) = encode_voice_route(mut vp, 3u16, 0u16, game_rules.VoiceDeath, death_pcm) else {
+            fail("encode death")
+        }
+        let mut death = law_voice_stamp(f, game_rules.VoiceDeath)
+        death.wire.burst = 3u16
+        assert(client_core.voice_queue_push(mut q, death))
+        stage_wave_playback(mut vp, mut q, clock)
+        assert(vp.windows.expired == 1u64)
+    }
+    assert(result.is_ok(proof))
+    Ok(())
+}

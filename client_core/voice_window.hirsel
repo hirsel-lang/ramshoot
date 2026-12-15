@@ -1,1 +1,389 @@
-// Wave 4 — reserved for voice_window.
+// The audio package depends on client_core, not the wire codec. Preserve the
+// complete authenticated header through both handoffs.
+pub type VoicePacket: key + cross {
+    wire: server.WaveVoice,
+}
+
+pub fn voice_outgoing(
+    frame: VoipFrame,
+    route: game_rules.VoiceRoute,
+    burst: u16,
+    life: u32,
+) -> VoicePacket noalloc {
+    VoicePacket(
+        wire: server.WaveVoice(
+            seq: frame.seq,
+            speaker: game_rules.INVALID_PLAYER_ID,
+            route: route,
+            payload_len: frame.len,
+            burst: burst,
+            generation: 0u32,
+            life: life,
+            until_tick: 0u32,
+            payload: frame.payload,
+        ),
+    )
+}
+
+pub type VoiceStream: key + cross {
+    speaker: u16,
+    generation: u32,
+    life: u32,
+    route: game_rules.VoiceRoute,
+    burst: u16,
+    until_tick: u32,
+}
+
+pub fn voice_stream(packet: VoicePacket) -> VoiceStream noalloc {
+    let v = packet.wire
+    VoiceStream(
+        speaker: v.speaker,
+        generation: v.generation,
+        life: v.life,
+        route: v.route,
+        burst: v.burst,
+        until_tick: v.until_tick,
+    )
+}
+
+pub type VoiceWindow: cross {
+    key: Option[VoiceStream],
+    packets: Inline[Option[VoicePacket], 3],
+    count: u64,
+    expected: u16,
+    started: bool,
+    reset: bool,
+    silent: u64,
+    audible: bool,
+}
+
+fn empty_voice_window() -> VoiceWindow noalloc {
+    VoiceWindow(
+        key: None,
+        packets: [None; 3],
+        count: 0u64,
+        expected: 0u16,
+        started: false,
+        reset: true,
+        silent: 0u64,
+        audible: false,
+    )
+}
+
+pub type VoiceHistory: cross {
+    latest: Option[VoiceStream],
+    next_seq: Option[u16],
+    muted: u32,
+}
+
+pub type VoiceWindows: cross {
+    slots: Inline[VoiceWindow, 6],
+    // Retain a watermark after expiry so late bursts cannot reclaim a slot.
+    history: List[VoiceHistory],
+    duplicates: u64,
+    late: u64,
+    overflow: u64,
+    full: u64,
+    expired: u64,
+    resets: u64,
+}
+
+// Cold storage keeps the 254 watermarks off the desktop frame's stack.
+// Only indexed reads and writes are allowed once the device starts.
+pub fn new_voice_windows() -> VoiceWindows {
+    let mut history: List[VoiceHistory] = list.with_capacity(game_rules.MAX_PLAYERS)
+    for _ in 0u64 .. game_rules.MAX_PLAYERS {
+        assert(list.push_within(
+            mut history,
+            VoiceHistory(latest: None, next_seq: None, muted: 0u32),
+        ))
+    }
+    VoiceWindows(
+        slots: [empty_voice_window(); 6],
+        history: take history,
+        duplicates: 0u64,
+        late: 0u64,
+        overflow: 0u64,
+        full: 0u64,
+        expired: 0u64,
+        resets: 0u64,
+    )
+}
+
+fn newer_voice_stream(k: VoiceStream, prior: VoiceStream) -> bool noalloc {
+    if k.generation != prior.generation {
+        return int.wrapping_sub(k.generation, prior.generation) < 2147483648u32
+    }
+    if k.life != prior.life {
+        return int.wrapping_sub(k.life, prior.life) < 2147483648u32
+    }
+    game_rules.wave_newer_u16(k.burst, prior.burst)
+}
+
+// Pass the estimated tick of device consumption, including queued playback.
+fn voice_in_time(k: VoiceStream, play_tick: u32) -> bool noalloc {
+    if k.route != game_rules.VoiceDeath {
+        return k.until_tick == 0u32
+    }
+    k.until_tick != 0u32
+        && k.until_tick != play_tick
+        && int.wrapping_sub(k.until_tick, play_tick) < 2147483648u32
+}
+
+pub fn voice_window_mute(mut w: VoiceWindows, player: u16, generation: u32, muted: bool) noalloc {
+    if player >= 254u16 || generation == 0u32 {
+        return
+    }
+    let id: u64 = int.widen(player)
+    if !muted {
+        if w.history[id].muted == generation {
+            w.history[id].muted = 0u32
+        }
+        return
+    }
+    if let Some(last) = w.history[id].latest {
+        if last.generation != generation
+            && int.wrapping_sub(generation, last.generation) >= 2147483648u32 {
+            return
+        }
+    }
+    w.history[id].muted = generation
+    for i in 0u64 .. game_rules.VOICE_TALKERS {
+        if let Some(k) = w.slots[i].key {
+            if k.speaker == player && k.generation == generation {
+                w.slots[i] = empty_voice_window()
+            }
+        }
+    }
+}
+
+pub fn voice_window_push(mut w: VoiceWindows, packet: VoicePacket, play_tick: u32) -> bool noalloc {
+    let k = voice_stream(packet)
+    let id: u64 = int.widen(k.speaker)
+    let seq = packet.wire.seq
+    if id >= game_rules.MAX_PLAYERS
+        || k.generation == 0u32
+        || packet.wire.payload_len == 0u16
+        || packet.wire.payload_len > 160u16
+        || w.history[id].muted == k.generation {
+        return false
+    }
+    if !voice_in_time(k, play_tick) {
+        w.expired += 1u64
+        return false
+    }
+    if let Some(prior) = w.history[id].latest {
+        if k != prior && !newer_voice_stream(k, prior) {
+            w.late += 1u64
+            return false
+        }
+        if k == prior {
+            if let Some(next) = w.history[id].next_seq {
+                if seq != next && !game_rules.wave_newer_u16(seq, next) {
+                    w.late += 1u64
+                    return false
+                }
+            }
+        }
+    }
+    let mut slot = game_rules.VOICE_TALKERS
+    for i in 0u64 .. game_rules.VOICE_TALKERS {
+        if let Some(current) = w.slots[i].key {
+            if current.speaker == k.speaker {
+                slot = i
+                break
+            }
+        } else if slot == game_rules.VOICE_TALKERS {
+            slot = i
+        }
+    }
+    if slot == game_rules.VOICE_TALKERS {
+        w.full += 1u64
+        return false
+    }
+    let mut s = w.slots[slot]
+    if s.key != Some(k) {
+        s = empty_voice_window()
+        s.key = Some(k)
+        s.expected = seq
+        w.history[id].latest = Some(k)
+        w.history[id].next_seq = None
+    }
+    // Before the first deadline allow a reordered start, including 65535 -> 0.
+    if !s.started && seq != s.expected && !game_rules.wave_newer_u16(seq, s.expected) {
+        if int.wrapping_sub(s.expected, seq) >= 3u16 {
+            w.late += 1u64
+            return false
+        }
+        s.expected = seq
+    }
+    let mut at = s.count
+    for i in 0u64 .. s.count {
+        let q = option.unwrap(s.packets[i]).wire.seq
+        if q == seq {
+            w.duplicates += 1u64
+            return false
+        }
+        if int.wrapping_sub(seq, s.expected) < int.wrapping_sub(q, s.expected) {
+            at = i
+            break
+        }
+    }
+    if s.count == game_rules.VOICE_WINDOW_PACKETS {
+        w.overflow += 1u64
+        if at == s.count {
+            return false
+        }
+        s.count -= 1u64
+    }
+    let mut j = s.count
+    while j > at {
+        s.packets[j] = s.packets[j - 1u64]
+        j -= 1u64
+    }
+    s.packets[at] = Some(packet)
+    s.count += 1u64
+    s.silent = 0u64
+    w.slots[slot] = s
+    true
+}
+
+pub type VoiceBlock: cross {
+    packet: VoicePacket,
+    // Zero consumes the packet. A positive offset references it for one lost
+    // block only and leaves the packet queued for its own deadline.
+    missing: u64,
+    reset: bool,
+}
+
+pub fn voice_window_next(
+    mut w: VoiceWindows,
+    slot: u64,
+    play_tick: u32,
+) -> Option[VoiceBlock] noalloc {
+    if slot >= game_rules.VOICE_TALKERS {
+        return None
+    }
+    let mut s = w.slots[slot]
+    let k = s.key?
+    s.audible = false
+    if !voice_in_time(k, play_tick) {
+        w.expired += s.count
+        w.slots[slot] = empty_voice_window()
+        return None
+    }
+    if s.count == 0u64 {
+        // No later packet proves a loss. Advance time in silence without PLC.
+        s.silent += 1u64
+        s.expected = int.wrapping_add(s.expected, 1u16)
+        w.history[int.widen(k.speaker)].next_seq = Some(s.expected)
+        if s.silent >= game_rules.VOICE_WINDOW_PACKETS {
+            s = empty_voice_window()
+        }
+        w.slots[slot] = s
+        return None
+    }
+    let packet = option.unwrap(s.packets[0])
+    let mut missing: u64 = int.widen(int.wrapping_sub(packet.wire.seq, s.expected))
+    if missing > game_rules.VOICE_MAX_MISSING_BLOCKS {
+        s.reset = true
+        w.resets += 1u64
+        s.expected = packet.wire.seq
+        missing = 0u64
+    }
+    if missing == 0u64 {
+        s.packets[0] = s.packets[1]
+        s.packets[1] = s.packets[2]
+        s.packets[2] = None
+        s.count -= 1u64
+    }
+    let block = VoiceBlock(packet: packet, missing: missing, reset: s.reset)
+    s.expected = int.wrapping_add(s.expected, 1u16)
+    s.started = true
+    s.reset = false
+    w.history[int.widen(k.speaker)].next_seq = Some(s.expected)
+    w.slots[slot] = s
+    Some(block)
+}
+
+// Both keys prefer squad, including when that means no transmission. The
+// overlay supplies death_open only while its authoritative deadline is live.
+pub fn voice_channel_intent(
+    settings: MicSettings,
+    focused: bool,
+    gameplay: bool,
+    state: u8,
+    assigned: bool,
+    squad_held: bool,
+    near_held: bool,
+    open_near: bool,
+    death_open: bool,
+    prefs: u8,
+) -> VoiceChannelIntent noalloc {
+    let mut intent = VoiceChannelIntent(route: None, held: false, prefs: prefs)
+    if !focused || settings.level == 0u8 || prefs > game_rules.VOICE_PREFS_MASK {
+        return intent
+    }
+    if state == game_rules.LIFE_DEAD {
+        if death_open && near_held && !squad_held && prefs & game_rules.VOICE_SEND_DEATH != 0u8 {
+            intent.route = Some(game_rules.VoiceDeath)
+            intent.held = true
+        }
+        return intent
+    }
+    if !gameplay || (state != game_rules.LIFE_ALIVE && state != game_rules.LIFE_DOWNED) {
+        return intent
+    }
+    intent.held = squad_held || near_held
+    if !intent.held && settings.mode != OpenMic {
+        return intent
+    }
+    if squad_held || (!near_held && !open_near) {
+        if assigned {
+            intent.route = Some(game_rules.VoiceSquad)
+        }
+    } else if state == game_rules.LIFE_ALIVE {
+        intent.route = Some(game_rules.VoiceNear)
+    }
+    intent
+}
+
+pub type VoiceQueue: cross {
+    packets: Inline[Option[VoicePacket], 8],
+    count: u64,
+    overflow: u64,
+}
+
+pub fn new_voice_queue() -> VoiceQueue noalloc {
+    VoiceQueue(packets: [None; 8], count: 0u64, overflow: 0u64)
+}
+
+pub fn voice_queue_clear(mut q: VoiceQueue) noalloc {
+    q.packets = [None; 8]
+    q.count = 0u64
+}
+
+pub fn voice_queue_push(mut q: VoiceQueue, packet: VoicePacket) -> bool noalloc {
+    if q.count >= game_rules.VOICE_QUEUE_FRAMES {
+        q.overflow += 1u64
+        return false
+    }
+    q.packets[q.count] = Some(packet)
+    q.count += 1u64
+    true
+}
+
+pub fn voice_queue_purge(mut q: VoiceQueue, player: u16, generation: u32) noalloc {
+    let mut keep = 0u64
+    for i in 0u64 .. q.count {
+        let p = option.unwrap(q.packets[i])
+        if p.wire.speaker != player || p.wire.generation != generation {
+            q.packets[keep] = Some(p)
+            keep += 1u64
+        }
+    }
+    for i in keep .. q.count {
+        q.packets[i] = None
+    }
+    q.count = keep
+}

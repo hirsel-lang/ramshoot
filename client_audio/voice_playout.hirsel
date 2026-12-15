@@ -1,1 +1,330 @@
-// Wave 4 — reserved for voice_playout.
+pub type VoiceAudience: key + cross {
+    generation: u32,
+    life: u32,
+    squad: u8,
+    membership: u32,
+}
+
+fn select_capture_route(mut capture: VoiceCapture, route: game_rules.VoiceRoute) noalloc {
+    if capture.route != Some(route) {
+        reset_voice_capture(mut capture)
+        capture.route = Some(route)
+    }
+}
+
+// Call outside the capture pump. A failed replacement leaves capture closed.
+pub fn prepare_voice_audience(
+    mut vp: VoipPipeline,
+    mut capture: VoiceCapture,
+    mut out: client_core.VoiceQueue,
+    opus: Foreign[opus_dnn.Opus],
+    audience: VoiceAudience,
+) -> Result[(), opus_dnn.Error] {
+    if capture.audience == Some(audience) {
+        return Ok(())
+    }
+    reset_voice_capture(mut capture)
+    client_core.voice_queue_clear(mut out)
+    capture.audience = None
+    let encoders = voice_encoders(opus)?
+    vp.encoders = take encoders
+    capture.audience = Some(audience)
+    Ok(())
+}
+
+pub fn pump_wave_capture(
+    mut capture: VoiceCapture,
+    mut vp: VoipPipeline,
+    mut out: client_core.VoiceQueue,
+    settings: client_core.MicSettings,
+    intent: client_core.VoiceChannelIntent,
+    audience: VoiceAudience,
+    read: scoped fn(mut Bytes) -> Result[u64, miniaudio.Error],
+) -> Result[bool, MicError] {
+    let Some(route) = intent.route else {
+        reset_voice_capture(mut capture)
+        client_core.voice_queue_clear(mut out)
+        return Ok(false)
+    }
+    if settings.level == 0u8
+        || capture.audience != Some(audience)
+        || (route == game_rules.VoiceSquad && audience.squad == game_rules.UNASSIGNED_SQUAD)
+        || (settings.mode == PushToTalk && !intent.held)
+        || (
+            route == game_rules.VoiceDeath
+                && (!intent.held || intent.prefs & game_rules.VOICE_SEND_DEATH == 0u8)
+        ) {
+        reset_voice_capture(mut capture)
+        client_core.voice_queue_clear(mut out)
+        return Ok(false)
+    }
+    if capture.route != Some(route) {
+        client_core.voice_queue_clear(mut out)
+        select_capture_route(mut capture, route)
+    }
+    let count = match read(mut capture.input) {
+        Ok(n) => n,
+        Error(e) => {
+            reset_voice_capture(mut capture)
+            client_core.voice_queue_clear(mut out)
+            return Error(MicDevice(e))
+        },
+    }
+    collect_routed_frames(
+        mut capture,
+        settings,
+        intent.held,
+        count,
+        scoped fn(pcm: Bytes, burst: u16, seq: u16) -> Result[bool, MicError] {
+            let frame = match encode_voice_route(
+                mut vp,
+                game_rules.INVALID_PLAYER_ID,
+                seq,
+                route,
+                pcm,
+            ) {
+                Ok(f) => f,
+                Error(e) => return Error(MicCodec(e)),
+            }
+            let packet = client_core.voice_outgoing(frame, route, burst, audience.life)
+            let accepted = client_core.voice_queue_push(mut out, packet)
+            if !accepted {
+                vp.capture_drops += 1u64
+            }
+            Ok(accepted)
+        },
+    )
+}
+
+fn proximity_fade(distance: f64) -> f64 noalloc {
+    let t = std.float.clamp((35.0 - distance) / 5.0, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub type PreparedDred {
+    stream: client_core.VoiceStream,
+    seq: u16,
+    available: u64,
+    end: u64,
+}
+
+fn voice_scratch(mut scratch: Bytes, p: client_core.VoicePacket) noalloc {
+    list.clear(mut scratch)
+    for i in 0u64 .. int.widen(p.wire.payload_len) {
+        assert(list.push_within(mut scratch, p.wire.payload[i]))
+    }
+}
+
+// opus_dnn 1.0.2, opus_dnn.hirsel:519 allocates its temporary end word
+// (Capacity requested 8 under bound bytes 0). Parse only a bounded gap at
+// handoff, outside the device pump. Keep one parsed packet per decoder.
+pub fn prepare_voice_recovery(mut vp: VoipPipeline) {
+    for slot in 0u64 .. VOIP_MAX_TALKERS {
+        let s = vp.windows.slots[slot]
+        let Some(k) = s.key else {
+            continue
+        }
+        if k.route == game_rules.VoiceDeath {
+            continue
+        }
+        let mut next = s.expected
+        for i in 0u64 .. s.count {
+            let p = option.unwrap(s.packets[i])
+            let missing: u64 = int.widen(int.wrapping_sub(p.wire.seq, next))
+            next = int.wrapping_add(p.wire.seq, 1u16)
+            if missing == 0u64 || missing > game_rules.VOICE_MAX_MISSING_BLOCKS {
+                continue
+            }
+            if let Some(ready) = vp.prepared[slot] {
+                if ready.stream == k && ready.seq == p.wire.seq {
+                    break
+                }
+            }
+            vp.prepared[slot] = None
+            voice_scratch(mut vp.pkt_scratch, p)
+            if let Ok(
+                span,
+            ) = opus_dnn.dred_parse(
+                vp.dred_decoder,
+                mut vp.live_dred[slot],
+                view vp.pkt_scratch,
+                (game_rules.VOICE_MAX_MISSING_BLOCKS + 1u64) * VOIP_FRAME_SAMPLES,
+            ) {
+                vp.prepared[
+                    slot
+                ] = Some(PreparedDred(
+                    stream: k,
+                    seq: p.wire.seq,
+                    available: span.available,
+                    end: span.end,
+                ))
+            }
+            break
+        }
+    }
+}
+
+pub fn voice_ingest(mut vp: VoipPipeline, mut inbound: client_core.VoiceQueue, play_tick: u32) {
+    for i in 0u64 .. inbound.count {
+        let packet = option.unwrap(inbound.packets[i])
+        let _ = client_core.voice_window_push(mut vp.windows, packet, play_tick)
+    }
+    client_core.voice_queue_clear(mut inbound)
+    prepare_voice_recovery(mut vp)
+}
+
+pub fn voice_local_mute(
+    mut vp: VoipPipeline,
+    mut inbound: client_core.VoiceQueue,
+    mut eng: AudioEngine,
+    player: u16,
+    generation: u32,
+    muted: bool,
+) {
+    if muted {
+        client_core.voice_queue_purge(mut inbound, player, generation)
+        for i in 0u64 .. VOIP_MAX_TALKERS {
+            if let Some(k) = vp.windows.slots[i].key {
+                if k.speaker == player && k.generation == generation {
+                    vp.prepared[i] = None
+                    eng.dsp.heads[VOIP_VOICE_BASE + i] = new_head()
+                    let _ = opus_dnn.decoder_reset(mut vp.decoders[i])
+                }
+            }
+        }
+    }
+    client_core.voice_window_mute(mut vp.windows, player, generation, muted)
+}
+
+// Exactly one serial decoder step. The lookahead packet remains queued until
+// offset zero, even when DRED is unavailable or covers only the second gap.
+fn decode_voice_block(
+    mut vp: VoipPipeline,
+    slot: u64,
+    b: client_core.VoiceBlock,
+) -> Result[u64, opus_dnn.Error] {
+    if b.reset {
+        opus_dnn.decoder_reset(mut vp.decoders[slot])?
+    }
+    if b.missing == 0u64 {
+        voice_scratch(mut vp.pkt_scratch, b.packet)
+        if let Some(ready) = vp.prepared[slot] {
+            if ready.seq == b.packet.wire.seq
+                && ready.stream == client_core.voice_stream(b.packet) {
+                vp.prepared[slot] = None
+            }
+        }
+        return opus_dnn.decode_view_f32(
+            mut vp.decoders[slot],
+            Some(view vp.pkt_scratch),
+            mut vp.dec_pcm_scratch,
+        )
+    }
+    let offset = b.missing * VOIP_FRAME_SAMPLES
+    if let Some(ready) = vp.prepared[slot] {
+        if ready.stream == client_core.voice_stream(b.packet)
+            && ready.seq == b.packet.wire.seq
+            && ready.available >= offset
+            && ready.end <= offset - VOIP_FRAME_SAMPLES {
+            if let Ok(
+                VOIP_FRAME_SAMPLES,
+            ) = opus_dnn.decode_dred_f32(
+                mut vp.decoders[slot],
+                vp.live_dred[slot],
+                offset,
+                mut vp.dec_pcm_scratch,
+            ) {
+                vp.dred_frames_recovered += 1u64
+                return Ok(VOIP_FRAME_SAMPLES)
+            }
+        }
+    }
+    let samples = opus_dnn.decode_view_f32(mut vp.decoders[slot], None, mut vp.dec_pcm_scratch)?
+    vp.plc_frames += 1u64
+    Ok(samples)
+}
+
+pub fn voice_playout(
+    mut vp: VoipPipeline,
+    mut eng: AudioEngine,
+    world: voxel.World,
+    mats: voxel.MaterialTable,
+    play_tick: u32,
+    mut spatial: Bytes,
+    mut radio: Bytes,
+) -> Result[u64, String] {
+    let mut mixed = 0u64
+    for slot in 0u64 .. VOIP_MAX_TALKERS {
+        let Some(block) = client_core.voice_window_next(mut vp.windows, slot, play_tick) else {
+            if option.is_none(vp.windows.slots[slot].key) {
+                vp.prepared[slot] = None
+            }
+            continue
+        }
+        let head = VOIP_VOICE_BASE + slot
+        if block.reset {
+            eng.dsp.heads[head] = new_head()
+        }
+        let Ok(samples) = decode_voice_block(mut vp, slot, block) else {
+            vp.windows.slots[slot].reset = true
+            continue
+        }
+        if samples != VOIP_FRAME_SAMPLES {
+            vp.windows.slots[slot].reset = true
+            continue
+        }
+        vp.frames_decoded += 1u64
+        let squad = block.packet.wire.route == game_rules.VoiceSquad
+        let position = vp.speaker_positions[int.widen(block.packet.wire.speaker)]
+        if !squad && option.is_none(position) {
+            vp.missing_pose += 1u64
+            continue
+        }
+        let listener = eng.dsp.listener_pos
+        let placed = mix_decoded_voice(
+            mut eng.dsp.heads[head],
+            eng.dsp.listener_dir,
+            vp.dec_pcm_scratch,
+            squad,
+            position,
+            listener,
+            scoped fn(pos: math3d.Vec3) -> AcousticOcclusion {
+                probe_source_occlusion(world, mats, pos, listener)
+            },
+            mut spatial,
+            mut radio,
+        )?
+        if squad {
+            vp.squad_frames_mixed += 1u64
+        } else if placed {
+            vp.proximity_frames_mixed += 1u64
+        } else {
+            continue
+        }
+        vp.windows.slots[slot].audible = true
+        mixed += 1u64
+    }
+    Ok(mixed)
+}
+
+// In the integrated protocol the bridge refreshes this clock on every tick,
+// including empty handoffs. Reject a death block if its tail would overrun.
+pub type VoicePlaybackClock: cross {
+    tick: u32,
+    hz: u32,
+    queued: u64,
+}
+
+fn voice_device_tick(clock: VoicePlaybackClock) -> u32 noalloc {
+    let end = (clock.queued + AUDIO_BLOCK_FRAMES) * (int.widen(clock.hz) : u64)
+    int.wrapping_add(clock.tick, int.truncate((end - 1u64) / AUDIO_SAMPLE_RATE))
+}
+
+pub fn stage_wave_playback(
+    mut vp: VoipPipeline,
+    mut inbound: client_core.VoiceQueue,
+    clock: VoicePlaybackClock,
+) {
+    vp.playback_clock = Some(clock)
+    voice_ingest(mut vp, mut inbound, voice_device_tick(clock))
+}
