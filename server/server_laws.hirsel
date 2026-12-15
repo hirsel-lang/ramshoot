@@ -13218,3 +13218,257 @@ fn law_removed_bot_leaves_no_shot_in_flight() -> Result[(), String] {
         "the new occupant inherits no shot and the kept bot keeps its own",
     )
 }
+
+// Sends one sealed PKT_VOIP datagram from `c` with the given channel.
+fn voice_law_send(
+    mut c: TestUdpClient,
+    to: Addr,
+    squad: bool,
+    seq: u64,
+) -> Result[(), String] waits {
+    let voice = VoipWirePacket(
+        seq: int.truncate(seq),
+        speaker_id: 0u16,
+        squad: squad,
+        payload_len: 32u16,
+        payload: [0x5Au8; 160],
+    )
+    let mut plain: Bytes = list.with_capacity(VOIP_WIRE_HEADER_BYTES + VOIP_MAX_PAYLOAD_BYTES)
+    let _ = encode_voip_wire(mut plain, voice)?
+    let hdr = netcode.types.PacketOuterHeader(
+        pkt_type: PKT_VOIP,
+        conn_id: c.net_cli.conn_id,
+        pkt_seq: int.truncate(seq),
+    )
+    let mut sealed: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    result
+        .unwrap(netcode.wire.seal_packet(
+        mut c.sealer,
+        hdr,
+        seq,
+        SERVER_MAX_DATAGRAM_BYTES,
+        plain,
+        [],
+        mut sealed,
+    ))
+    let mut meta: List[UdpTx] = list.with_capacity(1u64)
+    let _ = send_one_udp(mut c.sock, to, sealed, mut meta)?
+    Ok(())
+}
+
+type VoiceLawSeen {
+    voice_from: Option[u16],
+    voice_squad: bool,
+}
+
+// Drains everything queued on `c`'s socket: voice datagrams by speaker, snapshots through the
+// stock client decoder (so `c.net_cli.baselines` is what a real client would hold).
+fn voice_law_drain(
+    mut c: TestUdpClient,
+    clk: Clock,
+    now_ns: u64,
+) -> Result[VoiceLawSeen, String] waits {
+    let mut seen = VoiceLawSeen(voice_from: None, voice_squad: false)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let mut plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let no_extra: Bytes = list.with_capacity(0u64)
+    loop {
+        let Ok(pkt) = recv_one_udp(mut c.sock, clk, 30000000u64, mut rx_buf, mut rx_pkts) else {
+            break
+        }
+        let Ok(outer) = netcode.wire.read_outer_header(pkt) else {
+            return Error("undecodable outer header")
+        }
+        if outer.pkt_type == PKT_VOIP {
+            let Ok(
+                _,
+            ) = netcode.wire.open_packet(
+                c.opener,
+                mut c.net_cli.replay,
+                SERVER_MAX_DATAGRAM_BYTES,
+                pkt,
+                no_extra,
+                mut plain,
+            ) else {
+                return Error("listener could not open a relayed voice datagram")
+            }
+            let v = decode_voip_wire(plain)?
+            seen.voice_from = Some(v.speaker_id)
+            seen.voice_squad = v.squad
+        } else if outer.pkt_type == netcode.types.PKT_SNAPSHOT {
+            // Only the decoded scope matters here, not which tick the snapshot carries.
+            let _ = soak_decode_snapshot(mut c, pkt, now_ns, outer.pkt_seq, mut plain, no_extra)
+        }
+    }
+    Ok(seen)
+}
+
+// Nearby voice reaches only a listener whose snapshots hold the speaker: an enemy 20 m away that
+// fog of war hides is neither relayed nor named, and is once fog shows it. Squad radio still
+// reaches a squadmate 100 m off, and the nearby range stays 35 m.
+@test
+fn law_nearby_voice_reaches_only_listeners_holding_the_speaker(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let key = b"ramshoot-proximity-voice-fixture"
+    let mut cfg = default_test_server_cfg(14217u64, 0x14217a01u64, true)
+    cfg.ticket_key = clone(key)
+    cfg.max_slots_per_source = 4u16
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let now = host.wall_ms(clk)
+    let la = fleet_control.sign_join_ticket(
+        key,
+        14217u64,
+        0u64,
+        "listener",
+        "Tester",
+        now,
+        30000u64,
+        law_grant_context(srv.match_epoch, 13u8),
+    )
+    let sb = fleet_control.sign_join_ticket(
+        key,
+        14217u64,
+        976u64,
+        "speaker",
+        "Tester",
+        now,
+        30000u64,
+        law_grant_context(srv.match_epoch, 14u8),
+    )
+    let mc = fleet_control.sign_join_ticket(
+        key,
+        14217u64,
+        976u64,
+        "mate",
+        "Tester",
+        now,
+        30000u64,
+        law_grant_context(srv.match_epoch, 15u8),
+    )
+    let mut a = handshake_one_client(
+        network,
+        clk,
+        mut srv,
+        take la,
+        41u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        now,
+    )?
+    let mut b = handshake_one_client(
+        network,
+        clk,
+        mut srv,
+        take sb,
+        42u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        now,
+    )?
+    let mut c = handshake_one_client(
+        network,
+        clk,
+        mut srv,
+        take mc,
+        43u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_MEDIC,
+        now,
+    )?
+    let ai: u64 = int.widen(a.net_cli.client_id)
+    let bi: u64 = int.widen(b.net_cli.client_id)
+    let ci: u64 = int.widen(c.net_cli.client_id)
+    require(
+        srv.rules.combatants.team[ai] != srv.rules.combatants.team[bi]
+            && srv.rules.combatants.team[bi] == srv.rules.combatants.team[ci]
+            && srv.rules.combatants.squad_id[bi] == srv.rules.combatants.squad_id[ci]
+            && srv.rules.combatants.squad_id[bi] != game_rules.UNASSIGNED_SQUAD,
+        "fixture needs an enemy listener and a speaker with a squadmate",
+    )?
+    let half = conquest_map.VOXEL_SIZE_M
+    let ground_y = float.from_int(conquest_map.GROUND_TOP_Y) * half
+    let z = (96.0f32 + 0.5f32) * half
+    let x0 = (236.0f32 + 0.5f32) * half
+    for pid in [ai, bi, ci] {
+        srv.rules.combatants.life_state[pid] = game_rules.LIFE_ALIVE
+    }
+    place_law_capsule(mut srv, ai, default_player_capsule(math3d.vec3.new(x0, ground_y, z), 0.0f32))
+    place_law_capsule(
+        mut srv,
+        bi,
+        default_player_capsule(math3d.vec3.new(x0 + 20.0f32, ground_y, z), 0.0f32),
+    )
+    place_law_capsule(
+        mut srv,
+        ci,
+        default_player_capsule(math3d.vec3.new(x0 + 120.0f32, ground_y, z), 0.0f32),
+    )
+    let a16: u16 = int.truncate(ai)
+    let b16: u16 = int.truncate(bi)
+    let mut seq = 2u64
+
+    // 1. Fog of war hides the enemy 20 m away.
+    netcode.fow.vis_set(mut srv.fow_engine.matrix, a16, b16, false)
+    netcode.fow.vis_set(mut srv.fow_engine.matrix, b16, a16, false)
+    let _ = server_step_and_send_tick(mut srv, clk)
+    let _ = voice_law_drain(mut a, clk, host.mono_ns(clk))?
+    let hidden_scope = a.net_cli.baselines.entities[bi].in_scope
+    voice_law_send(mut b, srv.bound_addr, false, seq)?
+    seq += 1u64
+    let _ = server_poll_udp(mut srv, clk, now, 50000000u64, 4u64)
+    let hidden_voice = voice_law_drain(mut a, clk, host.mono_ns(clk))?
+
+    // 2. The hidden speaker's squad radio reaches the squadmate 100 m away, never the enemy.
+    let _ = voice_law_drain(mut c, clk, host.mono_ns(clk))?
+    voice_law_send(mut b, srv.bound_addr, true, seq)?
+    seq += 1u64
+    let _ = server_poll_udp(mut srv, clk, now, 50000000u64, 4u64)
+    let squad_mate = voice_law_drain(mut c, clk, host.mono_ns(clk))?
+    let squad_enemy = voice_law_drain(mut a, clk, host.mono_ns(clk))?
+
+    // 3. Fog shows the enemy: scope and voice follow together.
+    netcode.fow.vis_set(mut srv.fow_engine.matrix, a16, b16, true)
+    netcode.fow.vis_set(mut srv.fow_engine.matrix, b16, a16, true)
+    let _ = server_step_and_send_tick(mut srv, clk)
+    let _ = voice_law_drain(mut a, clk, host.mono_ns(clk))?
+    let shown_scope = a.net_cli.baselines.entities[bi].in_scope
+    voice_law_send(mut b, srv.bound_addr, false, seq)?
+    seq += 1u64
+    let _ = server_poll_udp(mut srv, clk, now, 50000000u64, 4u64)
+    let shown_voice = voice_law_drain(mut a, clk, host.mono_ns(clk))?
+
+    // 4. The visible enemy at either side of 35 m.
+    let mut range_ok = true
+    for (d, expect) in [(34.5f32, true), (35.5f32, false)] {
+        place_law_capsule(
+            mut srv,
+            bi,
+            default_player_capsule(math3d.vec3.new(x0 + d, ground_y, z), 0.0f32),
+        )
+        voice_law_send(mut b, srv.bound_addr, false, seq)?
+        seq += 1u64
+        let _ = server_poll_udp(mut srv, clk, now, 50000000u64, 4u64)
+        let got = voice_law_drain(mut a, clk, host.mono_ns(clk))?
+        let heard = option.is_some(got.voice_from)
+        range_ok = range_ok && heard == expect
+    }
+    close_match_server(take srv)
+    require(!hidden_scope, "fog of war left the hidden enemy in the listener's snapshots")?
+    require(shown_scope, "the visible enemy never entered the listener's snapshots")?
+    require(
+        option.is_some(squad_mate.voice_from)
+            && squad_mate.voice_squad
+            && option.is_none(squad_enemy.voice_from),
+        "squad radio must reach the distant squadmate and never the enemy",
+    )?
+    require(option.is_some(shown_voice.voice_from), "a visible enemy 20 m away was not relayed")?
+    require(range_ok, "nearby relay range is not 35 m")?
+    require(
+        option.is_none(hidden_voice.voice_from),
+        "nearby voice from a fog-hidden enemy was relayed to a listener holding no entity for it",
+    )
+}
