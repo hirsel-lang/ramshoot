@@ -4160,8 +4160,229 @@ fn law_recoil_burst_launches_where_the_client_aimed(
     Ok(())
 }
 
+// A rifleman sprints, back and forth, from before the reload press through to its end, crouches
+// and goes prone along the way. The reload neither stops nor runs faster, the magazine fills once,
+// and the client predicts the same timer and rounds as the server. A second reload ends only at a
+// switch to the sidearm, which leaves the rifle's rounds untouched.
+fn reload_run_cmd(t: u32) -> netcode.types.InputCmd {
+    let mut cmd = walk_cmd(t)
+    cmd.yaw_q16 = if (t / 50u32) % 2u32 == 0u32 {
+        16384u16
+    } else {
+        49152u16
+    }
+    if t < 16u32 {
+        cmd.move_y = 0i8
+    }
+    if t == 12u32 || t == 150u32 {
+        cmd.buttons = netcode.types.BTN_FIRE
+        cmd.subtick_fire = 128u8
+    } else if t >= 60u32 && t < 76u32 {
+        cmd.buttons = netcode.types.BTN_CROUCH
+    } else if t >= 76u32 && t < 91u32 {
+        cmd.buttons = netcode.types.BTN_PRONE
+    } else if t >= 16u32 && t < 140u32 || t >= 156u32 {
+        cmd.buttons = netcode.types.BTN_SPRINT
+    }
+    if t == 30u32 || t == 165u32 {
+        cmd.buttons = cmd.buttons | netcode.types.BTN_RELOAD
+    }
+    if t >= 185u32 && t < 210u32 {
+        cmd.weapon_slot = game_rules.SLOT_SECONDARY
+    }
+    cmd
+}
+
 @test
-fn law_reload_cancels_on_sprint_or_switch_in_one_tick() -> Result[(), String] {
+fn law_reload_runs_through_sprint_and_stance_and_ends_only_on_switch(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let now_ms: u64 = 20000u64
+    let match_id: u64 = 14194u64
+    let key = b"ramshoot-client-core-law-ticket-key"
+    let cfg = server.MatchServerConfig(
+        match_id: match_id,
+        spec: game_rules.default_match_spec(LAW_SEED),
+        zone: "eu-central",
+        tick_hz: 60u32,
+        shards: 1u64,
+        bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+        cookie_k0: 0x14194a1122334455u64,
+        cookie_k1: 0x99aabbccddeeff94u64,
+        ticket_key: clone(key),
+        enable_fow: false,
+        max_slots_per_source: 254u16,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+    let Ok(take srv_r) = server.new_match_server(network, clk, tasks, cfg) else {
+        return Error("failed to bind MatchServer for the moving reload law")
+    }
+    let mut srv = take srv_r
+    let t0 = fleet_control.grant_join_ticket(
+        key,
+        match_id,
+        1u64,
+        "assault-alpha",
+        "Tester",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_grant_context(srv.match_epoch, 1u8),
+    )
+    let mut s0 = connect_session(
+        network,
+        clk,
+        mut srv,
+        take t0,
+        0xE694u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    game_rules.set_player_position(mut srv.rules, 0u64, 24.6f32, 4.0f32, 46.6f32)
+    let steps = 260u32
+    let mut s_rem: List[u16] = list.with_capacity(512u64)
+    let mut s_mag: List[u16] = list.with_capacity(512u64)
+    let mut s_res: List[u16] = list.with_capacity(512u64)
+    let mut s_slot: List[u8] = list.with_capacity(512u64)
+    let mut s_speed: List[f32] = list.with_capacity(512u64)
+    let mut s_stance: List[u8] = list.with_capacity(512u64)
+    let mut c_rem: List[u16] = list.with_capacity(512u64)
+    let mut c_mag: List[u16] = list.with_capacity(512u64)
+    let mut c_res: List[u16] = list.with_capacity(512u64)
+    for t in 1u32 ..= steps {
+        let _ = session_send_input(mut s0, clk, reload_run_cmd(t))?
+        let w = s0.core.predictor.current.weapon
+        list.push(mut c_rem, w.reload_ticks_remaining)
+        list.push(mut c_mag, w.primary_mag)
+        list.push(mut c_res, w.primary_reserve)
+        let until = host.mono_ns(clk) + 5000000u64
+        let mut arrived = 0u64
+        while arrived == 0u64 {
+            let remaining = int.saturating_sub(until, host.mono_ns(clk))
+            if remaining == 0u64 {
+                break
+            }
+            arrived += server.server_poll_udp(mut srv, clk, now_ms, remaining, 4u64)
+        }
+        require(arrived == 1u64, "a moving reload tick missed its input datagram")?
+        let rep = server.server_step_and_send_scheduled_tick(mut srv)
+        require(rep.bound_zero_ok, "moving reload law tick tripped bound bytes 0")?
+        list.push(mut s_rem, srv.rules.weapons.reload_ticks_remaining[0])
+        list.push(mut s_mag, srv.rules.weapons.primary_mag[0])
+        list.push(mut s_res, srv.rules.weapons.primary_reserve[0])
+        list.push(mut s_slot, srv.rules.weapons.active_slot[0])
+        list.push(mut s_speed, srv.rules.combatants.move_speed_mps[0])
+        list.push(mut s_stance, srv.rules.combatants.stance[0])
+        let _ = session_poll(mut s0, clk, 50000000u64)?
+    }
+    let corrections = s0.core.predictor.stats.ammo_corrections
+    close_session(take s0)
+    server.close_match_server(take srv)
+    let n = list.len(s_rem)
+    let mut start = n
+    for i in 0u64 .. n {
+        if s_rem[i] != 0u16 {
+            start = i
+            break
+        }
+    }
+    // 1.9 s tactical rifle reload over the assault class's 1.20 speed, at 60 Hz.
+    let total = 95u64
+    require(start + total < n, "a reload pressed mid sprint never started")?
+    require(
+        s_rem[start] == 95u16 && s_mag[start] == 29u16 && s_res[start] == 150u16,
+        "a sprinting rifleman's reload must start at the full tactical time with 29 rounds",
+    )?
+    require(float.gt(s_speed[start], 5.0f32), "the reload must start at sprint speed")?
+    let mut fastest = 0.0f32
+    let mut crouched = false
+    let mut prone = false
+    for k in 1u64 .. total {
+        let i = start + k
+        require(
+            (int.widen(s_rem[i]) : u64) == total - k && s_mag[i] == 29u16 && s_res[i] == 150u16,
+            "movement must neither stop, restart nor speed up the reload, nor refill early",
+        )?
+        if float.gt(s_speed[i], fastest) {
+            fastest = s_speed[i]
+        }
+        crouched = crouched || s_stance[i] == game_rules.STANCE_CROUCH
+        prone = prone || s_stance[i] == game_rules.STANCE_PRONE
+    }
+    require(
+        float.gt(fastest, 6.0f32) && crouched && prone,
+        "the reload must run through a sprint, a crouch and prone",
+    )?
+    let done = start + total
+    require(float.gt(s_speed[done], 5.0f32), "the reload must finish at sprint speed")?
+    require(
+        s_rem[done] == 0u16 && s_mag[done] == 31u16 && s_res[done] == 148u16,
+        "a tactical reload fills to 30 plus the chambered round, from reserve, once",
+    )?
+    let mut second = n
+    for i in done + 1u64 .. n {
+        if s_rem[i] != 0u16 {
+            second = i
+            break
+        }
+        require(
+            s_res[i] == 148u16 && (s_mag[i] == 31u16 || s_mag[i] == 30u16),
+            "a sprint after the reload must not refill again",
+        )?
+    }
+    require(
+        second < n && s_rem[second] == 95u16 && s_mag[second] == 30u16,
+        "the second reload must start while sprinting",
+    )?
+    let mut switched = n
+    for i in second .. n {
+        if s_slot[i] == game_rules.SLOT_SECONDARY {
+            switched = i
+            break
+        }
+    }
+    require(
+        switched > second && switched < second + total,
+        "the sidearm switch must land mid reload",
+    )?
+    for i in switched .. n {
+        require(
+            s_mag[i] == 30u16
+                && s_res[i] == 148u16
+                && (s_slot[i] == game_rules.SLOT_SECONDARY || s_rem[i] == 0u16),
+            "a switch must cancel the reload without moving any rounds",
+        )?
+    }
+    require(
+        s_rem[switched] == 0u16 && s_slot[n - 1u64] == game_rules.SLOT_PRIMARY,
+        "the switch must clear the timer and the rifle must come back up",
+    )?
+    let mut c_start = list.len(c_rem)
+    for i in 0u64 .. list.len(c_rem) {
+        if c_rem[i] != 0u16 {
+            c_start = i
+            break
+        }
+    }
+    require(c_start <= start, "the client must predict the reload no later than the server")?
+    let span = switched + 2u64 - start
+    require(c_start + span <= list.len(c_rem), "the client record must cover the switch")?
+    for k in 0u64 .. span {
+        require(
+            c_rem[c_start + k] == s_rem[start + k]
+                && c_mag[c_start + k] == s_mag[start + k]
+                && c_res[c_start + k] == s_res[start + k],
+            "the client must predict the server's reload timer and rounds tick for tick",
+        )?
+    }
+    require(corrections == 0u64, "the server must never correct the client's predicted ammo")
+}
+
+@test
+fn law_reload_cancels_on_switch_in_one_tick() -> Result[(), String] {
     let mut wp = new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
     let mut row = weapon_predictor_row(wp)
     let dt = 1.0f32 / 60.0f32
@@ -4194,37 +4415,10 @@ fn law_reload_cancels_on_sprint_or_switch_in_one_tick() -> Result[(), String] {
     )
     row = started
     require(row.reload_ticks_remaining > 10u16, "reload must start with remaining ticks")?
-    // Sprint cancels reload within one tick without refilling the mag.
-    let mut sprint_cmd = fire_cmd(netcode.types.BTN_SPRINT)
-    sprint_cmd.move_y = 127i8
-    let (
-        after_sprint,
-        _,
-    ) = weapon_predictor_step(mut wp, row, sprint_cmd, 6.0f32, game_rules.STANCE_STAND, dt)
-    require(
-        after_sprint.reload_ticks_remaining == 0u16
-            && weapon_row_active_mag(after_sprint) == mag_after_fire,
-        "sprint must cancel active reload in one tick without refilling mag",
-    )?
-    // Start reload again, then switch to secondary: cancels in one tick without refilling mag.
-    let (
-        restarted,
-        _,
-    ) = weapon_predictor_step(
-        mut wp,
-        after_sprint,
-        fire_cmd(netcode.types.BTN_RELOAD),
-        0.0f32,
-        game_rules.STANCE_STAND,
-        dt,
-    )
-    require(restarted.reload_ticks_remaining > 10u16, "reload must restart cleanly")?
+    // A switch to the secondary cancels in one tick without refilling the primary.
     let mut sw = fire_cmd(0u16)
     sw.weapon_slot = game_rules.SLOT_SECONDARY
-    let (
-        after_sw,
-        _,
-    ) = weapon_predictor_step(mut wp, restarted, sw, 0.0f32, game_rules.STANCE_STAND, dt)
+    let (after_sw, _) = weapon_predictor_step(mut wp, row, sw, 0.0f32, game_rules.STANCE_STAND, dt)
     require(
         after_sw.reload_ticks_remaining == 0u16
             && after_sw.primary_mag == mag_after_fire
