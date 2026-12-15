@@ -79,6 +79,9 @@ const LIMITER_ATTACK: f64 = 0.040811
 const LIMITER_RELEASE: f64 = 0.000174
 
 fn soft_clip(x: f64) -> f32 noalloc {
+    if !std.float.is_finite(x) {
+        return 0.0f32
+    }
     let mag = std.float.abs(x)
     if float.le(mag, MASTER_KNEE) {
         return float.narrow(x)
@@ -140,7 +143,12 @@ fn radio_filter(mut hdr: HdrMixer, mut radio: Bytes) {
         }
         for ch in 0u64 .. 2u64 {
             let at = i * 2u64 + ch
-            let x = float.widen(read_f32_le(radio, at))
+            let input = float.widen(read_f32_le(radio, at))
+            let x = if std.float.is_finite(input) {
+                input
+            } else {
+                0.0
+            }
             let band = lowpass(mut hdr.radio_high[ch], x, upper) -
                 lowpass(mut hdr.radio_low[ch], x, lower)
             write_f32_le(mut radio, at, float.narrow(band + chirp))
@@ -187,7 +195,10 @@ fn master_mix(
         0.0 - std.float.max(9.0 * hdr.blast, std.float.max(9.0 * hdr.radio, 8.0 * hdr.gunfire)),
     )
     hdr.spatial_gain = db_gain(0.0 - 4.5 * hdr.blast)
-    hdr.distant_gain = db_gain(0.0 - std.float.max(4.0 * hdr.radio, 6.0 * hdr.gunfire))
+    hdr
+        .distant_gain = db_gain(
+        0.0 - std.float.max(7.0 * hdr.blast, std.float.max(4.0 * hdr.radio, 6.0 * hdr.gunfire)),
+    )
     let concussion = pole(20000.0 - 18900.0 * hdr.concussion)
     for i in 0u64 .. AUDIO_BLOCK_FRAMES {
         let frame: f64 = float.from_int(i)
@@ -198,10 +209,16 @@ fn master_mix(
         let mut frame_out: Inline[f64, 2] = [0.0; 2]
         for ch in 0u64 .. 2u64 {
             let at = i * 2u64 + ch
-            let x = float.widen(read_f32_le(dry, at) + read_f32_le(radio, at))
+            let sum = float.widen(read_f32_le(dry, at))
+                + float.widen(read_f32_le(radio, at))
                 + spatial_gain * float.widen(read_f32_le(spatial, at))
                 + distant_gain * float.widen(read_f32_le(distant, at))
                 + music_gain * float.widen(read_f32_le(music, at))
+            let x = if std.float.is_finite(sum) {
+                sum
+            } else {
+                0.0
+            }
             let dc = x - hdr.previous_input[ch] + 0.9976 * hdr.previous_output[ch]
             hdr.previous_input[ch] = x
             hdr.previous_output[ch] = dc
@@ -213,4 +230,116 @@ fn master_mix(
             write_f32_le(mut output, i * 2u64 + ch, soft_clip(gain * frame_out[ch]))
         }
     }
+}
+
+// These are mix destinations, independent of voice budgets and the player's
+// four effects sliders. Proximity, squad, distant battle and score stay separate.
+const PLAYER: u64 = 0u64
+
+const THREATS: u64 = 1u64
+
+const BLASTS: u64 = 2u64
+
+const STEPS: u64 = 3u64
+
+const MOTORS: u64 = 4u64
+
+const AMBIENCE: u64 = 5u64
+
+const INTERFACE: u64 = 6u64
+
+const EFFECT_BUSES: u64 = 7u64
+
+fn effect_bus(cue: SfxCue, dry: bool) -> u64 noalloc {
+    match cue {
+        NearMiss(_) => THREATS,
+        Chime(_) => INTERFACE,
+        Explosion(_) => BLASTS,
+        Footstep(_) | Sprint(_) | Landing | Slide => STEPS,
+        EnginePulse => MOTORS,
+        Collapse(_) | GlassBreak(_) | RepairTick => AMBIENCE,
+        _ if dry => PLAYER,
+        _ => THREATS,
+    }
+}
+
+fn new_effect_buses() -> List[Bytes] {
+    let mut buses: List[Bytes] = list.with_capacity(EFFECT_BUSES)
+    for _ in 0u64 .. EFFECT_BUSES {
+        list.push(mut buses, alloc_zero_bytes(STEREO_BLOCK_BYTES))
+    }
+    take buses
+}
+
+// Two unequal, damped feedback combs return early reflections into the late
+// room. The direct player signal never passes through this delay or gets doubled.
+type Reflections {
+    delay: Bytes,
+    cursor: u64,
+    damp: Inline[f64, 2],
+    wet: f64,
+}
+
+fn new_reflections() -> Reflections {
+    Reflections(delay: alloc_zero_bytes(2048u64 * 8u64), cursor: 0u64, damp: [0.0; 2], wet: 0.0)
+}
+
+fn sum_effects(mut dsp: AudioMixer) {
+    let levels = dsp.levels
+    let old = dsp.previous_levels
+    let before = dsp.ambience_gain
+    let pressure = dsp.hdr.blast_hold > 0u64
+    let gun = dsp.hdr.gunfire_hold > 0u64
+    dsp.ambience_gain = if pressure {
+        0.55
+    } else if gun {
+        0.76
+    } else {
+        before + (1.0 - before) * 0.075
+    }
+    let wet = float.widen(own_gun_reverb_send(dsp.reverb))
+    let feedback = 0.22 + 0.45 * float.widen(dsp.reverb.enclosure)
+    let damping = pole(3900.0)
+    let taps: Inline[u64, 2] = [1103u64, 1487u64]
+    for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+        let t = (float.from_int(i + 1u64) : f64) / 960.0
+        let send = dsp.room.wet + t * (wet - dsp.room.wet)
+        let duck = before + t * (dsp.ambience_gain - before)
+        let weapons = float.widen(old.weapons) + t * float.widen(levels.weapons - old.weapons)
+        let ambience = float.widen(old.ambience) + t * float.widen(levels.ambience - old.ambience)
+        let ui = float.widen(old.interface) + t * float.widen(levels.interface - old.interface)
+        let motors = float.widen(old.vehicles) + t * float.widen(levels.vehicles - old.vehicles)
+        for ch in 0u64 .. 2u64 {
+            let at = i * 2u64 + ch
+            let player = weapons * float.widen(read_f32_le(dsp.effects[PLAYER], at))
+            let threats = weapons * float.widen(read_f32_le(dsp.effects[THREATS], at))
+            let blast = weapons * float.widen(read_f32_le(dsp.effects[BLASTS], at))
+            let step = ambience * float.widen(read_f32_le(dsp.effects[STEPS], at))
+            let motor = motors * float.widen(read_f32_le(dsp.effects[MOTORS], at))
+            let bed = ambience * duck * float.widen(read_f32_le(dsp.effects[AMBIENCE], at))
+            let click = ui * float.widen(read_f32_le(dsp.effects[INTERFACE], at))
+            let tap = ((dsp.room.cursor + 2048u64 - taps[ch]) & 2047u64) * 2u64 + ch
+            let echo = lowpass(
+                mut dsp.room.damp[ch],
+                float.widen(read_f32_le(dsp.room.delay, tap)),
+                damping,
+            )
+            let source = player + 0.65 * (threats + blast) + 0.35 * (step + bed)
+            write_f32_le(
+                mut dsp.room.delay,
+                dsp.room.cursor * 2u64 + ch,
+                float.narrow(send * source + feedback * echo),
+            )
+            write_f32_le(mut dsp.bus_dry, at, float.narrow(player + click + blast + step))
+            let spatial = float.widen(read_f32_le(dsp.bus_spatial, at))
+                + threats
+                + motor
+                + bed
+                + echo
+            write_f32_le(mut dsp.bus_spatial, at, float.narrow(spatial))
+        }
+        dsp.room.cursor = (dsp.room.cursor + 1u64) & 2047u64
+    }
+    dsp.room.wet = wet
+    dsp.previous_levels = levels
 }

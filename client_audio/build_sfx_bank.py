@@ -6,7 +6,7 @@ Two steps, run from the repository root:
     # 1. Cut, filter and level the CC0 source recordings (needs ffmpeg) into assets/audio/*.wav.
     uv run --no-project --python 3.12 --with numpy==2.1.3 --with scipy==1.14.1 \
         python3 client_audio/build_sfx_bank.py prepare SOURCES_DIR
-    # 2. Embed assets/audio/*.wav into client_audio/sfx_bank.hirsel.
+    # 2. Layer and embed assets/audio/*.wav into client_audio/sfx_bank.hirsel.
     uv run --no-project --python 3.12 --with numpy==2.1.3 --with scipy==1.14.1 \
         python3 client_audio/build_sfx_bank.py bank
 
@@ -14,7 +14,7 @@ SOURCES_DIR holds the downloads named in assets/audio/CREDITS.md under the relat
 `CLIPS` below; each is checked against its pinned sha256. Every clip becomes 48 kHz mono PCM16:
 the first transient at or after `start`, `length` seconds long, a 30 Hz high-pass, the air above
 6 kHz and the 2-6 kHz presence band cut until each is under the clip's share, and a cosine fade
-over the last quarter. The bank step measures each WAV the way `law_cue_measures` does (dry
+over the last quarter. The bank step measures each layered clip the way `law_cue_measures` does (dry
 centre render at half amplitude per channel, K-weighted 400 ms momentary maximum) and stores the
 gain that puts it at its `lufs` target, so retuning a level never touches the recording, then
 formats the file with `$HIRSEL fmt` (default: the Ramshoot toolchain's `hirsel`).
@@ -208,22 +208,101 @@ def true_peak(x: np.ndarray) -> float:
     return float(np.abs(signal.resample_poly(x, 4, 1)).max())
 
 
+# Source recording, playback rate, chest resonance, decay and dry LUFS.
+# Derived voices reuse the licensed cuts rather than shipping duplicate WAVs.
+REPORTS = {
+    "gun_rifle": ("gun_rifle", 1., 113, .095, -24),
+    "gun_smg": ("gun_smg", 1., 146, .060, -26),
+    "gun_lmg": ("gun_lmg", 1., 93, .123, -23.5),
+    "gun_sniper": ("gun_sniper", 1., 84, .152, -22),
+    "gun_shotgun": ("gun_shotgun", 1., 101, .112, -23),
+    "gun_rocket": ("gun_rocket", 1., 82, .185, -21),
+    "gun_dmr": ("gun_dmr", 1., 107, .125, -24),
+    "gun_sidearm": ("gun_sidearm", 1., 158, .058, -26.5),
+    "gun_carbine": ("gun_rifle", 1.16, 136, .068, -25),
+    "gun_tank": ("gun_rocket", .79, 80, .230, -20.5),
+    "gun_coax": ("gun_lmg", 1.11, 120, .077, -24),
+    "gun_auto": ("gun_dmr", .84, 89, .146, -22.5),
+}
+
+
+def design(name: str, x: np.ndarray) -> np.ndarray:
+    """Print the layers into the bank once. Keep the original cuts as immutable inputs."""
+    rng = np.random.default_rng(int.from_bytes(name.encode(), "little"))
+    t = np.arange(len(x)) / SR
+
+    def env(start, decay, attack=.001):
+        age = np.maximum(0, t - start)
+        return (1 - np.exp(-age / attack)) * np.exp(-age / decay)
+
+    def noise(lo, hi):
+        sos = signal.butter(2, (lo, hi), btype="bandpass", fs=SR, output="sos")
+        n = signal.sosfilt(sos, rng.normal(size=len(t)))
+        return n / np.std(n)
+
+    def tone(hz, drop=0):
+        # Integrate an exponentially falling frequency, with no phase reset at the sustain.
+        return np.sin(2 * np.pi * (hz * t + drop * .028 * (1 - np.exp(-t / .028))))
+
+    # Work in the same reference loudness for all source recordings.
+    x = x * 10 ** ((-24 - momentary_max(x)) / 20)
+    if name in REPORTS:
+        _, _, body, decay, _ = REPORTS[name]
+        heavy = name in ("gun_rocket", "gun_tank", "gun_auto")
+        x += .23 * tone(body, body * .65) * env(.001, decay * .48)
+        x += .046 * noise(130, 650) * env(.025, decay, .008)
+        x += (.19 if heavy else .072) * tone(body * .53, 26) * env(.012, decay, .009)
+        # Bolt and return, then two quiet, inharmonic brass bounces.
+        if name != "gun_rocket":
+            x += noise(1100, 4800) * (.085 * env(0, .003) + .032 * env(.032, .006))
+            if not heavy:
+                at = min(.34, t[-1] * .64)
+                x += (.018 * tone(2170) + .010 * tone(3447) + .008 * noise(900, 4100)) * (
+                    env(at, .019) + .47 * env(at + .052, .012))
+        else:
+            x += .069 * noise(240, 1500) * env(.022, .16, .025)
+    elif name.startswith("blast_"):
+        body = {"blast_frag": 57, "blast_rocket": 49, "blast_heavy": 42}[name]
+        x += .27 * tone(body, 59) * env(.002, .139, .005)
+        x += .083 * noise(165, 1150) * env(.008, .076, .003)
+        # Irregular showers of fragments, each with a softer secondary bounce.
+        grit = noise(700, 4200)
+        for at in rng.uniform(.099, t[-1] * .88, 34):
+            x += (.021 * grit + .041 * tone(rng.uniform(185, 870))) * (
+                env(at, .008) + .39 * env(at + rng.uniform(.015, .062), .006))
+    elif name == "landing":
+        x += .035 * noise(460, 2700) * env(.047, .064, .021)
+        x += .036 * tone(830) * env(.077, .012)
+    else:
+        raise ValueError(name)
+    x *= .5 - .5 * np.cos(np.pi * np.minimum(1, (t[-1] - t) / .037))
+    return np.rint(x * (31000 / np.max(np.abs(x)))).astype("<i2")
+
+
 def bank() -> None:
     lines = ["// Generated by build_sfx_bank.py. Do not edit.",
              "//   Recordings and licences: assets/audio/CREDITS.md (all CC0)."]
     pcm = []
     table = []
     offset = 0
-    for index, (name, _parts, _length, lufs, _p, _a) in enumerate(CLIPS):
-        path = AUDIO / f"{name}.wav"
+    targets = {name: lufs for name, _, _, lufs, _, _ in CLIPS}
+    targets.update({name: row[-1] for name, row in REPORTS.items()})
+    for name, lufs in targets.items():
+        source, rate = REPORTS[name][:2] if name in REPORTS else (name, 1.)
+        path = AUDIO / f"{source}.wav"
         samples = read_wav(path)
         x = samples.astype(np.float64) / 32768.0
+        if rate != 1.:
+            x = signal.resample_poly(x, 100, round(rate * 100))
+        if name in REPORTS or name.startswith("blast_") or name == "landing":
+            samples = design(name, x)
+            x = samples.astype(np.float64) / 32768.0
         gain = 10 ** ((lufs - momentary_max(x)) / 20)
         peak = 0.5 * gain * true_peak(x)
         if peak > CEILING:
             sys.exit(f"{name}: the {lufs} LUFS gain puts the dry render at {peak:.3f} true peak")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        lines.append(f"//   {name}.wav: {len(samples)} frames sha256:{digest}")
+        lines.append(f"//   {name}: {len(samples)} frames from {source}.wav sha256:{digest}")
         table.append((name, offset, len(samples), gain))
         pcm.append(samples)
         offset += len(samples)

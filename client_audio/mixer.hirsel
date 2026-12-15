@@ -100,7 +100,7 @@ pub fn mix_category(cue: SfxCue) -> MixCategory noalloc {
             | Ricochet
             | Explosion(_) => MixWeapons,
         EnginePulse => MixVehicles,
-        Footstep(_) | Landing => MixFootsteps,
+        Footstep(_) | Sprint(_) | Landing | Slide => MixFootsteps,
         Collapse(_) | GlassBreak(_) | RepairTick => MixAmbience,
         Chime(_) => MixInterface,
     }
@@ -161,6 +161,13 @@ pub type AudioMixer {
     hdr: HdrMixer,
     bank: Bytes,
     levels: MixLevels,
+    previous_levels: MixLevels,
+    master_gain: f32,
+    voice_gain: f32,
+    ambience_gain: f64,
+    heads: Inline[Head, 36],
+    room: Reflections,
+    effects: List[Bytes],
     scene: SceneDuck,
     scene_target: SceneDuck,
     mono_scratch: Bytes,
@@ -259,6 +266,13 @@ pub fn create_audio_mixer() -> Result[AudioMixer, miniaudio.Error] {
         hdr: new_hdr(),
         bank: sfx_bank(),
         levels: full_mix_levels(),
+        previous_levels: full_mix_levels(),
+        master_gain: 0.0f32,
+        voice_gain: 0.0f32,
+        ambience_gain: 1.0,
+        heads: [new_head(); 36],
+        room: new_reflections(),
+        effects: new_effect_buses(),
         scene: full_scene(),
         scene_target: full_scene(),
         mono_scratch: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64),
@@ -374,10 +388,18 @@ fn is_dry(event: SfxEvent) -> bool noalloc {
     }
 }
 
+// Near misses get protected dry slots but still come from a point in space.
+fn has_direct_path(cue: SfxCue, dry: bool) -> bool noalloc {
+    match cue {
+        NearMiss(_) => true,
+        _ => !dry,
+    }
+}
+
 fn is_step(cue: SfxCue) -> bool noalloc {
     match cue {
-        Footstep(_) => true,
-        Landing => true,
+        Footstep(_) | Sprint(_) => true,
+        Landing | Slide => true,
         _ => false,
     }
 }
@@ -407,11 +429,16 @@ fn dry_slot(eng: AudioMixer, cue: SfxCue) -> u64 {
             return slot
         }
         let older_priority = dry_priority(voice.cue)
+        // A rapid burst may fill every dry slot with its own tails. Fade
+        // the oldest peer once its attack has played instead of losing the new onset.
         if older_priority < priority
             || (
-                best != SFX_VOICE_SLOTS
-                    && older_priority == priority
-                    && voice.sample_cursor > eng.sfx_voices[best].sample_cursor
+                older_priority == priority
+                    && voice.sample_cursor >= STEAL_HOLD
+                    && (
+                        best == SFX_VOICE_SLOTS
+                            || voice.sample_cursor > eng.sfx_voices[best].sample_cursor
+                    )
             ) {
             best = slot
             priority = older_priority
@@ -439,6 +466,9 @@ fn spatial_slot(eng: AudioMixer, voice: SfxVoice) -> u64 {
 }
 
 pub fn mixer_set_levels(mut dsp: AudioMixer, levels: MixLevels) {
+    if dsp.frames_pumped == 0u64 {
+        dsp.previous_levels = levels
+    }
     dsp.levels = levels
 }
 
@@ -488,7 +518,7 @@ fn cap_victim(
     for slot in 0u64 .. SFX_VOICE_SLOTS {
         let old = eng.sfx_voices[slot]
         let allowed = if let Some(only) = category {
-            mix_category(old.cue) == only
+            mix_category(old.cue) == only && dry_priority(old.cue) <= priority
         } else {
             dry_priority(old.cue) <= priority
         }
@@ -624,7 +654,13 @@ fn cue_voice(
     } else {
         0.0
     }
+    let foreground: f64 = match event.cue {
+        Gunshot(_) if event.local => 18.0,
+        NearMiss(_) => 18.0,
+        _ => 0.0,
+    }
     let score = spl
+        + foreground
         + bias
         + step
         + (
@@ -653,7 +689,11 @@ fn cue_voice(
     let delay = travel + result.unwrap_or(lead, 0u64)
     eng.sfx_sequence = int.wrapping_add(eng.sfx_sequence, 1u64)
     let mut seed = int.wrapping_add(0x14008c5f7u64, eng.sfx_sequence)
-    let rate = 1.0 + 0.037 * next_noise(mut seed)
+    let rate: f64 = match event.cue {
+        Chime(_) => 1.0,
+        _ => 1.0 + 0.037 * next_noise(mut seed),
+    }
+    let color = pole(13500.0 + 4200.0 * next_noise(mut seed))
     let pan: f64 = if event.local {
         0.0
     } else {
@@ -669,12 +709,13 @@ fn cue_voice(
         pan: pan,
         spl: spl,
         score: score,
-        occlusion: occ.weighted_thickness,
+        cutoff: occ.lowpass_cutoff_hz,
         transmission: occ.transmission,
         sample_cursor: 0u64,
         starts_at: eng.frames_pumped + delay,
         rng: seed,
         rate: rate,
+        color: color,
         low: 0.0,
         high: 0.0,
         air: 0.0,
@@ -718,9 +759,15 @@ pub fn mixer_queue_cue(
                     dealt_damage: false,
                     lead_s: event.lead_s,
                 )
-                let voice = cue_voice(mut eng, report, relative, distance, false, clear_path())
+                let mut voice = cue_voice(mut eng, report, relative, distance, false, clear_path())
                 if far_report_fits(eng, voice.starts_at) {
+                    // Sample only admitted direct reports. The diffuse bed is
+                    // already band-limited and follows listener enclosure.
+                    let path = occlusion()
+                    voice.cutoff = path.lowpass_cutoff_hz
+                    voice.transmission = path.transmission
                     let _ = queue_voice(mut eng.delayed, voice)
+                    return Ok(path)
                 }
             }
         }
@@ -729,10 +776,10 @@ pub fn mixer_queue_cue(
     if !dry && is_step(event.cue) && float.gt(distance, 22.0) {
         return Ok(clear_path())
     }
-    let occ = if dry {
-        clear_path()
-    } else {
+    let occ = if has_direct_path(event.cue, dry) {
         occlusion()
+    } else {
+        clear_path()
     }
     let voice = cue_voice(mut eng, event, relative, distance, dry, occ)
     if !queue_voice(mut eng.delayed, voice) {
@@ -785,52 +832,50 @@ fn render_sfx(
     end: u64,
 ) -> Result[(), miniaudio.Error] {
     let mut voice = eng.sfx_voices[slot]
-    let spatial = slot >= SPATIAL_VOICE_BASE
+    let bus = effect_bus(voice.cue, voice.dry)
     let age: f64 = float.from_int(voice.sample_cursor)
-    let hdr = if spatial {
-        hdr_gain(eng.hdr, voice.spl - 28.0 * age / 48000.0)
-    } else {
-        1.0
-    }
-    if float.le(hdr, 0.0) {
-        eng.sfx_voices[slot].active = false
-        return Ok(())
-    }
-    if spatial {
-        clear_pcm_bytes(mut eng.mono_scratch)
-    }
-    let gain = voice.gain * float.widen(mix_level(eng.levels, mix_category(voice.cue)))
-    let reverb_send = if !spatial {
-        match voice.cue {
-            Gunshot(_) => float.widen(own_gun_reverb_send(eng.reverb)),
-            _ => 0.0,
+    let spatial = has_direct_path(voice.cue, voice.dry)
+    let mut gain = voice.gain * float.widen(voice.transmission)
+    if !voice.dry {
+        let hdr = hdr_gain(eng.hdr, voice.spl - 28.0 * age / 48000.0)
+        // Keep close footsteps intelligible even under a blast. Their actual
+        // distance and wall transmission still apply.
+        let focus = if bus == STEPS {
+            std.float.max(0.35, hdr)
+        } else {
+            hdr
         }
-    } else {
-        0.0
+        let reference: f64 = match voice.cue {
+            FarReport(_) => 22.0,
+            Gunshot(_) | Explosion(_) => 4.0,
+            _ if bus == STEPS => 3.0,
+            _ => 1.5,
+        }
+        let distance = float
+            .widen(math3d.vec3.length(math3d.vec3.sub(voice.pos_m, eng.listener_pos)))
+        gain *= focus * reference / std.float.max(reference, distance)
     }
-    synth_voice(
-        mut voice,
-        eng.bank,
-        mut eng.mono_scratch,
-        mut eng.bus_dry,
-        mut eng.bus_spatial,
-        spatial,
-        gain,
-        reverb_send,
-        offset,
-        fade_start,
-        end,
-    )
+    clear_pcm_bytes(mut eng.mono_scratch)
+    synth_voice(mut voice, eng.bank, mut eng.mono_scratch, offset, fade_start, end)
     if spatial {
         spatial_mix(
-            mut eng.mixer,
-            slot,
+            mut eng.heads[slot],
             eng.mono_scratch,
-            mut eng.bus_spatial,
-            voice.pos_m,
-            voice.occlusion,
-            float.narrow(gain * hdr) * voice.transmission,
-        )?
+            mut eng.effects[bus],
+            math3d.vec3.sub(voice.pos_m, eng.listener_pos),
+            eng.listener_dir,
+            voice.cutoff,
+            gain,
+        )
+    } else {
+        for i in offset .. end {
+            add_panned(
+                mut eng.effects[bus],
+                i,
+                gain * float.widen(read_f32_le(eng.mono_scratch, i)),
+                voice.pan,
+            )
+        }
     }
     eng.sfx_voices[slot] = voice
     Ok(())
@@ -868,9 +913,7 @@ fn begin_due_voice(mut eng: AudioMixer, voice: SfxVoice) -> Result[(), miniaudio
         return Ok(())
     }
     retire_voice(mut eng, slot, offset)?
-    if !voice.dry {
-        miniaudio.reset_voice(mut eng.mixer, slot)?
-    }
+    eng.heads[slot] = new_head()
     match voice.cue {
         Gunshot(_) if float.lt(voice.distance, 35.0) => {
             eng.hdr.gunfire_hold = 8u64
@@ -888,7 +931,9 @@ fn begin_due_voice(mut eng: AudioMixer, voice: SfxVoice) -> Result[(), miniaudio
 }
 
 fn mix_effects(mut eng: AudioMixer) -> Result[u64, miniaudio.Error] {
-    clear_pcm_bytes(mut eng.bus_dry)
+    for i in 0u64 .. EFFECT_BUSES {
+        clear_pcm_bytes(mut eng.effects[i])
+    }
     let end = eng.frames_pumped + AUDIO_BLOCK_FRAMES
     while eng.delayed.count > 0u64 {
         let mut earliest = DELAYED_CUES
@@ -949,7 +994,12 @@ fn mix_effects(mut eng: AudioMixer) -> Result[u64, miniaudio.Error] {
     }
     mix_vehicle_voices(mut eng)?
     distant_render(mut eng.distant, eng.reverb, mut eng.bus_distant)
-    ramp_pcm(mut eng.bus_distant, bed * eng.levels.weapons, eng.scene.distant * eng.levels.weapons)
+    ramp_pcm(
+        mut eng.bus_distant,
+        bed * eng.previous_levels.weapons,
+        eng.scene.distant * eng.levels.weapons,
+    )
+    sum_effects(mut eng)
     eng.frames_pumped = end
     Ok(mixed)
 }
@@ -995,7 +1045,7 @@ fn render_audio_buses(mut eng: AudioEngine, mut output: Bytes) -> Result[u64, mi
     Ok(mixed)
 }
 
-/// Renders the five buses after proximity and squad Opus have been accumulated for this block.
+/// Renders the master mix after proximity and squad Opus have been accumulated for this block.
 pub fn engine_mix_block(
     mut eng: AudioEngine,
     spatial: Bytes,
@@ -1032,7 +1082,7 @@ fn ramp_pcm(mut pcm: Bytes, from: f32, to: f32) {
         return
     }
     for frame in 0u64 .. AUDIO_BLOCK_FRAMES {
-        let u: f32 = float.from_int(frame)
+        let u: f32 = float.from_int(frame + 1u64)
         let gain = from + (to - from) * u / 960.0f32
         for ch in 0u64 .. 2u64 {
             let at = frame * 2u64 + ch
@@ -1058,4 +1108,17 @@ pub fn engine_mix_sfx_into(
     copy_pcm(mut eng.dsp.bus_spatial, stereo_accum)
     clear_pcm_bytes(mut eng.dsp.bus_radio)
     render_audio_buses(mut eng, mut stereo_accum)
+}
+
+fn ramp_master(mut dsp: AudioMixer, mut output: Bytes, setting: u8) {
+    let target = client_core.volume_fraction(setting)
+    ramp_pcm(mut output, dsp.master_gain, target)
+    dsp.master_gain = target
+}
+
+fn ramp_voice(mut previous: f32, mut proximity: Bytes, mut radio: Bytes, setting: u8) {
+    let target = client_core.volume_fraction(setting)
+    ramp_pcm(mut proximity, previous, target)
+    ramp_pcm(mut radio, previous, target)
+    previous = target
 }

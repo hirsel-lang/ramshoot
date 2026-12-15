@@ -12,9 +12,11 @@ pub type VehicleAudioSource: codec + send + cross {
 
 type VehicleLayer: cross {
     source: VehicleAudioSource,
-    thickness: f32,
+    cutoff: f32,
     transmission: f32,
     doppler: f64,
+    rpm_hz: f64,
+    level: f64,
     phase: f64,
     secondary: f64,
     filter: f64,
@@ -62,9 +64,11 @@ fn empty_vehicle_layer() -> VehicleLayer noalloc {
             turret_speed_rad_s: 0.0f32,
             rotor_speed_rad_s: 0.0f32,
         ),
-        thickness: 0.0f32,
+        cutoff: OCCLUSION_MAX_CUTOFF_HZ,
         transmission: 1.0f32,
         doppler: 1.0,
+        rpm_hz: 0.0,
+        level: 0.0,
         phase: 0.0,
         secondary: 0.0,
         filter: 0.0,
@@ -217,7 +221,7 @@ fn refresh_vehicle(
     let lane = eng.vehicle_voices[slot].front
     let spatial = vehicle_lane_slot(slot, lane)
     if new_source {
-        miniaudio.reset_voice(mut eng.mixer, spatial)?
+        eng.heads[spatial] = new_head()
     }
     miniaudio.set_voice_spatial(
         mut eng.mixer,
@@ -234,7 +238,7 @@ fn refresh_vehicle(
     let pitch = miniaudio.doppler_pitch(eng.mixer, spatial)?
     let d = float.widen(math3d.vec3.length(math3d.vec3.sub(source.pos_m, eng.listener_pos)))
     eng.vehicle_voices[slot].l[lane].source = source
-    eng.vehicle_voices[slot].l[lane].thickness = occ.weighted_thickness
+    eng.vehicle_voices[slot].l[lane].cutoff = occ.lowpass_cutoff_hz
     eng.vehicle_voices[slot].l[lane].transmission = occ.transmission
     eng.vehicle_voices[slot].l[lane].doppler = std.float.clamp(float.widen(pitch), 0.6, 1.8)
     eng.vehicle_voices[slot].rolloff = vehicle_rolloff(d)
@@ -296,10 +300,16 @@ fn render_vehicle(mut layer: VehicleLayer, mut mono: Bytes, fade: u64, arriving:
     }
     let (main_hz, secondary_hz, cutoff, band_low_hz, band_high_hz, level) = voicing
     let lp = pole(cutoff)
+    if float.eq(layer.rpm_hz, 0.0) {
+        layer.rpm_hz = main_hz * pitch
+    }
+    let slew = pole(3.2)
     let band_low = pole(band_low_hz)
     let band_high = pole(band_high_hz)
     for i in 0u64 .. AUDIO_BLOCK_FRAMES {
-        let main = advance_phase(mut layer.phase, main_hz * pitch)
+        let hz = lowpass(mut layer.rpm_hz, main_hz * pitch, slew)
+        let amplitude = lowpass(mut layer.level, level, slew)
+        let main = advance_phase(mut layer.phase, hz)
         let second = advance_phase(mut layer.secondary, secondary_hz * pitch)
         let noise = next_noise(mut layer.rng)
         let band = lowpass(mut layer.band_high, noise, band_high) -
@@ -321,10 +331,10 @@ fn render_vehicle(mut layer: VehicleLayer, mut mono: Bytes, fade: u64, arriving:
                 lowpass(mut layer.body, warm, lp) + band * (0.30 * track * throttle + 0.18 * turret)
             },
             HelicopterEngine => {
-                let thump = env_decay(main, 0.30)
+                let thump = env_decay(main, 0.38) * std.float.clamp(main / 0.052, 0.0, 1.0)
                 let low = lowpass(mut layer.filter, noise, lp)
                 let body = lowpass(mut layer.body, low, lp)
-                thump * 6.0 * body + 0.18 * band * (0.4 + 0.6 * thump)
+                thump * (6.0 * body + 0.14 * sine(5.0, main)) + 0.18 * band * (0.4 + 0.6 * thump)
             },
         }
         let fade_end = fade - order.min(fade, i)
@@ -335,7 +345,7 @@ fn render_vehicle(mut layer: VehicleLayer, mut mono: Bytes, fade: u64, arriving:
         } else {
             amount
         }
-        write_f32_le(mut mono, i, float.narrow(level * wave * gain))
+        write_f32_le(mut mono, i, float.narrow(amplitude * wave * gain))
     }
 }
 
@@ -345,24 +355,25 @@ fn mix_vehicle_voices(mut eng: AudioMixer) -> Result[(), miniaudio.Error] {
             continue
         }
         let mut v = eng.vehicle_voices[slot]
-        let gain = hdr_gain(eng.hdr, VEHICLE_DUCK_SPL)
-            * v.rolloff
-            * float.widen(eng.levels.vehicles * eng.scene.vehicles)
+        let gain = hdr_gain(eng.hdr, VEHICLE_DUCK_SPL) * v.rolloff * float.widen(eng.scene.vehicles)
         for lane in 0u64 .. 2u64 {
             let front = lane == v.front
             if !v.l[lane].source.occupied || (!front && v.fade == 0u64) || float.le(gain, 0.0) {
                 continue
             }
             render_vehicle(mut v.l[lane], mut eng.mono_scratch, v.fade, front)
+            let relative = math3d.vec3.sub(v.l[lane].source.pos_m, eng.listener_pos)
+            let reference = float.widen(VEHICLE_REFERENCE_M)
+            let distance = std.float.max(reference, float.widen(math3d.vec3.length(relative)))
             spatial_mix(
-                mut eng.mixer,
-                vehicle_lane_slot(slot, lane),
+                mut eng.heads[vehicle_lane_slot(slot, lane)],
                 eng.mono_scratch,
-                mut eng.bus_spatial,
-                v.l[lane].source.pos_m,
-                v.l[lane].thickness,
-                float.narrow(gain) * v.l[lane].transmission,
-            )?
+                mut eng.effects[MOTORS],
+                relative,
+                eng.listener_dir,
+                v.l[lane].cutoff,
+                gain * float.widen(v.l[lane].transmission) * reference / distance,
+            )
         }
         v.fade -= order.min(v.fade, AUDIO_BLOCK_FRAMES)
         if v.fade == 0u64 {

@@ -1,27 +1,84 @@
+// One history per live lane, never per queued event. A block is exactly 30 laps
+// of the ring. Crossfade old and new taps on head turns instead of skipping samples.
+type Ear: cross {
+    delay: u64,
+    gain: f64,
+    pole: f64,
+}
+
+type Head: cross {
+    history: Inline[f64, 32],
+    ears: Inline[Ear, 2],
+    shadow: Inline[f64, 2],
+    direct: f64,
+    wall: f64,
+    ready: bool,
+}
+
+fn new_head() -> Head noalloc {
+    Head(
+        history: [0.0; 32],
+        ears: [Ear(delay: 0u64, gain: 0.0, pole: 1.0); 2],
+        shadow: [0.0; 2],
+        direct: 0.0,
+        wall: 0.0,
+        ready: false,
+    )
+}
+
+// 29 samples at 48 kHz = 0.604 ms. Keep low frequencies in both ears, with a
+// separate high-frequency roll-off for sources behind the listener.
+fn ear_path(side: f64, rear: f64, gain: f64) -> Ear noalloc {
+    let far = std.float.clamp(0.0 - side, 0.0, 1.0)
+    let delay: Result[u64, FloatError] = float.to_int(float.round(29.0 * far))
+    Ear(
+        delay: result.unwrap_or(delay, 0u64),
+        gain: gain * std.float.sqrt(1.0 + 0.78 * side) * 0.5,
+        pole: pole(20000.0 / (1.0 + 5.5 * far * far + 2.4 * rear)),
+    )
+}
+
 fn spatial_mix(
-    mut mixer: miniaudio.Mixer,
-    slot: u64,
+    mut head: Head,
     mono: Bytes,
     mut stereo: Bytes,
-    position: math3d.Vec3,
-    thickness: f32,
-    gain: f32,
-) -> Result[(), miniaudio.Error] {
-    let _ = miniaudio.set_voice_occlusion(mut mixer, slot, thickness)?
-    let zero = to_ma_vec3(math3d.vec3.zero())
-    miniaudio.set_voice_spatial(
-        mut mixer,
-        slot,
-        to_ma_vec3(position),
-        zero,
-        1.5f32,
-        1.5f32,
-        1.0f32,
-        0.0f32,
-        Inverse,
-        0u64,
-    )?
-    miniaudio.set_voice_flags(mut mixer, slot, true, true, gain)?
-    let _ = miniaudio.mix_add(mut mixer, slot, mono, mut stereo)?
-    Ok(())
+    relative: math3d.Vec3,
+    direction: math3d.Vec3,
+    cutoff: f32,
+    gain: f64,
+) {
+    let pan = std.float.clamp(stereo_pan(relative, direction), -1.0, 1.0)
+    let distance = float.widen(math3d.vec3.length(relative))
+    let rear = std.float.clamp(
+        0.0 - float.widen(math3d.vec3.dot(relative, direction)) / std.float.max(0.01, distance),
+        0.0,
+        1.0,
+    )
+    let ears: Inline[Ear, 2] = [ear_path(0.0 - pan, rear, gain), ear_path(pan, rear, gain)]
+    if !head.ready {
+        head.ears = ears
+        head.ready = true
+    }
+    // Air and walls act on the direct sound before the two ear paths split.
+    let air = 20000.0 / (1.0 + distance * distance / 225.0)
+    let direct = pole(std.float.min(float.widen(cutoff), std.float.max(950.0, air)))
+    let wall = pole(float.widen(cutoff))
+    for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+        let sample = float.widen(read_f32_le(mono, i))
+        let open = lowpass(mut head.direct, sample, direct)
+        head.history[i & 31u64] = lowpass(mut head.wall, open, wall)
+        let t = (float.from_int(i + 1u64) : f64) / 960.0
+        for ch in 0u64 .. 2u64 {
+            let from = head.ears[ch]
+            let to = ears[ch]
+            let a = head.history[(i + 32u64 - from.delay) & 31u64]
+            let b = head.history[(i + 32u64 - to.delay) & 31u64]
+            let tap = a + t * (b - a)
+            let x = lowpass(mut head.shadow[ch], tap, from.pole + t * (to.pole - from.pole))
+            let at = i * 2u64 + ch
+            let y = x * (from.gain + t * (to.gain - from.gain))
+            write_f32_le(mut stereo, at, read_f32_le(stereo, at) + float.narrow(y))
+        }
+    }
+    head.ears = ears
 }
