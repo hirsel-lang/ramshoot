@@ -2609,6 +2609,245 @@ fn law_hud_prompts_follow_rebound_keys() -> Result[(), String] {
     Ok(())
 }
 
+const HAND_FRAME_NS: u64 = 16666666u64
+
+// A soldier on foot, one rendered frame and one 60 Hz tick at a time.
+type HandRig {
+    input: client_core.ControlState,
+    prior: client_core.ControlCommand,
+    pending: client_core.ControlCommand,
+    wp: client_core.WeaponPredictor,
+    own: client_core.PredictedFrame,
+    witness: client_core.ShotWitness,
+    hm: client_core.HudModel,
+    now: u64,
+}
+
+// What one frame drew, and whether the tick after it took the row off the gadget.
+type HandFrame {
+    frag: bool,
+    leaves: bool,
+    left: u16,
+    prompt: Bytes,
+    panel: Bytes,
+}
+
+// The desktop shell's order: the quick throw steps against the predicted frame, the HUD composes
+// that frame, then the frame's command goes out and the weapon rules step the predicted row.
+fn hand_frame(
+    mut rig: HandRig,
+    mut r: HudRenderer,
+    layout: conquest_map.ConquestMapLayout,
+) -> Result[HandFrame, String] {
+    rig.now += HAND_FRAME_NS
+    client_core.track_quick_throw(mut rig.input, rig.own, rig.witness, rig.now)
+    client_core.hud_apply_weapon(mut rig.hm, rig.own.weapon)
+    compose_match_hud(mut r, rig.hm.vm, layout, rig.input, HAND_FRAME_NS, 1920.0f32, 1080.0f32)?
+    let prompt = decoded_ascii_in(r.ctx.draw_list, r.face, r.layout.prompt)
+    let panel = decoded_ascii_in(r.ctx.draw_list, r.face, r.layout.weapon)
+    let cmd = client_core.control_command(rig.input, true)
+    if client_core.take_control_command(mut rig.input, mut rig.prior, cmd) {
+        client_core.merge_control_command(mut rig.pending, cmd)?
+    }
+    let (
+        raw,
+        press,
+    ) = client_core.tick_command(
+        mut rig.pending,
+        rig.hm.vm,
+        rig.now - HAND_FRAME_NS,
+        rig.now,
+        rig.now,
+    )
+    let mut sent = raw
+    sent.buttons &= ~server.BTN_FIRE_PRESS
+    if option.is_some(press) {
+        sent.buttons |= server.BTN_FIRE_PRESS
+    }
+    let before = rig.own.weapon
+    let (
+        row,
+        shot,
+    ) = client_core.weapon_predictor_step(
+        mut rig.wp,
+        before,
+        sent,
+        0.0f32,
+        game_rules.STANCE_STAND,
+        1.0f32 / 60.0f32,
+    )
+    rig.own.tick += 1u32
+    rig.own.weapon = row
+    if option.is_some(shot) {
+        rig.witness.shot_tick = Some(rig.own.tick)
+    }
+    let frag = before.active_slot == game_rules.SLOT_GADGET
+    Ok(HandFrame(
+        frag: frag,
+        leaves: frag && row.active_slot != game_rules.SLOT_GADGET,
+        left: before.gadget_mag + before.gadget_reserve,
+        prompt: prompt,
+        panel: panel,
+    ))
+}
+
+// A drawn frag row offers its readiness exactly while the tick after it keeps the gadget: on a
+// frame whose command already takes it away, neither the panel nor the prompt offers anything,
+// and the count stays the true one.
+fn hand_frame_honest(f: HandFrame) -> Result[(), String] {
+    if !f.frag {
+        return Ok(())
+    }
+    if f.leaves {
+        require(
+            !bytes_contain(f.prompt, "Frag")
+                && !bytes_contain(f.panel, "INPOUCH")
+                && !bytes_contain(f.panel, "READY")
+                && bytes_contain(f.panel, "\(f.left)LEFT")
+                && bytes_contain(
+                    f.panel,
+                    "[Y]THROW",
+                ), "a frag on its way out must offer nothing and keep its count of \(f.left)",
+        )
+    } else {
+        require(
+            bytes_contain(f.panel, "READY")
+                || bytes_contain(f.panel, "INPOUCH")
+                || bytes_contain(f.panel, "EMPTY"),
+            "a frag that stays selected must say whether it can be thrown",
+        )
+    }
+}
+
+/// bug: on the frame a quick throw hands back to the rifle, the predicted row still holds the
+///      emptied frag, so the HUD drew IN POUCH and `[R] Ready Frag` for one frame although the
+///      command going out selects the rifle; any fix must keep the frag slot chosen by hand
+///      (empty hand, one in the pouch) offering Ready Frag, also after a refused switch.
+/// oracle: real rebound controls, quick throw, command and weapon rules step a predicted row
+///         that `compose_match_hud` draws frame by frame; the next predicted row says whether the
+///         frame's command takes the gadget away, and the drawn glyphs are decoded from the atlas.
+@test
+fn law_a_frag_on_its_way_out_offers_nothing_and_a_chosen_frag_keeps_its_prompt() -> Result[
+    (),
+    String,
+] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let hm = client_core.new_hud_model(
+        LOCAL_ID,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        60u32,
+        layout,
+    )
+    let mut r = new_hud_renderer()
+    r.show_telemetry = false
+    let mut input = client_core.new_controls()
+    input.captured = true
+    // Fire M3, Reload T, Charge 8, Primary 5, Gadget 7, Throw Y.
+    let rebinds: Inline[
+        (u8, u16),
+        6,
+    ] = [(16u8, 514u16), (20u8, 20u16), (26u8, 9u16), (28u8, 6u16), (32u8, 8u16), (34u8, 21u16)]
+    for (slot, code) in rebinds {
+        require(
+            client_core.edit_settings(mut input.settings, Bind(slot, code)),
+            "rebind must succeed",
+        )?
+    }
+    let wp = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
+    let mut own = client_core.empty_predicted_frame()
+    own.weapon = client_core.weapon_predictor_row(wp)
+    let mut rig = HandRig(
+        input: input,
+        prior: client_core.neutral_control_command(),
+        pending: client_core.neutral_control_command(),
+        wp: wp,
+        own: own,
+        witness: client_core.ShotWitness(shot_tick: None, server_tick: None),
+        hm: hm,
+        now: 0u64,
+    )
+    require(
+        rig.own.weapon.active_slot == game_rules.SLOT_PRIMARY
+            && rig.own.weapon.gadget_mag == 1u16
+            && rig.own.weapon.gadget_reserve == 1u16,
+        "setup: rifle up with one frag in hand and one in the pouch",
+    )?
+    hand_frame_honest(hand_frame(mut rig, mut r, layout)?)?
+    // 1. A quick throw from the rifle, through the hand-back.
+    client_core.input_key(mut rig.input, 21u32, true)
+    let mut offered = false
+    let mut handoffs = 0u64
+    for _ in 0u64 .. 90u64 {
+        let f = hand_frame(mut rig, mut r, layout)?
+        client_core.input_key(mut rig.input, 21u32, false)
+        hand_frame_honest(f)?
+        if f.frag && bytes_contain(f.prompt, "[Mouse3]ThrowFrag") {
+            offered = true
+        }
+        if f.leaves {
+            handoffs += 1u64
+            require(f.left == 1u16, "the hand-back frame must come after the throw")?
+        }
+    }
+    require(
+        offered
+            && handoffs > 0u64
+            && rig.own.weapon.active_slot == game_rules.SLOT_PRIMARY
+            && rig.own.weapon.gadget_mag == 0u16
+            && rig.own.weapon.gadget_reserve
+                == 1u16, "the quick throw must offer the throw, throw once and hand back to the rifle (offered=\(offered) handoffs=\(handoffs) slot=\(rig.own.weapon.active_slot) mag=\(rig.own.weapon.gadget_mag) reserve=\(rig.own.weapon.gadget_reserve))",
+    )?
+    // 2. The frag slot chosen by hand with an empty hand: IN POUCH and Ready Frag on every frame.
+    client_core.input_key(mut rig.input, 8u32, true)
+    let mut pouch = 0u64
+    for _ in 0u64 .. 40u64 {
+        let f = hand_frame(mut rig, mut r, layout)?
+        client_core.input_key(mut rig.input, 8u32, false)
+        hand_frame_honest(f)?
+        if f.frag {
+            require(
+                bytes_contain(f.prompt, "[T]ReadyFrag")
+                    && bytes_contain(f.panel, "INPOUCH")
+                    && bytes_contain(f.panel, "1LEFT"),
+                "a frag slot chosen by hand must keep IN POUCH and [T] Ready Frag",
+            )?
+            pouch += 1u64
+        }
+    }
+    require(pouch >= 30u64, "the frag slot never came up by hand")?
+    // 3. A charge key the class cannot use selects nothing: the frag screen stays.
+    client_core.input_key(mut rig.input, 9u32, true)
+    for _ in 0u64 .. 30u64 {
+        let f = hand_frame(mut rig, mut r, layout)?
+        client_core.input_key(mut rig.input, 9u32, false)
+        hand_frame_honest(f)?
+        require(
+            f.frag && !f.leaves && bytes_contain(f.prompt, "[T]ReadyFrag"),
+            "a refused switch must leave the frag screen and its prompt",
+        )?
+    }
+    require(
+        rig.input.weapon_slot == game_rules.SLOT_CHARGE,
+        "setup: the charge key must have been taken as a selection",
+    )?
+    // 4. The rifle chosen by hand from the frag slot: the switch frame offers nothing either.
+    client_core.input_key(mut rig.input, 6u32, true)
+    let mut away = 0u64
+    for _ in 0u64 .. 30u64 {
+        let f = hand_frame(mut rig, mut r, layout)?
+        client_core.input_key(mut rig.input, 6u32, false)
+        hand_frame_honest(f)?
+        if f.leaves {
+            away += 1u64
+        }
+    }
+    require(
+        away > 0u64 && rig.own.weapon.active_slot == game_rules.SLOT_PRIMARY,
+        "choosing the rifle must take the frag away",
+    )
+}
+
 // Armed passenger HUD: shows the bound weapon-cycle key beside the seat and exit keys, updates
 // cleanly when rebound, widens reticle spread by SEATED_SPREAD_SCALE (1.5x), and renders under
 // `bound bytes 0` with valid layout and palette.
