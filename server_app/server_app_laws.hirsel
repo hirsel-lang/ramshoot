@@ -2537,3 +2537,216 @@ fn law_room_rotates_after_15s_with_bots_and_zero_port_leaks(
     }
     Ok(())
 }
+
+// Consuming a fresh locked ballot winner preserves its exact MatchSpec and seed across room
+// creation, whereas a missing or stale lock falls back to frozen Card 0 and records the error once.
+@test
+fn law_room_consumes_locked_ballot_winner_seed_and_card0_fallback(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    // 1. Pure resolver checks: locked matching round wins; stale round or unlocked falls back.
+    let current = game_rules.default_match_spec(11u64)
+    let winning_spec = game_rules.MatchSpec(
+        map_id: game_rules.MAP_QUARRY,
+        generator_version: game_rules.QUARRY_GENERATOR_VERSION,
+        mode: game_rules.MODE_CONQUEST,
+        atmosphere: game_rules.ATMOS_OVERCAST,
+        seed: 0xcafebabe12345678u64,
+    )
+    let card0 = game_rules.next_rotation_spec(current, 0x1122334455667788u64)
+    let locked_ok = resolve_host_rotation_spec(
+        current,
+        500u64,
+        Some(HostBallotLock(
+            round_id: 500u64,
+            winner_spec: winning_spec,
+            fallback_card0: card0,
+            locked: true,
+        )),
+        99u64,
+    )
+    if locked_ok.used_fallback || locked_ok.spec != winning_spec {
+        return Error("fresh locked ballot winner must be consumed with exact seed")
+    }
+    let stale_lock = resolve_host_rotation_spec(
+        current,
+        500u64,
+        Some(HostBallotLock(
+            round_id: 499u64,
+            winner_spec: winning_spec,
+            fallback_card0: card0,
+            locked: true,
+        )),
+        99u64,
+    )
+    if !stale_lock.used_fallback
+        || stale_lock.spec != game_rules.next_rotation_spec(current, 99u64) {
+        return Error("stale ballot round_id must fall back cleanly to card 0")
+    }
+    let unlocked = resolve_host_rotation_spec(
+        current,
+        500u64,
+        Some(HostBallotLock(
+            round_id: 500u64,
+            winner_spec: winning_spec,
+            fallback_card0: card0,
+            locked: false,
+        )),
+        99u64,
+    )
+    if !unlocked.used_fallback || unlocked.spec != card0 {
+        return Error("unlocked ballot must fall back to frozen card 0")
+    }
+
+    // 2. End-to-end room rotation consuming a locked HostBallotLock with preserved winning seed.
+    let opening = store.writer_opening(Memory, 16777216u64, store.default_settings())
+    let Ok(take opened_db) = store.memory(clk, rnd, opening) else {
+        return Error("could not create ballot rotation law store")
+    }
+    let mut db = take opened_db
+    let Ok(tables) = store.bind_declaration(mut db, Migrate, lobby_schema) else {
+        return Error("could not install lobby schema")
+    }
+    let now_ns = host.mono_ns(clk)
+    let Ok(
+        take create_limiter,
+    ) = new_admission(
+        CREATE_RATE,
+        CREATE_AGGREGATE_BURST,
+        CREATE_AGGREGATE_INTERVAL_MS,
+        rnd,
+        now_ns,
+    ) else {
+        return Error("could not create admission limiter")
+    }
+    let (take activity_tx, take _activity_rx): (Sender[()], Receiver[()]) = channel.new(4u64)
+    let mut telemetry: List[Latest[Option[MatchSnapshot]]] = list.new()
+    list.push(mut telemetry, latest.new(arc.new(None)))
+    let config = RoomConfig(
+        ports: [0u16],
+        telemetry: take telemetry,
+        bind_ip: net.LOCALHOST_V4,
+        endpoint_host: "127.0.0.1",
+        udp_ipv4: "127.0.0.1",
+        wt_url: None,
+        udp_buffer_bytes: 262144u32,
+        tick_hz: 60u32,
+        zone: "ams",
+        enable_fow: false,
+        empty_grace_ms: ROOM_EMPTY_GRACE_MS,
+        rotate_grace_ms: ROOM_ROTATE_GRACE_MS,
+        max_slots_per_source: 30u16,
+    )
+    let mut driver = new_room_driver(
+        take config,
+        network,
+        clk,
+        rnd,
+        tasks,
+        take create_limiter,
+        take activity_tx,
+    )
+    let code = "VOTE-01"
+    let initial_settings = fleet_control.RoomSettings(
+        spec: current,
+        title: "Ballot_Room",
+        listed: true,
+        max_players: 8u16,
+        bots: 2u16,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+    let mut sim_ms = 200000u64
+    let Ok(
+        Provisioning(_, _),
+    ) = allocate_room(
+        mut driver,
+        mut db,
+        tables,
+        code,
+        Named,
+        take initial_settings,
+        "203.0.113.88",
+        sim_ms,
+        host.wall_ms(clk),
+    ) else {
+        return Error("ballot room allocation failed")
+    }
+    let mut ready = false
+    for _ in 0u64 .. 400u64 {
+        sweep_rooms(mut driver, mut db, tables, sim_ms)
+        if list.len(driver.hosts) == 1u64 && option.is_some(driver.hosts[0u64].placement) {
+            ready = true
+            break
+        }
+        law_pause(clk, 25u64)
+    }
+    if !ready {
+        return Error("ballot room did not open")
+    }
+    let rid = driver.hosts[0u64].round_id
+    if rid == 0u64 {
+        return Error("opened room must record a nonzero round_id")
+    }
+    let live = latest.read(driver.hosts[0u64].status)
+    let ended_counts = server.MatchStatus(
+        tick: live.tick,
+        humans: 1u16,
+        held: live.held,
+        bots: live.bots,
+        carves: live.carves,
+        tickets_a: live.tickets_a,
+        tickets_b: live.tickets_b,
+        ended: true,
+    )
+    latest.publish(driver.hosts[0u64].status, arc.new(ended_counts))
+    latest.publish(
+        driver.hosts[0u64].ballot,
+        arc
+            .new(Some(HostBallotLock(
+            round_id: rid,
+            winner_spec: winning_spec,
+            fallback_card0: card0,
+            locked: true,
+        ))),
+    )
+    sweep_rooms(mut driver, mut db, tables, sim_ms)
+    sim_ms += ROOM_ROTATE_GRACE_MS
+    latest.publish(driver.hosts[0u64].status, arc.new(ended_counts))
+    sweep_rooms(mut driver, mut db, tables, sim_ms)
+    if list.len(driver.hosts) != 1u64
+        || driver.missing_lock_fallbacks != 0u64
+        || driver.hosts[0u64].settings.spec != winning_spec {
+        return Error("rotated room did not preserve exact locked ballot winner spec and seed")
+    }
+    // Tear down cleanly.
+    let mut next_ready = false
+    for _ in 0u64 .. 400u64 {
+        sweep_rooms(mut driver, mut db, tables, sim_ms)
+        if list.len(driver.hosts) == 1u64 && option.is_some(driver.hosts[0u64].placement) {
+            next_ready = true
+            break
+        }
+        law_pause(clk, 25u64)
+    }
+    if !next_ready {
+        return Error("rotated ballot room did not open")
+    }
+    let Some(take last) = list.pop(mut driver.hosts) else {
+        return Error("missing ballot room host")
+    }
+    let RoomHost(
+        code: take last_code,
+        generation: last_gen,
+        port: last_port,
+        task: take worker,
+        stop: take stop,
+        ..,
+    ) = take last
+    let _ = channel.try_send(stop, ())
+    let _ = std.task.join(take worker)
+    release_room(mut driver, mut db, tables, last_code, last_gen, last_port)
+    Ok(())
+}

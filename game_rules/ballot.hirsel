@@ -1,1 +1,410 @@
-// Wave 4 — reserved for ballot.
+pub const BALLOT_CARD_COUNT: u64 = 3u64
+
+// Maximum accepted vote mutations per server second per frozen participant.
+pub const BALLOT_RATE_MAX_PER_SEC: u8 = 4u8
+
+pub fn wave_map_name(map_id: u8) -> String noalloc {
+    match map_id {
+        0u8 => "SWISS WORKS",
+        1u8 => "DRY QUARRY",
+        2u8 => "ALPINE VIADUCT",
+        3u8 => "NIGHT YARD",
+        _ => "SWISS WORKS",
+    }
+}
+
+pub fn wave_atmosphere_name(id: u8) -> String noalloc {
+    match id {
+        0u8 => "Daylight",
+        1u8 => "Overcast",
+        2u8 => "Late Shift",
+        3u8 => "Night",
+        _ => "Daylight",
+    }
+}
+
+/// Derives a deterministic, nonzero per-card seed once on the match owner.
+pub fn ballot_card_seed(owner_seed: u64, round_id: u64, card_index: u8) -> u64 noalloc {
+    let salt = int.wrapping_mul(int.widen(card_index) + 1u64, 0x9e3779b97f4a7c15u64)
+    let k = int.wrapping_add(owner_seed ^ int.wrapping_mul(round_id, 0xbf58476d1ce4e5b9u64), salt)
+    let a = int.wrapping_mul(k ^ (k >> 30u64), 0xbf58476d1ce4e5b9u64)
+    let b = int.wrapping_mul(a ^ (a >> 27u64), 0x94d049bb133111ebu64)
+    let mixed = b ^ (b >> 31u64)
+    if mixed == 0u64 {
+        1u64
+    } else {
+        mixed
+    }
+}
+
+// Stable cyclic catalog across all map/mode pairs:
+// Swiss Conquest, Quarry Breakthrough, Quarry Conquest,
+// Alpine Viaduct Conquest/Breakthrough, and Night Yard Conquest/Breakthrough.
+fn ballot_catalog_entry(index: u64, seed: u64) -> MatchSpec noalloc {
+    match index % 7u64 {
+        0u64 => MatchSpec(
+            map_id: MAP_SWISS_WORKS,
+            generator_version: SWISS_WORKS_GENERATOR_VERSION,
+            mode: MODE_CONQUEST,
+            atmosphere: ATMOS_DAYLIGHT,
+            seed: seed,
+        ),
+        1u64 => MatchSpec(
+            map_id: MAP_QUARRY,
+            generator_version: QUARRY_GENERATOR_VERSION,
+            mode: MODE_BREAKTHROUGH,
+            atmosphere: ATMOS_LATE_SHIFT,
+            seed: seed,
+        ),
+        2u64 => MatchSpec(
+            map_id: MAP_QUARRY,
+            generator_version: QUARRY_GENERATOR_VERSION,
+            mode: MODE_CONQUEST,
+            atmosphere: ATMOS_OVERCAST,
+            seed: seed,
+        ),
+        3u64 => MatchSpec(
+            map_id: MAP_ALPINE_VIADUCT,
+            generator_version: ALPINE_GENERATOR_VERSION,
+            mode: MODE_CONQUEST,
+            atmosphere: ATMOS_DAYLIGHT,
+            seed: seed,
+        ),
+        4u64 => MatchSpec(
+            map_id: MAP_ALPINE_VIADUCT,
+            generator_version: ALPINE_GENERATOR_VERSION,
+            mode: MODE_BREAKTHROUGH,
+            atmosphere: ATMOS_OVERCAST,
+            seed: seed,
+        ),
+        5u64 => MatchSpec(
+            map_id: MAP_NIGHT_YARD,
+            generator_version: NIGHT_YARD_GENERATOR_VERSION,
+            mode: MODE_CONQUEST,
+            atmosphere: ATMOS_NIGHT,
+            seed: seed,
+        ),
+        _ => MatchSpec(
+            map_id: MAP_NIGHT_YARD,
+            generator_version: NIGHT_YARD_GENERATOR_VERSION,
+            mode: MODE_BREAKTHROUGH,
+            atmosphere: ATMOS_NIGHT,
+            seed: seed,
+        ),
+    }
+}
+
+fn ballot_catalog_index(spec: MatchSpec) -> u64 noalloc {
+    for i in 0u64 .. 7u64 {
+        let entry = ballot_catalog_entry(i, 0u64)
+        if entry.map_id == spec.map_id && entry.mode == spec.mode {
+            return i
+        }
+    }
+    0u64
+}
+
+fn ballot_same_pair(a: MatchSpec, b: MatchSpec) -> bool noalloc {
+    a.map_id == b.map_id && a.mode == b.mode
+}
+
+/// Builds 3 deterministic ballot cards seeded once on the match owner:
+/// - Card 0 follows the valid next playlist entry (`next_rotation_spec`).
+/// - Cards 1 and 2 fill in stable cyclic order from all map/mode pairs,
+///   excluding `current`'s `(map_id, mode)` pair and any duplicate pairs.
+pub fn build_ballot_cards(
+    current: MatchSpec,
+    round_id: u64,
+    owner_seed: u64,
+) -> Inline[BallotCard, 3] noalloc {
+    let seed0 = ballot_card_seed(owner_seed, round_id, 0u8)
+    let raw0 = next_rotation_spec(current, seed0)
+    let card0 = if wave_spec_valid(raw0) {
+        raw0
+    } else {
+        default_match_spec(seed0)
+    }
+    let start = (ballot_catalog_index(card0) + 1u64) % 7u64
+    let mut specs: Inline[MatchSpec, 3] = [card0; 3]
+    let mut filled = 1u64
+    for offset in 0u64 .. 7u64 {
+        if filled >= BALLOT_CARD_COUNT {
+            break
+        }
+        let candidate_seed = ballot_card_seed(owner_seed, round_id, int.truncate(filled))
+        let candidate = ballot_catalog_entry((start + offset) % 7u64, candidate_seed)
+        if ballot_same_pair(candidate, current) {
+            continue
+        }
+        let mut duplicate = false
+        for prev in 0u64 .. filled {
+            if ballot_same_pair(candidate, specs[prev]) {
+                duplicate = true
+                break
+            }
+        }
+        if !duplicate {
+            specs[filled] = candidate
+            filled += 1u64
+        }
+    }
+    [
+        BallotCard(spec: specs[0], count: 0u16),
+        BallotCard(spec: specs[1], count: 0u16),
+        BallotCard(spec: specs[2], count: 0u16),
+    ]
+}
+
+pub type BallotVoter: key + cross {
+    eligible: bool,
+    generation: u32,
+    choice: u8,
+    window_start_tick: u32,
+    window_count: u8,
+}
+
+pub fn empty_ballot_voter() -> BallotVoter noalloc {
+    BallotVoter(
+        eligible: false,
+        generation: 0u32,
+        choice: WAVE_NONE,
+        window_start_tick: 0u32,
+        window_count: 0u8,
+    )
+}
+
+pub type BallotState: key + cross {
+    active: bool,
+    round_id: u64,
+    tick_hz: u32,
+    start_tick: u32,
+    close_tick: u32,
+    rotate_tick: u32,
+    locked: bool,
+    winner: u8,
+    cards: Inline[BallotCard, 3],
+    voters: Inline[BallotVoter, 254],
+}
+
+fn ballot_hz(tick_hz: u32) -> u32 noalloc {
+    if tick_hz == 0u32 {
+        60u32
+    } else {
+        tick_hz
+    }
+}
+
+pub fn empty_ballot_state() -> BallotState noalloc {
+    let cards = build_ballot_cards(default_match_spec(1u64), 1u64, 1u64)
+    BallotState(
+        active: false,
+        round_id: 0u64,
+        tick_hz: 60u32,
+        start_tick: 0u32,
+        close_tick: 0u32,
+        rotate_tick: 0u32,
+        locked: false,
+        winner: WAVE_NONE,
+        cards: cards,
+        voters: [empty_ballot_voter(); 254],
+    )
+}
+
+/// Freezes the eligible human voters and builds the 3-card ballot on the first `Ended` transition.
+/// `eligible_humans[slot]` is the nonzero occupant generation of a connected human participant,
+/// or `0` for empty slots and bots.
+pub fn start_ballot(
+    current: MatchSpec,
+    round_id: u64,
+    owner_seed: u64,
+    start_tick: u32,
+    tick_hz: u32,
+    eligible_humans: Inline[u32, 254],
+) -> BallotState noalloc {
+    let hz = ballot_hz(tick_hz)
+    let rid = if round_id == 0u64 {
+        1u64
+    } else {
+        round_id
+    }
+    let mut voters = [empty_ballot_voter(); 254]
+    for i in 0u64 .. MAX_PLAYERS {
+        let gen = eligible_humans[i]
+        if gen != 0u32 {
+            voters[
+                i
+            ] = BallotVoter(
+                eligible: true,
+                generation: gen,
+                choice: WAVE_NONE,
+                window_start_tick: start_tick,
+                window_count: 0u8,
+            )
+        }
+    }
+    BallotState(
+        active: true,
+        round_id: rid,
+        tick_hz: hz,
+        start_tick: start_tick,
+        close_tick: int.wrapping_add(start_tick, VOTE_SECONDS * hz),
+        rotate_tick: int.wrapping_add(start_tick, ROTATE_SECONDS * hz),
+        locked: false,
+        winner: WAVE_NONE,
+        cards: build_ballot_cards(current, rid, owner_seed),
+        voters: voters,
+    )
+}
+
+/// Starts a practice ballot using the exact same pure 3-card selector with one local human voter.
+pub fn start_practice_ballot(
+    current: MatchSpec,
+    round_id: u64,
+    owner_seed: u64,
+    start_tick: u32,
+    tick_hz: u32,
+    local_slot: u8,
+    local_generation: u32,
+) -> BallotState noalloc {
+    let mut eligible = [0u32; 254]
+    let idx: u64 = int.widen(local_slot)
+    if idx < MAX_PLAYERS {
+        eligible[idx] = if local_generation == 0u32 {
+            1u32
+        } else {
+            local_generation
+        }
+    }
+    start_ballot(current, round_id, owner_seed, start_tick, tick_hz, eligible)
+}
+
+/// Resolves the winning card index (`0..=2`): highest tally wins; ties (including zero votes)
+/// resolve to the earliest card.
+pub fn ballot_resolve_winner(cards: Inline[BallotCard, 3]) -> u8 noalloc {
+    let mut best_idx = 0u8
+    let mut best_count = cards[0].count
+    if cards[1].count > best_count {
+        best_idx = 1u8
+        best_count = cards[1].count
+    }
+    if cards[2].count > best_count {
+        best_idx = 2u8
+    }
+    best_idx
+}
+
+/// Advances the ballot clock. Locks the winner at `close_tick` (+12 s).
+/// Returns `true` on the exact transition into the locked state.
+pub fn ballot_step(mut b: BallotState, current_tick: u32) -> bool noalloc {
+    if !b.active || b.locked {
+        return false
+    }
+    if int.wrapping_sub(current_tick, b.start_tick) >= VOTE_SECONDS * b.tick_hz {
+        b.winner = ballot_resolve_winner(b.cards)
+        b.locked = true
+        return true
+    }
+    false
+}
+
+/// Casts or replaces one vote for a frozen connected human participant.
+/// Enforces exact round ID, occupant generation continuity (blocking bots, newcomers, and reused
+/// slots), close deadline, and 4 changes/second rate limit.
+pub fn ballot_cast_vote(
+    mut b: BallotState,
+    slot: u8,
+    participant_gen: u32,
+    round_id: u64,
+    card: u8,
+    current_tick: u32,
+) -> CommandStatus noalloc {
+    if !b.active || round_id == 0u64 || round_id != b.round_id {
+        return CommandStale
+    }
+    let idx: u64 = int.widen(slot)
+    if idx >= MAX_PLAYERS || card > 2u8 || participant_gen == 0u32 {
+        return CommandInvalid
+    }
+    let _ = ballot_step(mut b, current_tick)
+    if b.locked {
+        return CommandExpired
+    }
+    let mut voter = b.voters[idx]
+    if !voter.eligible || voter.generation != participant_gen {
+        return CommandForbidden
+    }
+    if voter.choice == card {
+        return CommandApplied
+    }
+    if int.wrapping_sub(current_tick, voter.window_start_tick) >= b.tick_hz {
+        voter.window_start_tick = current_tick
+        voter.window_count = 0u8
+    }
+    if voter.window_count >= BALLOT_RATE_MAX_PER_SEC {
+        return CommandLimited
+    }
+    if voter.choice <= 2u8 {
+        let prev_idx: u64 = int.widen(voter.choice)
+        if b.cards[prev_idx].count > 0u16 {
+            b.cards[prev_idx].count -= 1u16
+        }
+    }
+    let next_idx: u64 = int.widen(card)
+    b.cards[next_idx].count += 1u16
+    voter.choice = card
+    voter.window_count += 1u8
+    b.voters[idx] = voter
+    CommandApplied
+}
+
+/// True once the ballot is locked and the full `+15 s` ceremony window has elapsed.
+pub fn ballot_ready_to_rotate(b: BallotState, current_tick: u32) -> bool noalloc {
+    b.active
+        && b.locked
+        && int.wrapping_sub(current_tick, b.start_tick) >= ROTATE_SECONDS * b.tick_hz
+}
+
+/// Returns the winning `MatchSpec` (with its owner-generated seed) once locked, or `None` before.
+pub fn ballot_winner_spec(b: BallotState) -> Option[MatchSpec] noalloc {
+    if b.active && b.locked && b.winner <= 2u8 {
+        Some(b.cards[int.widen(b.winner)].spec)
+    } else {
+        None
+    }
+}
+
+/// Returns the frozen Card-0 spec used as explicit fallback if a lock result is ever missing.
+pub fn ballot_card0_fallback(b: BallotState) -> MatchSpec noalloc {
+    b.cards[0].spec
+}
+
+/// Builds the Tag-6 `VoteState` view for `slot` with occupant generation `participant_gen`.
+pub fn ballot_vote_state_for(b: BallotState, slot: u8, participant_gen: u32) -> VoteState noalloc {
+    let idx: u64 = int.widen(slot)
+    let own_choice = if idx < MAX_PLAYERS
+        && participant_gen != 0u32
+        && b.voters[idx].eligible
+        && b.voters[idx].generation == participant_gen {
+        b.voters[idx].choice
+    } else {
+        WAVE_NONE
+    }
+    VoteState(
+        round_id: b.round_id,
+        close_tick: b.close_tick,
+        rotate_tick: b.rotate_tick,
+        own_choice: own_choice,
+        winner: b.winner,
+        cards: b.cards,
+    )
+}
+
+/// Whole seconds remaining until `target_tick` (ceiling-rounded for display, 0 once passed).
+pub fn ballot_remaining_seconds(target_tick: u32, current_tick: u32, tick_hz: u32) -> u32 noalloc {
+    let hz = ballot_hz(tick_hz)
+    let diff = int.wrapping_sub(target_tick, current_tick)
+    if diff == 0u32 || diff >= 2147483648u32 {
+        return 0u32
+    }
+    1u32 + (diff - 1u32) / hz
+}

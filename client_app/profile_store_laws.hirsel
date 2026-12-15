@@ -1,1 +1,261 @@
-// Wave 4 — reserved for profile_store laws.
+// Laws for atomic `career-v1` persistence, deduplication on retry/restart, backup restoration,
+// and preservation of corrupt or unknown-version files.
+fn test_career_dir(root: Dir, name: String) -> Result[Dir, String] waits {
+    let _ = std.dir.create_dir(root, name)
+    match std.dir.narrow(root, name) {
+        Ok(dir) => Ok(dir),
+        Error(_) => Error("could not open career test directory"),
+    }
+}
+
+fn sample_rated_summary(
+    round_id: u64,
+    xp: u32,
+    ar_kills: u32,
+    win: bool,
+) -> game_rules.CareerSummary noalloc {
+    let outcome = if win {
+        game_rules.OUTCOME_WIN | game_rules.OUTCOME_RATED
+    } else {
+        game_rules.OUTCOME_LOSS | game_rules.OUTCOME_RATED
+    }
+    game_rules.CareerSummary(
+        round_id: round_id,
+        outcome: outcome,
+        kills: ar_kills,
+        deaths: 2u32,
+        assists: 1u32,
+        revives: 1u32,
+        captures: 2u32,
+        score: xp - 100u32,
+        xp: xp,
+        primary_kills: [ar_kills, 0u32, 0u32, 0u32, 0u32],
+    )
+}
+
+@test
+fn law_profile_store_atomic_save_dedup_retry_and_restart(
+    root: Dir,
+    clk: Clock,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let dir = test_career_dir(root, "career_store_basic")?
+    let initial = load_career_profile(dir)
+    if initial.health != CareerStoreReady || initial.profile.xp != 0u64 || initial.notice != "" {
+        return Error("missing career-v1 must load as clean empty profile")
+    }
+
+    let mut saver = start_profile_saver(tasks, dir)
+    let r1 = sample_rated_summary(9001u64, 1200u32, 6u32, true)
+    let req1 = ProfileSaveRequest(
+        summary: r1,
+        authenticated_session: true,
+        session_epoch_matches: true,
+        is_replay: false,
+        is_practice: false,
+    )
+    if !request_profile_save(mut saver, req1) {
+        return Error("failed to queue first career save")
+    }
+    let mut got1: Option[ProfileSaveReply] = None
+    for _ in 0u64 .. 400u64 {
+        if let Some(take rep) = poll_profile_saver(mut saver) {
+            got1 = Some(take rep)
+            break
+        }
+        host.sleep_until(clk, host.mono_ns(clk) + 5000000u64)
+    }
+    let Some(rep1) = got1 else {
+        let _ = close_profile_saver(take saver)
+        return Error("first career save did not complete")
+    }
+    if !rep1.applied
+        || !rep1.receipt.saved
+        || rep1.profile.xp != 1200u64
+        || rep1.profile.generation != 1u64
+        || rep1.receipt.unlock_count != 1u8
+        || saver.toasts.count != 1u8 {
+        let _ = close_profile_saver(take saver)
+        return Error("first career save did not persist XP, generation and unlock toast")
+    }
+
+    // Retry the exact same summary -> idempotent duplicate, ZERO extra XP, ZERO extra toast.
+    if !request_profile_save(mut saver, req1) {
+        let _ = close_profile_saver(take saver)
+        return Error("failed to queue duplicate retry")
+    }
+    let mut got_dup: Option[ProfileSaveReply] = None
+    for _ in 0u64 .. 400u64 {
+        if let Some(take rep) = poll_profile_saver(mut saver) {
+            got_dup = Some(take rep)
+            break
+        }
+        host.sleep_until(clk, host.mono_ns(clk) + 5000000u64)
+    }
+    let Some(rep_dup) = got_dup else {
+        let _ = close_profile_saver(take saver)
+        return Error("duplicate retry did not complete")
+    }
+    if rep_dup.applied
+        || !rep_dup.duplicate
+        || !rep_dup.receipt.saved
+        || rep_dup.profile.xp != 1200u64
+        || rep_dup.profile.generation != 1u64
+        || saver.toasts.count != 1u8 {
+        let _ = close_profile_saver(take saver)
+        return Error("retrying same round must deduplicate without double-awarding XP or toasts")
+    }
+    let _ = close_profile_saver(take saver)
+
+    // Simulated restart: reload from disk and verify preferences remain separate and totals persist.
+    let reloaded = load_career_profile(dir)
+    if reloaded.health != CareerStoreReady
+        || reloaded.profile.xp != 1200u64
+        || reloaded.profile.wins != 1u64
+        || reloaded.profile.primary_kills[0] != 6u64
+        || !client_core.career_round_seen(reloaded.profile, 9001u64) {
+        return Error("reloaded career-v1 lost totals or round deduplication history")
+    }
+
+    // Practice and replay summaries leave disk untouched.
+    let practice_req = ProfileSaveRequest(
+        summary: sample_rated_summary(9002u64, 500u32, 10u32, true),
+        authenticated_session: true,
+        session_epoch_matches: true,
+        is_replay: false,
+        is_practice: true,
+    )
+    let practice_rep = apply_and_save_career_summary(dir, practice_req)
+    if practice_rep.applied || practice_rep.receipt.saved || practice_rep.profile.xp != 1200u64 {
+        return Error("practice summary must never credit career profile")
+    }
+    Ok(())
+}
+
+@test
+fn law_profile_store_preserves_unknown_version_and_recovers_corrupt_backup(
+    root: Dir,
+) -> Result[(), String] waits {
+    // 1. Unknown future version is preserved verbatim and refuses overwrite.
+    let unknown_dir = test_career_dir(root, "career_store_unknown")?
+    let mut v99: Bytes = list.with_capacity(client_core.CAREER_RECORD_BYTES)
+    assert(client_core.encode_career_profile(mut v99, client_core.empty_career_profile()))
+    v99[4] = 99u8
+    if let Error(_) = std.file.replace(unknown_dir, CAREER_FILE, v99) {
+        return Error("could not seed unknown-version career fixture")
+    }
+    let loaded_unknown = load_career_profile(unknown_dir)
+    if loaded_unknown.health != CareerStorePreservedUnknown(99u32) {
+        return Error("unknown career version was not classified as preserved-unknown")
+    }
+    let attempted = apply_and_save_career_summary(
+        unknown_dir,
+        ProfileSaveRequest(
+            summary: sample_rated_summary(7001u64, 400u32, 5u32, false),
+            authenticated_session: true,
+            session_epoch_matches: true,
+            is_replay: false,
+            is_practice: false,
+        ),
+    )
+    if attempted.applied || !attempted.receipt.save_failed {
+        return Error("save over unknown career version must refuse overwrite and report failure")
+    }
+    let Ok(raw_after) = read_career_file(unknown_dir, CAREER_FILE) else {
+        return Error("unknown-version career file disappeared")
+    }
+    if list.len(raw_after) != list.len(v99) || raw_after[4] != 99u8 {
+        return Error("unknown-version career file was modified instead of preserved")
+    }
+
+    // 2. Corrupt file without backup is preserved untouched and refuses silent clobber.
+    let corrupt_dir = test_career_dir(root, "career_store_corrupt_nobak")?
+    let bad_bytes = string.as_bytes("corrupt-career-payload")
+    if let Error(_) = std.file.replace(corrupt_dir, CAREER_FILE, bad_bytes) {
+        return Error("could not seed corrupt career fixture")
+    }
+    let loaded_corrupt = load_career_profile(corrupt_dir)
+    if loaded_corrupt.health != CareerStorePreservedCorrupt {
+        return Error("corrupt career file without backup must stay preserved")
+    }
+    let corrupt_try = apply_and_save_career_summary(
+        corrupt_dir,
+        ProfileSaveRequest(
+            summary: sample_rated_summary(7002u64, 400u32, 5u32, false),
+            authenticated_session: true,
+            session_epoch_matches: true,
+            is_replay: false,
+            is_practice: false,
+        ),
+    )
+    if corrupt_try.applied || !corrupt_try.receipt.save_failed {
+        return Error("save over unbacked corrupt file must refuse overwrite")
+    }
+
+    // 3. Corrupt primary WITH valid last-good backup preserves corrupt copy and restores last good.
+    let backup_dir = test_career_dir(root, "career_store_corrupt_bak")?
+    let rep_a = apply_and_save_career_summary(
+        backup_dir,
+        ProfileSaveRequest(
+            summary: sample_rated_summary(8001u64, 600u32, 3u32, false),
+            authenticated_session: true,
+            session_epoch_matches: true,
+            is_replay: false,
+            is_practice: false,
+        ),
+    )
+    let rep_b = apply_and_save_career_summary(
+        backup_dir,
+        ProfileSaveRequest(
+            summary: sample_rated_summary(8002u64, 700u32, 4u32, true),
+            authenticated_session: true,
+            session_epoch_matches: true,
+            is_replay: false,
+            is_practice: false,
+        ),
+    )
+    if !rep_a.applied || !rep_b.applied || rep_b.profile.generation != 2u64 {
+        return Error("could not establish two saved career generations")
+    }
+    // Corrupt primary career-v1 while career-v1.bak holds generation 1.
+    if let Error(_) = std.file.replace(backup_dir, CAREER_FILE, bad_bytes) {
+        return Error("could not inject corruption into primary career file")
+    }
+    let recovered = load_career_profile(backup_dir)
+    if recovered.health != CareerStoreReady
+        || recovered.profile.generation != 1u64
+        || recovered.profile.xp != 600u64 {
+        return Error("corrupt primary with backup did not restore last good generation 1")
+    }
+    if let Error(_) = read_career_file(backup_dir, CAREER_CORRUPT_FILE) {
+        return Error("corrupt primary bytes were not preserved to career-v1.corrupt")
+    }
+    // Re-applying round 8002 now succeeds cleanly without double-counting round 8001.
+    let reapplied = apply_and_save_career_summary(
+        backup_dir,
+        ProfileSaveRequest(
+            summary: sample_rated_summary(8002u64, 700u32, 4u32, true),
+            authenticated_session: true,
+            session_epoch_matches: true,
+            is_replay: false,
+            is_practice: false,
+        ),
+    )
+    if !reapplied.applied || reapplied.profile.xp != 1300u64 {
+        return Error("re-applying round 8002 after backup recovery failed")
+    }
+    let dup_8001 = apply_and_save_career_summary(
+        backup_dir,
+        ProfileSaveRequest(
+            summary: sample_rated_summary(8001u64, 600u32, 3u32, false),
+            authenticated_session: true,
+            session_epoch_matches: true,
+            is_replay: false,
+            is_practice: false,
+        ),
+    )
+    if !dup_8001.duplicate || dup_8001.profile.xp != 1300u64 {
+        return Error("round 8001 from restored backup must still deduplicate")
+    }
+    Ok(())
+}

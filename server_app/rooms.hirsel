@@ -82,11 +82,13 @@ type RoomHost {
     port: u64,
     key: Bytes,
     match_id: u64,
+    round_id: u64,
     task: Task[()],
     stop: Sender[()],
     seats: Sender[server.SeatRequest],
     gateway: Sender[server.GatewayRequest],
     status: Latest[server.MatchStatus],
+    ballot: Latest[Option[HostBallotLock]],
     opened: Receiver[Result[HostOpened, String]],
     placement: Option[fleet_control.RoomPlacement],
     gateway_addr: Option[Addr],
@@ -117,6 +119,8 @@ type RoomDriver {
     create_sources: netcode.admission.Admission,
     // Wakes the process's idle shutdown while a room has humans or holds.
     activity: Sender[()],
+    // Counts explicit card-0 fallbacks when a room rotated without a locked ballot result.
+    missing_lock_fallbacks: u64,
 }
 
 fn new_room_driver(
@@ -145,6 +149,7 @@ fn new_room_driver(
         next_sweep: None,
         create_sources: take create_sources,
         activity: take activity,
+        missing_lock_fallbacks: 0u64,
     )
 }
 
@@ -288,6 +293,7 @@ fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, no
                     )
                     room.placement = Some(take placement)
                     room.gateway_addr = Some(opened.gateway)
+                    room.round_id = opened.round_id
                     room.empty_since = Some(now_ms)
                 },
                 Error(Empty) => {},
@@ -326,11 +332,13 @@ fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, no
             port,
             key: take key,
             match_id,
+            round_id,
             task: take worker,
             stop: take stop,
             seats: take seats,
             gateway: take gateway,
             status: take status,
+            ballot: take ballot,
             opened: take opened,
             placement: take placement,
             gateway_addr,
@@ -373,11 +381,26 @@ fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, no
                     driver.config.rotate_grace_ms
                 }
                 if now_ms - since >= rotate_grace {
+                    let lock = latest.read(ballot)
+                    let fallback_seed = game_rules.ballot_card_seed(
+                        settings.spec.seed,
+                        round_id,
+                        0u8,
+                    )
+                    let decision = resolve_host_rotation_spec(
+                        settings.spec,
+                        round_id,
+                        lock,
+                        fallback_seed,
+                    )
+                    if decision.used_fallback {
+                        driver.missing_lock_fallbacks += 1u64
+                    }
                     let _ = channel.try_send(stop, ())
                     let _ = std.task.join(take running)
                     release_room(mut driver, mut db, tables, code, generation, port)
                     let mut next_settings = take settings
-                    next_settings.spec = game_rules.next_rotation_spec(next_settings.spec, 0u64)
+                    next_settings.spec = decision.spec
                     let _ = allocate_room_on_port(
                         mut driver,
                         mut db,
@@ -408,11 +431,13 @@ fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, no
                 port: port,
                 key: take key,
                 match_id: match_id,
+                round_id: round_id,
                 task: take running,
                 stop: take stop,
                 seats: take seats,
                 gateway: take gateway,
                 status: take status,
+                ballot: take ballot,
                 opened: take opened,
                 placement: take placement,
                 gateway_addr: gateway_addr,
@@ -502,7 +527,9 @@ fn allocate_room_on_port(
     host.random(driver.random, mut key)
     let match_id = list.word_be(entropy, 0u64) | 0x100000000u64
     let mut chosen = take settings
-    chosen.spec.seed = list.word_be(entropy, 8u64)
+    if chosen.spec.seed == 0u64 {
+        chosen.spec.seed = list.word_be(entropy, 8u64)
+    }
     let settings = take chosen
     let record = fleet_control.RoomRecord(
         code: clone(code),
@@ -570,6 +597,7 @@ fn allocate_room_on_port(
         seats: take seats,
         gateway: take gateway,
         status: take status,
+        ballot: take ballot,
         opened: take opened,
     ) = take started
     driver.ports_in_use[port] = true
@@ -584,11 +612,13 @@ fn allocate_room_on_port(
             port: port,
             key: take key,
             match_id: match_id,
+            round_id: 0u64,
             task: take worker,
             stop: take stop,
             seats: take seats,
             gateway: take gateway,
             status: take status,
+            ballot: take ballot,
             opened: take opened,
             placement: None,
             gateway_addr: None,

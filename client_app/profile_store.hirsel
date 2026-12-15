@@ -1,1 +1,374 @@
-// Wave 4 — reserved for profile_store.
+const CAREER_FILE: String = "career-v1"
+
+const CAREER_BACKUP_FILE: String = "career-v1.bak"
+
+const CAREER_CORRUPT_FILE: String = "career-v1.corrupt"
+
+pub type CareerStoreHealth: key + cross =
+    CareerStoreReady
+    | CareerStorePreservedUnknown(u32)
+    | CareerStorePreservedCorrupt
+
+pub type CareerLoadOutcome: cross {
+    profile: client_core.CareerProfile,
+    health: CareerStoreHealth,
+    notice: String,
+}
+
+fn read_career_file(config: Dir, name: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = list.with_capacity(client_core.CAREER_RECORD_BYTES + 1u64)
+    match std.file.read_bounded(config, mut raw, name, client_core.CAREER_RECORD_BYTES + 1u64) {
+        Ok(_) => Ok(take raw),
+        Error(ReadError(Io(NotFound))) => Error("not_found"),
+        Error(TooLarge(_)) => Error("too_large"),
+        Error(_) => Error("io_error"),
+    }
+}
+
+/// Loads `career-v1` with strict bounded decode.
+/// - Missing file: clean empty profile, no notice.
+/// - Unknown version: preserves `career-v1` untouched on disk and marks store read-only.
+/// - Corrupt file: restores last-good `career-v1.bak` (after saving a copy to `career-v1.corrupt`)
+///   when available; otherwise preserves `career-v1` untouched on disk and marks store read-only.
+pub fn load_career_profile(config: Dir) -> CareerLoadOutcome waits {
+    match read_career_file(config, CAREER_FILE) {
+        Error(err) => {
+            if err == "not_found" {
+                return CareerLoadOutcome(
+                    profile: client_core.empty_career_profile(),
+                    health: CareerStoreReady,
+                    notice: "",
+                )
+            }
+            if err == "too_large" {
+                if let Ok(take bak) = read_career_file(config, CAREER_BACKUP_FILE) {
+                    if let client_core.CareerOk(profile) = client_core.decode_career_profile(bak) {
+                        return CareerLoadOutcome(
+                            profile: profile,
+                            health: CareerStorePreservedCorrupt,
+                            notice: "Career file is oversized; preserved on disk and loaded last good backup.",
+                        )
+                    }
+                }
+                return CareerLoadOutcome(
+                    profile: client_core.empty_career_profile(),
+                    health: CareerStorePreservedCorrupt,
+                    notice: "Career file is oversized; preserved safely on disk.",
+                )
+            }
+            return CareerLoadOutcome(
+                profile: client_core.empty_career_profile(),
+                health: CareerStorePreservedCorrupt,
+                notice: "Could not read career file; existing file preserved.",
+            )
+        },
+        Ok(take raw) => {
+            match client_core.decode_career_profile(raw) {
+                client_core.CareerOk(
+                    profile,
+                ) => CareerLoadOutcome(profile: profile, health: CareerStoreReady, notice: ""),
+                client_core.CareerUnknownVersion(
+                    ver,
+                ) => CareerLoadOutcome(
+                    profile: client_core.empty_career_profile(),
+                    health: CareerStorePreservedUnknown(ver),
+                    notice: "Unsupported career profile version; file preserved safely on disk.",
+                ),
+                client_core.CareerCorrupt => {
+                    if let Ok(take bak) = read_career_file(config, CAREER_BACKUP_FILE) {
+                        if let client_core.CareerOk(
+                            profile,
+                        ) = client_core.decode_career_profile(bak) {
+                            let _ = std.file.replace(config, CAREER_CORRUPT_FILE, raw)
+                            return CareerLoadOutcome(
+                                profile: profile,
+                                health: CareerStoreReady,
+                                notice: "Career file was corrupt; preserved copy and restored last good generation.",
+                            )
+                        }
+                    }
+                    CareerLoadOutcome(
+                        profile: client_core.empty_career_profile(),
+                        health: CareerStorePreservedCorrupt,
+                        notice: "Career file is corrupt; preserved safely on disk.",
+                    )
+                },
+            }
+        },
+    }
+}
+
+/// Atomically replaces `career-v1` with `profile`, keeping the prior valid file in `career-v1.bak`.
+pub fn save_career_profile_atomic(
+    config: Dir,
+    profile: client_core.CareerProfile,
+) -> Result[(), String] waits {
+    let mut encoded: Bytes = list.with_capacity(client_core.CAREER_RECORD_BYTES)
+    if !client_core.encode_career_profile(mut encoded, profile) {
+        return Error("Career profile failed validation before save.")
+    }
+    if let Ok(take prev_raw) = read_career_file(config, CAREER_FILE) {
+        match client_core.decode_career_profile(prev_raw) {
+            client_core.CareerOk(_) => {
+                let _ = std.file.replace(config, CAREER_BACKUP_FILE, prev_raw)
+            },
+            client_core.CareerUnknownVersion(_) => {
+                return Error("Refusing to overwrite unsupported career profile version.")
+            },
+            client_core.CareerCorrupt => {
+                let _ = std.file.replace(config, CAREER_CORRUPT_FILE, prev_raw)
+            },
+        }
+    }
+    match std.file.replace(config, CAREER_FILE, encoded) {
+        Ok(()) => Ok(()),
+        Error(NotReplaced(_)) => Error("Could not save career profile."),
+        Error(Unsynced(_)) => Error("Career profile replaced, but sync could not be verified."),
+    }
+}
+
+pub type ProfileSaveRequest: send + cross {
+    summary: game_rules.CareerSummary,
+    authenticated_session: bool,
+    session_epoch_matches: bool,
+    is_replay: bool,
+    is_practice: bool,
+}
+
+pub type ProfileSaveReply: send + cross {
+    profile: client_core.CareerProfile,
+    health: CareerStoreHealth,
+    receipt: client_core.CareerReceiptView,
+    applied: bool,
+    duplicate: bool,
+    notice: String,
+}
+
+/// Reads the live on-disk profile, deduplicates and merges `req.summary`, and atomically replaces
+/// `career-v1`. Never overwrites an unknown-version or unbacked corrupt file, and never double-
+/// awards XP on retries or after an unverified sync failure.
+pub fn apply_and_save_career_summary(
+    config: Dir,
+    req: ProfileSaveRequest,
+) -> ProfileSaveReply waits {
+    let loaded = load_career_profile(config)
+    let empty_unlocks = [client_core.empty_mastery_unlock(); 20]
+    match loaded.health {
+        CareerStorePreservedUnknown(_) => {
+            return ProfileSaveReply(
+                profile: loaded.profile,
+                health: loaded.health,
+                receipt: client_core.career_receipt_view(
+                    req.summary,
+                    false,
+                    true,
+                    empty_unlocks,
+                    0u8,
+                ),
+                applied: false,
+                duplicate: false,
+                notice: clone(loaded.notice),
+            )
+        },
+        CareerStorePreservedCorrupt => {
+            return ProfileSaveReply(
+                profile: loaded.profile,
+                health: loaded.health,
+                receipt: client_core.career_receipt_view(
+                    req.summary,
+                    false,
+                    true,
+                    empty_unlocks,
+                    0u8,
+                ),
+                applied: false,
+                duplicate: false,
+                notice: clone(loaded.notice),
+            )
+        },
+        CareerStoreReady => {},
+    }
+    let merged = client_core.career_apply_summary(
+        loaded.profile,
+        req.summary,
+        req.authenticated_session,
+        req.session_epoch_matches,
+        req.is_replay,
+        req.is_practice,
+    )
+    match merged.status {
+        client_core.MergeUnqualified => ProfileSaveReply(
+            profile: loaded.profile,
+            health: CareerStoreReady,
+            receipt: client_core.career_receipt_view(req.summary, false, false, empty_unlocks, 0u8),
+            applied: false,
+            duplicate: false,
+            notice: "Round is unrated or unauthenticated; career unchanged.",
+        ),
+        client_core.MergeStaleSession => ProfileSaveReply(
+            profile: loaded.profile,
+            health: CareerStoreReady,
+            receipt: client_core.career_receipt_view(req.summary, false, false, empty_unlocks, 0u8),
+            applied: false,
+            duplicate: false,
+            notice: "Ignored stale-session career receipt.",
+        ),
+        client_core.MergeDuplicate => ProfileSaveReply(
+            profile: loaded.profile,
+            health: CareerStoreReady,
+            receipt: client_core.career_receipt_view(req.summary, true, false, empty_unlocks, 0u8),
+            applied: false,
+            duplicate: true,
+            notice: "Round already credited.",
+        ),
+        client_core.MergeApplied => {
+            match save_career_profile_atomic(config, merged.profile) {
+                Ok(
+                    (),
+                ) => ProfileSaveReply(
+                    profile: merged.profile,
+                    health: CareerStoreReady,
+                    receipt: client_core.career_receipt_view(
+                        req.summary,
+                        true,
+                        false,
+                        merged.unlocks,
+                        merged.unlock_count,
+                    ),
+                    applied: true,
+                    duplicate: false,
+                    notice: "Career saved.",
+                ),
+                Error(
+                    take err,
+                ) => ProfileSaveReply(
+                    profile: loaded.profile,
+                    health: CareerStoreReady,
+                    receipt: client_core.career_receipt_view(
+                        req.summary,
+                        false,
+                        true,
+                        empty_unlocks,
+                        0u8,
+                    ),
+                    applied: false,
+                    duplicate: false,
+                    notice: take err,
+                ),
+            }
+        },
+    }
+}
+
+pub type ProfileSaver {
+    requests: Sender[ProfileSaveRequest],
+    replies: Receiver[ProfileSaveReply],
+    worker: Task[()],
+    pending: bool,
+    profile: client_core.CareerProfile,
+    health: CareerStoreHealth,
+    toasts: client_core.UnlockToastQueue,
+    notice: String,
+    last_receipt: Option[client_core.CareerReceiptView],
+}
+
+fn profile_saver_job(
+    take args: (Dir, Receiver[ProfileSaveRequest], Sender[ProfileSaveReply]),
+) waits {
+    let (dir, take inbox, take outbox) = take args
+    while let Ok(req) = channel.receive(inbox) {
+        let reply = apply_and_save_career_summary(dir, req)
+        if let Error(_) = channel.send(outbox, take reply) {
+            return
+        }
+    }
+}
+
+pub fn start_profile_saver(tasks: Tasks, dir: Dir) -> ProfileSaver waits {
+    let loaded = load_career_profile(dir)
+    let (
+        take requests,
+        take inbox,
+    ): (Sender[ProfileSaveRequest], Receiver[ProfileSaveRequest]) = channel.new(4u64)
+    let (
+        take outbox,
+        take replies,
+    ): (Sender[ProfileSaveReply], Receiver[ProfileSaveReply]) = channel.new(4u64)
+    let take worker = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        (dir, take inbox, take outbox),
+        profile_saver_job,
+    )
+    ProfileSaver(
+        requests: take requests,
+        replies: take replies,
+        worker: take worker,
+        pending: false,
+        profile: loaded.profile,
+        health: loaded.health,
+        toasts: client_core.empty_toast_queue(),
+        notice: clone(loaded.notice),
+        last_receipt: None,
+    )
+}
+
+/// Queues a single immutable summary save without allocating. Returns false if busy or closed.
+pub fn request_profile_save(mut saver: ProfileSaver, req: ProfileSaveRequest) -> bool noalloc {
+    if saver.pending {
+        return false
+    }
+    if let Error(_) = channel.try_send(saver.requests, req) {
+        return false
+    }
+    saver.pending = true
+    true
+}
+
+/// Polls the background saver. Queues mastery unlock toasts ONLY after durable persistence succeeds.
+pub fn poll_profile_saver(mut saver: ProfileSaver) -> Option[ProfileSaveReply] {
+    if !saver.pending {
+        return None
+    }
+    match channel.try_receive(saver.replies) {
+        Ok(take reply) => {
+            saver.pending = false
+            saver.profile = reply.profile
+            saver.health = reply.health
+            saver.notice = clone(reply.notice)
+            saver.last_receipt = Some(reply.receipt)
+            if reply.applied && reply.receipt.saved && reply.receipt.unlock_count > 0u8 {
+                let _ = client_core.enqueue_unlock_toasts(
+                    mut saver.toasts,
+                    reply.receipt.unlocks,
+                    reply.receipt.unlock_count,
+                )
+            }
+            Some(take reply)
+        },
+        Error(Empty) => None,
+        Error(_) => {
+            saver.pending = false
+            saver.notice = "Career profile saver stopped before completing."
+            None
+        },
+    }
+}
+
+pub fn close_profile_saver(take saver: ProfileSaver) -> Option[ProfileSaveReply] waits {
+    let ProfileSaver(
+        requests: take requests,
+        replies: take replies,
+        worker: take worker,
+        pending,
+        ..,
+    ) = take saver
+    drop(take requests)
+    let _ = task.join(take worker)
+    if pending {
+        if let Ok(take reply) = channel.try_receive(replies) {
+            return Some(take reply)
+        }
+    }
+    None
+}

@@ -124,22 +124,80 @@ pub const MATCH_HOST_BYTES: u64 = 201326592u64
 // Seat requests the lobby may queue for one match between ticks.
 pub const SEAT_QUEUE: u64 = 64u64
 
+// Internal host ballot lock publication carried alongside `server.MatchStatus`.
+pub type HostBallotLock: cross + codec {
+    round_id: u64,
+    winner_spec: game_rules.MatchSpec,
+    fallback_card0: game_rules.MatchSpec,
+    locked: bool,
+}
+
+pub type HostRotationDecision: cross {
+    spec: game_rules.MatchSpec,
+    used_fallback: bool,
+}
+
+pub fn host_round_id(match_id: u64, epoch: u64) -> u64 noalloc {
+    game_rules.ballot_card_seed(match_id, epoch, 0u8)
+}
+
+fn snapshot_eligible_humans(srv: server.MatchServer) -> Inline[u32, 254] noalloc {
+    let mut eligible = [0u32; 254]
+    let n = order.min(list.len(srv.peers), game_rules.MAX_PLAYERS)
+    for i in 0u64 .. n {
+        if srv.peers[i].active && option.is_none(srv.bots[i]) {
+            let gen: u32 = int.truncate(srv.peer_generation[i])
+            eligible[i] = if gen == 0u32 {
+                1u32
+            } else {
+                gen
+            }
+        }
+    }
+    eligible
+}
+
+/// Consumes a fresh matching locked ballot result when available and admitted; otherwise falls back
+/// to the frozen Card-0 spec so rotation never stalls or invents an unseeded map.
+pub fn resolve_host_rotation_spec(
+    current_spec: game_rules.MatchSpec,
+    round_id: u64,
+    lock: Option[HostBallotLock],
+    fallback_seed: u64,
+) -> HostRotationDecision noalloc {
+    if let Some(b) = lock {
+        if b.round_id == round_id && b.locked && game_rules.match_spec_valid(b.winner_spec) {
+            return HostRotationDecision(spec: b.winner_spec, used_fallback: false)
+        }
+        if b.round_id == round_id && game_rules.match_spec_valid(b.fallback_card0) {
+            return HostRotationDecision(spec: b.fallback_card0, used_fallback: true)
+        }
+    }
+    HostRotationDecision(
+        spec: game_rules.next_rotation_spec(current_spec, fallback_seed),
+        used_fallback: true,
+    )
+}
+
 pub type HostedMatch {
     task: Task[()],
     stop: Sender[()],
     seats: Sender[server.SeatRequest],
     gateway: Sender[server.GatewayRequest],
     status: Latest[server.MatchStatus],
+    ballot: Latest[Option[HostBallotLock]],
     udp: Addr,
     gateway_addr: Addr,
     match_id: u64,
     epoch: u64,
+    round_id: u64,
 }
 
 pub type HostOpened: send {
     udp: Addr,
     gateway: Addr,
     epoch: u64,
+    round_id: u64,
 }
 
 // A hosted match that is opening on its own task. `opened` answers once, when its socket, bots
@@ -150,6 +208,7 @@ pub type HostStart {
     seats: Sender[server.SeatRequest],
     gateway: Sender[server.GatewayRequest],
     status: Latest[server.MatchStatus],
+    ballot: Latest[Option[HostBallotLock]],
     opened: Receiver[Result[HostOpened, String]],
 }
 
@@ -164,6 +223,7 @@ type HostJob: send {
     gateway: Receiver[server.GatewayRequest],
     stop: Receiver[()],
     status: Latest[server.MatchStatus],
+    ballot: Latest[Option[HostBallotLock]],
     ready: Sender[Result[HostOpened, String]],
     telemetry: Option[RoomPublisher],
 }
@@ -180,6 +240,7 @@ fn drive_hosted_match(take job: HostJob) waits {
         gateway: take gateway,
         stop: take stop,
         status: take status,
+        ballot: take ballot_slot,
         ready: take ready,
         telemetry: take telemetry,
     ) = take job
@@ -208,10 +269,17 @@ fn drive_hosted_match(take job: HostJob) waits {
         server.close_match_server(take srv)
         return
     }
+    let round_id = host_round_id(srv.match_id, srv.match_epoch)
     latest.publish(status, arc.new(server.match_status(srv)))
+    latest.publish(ballot_slot, arc.new(None))
     let _ = channel.try_send(
         ready,
-        Ok(HostOpened(udp: srv.bound_addr, gateway: gw_addr, epoch: srv.match_epoch)),
+        Ok(HostOpened(
+            udp: srv.bound_addr,
+            gateway: gw_addr,
+            epoch: srv.match_epoch,
+            round_id: round_id,
+        )),
     )
     let _ = take ready
     let hz: u64 = int.widen(srv.tick_hz)
@@ -219,6 +287,8 @@ fn drive_hosted_match(take job: HostJob) waits {
     let start = host.mono_ns(clock)
     let mut tick = 0u64
     let mut was_ended = false
+    let mut ballot = game_rules.empty_ballot_state()
+    let mut lock_published = false
     loop {
         match channel.try_receive(stop) {
             Error(Empty) => {},
@@ -240,11 +310,48 @@ fn drive_hosted_match(take job: HostJob) waits {
             tick_deadline(start, tick + 1u64, hz),
         )
         // A vanished human frees its seat, as on the primary match. The lobby reads the counts
-        // once a second, off the tick, and sees round end immediately on transition.
+        // once a second, off the tick, sees round end immediately on transition, and receives the
+        // locked ballot winner immediately at +12 s even on the already-ended branch.
         if tick % hz == 0u64 {
             server.expire_idle_peers(mut srv, host.mono_ns(clock), PEER_IDLE_NS)
             let live = server.match_status(srv)
-            was_ended = live.ended
+            if live.ended && !was_ended {
+                was_ended = true
+                ballot = game_rules.start_ballot(
+                    srv.spec,
+                    round_id,
+                    srv.spec.seed ^ round_id,
+                    live.tick,
+                    srv.tick_hz,
+                    snapshot_eligible_humans(srv),
+                )
+                let card0 = game_rules.ballot_card0_fallback(ballot)
+                latest.publish(
+                    ballot_slot,
+                    arc
+                        .new(Some(HostBallotLock(
+                        round_id: round_id,
+                        winner_spec: card0,
+                        fallback_card0: card0,
+                        locked: false,
+                    ))),
+                )
+            }
+            if was_ended && !lock_published && game_rules.ballot_step(mut ballot, srv.server_tick) {
+                lock_published = true
+                let card0 = game_rules.ballot_card0_fallback(ballot)
+                let winner = option.unwrap_or(game_rules.ballot_winner_spec(ballot), card0)
+                latest.publish(
+                    ballot_slot,
+                    arc
+                        .new(Some(HostBallotLock(
+                        round_id: round_id,
+                        winner_spec: winner,
+                        fallback_card0: card0,
+                        locked: true,
+                    ))),
+                )
+            }
             latest.publish(status, arc.new(live))
             let stats = finish_window(mut window)
             if let Some(publisher) = telemetry {
@@ -260,8 +367,42 @@ fn drive_hosted_match(take job: HostJob) waits {
             let live = server.match_status(srv)
             if live.ended {
                 was_ended = true
+                ballot = game_rules.start_ballot(
+                    srv.spec,
+                    round_id,
+                    srv.spec.seed ^ round_id,
+                    live.tick,
+                    srv.tick_hz,
+                    snapshot_eligible_humans(srv),
+                )
+                let card0 = game_rules.ballot_card0_fallback(ballot)
+                latest.publish(
+                    ballot_slot,
+                    arc
+                        .new(Some(HostBallotLock(
+                        round_id: round_id,
+                        winner_spec: card0,
+                        fallback_card0: card0,
+                        locked: false,
+                    ))),
+                )
                 latest.publish(status, arc.new(live))
             }
+        } else if !lock_published && game_rules.ballot_step(mut ballot, srv.server_tick) {
+            lock_published = true
+            let card0 = game_rules.ballot_card0_fallback(ballot)
+            let winner = option.unwrap_or(game_rules.ballot_winner_spec(ballot), card0)
+            latest.publish(
+                ballot_slot,
+                arc
+                    .new(Some(HostBallotLock(
+                    round_id: round_id,
+                    winner_spec: winner,
+                    fallback_card0: card0,
+                    locked: true,
+                ))),
+            )
+            latest.publish(status, arc.new(server.match_status(srv)))
         }
     }
     server.close_match_server(take srv)
@@ -328,6 +469,7 @@ fn spawn_match(
         Receiver[Result[HostOpened, String]],
     ) = channel.new(1u64)
     let status = latest.new(arc.new(idle_status()))
+    let ballot: Latest[Option[HostBallotLock]] = latest.new(arc.new(None))
     let job = HostJob(
         network: network,
         clock: clk,
@@ -339,6 +481,7 @@ fn spawn_match(
         gateway: take gw_inbox,
         stop: take stopped,
         status: latest.handle(status),
+        ballot: latest.handle(ballot),
         ready: take ready,
         telemetry: take telemetry,
     )
@@ -353,6 +496,7 @@ fn spawn_match(
         seats: take seat_calls,
         gateway: take gw_calls,
         status: take status,
+        ballot: take ballot,
         opened: take opened,
     ))
 }
@@ -372,6 +516,7 @@ pub fn start_hosted_match(
         seats: take seats,
         gateway: take gateway,
         status: take status,
+        ballot: take ballot,
         opened: take opened,
     ) = spawn_hosted_match(network, clk, tasks, take config, policy, bots)?
     match channel.receive(opened) {
@@ -383,10 +528,12 @@ pub fn start_hosted_match(
             seats: take seats,
             gateway: take gateway,
             status: take status,
+            ballot: take ballot,
             udp: started.udp,
             gateway_addr: started.gateway,
             match_id: match_id,
             epoch: started.epoch,
+            round_id: started.round_id,
         )),
         Ok(Error(take error)) => {
             let _ = std.task.join(take worker)

@@ -1,1 +1,325 @@
-// Wave 4 — reserved for round_awards.
+pub const XP_COMPLETION_BONUS: u32 = 100u32
+
+pub const XP_WIN_BONUS: u32 = 100u32
+
+pub const AWARD_PRIMARY_BUCKETS: u64 = 5u64
+
+// Authoritative Tag-7 CareerSummary repeat rate until Op-9 receipt ack or rotation.
+pub const AWARD_REPEAT_HZ: u32 = 2u32
+
+/// Proposed XP formula: `max(0, score) + 100 completion + 100 win`.
+pub fn compute_round_xp(score: i32, won: bool) -> u32 noalloc {
+    let base: u32 = if score > 0i32 {
+        int.truncate(score)
+    } else {
+        0u32
+    }
+    let with_completion = int.saturating_add(base, XP_COMPLETION_BONUS)
+    if won {
+        int.saturating_add(with_completion, XP_WIN_BONUS)
+    } else {
+        with_completion
+    }
+}
+
+pub fn compute_round_xp_u32(score: u32, won: bool) -> u32 noalloc {
+    let with_completion = int.saturating_add(score, XP_COMPLETION_BONUS)
+    if won {
+        int.saturating_add(with_completion, XP_WIN_BONUS)
+    } else {
+        with_completion
+    }
+}
+
+/// Encodes Tag-7 outcome byte: low bits `0=draw, 1=loss, 2=win`, bit 7 (`128`) set when rated.
+pub fn compute_round_outcome(player_team: u8, winner_team: u8, rated: bool) -> u8 noalloc {
+    let base = if winner_team == game_rules.TEAM_NONE_U8 || player_team == game_rules.TEAM_NONE_U8 {
+        game_rules.OUTCOME_DRAW
+    } else if player_team == winner_team {
+        game_rules.OUTCOME_WIN
+    } else {
+        game_rules.OUTCOME_LOSS
+    }
+    if rated {
+        base | game_rules.OUTCOME_RATED
+    } else {
+        base
+    }
+}
+
+pub fn empty_career_summary() -> game_rules.CareerSummary noalloc {
+    game_rules.CareerSummary(
+        round_id: 0u64,
+        outcome: game_rules.OUTCOME_DRAW,
+        kills: 0u32,
+        deaths: 0u32,
+        assists: 0u32,
+        revives: 0u32,
+        captures: 0u32,
+        score: 0u32,
+        xp: 0u32,
+        primary_kills: [0u32; 5],
+    )
+}
+
+pub type PlayerAwardSlot: key + cross {
+    active: bool,
+    generation: u32,
+    primary_kills: Inline[u32, 5],
+    frozen: bool,
+    acked: bool,
+    sent_once: bool,
+    last_sent_tick: u32,
+    summary: game_rules.CareerSummary,
+}
+
+pub fn empty_player_award_slot() -> PlayerAwardSlot noalloc {
+    PlayerAwardSlot(
+        active: false,
+        generation: 0u32,
+        primary_kills: [0u32; 5],
+        frozen: false,
+        acked: false,
+        sent_once: false,
+        last_sent_tick: 0u32,
+        summary: empty_career_summary(),
+    )
+}
+
+pub type RoundAwardsState: key + cross {
+    round_id: u64,
+    rated: bool,
+    frozen: bool,
+    winner_team: u8,
+    slots: Inline[PlayerAwardSlot, 254],
+    // Tracks the victim `life_sequence` already credited with a final elimination,
+    // preventing repeated downs, revived targets, or duplicate finalization from double-crediting.
+    victim_credited_life: Inline[u32, 254],
+}
+
+pub fn new_round_awards(round_id: u64, rated: bool) -> RoundAwardsState noalloc {
+    RoundAwardsState(
+        round_id: round_id,
+        rated: rated && round_id != 0u64,
+        frozen: false,
+        winner_team: game_rules.TEAM_NONE_U8,
+        slots: [empty_player_award_slot(); 254],
+        victim_credited_life: [0u32; 254],
+    )
+}
+
+/// Binds a live slot to a human occupant generation (or clears it for a bot/empty slot).
+/// After the round freezes, existing frozen receipts are immutable and never overwritten.
+pub fn round_awards_bind_slot(
+    mut state: RoundAwardsState,
+    slot: u8,
+    generation: u32,
+    is_human: bool,
+) noalloc {
+    let idx: u64 = int.widen(slot)
+    if idx >= game_rules.MAX_PLAYERS || state.frozen {
+        return
+    }
+    if !is_human || generation == 0u32 {
+        state.slots[idx] = empty_player_award_slot()
+        return
+    }
+    if !state.slots[idx].active || state.slots[idx].generation != generation {
+        let mut fresh = empty_player_award_slot()
+        fresh.active = true
+        fresh.generation = generation
+        state.slots[idx] = fresh
+    }
+}
+
+pub fn round_awards_clear_slot(mut state: RoundAwardsState, slot: u8) noalloc {
+    let idx: u64 = int.widen(slot)
+    if idx >= game_rules.MAX_PLAYERS || state.frozen {
+        return
+    }
+    state.slots[idx] = empty_player_award_slot()
+}
+
+/// Credits one primary-weapon elimination to `attacker_slot` on a final enemy death.
+/// Excludes unrated/practice rounds, frozen rounds, teamkills, self-kills, non-primary weapons,
+/// bots/inactive slots, and repeated credits for the same victim `life_sequence`.
+pub fn round_awards_on_final_elimination(
+    mut state: RoundAwardsState,
+    attacker_slot: u16,
+    attacker_team: u8,
+    victim_slot: u16,
+    victim_team: u8,
+    victim_life_seq: u32,
+    weapon_id: u8,
+) -> bool noalloc {
+    if !state.rated || state.frozen {
+        return false
+    }
+    let aid: u64 = int.widen(attacker_slot)
+    let vid: u64 = int.widen(victim_slot)
+    if aid >= game_rules.MAX_PLAYERS || vid >= game_rules.MAX_PLAYERS || aid == vid {
+        return false
+    }
+    if attacker_team == game_rules.TEAM_NONE_U8
+        || victim_team == game_rules.TEAM_NONE_U8
+        || attacker_team == victim_team {
+        return false
+    }
+    let w: u64 = int.widen(weapon_id)
+    if w >= AWARD_PRIMARY_BUCKETS {
+        return false
+    }
+    if !state.slots[aid].active {
+        return false
+    }
+    if victim_life_seq != 0u32 && state.victim_credited_life[vid] == victim_life_seq {
+        return false
+    }
+    state.victim_credited_life[vid] = victim_life_seq
+    state.slots[aid].primary_kills[w] = int.saturating_add(state.slots[aid].primary_kills[w], 1u32)
+    true
+}
+
+/// Consumes a `game_rules.CombatEvent` emitted by `finalize_death` (`EvKill` only).
+/// Downs (`EvDown`) and revives (`EvRevive`) are ignored so only final eliminations count.
+pub fn round_awards_ingest_combat_event(
+    mut state: RoundAwardsState,
+    m: game_rules.ConquestMatch,
+    ev: game_rules.CombatEvent,
+) -> bool noalloc {
+    match ev.kind {
+        EvKill => {},
+        _ => return false,
+    }
+    if ev.teamkill {
+        return false
+    }
+    let aid: u64 = int.widen(ev.actor_id)
+    let vid: u64 = int.widen(ev.target_id)
+    if aid >= game_rules.MAX_PLAYERS || vid >= game_rules.MAX_PLAYERS {
+        return false
+    }
+    round_awards_on_final_elimination(
+        mut state,
+        ev.actor_id,
+        m.combatants.team[aid],
+        ev.target_id,
+        m.combatants.team[vid],
+        m.combatants.life_sequence[vid],
+        ev.weapon_or_flag_id,
+    )
+}
+
+/// Freezes authoritative per-player round summaries on the first `Ended` transition.
+/// Idempotent: subsequent calls after freeze do nothing and return `false`.
+/// Unqualified (`!rated`) rounds mark frozen without generating any Tag-7 receipts.
+pub fn round_awards_freeze(
+    mut state: RoundAwardsState,
+    m: game_rules.ConquestMatch,
+    winner_team: u8,
+) -> bool noalloc {
+    if state.frozen {
+        return false
+    }
+    state.frozen = true
+    state.winner_team = winner_team
+    if !state.rated || state.round_id == 0u64 {
+        return true
+    }
+    for i in 0u64 .. game_rules.MAX_PLAYERS {
+        if !state.slots[i].active {
+            continue
+        }
+        let team = m.combatants.team[i]
+        let outcome = compute_round_outcome(team, winner_team, true)
+        let won = (outcome & 127u8) == game_rules.OUTCOME_WIN
+        let score = m.combatants.score[i]
+        let xp = compute_round_xp_u32(score, won)
+        state.slots[i]
+            .summary = game_rules.CareerSummary(
+            round_id: state.round_id,
+            outcome: outcome,
+            kills: m.combatants.kills[i],
+            deaths: m.combatants.deaths[i],
+            assists: m.combatants.assists[i],
+            revives: m.combatants.revives[i],
+            captures: m.combatants.captures[i],
+            score: score,
+            xp: xp,
+            primary_kills: state.slots[i].primary_kills,
+        )
+        state.slots[i].frozen = true
+        state.slots[i].acked = false
+        state.slots[i].sent_once = false
+        state.slots[i].last_sent_tick = 0u32
+    }
+    true
+}
+
+/// Returns the frozen receipt for `slot` ONLY if owned by `participant_gen`.
+pub fn round_awards_summary_for(
+    state: RoundAwardsState,
+    slot: u8,
+    participant_gen: u32,
+) -> Option[game_rules.CareerSummary] noalloc {
+    let idx: u64 = int.widen(slot)
+    if !state.frozen || !state.rated || idx >= game_rules.MAX_PLAYERS || participant_gen == 0u32 {
+        return None
+    }
+    let s = state.slots[idx]
+    if !s.frozen || s.generation != participant_gen {
+        return None
+    }
+    Some(s.summary)
+}
+
+/// Schedules Tag-7 delivery only to the matching owner at 2 Hz until Op-9 acknowledgment.
+pub fn round_awards_due_for_owner(
+    mut state: RoundAwardsState,
+    slot: u8,
+    participant_gen: u32,
+    current_tick: u32,
+    tick_hz: u32,
+) -> Option[game_rules.CareerSummary] noalloc {
+    let idx: u64 = int.widen(slot)
+    if !state.frozen || !state.rated || idx >= game_rules.MAX_PLAYERS || participant_gen == 0u32 {
+        return None
+    }
+    let s = state.slots[idx]
+    if !s.frozen || s.acked || s.generation != participant_gen {
+        return None
+    }
+    let hz = if tick_hz == 0u32 {
+        60u32
+    } else {
+        tick_hz
+    }
+    let interval = order.max(1u32, hz / AWARD_REPEAT_HZ)
+    if s.sent_once && int.wrapping_sub(current_tick, s.last_sent_tick) < interval {
+        return None
+    }
+    state.slots[idx].sent_once = true
+    state.slots[idx].last_sent_tick = current_tick
+    Some(s.summary)
+}
+
+/// Processes Op-9 (`AckReceipt`) from `slot` with generation `participant_gen`.
+pub fn round_awards_ack(
+    mut state: RoundAwardsState,
+    slot: u8,
+    participant_gen: u32,
+    round_id: u64,
+) -> game_rules.CommandStatus noalloc {
+    if !state.frozen || !state.rated || round_id == 0u64 || round_id != state.round_id {
+        return game_rules.CommandStale
+    }
+    let idx: u64 = int.widen(slot)
+    if idx >= game_rules.MAX_PLAYERS || participant_gen == 0u32 {
+        return game_rules.CommandInvalid
+    }
+    if !state.slots[idx].frozen || state.slots[idx].generation != participant_gen {
+        return game_rules.CommandForbidden
+    }
+    state.slots[idx].acked = true
+    game_rules.CommandApplied
+}

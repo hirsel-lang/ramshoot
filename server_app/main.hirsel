@@ -248,7 +248,9 @@ fn tick_deadline(start: u64, tick: u64, hz: u64) -> u64 noalloc {
     start + (tick / hz) * 1000000000u64 + (tick % hz) * 1000000000u64 / hz
 }
 
-type PrimaryTickExit = PrimaryDone(server.MatchStatus) | PrimaryRotate(server.MatchStatus)
+type PrimaryTickExit =
+    PrimaryDone(server.MatchStatus)
+    | PrimaryRotate(server.MatchStatus, game_rules.MatchSpec, bool)
 
 fn build_primary_config(
     opts: Options,
@@ -507,18 +509,33 @@ fn run_server(
     let (
         take first_result,
         first_rotate,
-    ): (Result[server.MatchStatus, String], bool) = match take first {
-        Ok(PrimaryDone(status)) => (Ok(status), false),
-        Ok(PrimaryRotate(status)) => (Ok(status), true),
-        Error(take message) => (Error(take message), false),
+        first_next_spec,
+        first_fallback,
+    ): (Result[server.MatchStatus, String], bool, game_rules.MatchSpec, bool) = match take first {
+        Ok(PrimaryDone(status)) => (Ok(status), false, current_spec, false),
+        Ok(
+            PrimaryRotate(status, next_spec, used_fallback),
+        ) => (Ok(status), true, next_spec, used_fallback),
+        Error(take message) => (Error(take message), false, current_spec, false),
     }
     let mut final_result = take first_result
     let mut should_rotate = first_rotate
+    let mut next_spec = first_next_spec
+    let mut used_fallback = first_fallback
     while should_rotate {
-        let mut seed_buf: Bytes = list.with_capacity(8u64)
-        host.random(rnd, mut seed_buf)
+        if used_fallback {
+            print_error(
+                err,
+                "primary ballot lock missing at rotation; using frozen card-0 fallback",
+            )
+        }
         current_id += 1u64
-        current_spec = game_rules.next_rotation_spec(current_spec, list.word_be(seed_buf, 0u64))
+        current_spec = next_spec
+        if current_spec.seed == 0u64 {
+            let mut seed_buf: Bytes = list.with_capacity(8u64)
+            host.random(rnd, mut seed_buf)
+            current_spec.seed = list.word_be(seed_buf, 0u64)
+        }
         match run_rotated_primary(
             opts,
             network,
@@ -532,8 +549,10 @@ fn run_server(
             current_spec,
             endpoint,
         ) {
-            Ok(PrimaryRotate(status)) => {
+            Ok(PrimaryRotate(status, rotated_spec, rotated_fallback)) => {
                 final_result = Ok(status)
+                next_spec = rotated_spec
+                used_fallback = rotated_fallback
             },
             Ok(PrimaryDone(status)) => {
                 final_result = Ok(status)
@@ -570,6 +589,10 @@ fn run_ticks(
     let idle_ns = int.saturating_mul(opts.idle_shutdown_secs, 1000000000u64)
     let mut last_activity_ns = start
     let mut ended_since_ms: Option[u64] = None
+    let round_id = host_round_id(match_id, srv.match_epoch)
+    let mut ballot = game_rules.empty_ballot_state()
+    let mut ballot_started = false
+    let mut ballot_lock: Option[HostBallotLock] = None
     let mut tick = 0u64
     loop {
         tick += 1u64
@@ -578,6 +601,16 @@ fn run_ticks(
             return Error("match tick refused its allocation bound")
         }
         record_tick(mut window, rep, now, host.mono_ns(clk), tick_deadline(start, tick + 1u64, hz))
+        if ballot_started && !ballot.locked && game_rules.ballot_step(mut ballot, srv.server_tick) {
+            let card0 = game_rules.ballot_card0_fallback(ballot)
+            let winner = option.unwrap_or(game_rules.ballot_winner_spec(ballot), card0)
+            ballot_lock = Some(HostBallotLock(
+                round_id: round_id,
+                winner_spec: winner,
+                fallback_card0: card0,
+                locked: true,
+            ))
+        }
         let done = tick == opts.max_ticks
         if tick % hz == 0u64 || done {
             let sampled_at = host.mono_ns(clk)
@@ -619,10 +652,45 @@ fn run_ticks(
                 return Ok(PrimaryDone(status))
             }
             if opts.max_ticks == 0u64 && status.ended {
+                if !ballot_started {
+                    ballot_started = true
+                    ballot = game_rules.start_ballot(
+                        srv.spec,
+                        round_id,
+                        srv.spec.seed ^ round_id,
+                        status.tick,
+                        opts.tick_hz,
+                        snapshot_eligible_humans(srv),
+                    )
+                    let card0 = game_rules.ballot_card0_fallback(ballot)
+                    ballot_lock = Some(HostBallotLock(
+                        round_id: round_id,
+                        winner_spec: card0,
+                        fallback_card0: card0,
+                        locked: false,
+                    ))
+                }
+                if !ballot.locked && game_rules.ballot_step(mut ballot, srv.server_tick) {
+                    let card0 = game_rules.ballot_card0_fallback(ballot)
+                    let winner = option.unwrap_or(game_rules.ballot_winner_spec(ballot), card0)
+                    ballot_lock = Some(HostBallotLock(
+                        round_id: round_id,
+                        winner_spec: winner,
+                        fallback_card0: card0,
+                        locked: true,
+                    ))
+                }
                 let now_ms = sampled_at / 1000000u64
                 let since = option.unwrap_or(ended_since_ms, now_ms)
                 if now_ms - since >= ROOM_ROTATE_GRACE_MS {
-                    return Ok(PrimaryRotate(status))
+                    let fallback_seed = game_rules.ballot_card_seed(srv.spec.seed, round_id, 0u8)
+                    let decision = resolve_host_rotation_spec(
+                        srv.spec,
+                        round_id,
+                        ballot_lock,
+                        fallback_seed,
+                    )
+                    return Ok(PrimaryRotate(status, decision.spec, decision.used_fallback))
                 }
                 ended_since_ms = Some(since)
             } else {
