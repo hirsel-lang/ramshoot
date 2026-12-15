@@ -17,6 +17,7 @@ struct PosedVertex {
     uint role;
     float2 uv;
     uint mesh;
+    float model_x;
 };
 struct AffineRows { float4 x; float4 y; float4 z; };
 [ForceInline]
@@ -38,7 +39,9 @@ PosedVertex posed_vertex(uint vertex, uint instance) {
     float3 p = verts.Load<float3>(v);
     if (o.mesh == 15 && jointId == 2 && abs(p.x) > .25)
         p.z *= actors.Load<float>(a+84);
-    o.pos = transform(root,float4(transform(joint,float4(p,1)),1));
+    float3 model = transform(joint,float4(p,1));
+    o.model_x = model.x;
+    o.pos = transform(root,float4(model,1));
     float3 n = transform(joint,float4(verts.Load<float3>(v+12),0));
     float3 x = float3(root.x.x,root.y.x,root.z.x);
     float3 y = float3(root.x.y,root.y.y,root.z.y);
@@ -88,7 +91,8 @@ MeshMainVsOut vs_mesh_main(
     o.glyph = actors.Load(base+60) & 255;
     o.role = v.role;
     o.uv = v.uv;
-    o.aux = actors.Load<float>(base+92);
+    // Tread belts scroll by their own side's phase: aux0 the -x (left) belt, aux1 the +x belt.
+    o.aux = actors.Load<float>(base + (v.role == 2 ? (v.model_x < 0 ? 80 : 84) : 92));
     o.clip_pos = mul(cam.view_proj, float4(p_rel, 1.0));
     if (g_pc.mode == 2u) {
         o.clip_pos = mul(cam.proj_view_space, float4(p_rel, 1));
