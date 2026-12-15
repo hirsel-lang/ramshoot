@@ -18,6 +18,7 @@ struct PosedVertex {
     float2 uv;
     uint mesh;
     float model_x;
+    float2 belt;
 };
 struct AffineRows { float4 x; float4 y; float4 z; };
 [ForceInline]
@@ -41,6 +42,7 @@ PosedVertex posed_vertex(uint vertex, uint instance) {
         p.z *= actors.Load<float>(a+84);
     float3 model = transform(joint,float4(p,1));
     o.model_x = model.x;
+    o.belt = float2(p.y,model.z);
     o.pos = transform(root,float4(model,1));
     float3 n = transform(joint,float4(verts.Load<float3>(v+12),0));
     float3 x = float3(root.x.x,root.y.x,root.z.x);
@@ -90,7 +92,7 @@ MeshMainVsOut vs_mesh_main(
     uint color_rgba8 = colors[min(v.swatch,7u)];
     o.glyph = actors.Load(base+60) & 255;
     o.role = v.role;
-    o.uv = v.uv;
+    o.uv = v.role == 2 ? v.belt : v.uv;
     // Tread belts scroll by their own side's phase: aux0 the -x (left) belt, aux1 the +x belt.
     o.aux = actors.Load<float>(base + (v.role == 2 ? (v.model_x < 0 ? 80 : 84) : 92));
     o.clip_pos = mul(cam.view_proj, float4(p_rel, 1.0));
@@ -105,6 +107,30 @@ MeshMainVsOut vs_mesh_main(
     o.mode     = v.mesh == 16 ? 3 : g_pc.mode;
     o.rim      = (v.mesh <= 3u && g_pc.mode != 2u) ? 1.0 : 0.0;
     return o;
+}
+
+// A tank belt in metres: x is height above its wheel hub (-0.286..0.357), y runs along the hull
+// (ends at +-3.04). Links follow a stadium round that loop; 50 links fit it exactly, so the
+// bottom run holds still against the ground while the top run and ends carry the motion.
+static const float BELT_MID = .0355, BELT_R = .3215, BELT_RUN = 2.7185;
+static const float BELT_PITCH = (4 * BELT_RUN + 6.2831853 * BELT_R) / 50;
+static const float BELT_BAND = .1, LINK_DUTY = .45;
+
+float link_cover(float x) {
+    return floor(x) * LINK_DUTY + max(frac(x) - (1 - LINK_DUTY),0);
+}
+
+float tread_shade(float2 belt, float phase, float blur) {
+    float y = belt.x - BELT_MID, z = belt.y;
+    float depth = BELT_R - length(float2(z - clamp(z,-BELT_RUN,BELT_RUN),y));
+    float s = z > BELT_RUN ? BELT_RUN + BELT_R * atan2(z - BELT_RUN,-y)
+        : z < -BELT_RUN ? 3 * BELT_RUN + 3.14159265 * BELT_R + BELT_R * atan2(-z - BELT_RUN,y)
+        : y < 0 ? z : 2 * BELT_RUN + 3.14159265 * BELT_R - z;
+    float t = frac(s / BELT_PITCH - phase), w = max(blur / BELT_PITCH,1e-3);
+    // Box-filtered coverage settles on the mean once links shrink to a few pixels.
+    float link = (link_cover(t + w * .5) - link_cover(t - w * .5)) / w;
+    float band = smoothstep(BELT_BAND + blur,BELT_BAND - blur,depth);
+    return lerp(.85,lerp(.6,2.0,link),band);
 }
 
 [shader("fragment")]
@@ -138,7 +164,7 @@ float4 fs_mesh_main(MeshMainVsOut i) : SV_Target0 {
         float aa = max(fwidth(sdf)*.5,.015);
         albedo = lerp(albedo,srgb_decode(float3(1,.98,.93)),smoothstep(.5-aa,.5+aa,sdf));
     } else if (i.role == 2) {
-        albedo *= .78 + .22 * smoothstep(.2,.35,frac(i.uv.x * 18 + i.aux));
+        albedo *= tread_shade(i.uv,i.aux,fwidth(i.uv.x) + fwidth(i.uv.y));
     }
     if (i.mode == 3u) {
         float2 uv = abs(n.y) > max(abs(n.x),abs(n.z)) ? p_abs.xz : (abs(n.x) > abs(n.z) ? p_abs.zy : p_abs.xy);
