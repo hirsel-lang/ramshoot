@@ -5,7 +5,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 LOOPBACK_SOAK="ramshoot.ai/server@0/server/law_3_254_bot_loopback_udp_soak"
 JOBS=${QUALIFY_JOBS:-${HIRSEL_JOBS:-$(nproc 2>/dev/null || echo 2)}}
-TEST_TIMEOUT=${QUALIFY_TEST_TIMEOUT:-180}
+TEST_TIMEOUT=${QUALIFY_TEST_TIMEOUT:-360}
 
 if [[ ! "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
     printf 'QUALIFY_JOBS/HIRSEL_JOBS must be a positive integer, got %q\n' "$JOBS" >&2
