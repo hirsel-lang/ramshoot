@@ -322,6 +322,7 @@ fn law_hosted_lobby(
         carves: 0u64,
         tickets_a: 942i32,
         tickets_b: 878i32,
+        ended: false,
     )
     let seat_calls = channel.sender(hosted.seats)
     let gw_calls = channel.sender(hosted.gateway)
@@ -1513,6 +1514,7 @@ fn law_room_lobby(
         carves: 0u64,
         tickets_a: 0i32,
         tickets_b: 0i32,
+        ended: false,
     )
     let seat_calls = channel.sender(hosted.seats)
     let gw_calls = channel.sender(hosted.gateway)
@@ -2318,6 +2320,220 @@ fn law_created_rooms_list_only_when_public(
     law_stop(take http)
     if !shown || leaked {
         return Error("the server list did not show the public room alone")
+    }
+    Ok(())
+}
+
+// An ended room stays on its post-match ceremony for 15 s (holding off early rejoins with
+// Provisioning), then cleanly stops its match task, frees its UDP port, and spins up the next
+// generation on the same room code with `next_rotation_spec(...)` and bots populated. Repeating
+// across the full 4-map cycle on a 1-port pool proves zero port/task leaks.
+@test
+fn law_room_rotates_after_15s_with_bots_and_zero_port_leaks(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let opening = store.writer_opening(Memory, 16777216u64, store.default_settings())
+    let Ok(take opened_db) = store.memory(clk, rnd, opening) else {
+        return Error("could not create room rotation law store")
+    }
+    let mut db = take opened_db
+    let Ok(tables) = store.bind_declaration(mut db, Migrate, lobby_schema) else {
+        return Error("could not install lobby schema")
+    }
+    let now_ns = host.mono_ns(clk)
+    let Ok(
+        take create_limiter,
+    ) = new_admission(
+        CREATE_RATE,
+        CREATE_AGGREGATE_BURST,
+        CREATE_AGGREGATE_INTERVAL_MS,
+        rnd,
+        now_ns,
+    ) else {
+        return Error("could not create room admission limiter")
+    }
+    let (take activity_tx, take _activity_rx): (Sender[()], Receiver[()]) = channel.new(4u64)
+    let mut telemetry: List[Latest[Option[MatchSnapshot]]] = list.new()
+    list.push(mut telemetry, latest.new(arc.new(None)))
+    let config = RoomConfig(
+        ports: [0u16],
+        telemetry: take telemetry,
+        bind_ip: net.LOCALHOST_V4,
+        endpoint_host: "127.0.0.1",
+        udp_ipv4: "127.0.0.1",
+        wt_url: None,
+        udp_buffer_bytes: 262144u32,
+        tick_hz: 60u32,
+        zone: "ams",
+        enable_fow: false,
+        empty_grace_ms: ROOM_EMPTY_GRACE_MS,
+        rotate_grace_ms: ROOM_ROTATE_GRACE_MS,
+        max_slots_per_source: 30u16,
+    )
+    let mut driver = new_room_driver(
+        take config,
+        network,
+        clk,
+        rnd,
+        tasks,
+        take create_limiter,
+        take activity_tx,
+    )
+    let code = "ROT-15S"
+    let initial_settings = fleet_control.RoomSettings(
+        spec: game_rules.default_match_spec(0u64),
+        title: "Rotation_Test",
+        listed: true,
+        max_players: 8u16,
+        bots: 4u16,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+    let mut sim_ms = 100000u64
+    let Ok(
+        Provisioning(_, _),
+    ) = allocate_room(
+        mut driver,
+        mut db,
+        tables,
+        code,
+        Named,
+        take initial_settings,
+        "203.0.113.55",
+        sim_ms,
+        host.wall_ms(clk),
+    ) else {
+        return Error("initial room allocation failed")
+    }
+    let caller = RoomCaller(
+        source: net.LOCALHOST_V4,
+        instance: [0u8; 32],
+        carrier: fleet_control.GRANT_NATIVE,
+        wall_ms: host.wall_ms(clk),
+    )
+    let expected: Inline[
+        (u8, u8, u8),
+        4,
+    ] = [
+        (game_rules.MAP_QUARRY, game_rules.MODE_BREAKTHROUGH, game_rules.ATMOS_LATE_SHIFT),
+        (game_rules.MAP_QUARRY, game_rules.MODE_CONQUEST, game_rules.ATMOS_OVERCAST),
+        (game_rules.MAP_SWISS_WORKS, game_rules.MODE_CONQUEST, game_rules.ATMOS_LATE_SHIFT),
+        (game_rules.MAP_SWISS_WORKS, game_rules.MODE_CONQUEST, game_rules.ATMOS_DAYLIGHT),
+    ]
+    for step in 0u64 .. 4u64 {
+        // Wait for the current match generation to open on its task.
+        let mut ready = false
+        for _ in 0u64 .. 400u64 {
+            sweep_rooms(mut driver, mut db, tables, sim_ms)
+            if list.len(driver.hosts) == 1u64 && option.is_some(driver.hosts[0u64].placement) {
+                ready = true
+                break
+            }
+            law_pause(clk, 25u64)
+        }
+        if !ready {
+            return Error("room did not open before rotation step")
+        }
+        let prev_gen = driver.hosts[0u64].generation
+        let prev_match = driver.hosts[0u64].match_id
+        let live_counts = latest.read(driver.hosts[0u64].status)
+        if live_counts.bots != 4u16 || live_counts.ended || !driver.ports_in_use[0u64] {
+            return Error("opened room must have bots active, ended=false and port 0 owned")
+        }
+        // Mark the current match as Ended(_) with a human still present.
+        let ended_counts = server.MatchStatus(
+            tick: live_counts.tick,
+            humans: 1u16,
+            held: live_counts.held,
+            bots: live_counts.bots,
+            carves: live_counts.carves,
+            tickets_a: live_counts.tickets_a,
+            tickets_b: live_counts.tickets_b,
+            ended: true,
+        )
+        latest.publish(driver.hosts[0u64].status, arc.new(ended_counts))
+        let ended_at = sim_ms
+        sweep_rooms(mut driver, mut db, tables, ended_at)
+        if driver.hosts[0u64].ended_since_ms != Some(ended_at) {
+            return Error("sweep_rooms did not record ended_since_ms on ended match")
+        }
+        // An early rejoin during the 15 s ceremony must receive Provisioning, never a seat in
+        // the dying match.
+        let early = seat_in_room(
+            mut driver,
+            0u64,
+            RoomJoin(
+                code: Some(clone(code)),
+                match_id: None,
+                player: "early-rejoin",
+                name: "Tester",
+                team: 0u8,
+                class_id: 0u8,
+            ),
+            caller,
+        )
+        let Ok(Provisioning(_, _)) = early else {
+            return Error("early rejoin during 15 s ceremony must answer Provisioning")
+        }
+        // At 14.999 s the room must NOT rotate yet.
+        latest.publish(driver.hosts[0u64].status, arc.new(ended_counts))
+        sweep_rooms(mut driver, mut db, tables, ended_at + ROOM_ROTATE_GRACE_MS - 1u64)
+        if driver.hosts[0u64].generation != prev_gen || driver.hosts[0u64].match_id != prev_match {
+            return Error("room rotated before the 15 s post-match grace elapsed")
+        }
+        // At exactly 15.000 s the room must stop the old task, free port 0, and launch the next
+        // rotated MatchSpec on the exact same room code and port 0.
+        sim_ms = ended_at + ROOM_ROTATE_GRACE_MS
+        latest.publish(driver.hosts[0u64].status, arc.new(ended_counts))
+        sweep_rooms(mut driver, mut db, tables, sim_ms)
+        if list.len(driver.hosts) != 1u64 {
+            return Error("rotated room did not remain hosted on the single port pool")
+        }
+        let next = view driver.hosts[0u64]
+        let (exp_map, exp_mode, exp_atmos) = expected[step]
+        if next.code != code
+            || next.port != 0u64
+            || next.generation != prev_gen + 1u64
+            || next.match_id == prev_match
+            || next.ended_since_ms != None
+            || next.settings.spec.map_id != exp_map
+            || next.settings.spec.mode != exp_mode
+            || next.settings.spec.atmosphere != exp_atmos {
+            return Error("rotated room spec, code, port or generation did not advance cleanly")
+        }
+        sim_ms += 1000u64
+    }
+    // Wait for the final generation to open and verify bots are still populated, then tear down.
+    let mut final_ready = false
+    for _ in 0u64 .. 400u64 {
+        sweep_rooms(mut driver, mut db, tables, sim_ms)
+        if list.len(driver.hosts) == 1u64 && option.is_some(driver.hosts[0u64].placement) {
+            final_ready = true
+            break
+        }
+        law_pause(clk, 25u64)
+    }
+    if !final_ready || latest.read(driver.hosts[0u64].status).bots != 4u16 {
+        return Error("final rotated generation did not open with bots populated")
+    }
+    let Some(take last) = list.pop(mut driver.hosts) else {
+        return Error("missing final room host")
+    }
+    let RoomHost(
+        code: take last_code,
+        generation: last_gen,
+        port: last_port,
+        task: take worker,
+        stop: take stop,
+        ..,
+    ) = take last
+    let _ = channel.try_send(stop, ())
+    let _ = std.task.join(take worker)
+    release_room(mut driver, mut db, tables, last_code, last_gen, last_port)
+    if driver.ports_in_use[0u64] {
+        return Error("port 0 leaked after final room shutdown")
     }
     Ok(())
 }

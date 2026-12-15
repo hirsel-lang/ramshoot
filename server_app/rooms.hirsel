@@ -17,6 +17,9 @@ const PUBLIC_PREFIX: String = "PUBLIC-"
 // lobby once a second, so the grace must be well above that for a fresh hold to show.
 pub const ROOM_EMPTY_GRACE_MS: u64 = 60000u64
 
+// How long an ended match holds its post-match ceremony before rotating to the next MatchSpec.
+pub const ROOM_ROTATE_GRACE_MS: u64 = 15000u64
+
 const ROOM_GRACE_FLOOR_MS: u64 = 3000u64
 
 pub type RoomConfig: send {
@@ -34,6 +37,7 @@ pub type RoomConfig: send {
     zone: String,
     enable_fow: bool,
     empty_grace_ms: u64,
+    rotate_grace_ms: u64,
     // Admitted humans one source address may hold in a room.
     max_slots_per_source: u16,
 }
@@ -72,6 +76,7 @@ pub type RoomSeat: send {
 type RoomHost {
     code: String,
     class: fleet_control.RoomClass,
+    creator: String,
     settings: fleet_control.RoomSettings,
     generation: u64,
     port: u64,
@@ -86,6 +91,7 @@ type RoomHost {
     placement: Option[fleet_control.RoomPlacement],
     gateway_addr: Option[Addr],
     empty_since: Option[u64],
+    ended_since_ms: Option[u64],
 }
 
 // A room whose match could not open. The next join that would reach it hears why.
@@ -314,6 +320,7 @@ fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, no
         let RoomHost(
             code: take code,
             class,
+            creator: take creator,
             settings: take settings,
             generation,
             port,
@@ -328,6 +335,7 @@ fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, no
             placement: take placement,
             gateway_addr,
             empty_since,
+            ended_since_ms,
         ) = take room
         let alive = match task.try_join(take worker) {
             Ok(_) => None,
@@ -338,6 +346,7 @@ fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, no
             continue
         }
         let mut idle_since = empty_since
+        let mut ended_since = ended_since_ms
         if option.is_some(placement) {
             let counts = latest.read(status)
             if counts.humans != 0u16 || counts.held != 0u16 {
@@ -356,12 +365,44 @@ fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, no
             } else {
                 idle_since = None
             }
+            if counts.ended {
+                let since = option.unwrap_or(ended_since_ms, now_ms)
+                let rotate_grace = if driver.config.rotate_grace_ms == 0u64 {
+                    ROOM_ROTATE_GRACE_MS
+                } else {
+                    driver.config.rotate_grace_ms
+                }
+                if now_ms - since >= rotate_grace {
+                    let _ = channel.try_send(stop, ())
+                    let _ = std.task.join(take running)
+                    release_room(mut driver, mut db, tables, code, generation, port)
+                    let mut next_settings = take settings
+                    next_settings.spec = game_rules.next_rotation_spec(next_settings.spec, 0u64)
+                    let _ = allocate_room_on_port(
+                        mut driver,
+                        mut db,
+                        tables,
+                        code,
+                        class,
+                        take next_settings,
+                        creator,
+                        Some(port),
+                        now_ms,
+                        host.wall_ms(driver.clock),
+                    )
+                    continue
+                }
+                ended_since = Some(since)
+            } else {
+                ended_since = None
+            }
         }
         list.push(
             mut driver.hosts,
             RoomHost(
                 code: take code,
                 class: class,
+                creator: take creator,
                 settings: take settings,
                 generation: generation,
                 port: port,
@@ -376,11 +417,21 @@ fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, no
                 placement: take placement,
                 gateway_addr: gateway_addr,
                 empty_since: idle_since,
+                ended_since_ms: ended_since,
             ),
         )
     }
+    let mut provisioning = false
+    for room in driver.hosts {
+        if option.is_none(room.placement) {
+            provisioning = true
+            break
+        }
+    }
     driver.next_sweep = if list.len(driver.hosts) == 0u64 {
         None
+    } else if provisioning {
+        Some(now_ms + ROOM_RETRY_MS)
     } else {
         Some(now_ms + ROOM_SWEEP_MS)
     }
@@ -400,11 +451,44 @@ fn allocate_room(
     now_ms: u64,
     wall_ms: u64,
 ) -> Result[LobbyReply, fleet_control.SquadError] waits {
+    allocate_room_on_port(
+        mut driver,
+        mut db,
+        tables,
+        code,
+        class,
+        take settings,
+        creator,
+        None,
+        now_ms,
+        wall_ms,
+    )
+}
+
+fn allocate_room_on_port(
+    mut driver: RoomDriver,
+    mut db: store.Db,
+    tables: LobbyTables,
+    code: String,
+    class: fleet_control.RoomClass,
+    take settings: fleet_control.RoomSettings,
+    creator: String,
+    preferred_port: Option[u64],
+    now_ms: u64,
+    wall_ms: u64,
+) -> Result[LobbyReply, fleet_control.SquadError] waits {
     let mut port = list.len(driver.ports_in_use)
-    for i in 0u64 .. list.len(driver.ports_in_use) {
-        if !driver.ports_in_use[i] {
-            port = i
-            break
+    if let Some(p) = preferred_port {
+        if p < list.len(driver.ports_in_use) && !driver.ports_in_use[p] {
+            port = p
+        }
+    }
+    if port == list.len(driver.ports_in_use) {
+        for i in 0u64 .. list.len(driver.ports_in_use) {
+            if !driver.ports_in_use[i] {
+                port = i
+                break
+            }
         }
     }
     if port == list.len(driver.ports_in_use) {
@@ -494,6 +578,7 @@ fn allocate_room(
         RoomHost(
             code: clone(code),
             class: class,
+            creator: clone(creator),
             settings: take settings,
             generation: generation,
             port: port,
@@ -508,10 +593,11 @@ fn allocate_room(
             placement: None,
             gateway_addr: None,
             empty_since: None,
+            ended_since_ms: None,
         ),
     )
     if driver.next_sweep == None {
-        driver.next_sweep = Some(now_ms + ROOM_SWEEP_MS)
+        driver.next_sweep = Some(now_ms + ROOM_RETRY_MS)
     }
     Ok(Provisioning(clone(code), match_id))
 }
@@ -566,7 +652,8 @@ fn seat_in_room(
     join: RoomJoin,
     caller: RoomCaller,
 ) -> Result[LobbyReply, fleet_control.SquadError] waits {
-    if option.is_none(driver.hosts[at].placement) {
+    if option.is_none(driver.hosts[at].placement)
+        || option.is_some(driver.hosts[at].ended_since_ms) {
         return Ok(Provisioning(clone(driver.hosts[at].code), driver.hosts[at].match_id))
     }
     let claim = room_claim(driver.hosts[at], caller.source, join.player)
@@ -778,7 +865,8 @@ fn join_public_room(
         if driver.hosts[at].class != Public || at == bound {
             continue
         }
-        if option.is_none(driver.hosts[at].placement) {
+        if option.is_none(driver.hosts[at].placement)
+            || option.is_some(driver.hosts[at].ended_since_ms) {
             if starting == None {
                 starting = Some((clone(driver.hosts[at].code), driver.hosts[at].match_id))
             }

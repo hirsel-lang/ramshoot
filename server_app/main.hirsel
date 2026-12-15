@@ -248,23 +248,20 @@ fn tick_deadline(start: u64, tick: u64, hz: u64) -> u64 noalloc {
     start + (tick / hz) * 1000000000u64 + (tick % hz) * 1000000000u64 / hz
 }
 
-fn run_server(
+type PrimaryTickExit = PrimaryDone(server.MatchStatus) | PrimaryRotate(server.MatchStatus)
+
+fn build_primary_config(
     opts: Options,
-    network: Net,
-    clk: Clock,
     rnd: Random,
-    tasks: Tasks,
-    out: Stdout,
-    err: Stderr,
-) -> Result[server.MatchStatus, String] waits {
+    key: Bytes,
+    match_id: u64,
+    spec: game_rules.MatchSpec,
+) -> server.MatchServerConfig {
     let mut entropy: Bytes = list.with_capacity(16u64)
     host.random(rnd, mut entropy)
-    // Tickets are signed with a key random to this boot; only this server's lobby can mint them.
-    let mut key: Bytes = list.with_capacity(32u64)
-    host.random(rnd, mut key)
-    let config = server.MatchServerConfig(
-        match_id: opts.match_id,
-        spec: game_rules.default_match_spec(opts.seed),
+    server.MatchServerConfig(
+        match_id: match_id,
+        spec: spec,
         zone: clone(opts.site_region),
         tick_hz: opts.tick_hz,
         shards: opts.shards,
@@ -277,32 +274,13 @@ fn run_server(
         max_slots_per_source: server.DEFAULT_MAX_SLOTS_PER_SOURCE,
         friendly_fire: game_rules.FriendlyOff,
     )
-    let mut srv = match server.new_match_server(network, clk, tasks, config) {
-        Ok(take opened) => take opened,
-        Error(cause) => {
-            let mut message = string.from("could not initialize the UDP match server: ")
-            std.net.push_error(mut message, cause, UdpBind, opts.bind_addr)
-            return Error(take message)
-        },
-    }
-    // Keep ownership here. Each separate take on an error path would add another
-    // full MatchServer slot to this frame, including its inline battlefield state.
-    let result = serve_match(mut srv, opts, network, clk, rnd, tasks, out, err, key)
-    server.close_match_server(take srv)
-    result
 }
 
-fn serve_match(
+fn prepare_primary_server(
     mut srv: server.MatchServer,
     opts: Options,
     network: Net,
-    clk: Clock,
-    rnd: Random,
-    tasks: Tasks,
-    out: Stdout,
-    err: Stderr,
-    key: Bytes,
-) -> Result[server.MatchStatus, String] waits {
+) -> Result[Addr, String] waits {
     let gw_addr = match server.enable_gateway(mut srv, network) {
         Ok(addr) => addr,
         Error(cause) => {
@@ -322,6 +300,102 @@ fn serve_match(
     if let Error(_) = server.enable_seats(mut srv, full) {
         return Error("could not enable seat holds")
     }
+    Ok(gw_addr)
+}
+
+fn run_rotated_primary(
+    opts: Options,
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    out: Stdout,
+    key: Bytes,
+    http: Option[StatusHttp],
+    match_id: u64,
+    spec: game_rules.MatchSpec,
+    endpoint: String,
+) -> Result[PrimaryTickExit, String] waits {
+    let config = build_primary_config(opts, rnd, key, match_id, spec)
+    let mut srv = match server.new_match_server(network, clk, tasks, config) {
+        Ok(take opened) => take opened,
+        Error(cause) => {
+            let mut message = string.from("could not initialize the UDP match server: ")
+            std.net.push_error(mut message, cause, UdpBind, opts.bind_addr)
+            return Error(take message)
+        },
+    }
+    let outcome = match prepare_primary_server(mut srv, opts, network) {
+        Ok(gw_addr) => {
+            let (
+                take seat_calls,
+                take seat_inbox,
+            ): (Sender[server.SeatRequest], Receiver[server.SeatRequest]) = channel.new(SEAT_QUEUE)
+            let (
+                take gw_calls,
+                take gw_inbox,
+            ): (
+                Sender[server.GatewayRequest],
+                Receiver[server.GatewayRequest],
+            ) = channel.new(GATEWAY_QUEUE)
+            if let Some(service) = http {
+                let _ = channel.send(
+                    service.lobby_calls,
+                    UpdatePrimary(match_id, take seat_calls, take gw_calls, gw_addr),
+                )
+                latest.publish(
+                    service.identity,
+                    arc
+                        .new(StatusIdentity(
+                        spec: spec,
+                        site_region: clone(opts.site_region),
+                        endpoint: clone(endpoint),
+                        udp_ipv4: clone(opts.udp_ipv4),
+                        wt_url: clone(opts.wt_url),
+                        tick_hz: opts.tick_hz,
+                        match_id: match_id,
+                    )),
+                )
+            }
+            run_ticks(mut srv, clk, out, opts, match_id, http, seat_inbox, gw_inbox)
+        },
+        Error(take message) => Error(take message),
+    }
+    server.close_match_server(take srv)
+    outcome
+}
+
+fn run_server(
+    opts: Options,
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[server.MatchStatus, String] waits {
+    // Tickets are signed with a key random to this boot; only this server's lobby can mint them.
+    let mut key: Bytes = list.with_capacity(32u64)
+    host.random(rnd, mut key)
+    let initial_spec = game_rules.default_match_spec(opts.seed)
+    let config = build_primary_config(opts, rnd, key, opts.match_id, initial_spec)
+    let mut srv = match server.new_match_server(network, clk, tasks, config) {
+        Ok(take opened) => take opened,
+        Error(cause) => {
+            let mut message = string.from("could not initialize the UDP match server: ")
+            std.net.push_error(mut message, cause, UdpBind, opts.bind_addr)
+            return Error(take message)
+        },
+    }
+    // Keep ownership here. Each separate take on an error path would add another
+    // full MatchServer slot to this frame, including its inline battlefield state.
+    let gw_addr = match prepare_primary_server(mut srv, opts, network) {
+        Ok(addr) => addr,
+        Error(take message) => {
+            server.close_match_server(take srv)
+            return Error(take message)
+        },
+    }
     let (
         take seat_calls,
         take seat_inbox,
@@ -331,11 +405,11 @@ fn serve_match(
         take gw_inbox,
     ): (Sender[server.GatewayRequest], Receiver[server.GatewayRequest]) = channel.new(GATEWAY_QUEUE)
     let heartbeat = server.build_directory_heartbeat(srv, host.wall_ms(clk))
+    let endpoint: String = match opts.public_endpoint {
+        Some(ep) => clone(ep),
+        None => clone(heartbeat.endpoint),
+    }
     let http = if let Some(addr) = opts.http_bind {
-        let endpoint: String = match opts.public_endpoint {
-            Some(endpoint) => clone(endpoint),
-            None => clone(heartbeat.endpoint),
-        }
         let trust_proxy: fn(
             Ip,
         ) -> bool = if opts.public_endpoint == Some("ramshoot.hirsel.ai:27015")
@@ -353,7 +427,7 @@ fn serve_match(
             err,
             addr,
             opts,
-            take endpoint,
+            clone(endpoint),
             server.match_status(srv),
             key,
             take seat_calls,
@@ -368,6 +442,7 @@ fn serve_match(
         ) {
             Ok(take http) => Some(take http),
             Error(message) => {
+                server.close_match_server(take srv)
                 return Error(take message)
             },
         }
@@ -397,6 +472,7 @@ fn serve_match(
                 if let Some(take service) = take http {
                     stop_status_http(take service)
                 }
+                server.close_match_server(take srv)
                 return Error(take message)
             },
         }
@@ -424,14 +500,58 @@ fn serve_match(
     }
     string.push(mut line, "\n")
     let _ = stdout.write(out, line)
-    let result = run_ticks(mut srv, clk, out, opts, http, seat_inbox, gw_inbox)
+    let first = run_ticks(mut srv, clk, out, opts, opts.match_id, http, seat_inbox, gw_inbox)
+    server.close_match_server(take srv)
+    let mut current_id = opts.match_id
+    let mut current_spec = initial_spec
+    let (
+        take first_result,
+        first_rotate,
+    ): (Result[server.MatchStatus, String], bool) = match take first {
+        Ok(PrimaryDone(status)) => (Ok(status), false),
+        Ok(PrimaryRotate(status)) => (Ok(status), true),
+        Error(take message) => (Error(take message), false),
+    }
+    let mut final_result = take first_result
+    let mut should_rotate = first_rotate
+    while should_rotate {
+        let mut seed_buf: Bytes = list.with_capacity(8u64)
+        host.random(rnd, mut seed_buf)
+        current_id += 1u64
+        current_spec = game_rules.next_rotation_spec(current_spec, list.word_be(seed_buf, 0u64))
+        match run_rotated_primary(
+            opts,
+            network,
+            clk,
+            rnd,
+            tasks,
+            out,
+            key,
+            http,
+            current_id,
+            current_spec,
+            endpoint,
+        ) {
+            Ok(PrimaryRotate(status)) => {
+                final_result = Ok(status)
+            },
+            Ok(PrimaryDone(status)) => {
+                final_result = Ok(status)
+                should_rotate = false
+            },
+            Error(take message) => {
+                final_result = Error(take message)
+                should_rotate = false
+            },
+        }
+    }
     if let Some(take gw) = take wt_gw {
         stop_wt_gateway(take gw)
     }
     if let Some(take service) = take http {
         stop_status_http(take service)
     }
-    result
+    final_result
 }
 
 fn run_ticks(
@@ -439,15 +559,17 @@ fn run_ticks(
     clk: Clock,
     out: Stdout,
     opts: Options,
+    match_id: u64,
     http: Option[StatusHttp],
     seats: Receiver[server.SeatRequest],
     gateway: Receiver[server.GatewayRequest],
-) -> Result[server.MatchStatus, String] waits {
+) -> Result[PrimaryTickExit, String] waits {
     let hz: u64 = int.widen(opts.tick_hz)
     let mut window = tick_window(hz)
     let start = host.mono_ns(clk)
     let idle_ns = int.saturating_mul(opts.idle_shutdown_secs, 1000000000u64)
     let mut last_activity_ns = start
+    let mut ended_since_ms: Option[u64] = None
     let mut tick = 0u64
     loop {
         tick += 1u64
@@ -465,7 +587,7 @@ fn run_ticks(
             let status = server.match_status(srv)
             let primary = MatchSnapshot(
                 listed: true,
-                match_id: opts.match_id,
+                match_id: match_id,
                 status: status,
                 stats: finish_window(mut window),
             )
@@ -494,11 +616,21 @@ fn run_ticks(
                 && status.humans == 0u16
                 && sampled_at - last_activity_ns >= idle_ns {
                 let _ = stdout.write(out, "idle timeout reached with 0 humans; scaling to 0\n")
-                return Ok(status)
+                return Ok(PrimaryDone(status))
+            }
+            if opts.max_ticks == 0u64 && status.ended {
+                let now_ms = sampled_at / 1000000u64
+                let since = option.unwrap_or(ended_since_ms, now_ms)
+                if now_ms - since >= ROOM_ROTATE_GRACE_MS {
+                    return Ok(PrimaryRotate(status))
+                }
+                ended_since_ms = Some(since)
+            } else {
+                ended_since_ms = None
             }
         }
         if done {
-            return Ok(server.match_status(srv))
+            return Ok(PrimaryDone(server.match_status(srv)))
         }
     }
 }
