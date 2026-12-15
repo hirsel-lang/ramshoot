@@ -1522,3 +1522,155 @@ fn law_quarry_water_and_atmosphere() -> Result[(), String] {
     }
     Ok(())
 }
+
+fn law_frag_step(
+    mut wp: client_core.WeaponPredictor,
+    row: game_rules.WeaponStateRow,
+    cmd: game_rules.WeaponCmd,
+) -> game_rules.WeaponStateRow {
+    let _ = columns.set(mut wp.ws, 0u64, row)
+    let _ = game_rules.step_player_weapon(
+        mut wp.ws,
+        0u64,
+        wp.class_id,
+        cmd,
+        0.0f32,
+        game_rules.STANCE_STAND,
+        60u32,
+        1.0f32 / 60.0f32,
+    )
+    client_core.weapon_predictor_row(wp)
+}
+
+// One scene frame at `t`, and whether the frag body (joint 3) packed for the GPU sits on the hand.
+fn law_frag_frame(
+    mut fe: FrameEncoderState,
+    pool: ChunkPagePool,
+    mut sb: SceneBuffers,
+    cam: CameraParams,
+    iv: client_core.InterpView,
+    row: game_rules.WeaponStateRow,
+    t: f32,
+) -> Result[bool, String] {
+    fe.scene_time = t
+    if let Error(_) = prepare_scene(mut fe, pool, mut sb, cam, iv, row) {
+        return Error("the scene refused its frame")
+    }
+    let Some(id) = sb.batch.held_mesh else {
+        return Error("no held model was packed")
+    }
+    require(id == RIG_GRENADE, "the held model must be the frag")?
+    let Some(span) = rig_draw_span(sb.rig, id) else {
+        return Error("the frag has no draw span")
+    }
+    let Some(
+        actor,
+    ) = unpack_actor_instance(
+        sb.rig.instance_bytes,
+        (int.widen(span.bucket_start) : u64) * ACTOR_INSTANCE_BYTES,
+    ) else {
+        return Error("the frag instance did not unpack")
+    }
+    let body = read_pose_joint(
+        sb.rig.pose_bytes,
+        (int.widen(actor.pose_base + 3u32) : u64) * POSE_JOINT_BYTES,
+    )
+    let root = pose_point(actor.root, math3d.vec3.zero())
+    let at = pose_point(actor.root, pose_point(body, math3d.vec3.zero()))
+    Ok(float.lt(math3d.vec3.length(math3d.vec3.sub(at, root)), 1.0f32))
+}
+
+/// bug: a frag throw the server refused while its snapshots were missing left the throw's motion
+///      running; the snapshot that restored the frag drew an empty hand for two frames while the
+///      HUD read READY from the same row.
+/// oracle: the weapon rules make every row (the frag up and ready, the predicted throw, and the
+///         ready row a refusal restores); the frag body is read back from the packed frame.
+@test
+fn law_a_refused_throw_puts_the_frag_back_in_hand_on_the_restoring_frame() -> Result[(), String] {
+    let pool = new_chunk_page_pool(2u32, 1u64)
+    let iv = client_core.new_interp_view()
+    let cam = CameraParams(
+        pos_m: math3d.vec3.new(64.0f32, 8.0f32, 40.0f32),
+        yaw_rad: 0.0f32,
+        pitch_rad: 0.0f32,
+        fov_y_deg: 70.0f32,
+        aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1f32,
+        z_far: 512.0f32,
+        cull_widen_rad: 0.08f32,
+    )
+    let mut wp = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
+    let mut up = game_rules.idle_weapon_cmd()
+    up.switch_slot = game_rules.SLOT_GADGET
+    let rifle = client_core.weapon_predictor_row(wp)
+    let mut ready = law_frag_step(mut wp, rifle, up)
+    for _ in 0u64 .. 120u64 {
+        ready = law_frag_step(mut wp, ready, game_rules.idle_weapon_cmd())
+    }
+    require(
+        ready.active_slot == game_rules.SLOT_GADGET
+            && ready.gadget_mag == 1u16
+            && ready.fire_cooldown_ticks == 0u16
+            && ready.switch_cooldown_ticks == 0u16,
+        "setup: the frag up and ready in hand",
+    )?
+    let mut press = game_rules.idle_weapon_cmd()
+    press.fire = true
+    let thrown = law_frag_step(mut wp, ready, press)
+    require(
+        thrown.gadget_mag == 0u16 && thrown.fire_cooldown_ticks > 0u16,
+        "setup: the predicted throw takes the frag",
+    )?
+    let tick = 1.0f32 / 60.0f32
+    for refused in [true, false] {
+        let mut fe = new_frame_encoder(default_resource_ids())
+        fe.draw_viewmodel = true
+        let mut sb = new_scene_buffers()
+        let mut t = 1.0f32
+        for _ in 0u64 .. 30u64 {
+            t += tick
+            require(
+                law_frag_frame(mut fe, pool, mut sb, cam, iv, ready, t)?,
+                "a ready frag must be drawn in hand",
+            )?
+        }
+        sb.shot_sequence = Some(1u32)
+        t += tick
+        let mut row = thrown
+        require(
+            !law_frag_frame(mut fe, pool, mut sb, cam, iv, row, t)?,
+            "the thrown frag must leave the hand on its own tick",
+        )?
+        // No snapshot arrives: the server's time stands still while the prediction runs on.
+        for _ in 0u64 .. 8u64 {
+            for _ in 0u64 .. 6u64 {
+                row = law_frag_step(mut wp, row, game_rules.idle_weapon_cmd())
+            }
+            require(
+                !law_frag_frame(mut fe, pool, mut sb, cam, iv, row, t)?,
+                "a frag in flight must stay out of the hand until its outcome is known",
+            )?
+        }
+        require(row.fire_cooldown_ticks > 0u16, "setup: the throw interval still runs")?
+        // The outcome arrives 53 ticks late, then the snapshots run on.
+        let settled = if refused {
+            ready
+        } else {
+            row
+        }
+        for k in 0u64 .. 4u64 {
+            t += if k == 0u64 {
+                53.0f32 * tick
+            } else {
+                10.0f32 * tick
+            }
+            let held = law_frag_frame(mut fe, pool, mut sb, cam, iv, settled, t)?
+            if refused {
+                require(held, "the restored frag must be in hand from the restoring frame (\(k))")?
+            } else {
+                require(!held, "an accepted throw must keep the hand empty (\(k))")?
+            }
+        }
+    }
+    Ok(())
+}
