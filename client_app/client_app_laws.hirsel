@@ -2435,10 +2435,15 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(
     require(client_core.edit_settings(mut reset, ResetTab(AudioTab)), "audio reset refused")?
     require(
         reset.volumes.music == client_core.default_mixer_volumes().music
-            && reset.voice == client_core.default_voice_prefs()
+            && !reset.voice.death_send
+            && !reset.voice.death_receive
+            && !reset.voice.open_near
+            && reset.voice.hear_squad
+            && !reset.voice.hear_near
+            && reset.mic.mode == PushToTalk
             && reset.frame_cap_hz == 144u16
             && reset.colour_safe,
-        "resetting one tab must leave the others",
+        "resetting Audio must narrow voice without unmuting muted channels and leave other tabs",
     )?
     require(
         client_core.edit_settings(mut reset, ResetTab(PlayerTab))
@@ -2504,8 +2509,11 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(
     }
     let (defaults, unsupported) = load_desktop_settings(config)
     require(
-        unsupported != "" && float.eq(defaults.hip_fov_y_deg, 90.0f32) && !defaults.invert_y,
-        "unsupported settings must use defaults and supply a diagnostic",
+        unsupported != ""
+            && float.eq(defaults.hip_fov_y_deg, 90.0f32)
+            && !defaults.invert_y
+            && defaults.mic.level == 0u8,
+        "unsupported settings must use defaults with mic muted and supply a diagnostic",
     )?
     save_desktop_settings(config, defaults)?
     let (_, replaced_notice) = load_desktop_settings(config)
@@ -6475,6 +6483,1623 @@ fn law_horizon_palette_and_silhouette(
                 "wrong map horizon palette",
             )?
         }
+    }
+    Ok(())
+}
+
+fn voice_law_fill_tone(mut pcm: Bytes, count: u64, mut sample: u64, amplitude: f32) -> u64 {
+    for i in 0u64 .. count {
+        let t: f32 = float.from_int(sample % 320u64)
+        let (tone, _) = std.float.sin_cos_f32(t * (math3d.TAU * 3.0f32 / 320.0f32))
+        client_audio.write_f32_le(mut pcm, i, tone * amplitude)
+        sample += 1u64
+    }
+    count
+}
+
+fn voice_law_decode_rms(
+    mut dec: opus_dnn.Decoder,
+    frame: client_core.VoipFrame,
+) -> Result[f64, String] {
+    let n: u64 = int.widen(frame.len)
+    require(
+        n > 0u64 && n <= client_core.VOIP_FRAME_MAX_BYTES,
+        "encoded frame length out of bounds",
+    )?
+    let mut pkt: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut pkt, frame.payload[i])
+    }
+    let mut pcm = client_audio.alloc_zero_bytes(client_audio.VOIP_FRAME_SAMPLES * 4u64)
+    let Ok(samples) = opus_dnn.decode_view_f32(mut dec, Some(view pkt), mut pcm) else {
+        return Error("independent Opus decoder rejected emitted voice frame")
+    }
+    require(
+        samples == client_audio.VOIP_FRAME_SAMPLES,
+        "decoded voice frame did not yield 960 samples",
+    )?
+    let mut sum_sq = 0.0f64
+    for i in 0u64 .. samples {
+        let s: f64 = float.widen(client_audio.read_f32_le(pcm, i))
+        sum_sq += s * s
+    }
+    Ok(float.sqrt(sum_sq / (float.from_int(samples) : f64)))
+}
+
+fn voice_law_pump_step(
+    mut bridge: AudioBridge,
+    requests: Sender[SessionRequest],
+    rx: Receiver[SessionRequest],
+    input: client_core.ControlState,
+    life: u8,
+    squad: u8,
+    captured: bool,
+    now: u64,
+    samples: u64,
+    mut phase: u64,
+    amplitude: f32,
+) -> Result[(List[client_core.VoipFrame], client_hud.SelfVoice), String] {
+    let intent = desktop_voice_intent(input, life, squad, captured)
+    pump_bridge_voice(
+        mut bridge.capture,
+        mut bridge.voip,
+        mut bridge.talking_until,
+        mut bridge.mic_failed,
+        requests,
+        input,
+        option.is_some(intent.route),
+        intent.route == Some(game_rules.VoiceSquad),
+        now,
+        scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+            Ok(voice_law_fill_tone(mut pcm, samples, mut phase, amplitude))
+        },
+    )
+    require(!bridge.mic_failed, "voice capture failed unexpectedly")?
+    let shown = desktop_self_voice(input, life, squad, intent, now < bridge.talking_until, captured)
+    let mut frames: List[client_core.VoipFrame] = list.new()
+    while let Ok(req) = channel.try_receive(rx) {
+        if let Voice(frame) = req {
+            list.push(mut frames, frame)
+        }
+    }
+    Ok((take frames, shown))
+}
+
+fn voice_law_has_talker(
+    talkers: Inline[client_core.VoipTalker, 6],
+    player_id: u16,
+    squad: bool,
+) -> bool noalloc {
+    for tk in talkers {
+        if tk.active && tk.player_id == player_id && tk.squad == squad {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn law_encoded_voice_routing_and_channel_switches(
+    audio: Foreign[miniaudio.Audio],
+    opus: Foreign[opus_dnn.Opus],
+) -> Result[(), String] waits {
+    let mut bridge = open_audio(audio, opus, true)?
+    let Ok(take dec0) = opus_dnn.decoder(opus, Mono) else {
+        close_audio_bridge(take bridge)
+        return Error("could not open independent Opus decoder")
+    }
+    let mut dec = take dec0
+    let (
+        take requests,
+        take rx,
+    ): (Sender[SessionRequest], Receiver[SessionRequest]) = channel.new(16u64)
+    let alive = game_rules.LIFE_ALIVE
+    let downed = game_rules.LIFE_DOWNED
+    let dead = game_rules.LIFE_DEAD
+    let none = game_rules.UNASSIGNED_SQUAD
+    let squad = 2u8
+    let mut input = client_core.new_controls()
+    let mut phase = 0u64
+    let mut now = 1000000000u64
+
+    // Squad talk on B (48) emits real encoded Opus frames with squad == true.
+    client_core.input_key(mut input, 48u32, true)
+    let (
+        arm_b,
+        plate_arm_b,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(arm_b) == 0u64 && plate_arm_b == client_hud.SelfQuiet,
+        "arming read must drop pre-burst audio and stay quiet",
+    )?
+    now += 20000000u64
+    let (
+        sq_b,
+        plate_b,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(sq_b) == 1u64 && sq_b[0].squad && plate_b == client_hud.SelfSquad,
+        "B must emit a real squad-tagged Voice frame and SelfSquad plate",
+    )?
+    let rms_b = voice_law_decode_rms(mut dec, sq_b[0])?
+    require(float.gt(rms_b, 0.05f64), "decoded B squad frame must carry real tone energy")?
+
+    // Squad talk on Caps Lock (58) also emits squad == true.
+    client_core.input_key(mut input, 48u32, false)
+    client_core.input_key(mut input, 58u32, true)
+    now += 20000000u64
+    let (
+        sq_caps,
+        plate_caps,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(sq_caps) == 1u64 && sq_caps[0].squad && plate_caps == client_hud.SelfSquad,
+        "Caps Lock must emit a real squad-tagged Voice frame",
+    )?
+
+    // Simultaneous keys (Caps Lock + V) pick squad in a squad, and refuse without one.
+    client_core.input_key(mut input, 47u32, true)
+    now += 20000000u64
+    let (
+        both_sq,
+        plate_both,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(both_sq) == 1u64 && both_sq[0].squad && plate_both == client_hud.SelfSquad,
+        "holding squad + nearby together in a squad must emit squad == true",
+    )?
+    now += 20000000u64
+    let (
+        both_none,
+        plate_both_none,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        none,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(both_none) == 0u64 && plate_both_none == client_hud.SelfNoSquad,
+        "holding squad + nearby without a squad must emit nothing and show SelfNoSquad",
+    )?
+
+    // Nearby talk on V (47) alone works without a squad and emits squad == false.
+    client_core.input_key(mut input, 58u32, false)
+    now += 20000000u64
+    let (
+        arm_v,
+        plate_arm_v,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        none,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(arm_v) == 0u64 && plate_arm_v == client_hud.SelfQuiet,
+        "nearby capture must arm on first read without showing SelfNear",
+    )?
+    now += 20000000u64
+    let (
+        near_v,
+        plate_v,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        none,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(near_v) == 1u64 && !near_v[0].squad && plate_v == client_hud.SelfNear,
+        "V without a squad must emit a real nearby-tagged Voice frame",
+    )?
+    let rms_v = voice_law_decode_rms(mut dec, near_v[0])?
+    require(float.gt(rms_v, 0.05f64), "decoded V nearby frame must carry real tone energy")?
+
+    // Downed player: nearby emits nothing (SelfSquadOnly); squad emits squad == true.
+    now += 20000000u64
+    let (
+        down_near,
+        plate_down_near,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        downed,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(down_near) == 0u64 && plate_down_near == client_hud.SelfSquadOnly,
+        "downed nearby talk must emit 0 frames and show SelfSquadOnly",
+    )?
+    client_core.input_key(mut input, 47u32, false)
+    client_core.input_key(mut input, 48u32, true)
+    now += 20000000u64
+    let _ = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        downed,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    now += 20000000u64
+    let (
+        down_sq,
+        plate_down_sq,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        downed,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(down_sq) == 1u64 && down_sq[0].squad && plate_down_sq == client_hud.SelfSquad,
+        "downed squad talk must emit real squad Voice frame",
+    )?
+
+    // Dead player and focus loss emit 0 frames.
+    now += 20000000u64
+    let (
+        dead_sq,
+        plate_dead,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        dead,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(dead_sq) == 0u64 && plate_dead == client_hud.SelfQuiet,
+        "dead player must emit 0 frames and SelfQuiet",
+    )?
+    now += 20000000u64
+    let (
+        unfocused,
+        plate_unfocused,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        false,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(unfocused) == 0u64 && plate_unfocused == client_hud.SelfQuiet,
+        "focus loss must emit 0 frames and SelfQuiet",
+    )?
+
+    // OpenMic: squad by default, nearby when open_near, switching open_near clears self plate.
+    client_core.reset_game_buttons(mut input)
+    input.settings.mic.mode = OpenMic
+    now += 20000000u64
+    let (
+        om_none,
+        plate_om_none,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        none,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(om_none) == 0u64 && plate_om_none == client_hud.SelfNoSquad,
+        "open mic default without a squad must emit 0 frames",
+    )?
+    now += 20000000u64
+    let _ = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    now += 20000000u64
+    let (
+        om_sq,
+        plate_om_sq,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(om_sq) == 1u64 && om_sq[0].squad && plate_om_sq == client_hud.SelfSquad,
+        "open mic in a squad must emit squad frames",
+    )?
+    input.settings.voice.open_near = true
+    now += 20000000u64
+    let (
+        om_switch,
+        plate_om_switch,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(om_switch) == 0u64 && plate_om_switch == client_hud.SelfQuiet,
+        "switching open mic from squad to nearby must clear self plate before first nearby frame",
+    )?
+    now += 20000000u64
+    let (
+        om_near,
+        plate_om_near,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        none,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(om_near) == 1u64 && !om_near[0].squad && plate_om_near == client_hud.SelfNear,
+        "open mic set to nearby must emit nearby Voice frame without a squad",
+    )?
+    now += 20000000u64
+    let (
+        om_down,
+        plate_om_down,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        downed,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(om_down) == 0u64 && plate_om_down == client_hud.SelfSquadOnly,
+        "open mic set to nearby while downed must emit 0 frames and show SelfSquadOnly",
+    )?
+
+    // Direct PTT channel switches (Squad -> Nearby -> Squad) with partial queued PCM.
+    // Partial PCM must never leak across channels, and self-talking plate must clear until a real
+    // frame emits on the new channel.
+    input.settings.mic.mode = PushToTalk
+    input.settings.voice.open_near = false
+    client_core.reset_game_buttons(mut input)
+    client_core.input_key(mut input, 48u32, true)
+    now += 20000000u64
+    let _ = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    now += 20000000u64
+    let (
+        sw_sq1,
+        plate_sq1,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(sw_sq1) == 1u64 && sw_sq1[0].squad && plate_sq1 == client_hud.SelfSquad,
+        "pre-switch squad frame must emit and show SelfSquad",
+    )?
+    now += 20000000u64
+    let (
+        sw_part,
+        _,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        480u64,
+        mut phase,
+        0.8f32,
+    )?
+    require(
+        list.len(sw_part) == 0u64 && bridge.capture.filled == 480u64,
+        "480 squad samples must remain queued as partial capture",
+    )?
+    client_core.input_key(mut input, 48u32, false)
+    client_core.input_key(mut input, 47u32, true)
+    now += 20000000u64
+    let (
+        sw_to_near,
+        sw_plate_near,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        500u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(sw_to_near) == 0u64
+            && bridge.capture.filled == 0u64
+            && sw_plate_near == client_hud.SelfQuiet,
+        "switching Squad -> Nearby must discard partial PCM and clear self plate before first nearby frame",
+    )?
+    now += 20000000u64
+    let (
+        sw_near_ok,
+        plate_near_ok,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(sw_near_ok) == 1u64
+            && !sw_near_ok[0].squad
+            && plate_near_ok == client_hud.SelfNear,
+        "next full frame after switch must emit cleanly on Nearby and show SelfNear",
+    )?
+    now += 20000000u64
+    let (
+        sw_near_part,
+        _,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        480u64,
+        mut phase,
+        0.8f32,
+    )?
+    require(
+        list.len(sw_near_part) == 0u64 && bridge.capture.filled == 480u64,
+        "480 nearby samples must remain queued as partial capture",
+    )?
+    client_core.input_key(mut input, 47u32, false)
+    client_core.input_key(mut input, 48u32, true)
+    now += 20000000u64
+    let (
+        sw_to_sq,
+        sw_plate_sq,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        500u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(sw_to_sq) == 0u64
+            && bridge.capture.filled == 0u64
+            && sw_plate_sq == client_hud.SelfQuiet,
+        "switching Nearby -> Squad must discard partial PCM and clear self plate before first squad frame",
+    )?
+    now += 20000000u64
+    let (
+        sw_sq_ok,
+        plate_sq_ok,
+    ) = voice_law_pump_step(
+        mut bridge,
+        requests,
+        rx,
+        input,
+        alive,
+        squad,
+        true,
+        now,
+        960u64,
+        mut phase,
+        0.35f32,
+    )?
+    require(
+        list.len(sw_sq_ok) == 1u64 && sw_sq_ok[0].squad && plate_sq_ok == client_hud.SelfSquad,
+        "next full frame after reverse switch must emit cleanly on Squad and show SelfSquad",
+    )?
+    close_audio_bridge(take bridge)
+    Ok(())
+}
+
+@test
+fn law_live_voice_mute_purges_delayed_queued_and_rapid_toggles(
+    network: Net,
+    clk: Clock,
+    tasks: Tasks,
+    audio: Foreign[miniaudio.Audio],
+    opus: Foreign[opus_dnn.Opus],
+) -> Result[(), String] waits {
+    let key = b"ramshoot-live-voice-mute-key"
+    let config = server.MatchServerConfig(
+        match_id: MATCH_ID,
+        spec: game_rules.default_match_spec(MAP_SEED),
+        zone: "solo",
+        tick_hz: 60u32,
+        shards: 1u64,
+        bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+        cookie_k0: 711u64,
+        cookie_k1: 722u64,
+        ticket_key: clone(key),
+        enable_fow: true,
+        max_slots_per_source: 254u16,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+    let epoch = server.configured_match_epoch(config)
+    let (peer, take worker) = start_practice_server(network, clk, tasks, take config, 0u16)?
+    let (
+        take a,
+        take source,
+    ) = voice_law_client(network, clk, tasks, peer, key, epoch, 2701u64, "mute-a")?
+    let (
+        take b,
+        take joined,
+    ) = voice_law_client(network, clk, tasks, peer, key, epoch, 2702u64, "mute-b")?
+    let mut game = new_live_match(take b, None, take joined)
+    let mut sender = open_audio(audio, opus, true)?
+    let mut receiver = open_audio(audio, opus, true)?
+    tick_menu_audio_bridge(
+        mut receiver,
+        MatchMusic,
+        client_core.default_mixer_volumes(),
+        host.mono_ns(clk),
+    )?
+    start_primed_bridge(mut receiver)?
+    let map = conquest_map.generate_map_for_spec(game.shown.view.spec)
+    let mut near_cam = client_render.CameraParams(
+        pos_m: math3d.vec3.new(12.0f32, 4.0f32, 20.0f32),
+        yaw_rad: 0.0f32,
+        pitch_rad: 0.0f32,
+        fov_y_deg: 70.0f32,
+        aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1f32,
+        z_far: 256.0f32,
+        cull_widen_rad: 0.20f32,
+    )
+    // Wait until receiver observes source's pose so proximity voice mixes spatially.
+    let wait_pose = host.mono_ns(clk)
+    for step in 0u64 .. 30u64 {
+        host.sleep_until(clk, wait_pose + (step + 1u64) * 5000000u64)
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            client_core.adopt_client_view(mut game.shown, take incoming)
+            let _ = channel.try_send(game.session.demand, true)
+        }
+        let mut found = false
+        for i in 0u64 .. int.widen(game.shown.view.iv.count) {
+            let ent = game.shown.view.iv.entities[i]
+            if ent.entity_id == source.client_id {
+                near_cam.pos_m = math3d.vec3.new(ent.x + 2.0f32, ent.y, ent.z)
+                found = true
+            }
+        }
+        if found {
+            break
+        }
+    }
+
+    let mut input = client_core.new_controls()
+    client_core.input_key(mut input, 48u32, true)
+    let mut sample = 0u64
+    let mut voice = client_core.default_voice_prefs()
+
+    // Phase 1: Squad muted, Nearby open.
+    // Squad frames must not mix or populate vm.talkers; Nearby plays uninterrupted; re-enabling
+    // Squad while sender is silent must surface 0 stale audio frames and 0 stale talker plates.
+    voice.hear_squad = false
+    voice.hear_near = true
+    sync_live_voice_listening(mut game, voice)
+    let t1 = host.mono_ns(clk)
+    let mut muted_radio_rms = 0.0f64
+    let mut saw_muted_sq_talker = false
+    for step in 0u64 .. 40u64 {
+        host.sleep_until(clk, t1 + (step + 1u64) * 5000000u64)
+        let now = host.mono_ns(clk)
+        if step < 24u64 {
+            let _ = queue_bridge_voice(
+                mut sender.capture,
+                mut sender.voip,
+                a.requests,
+                input.settings.mic,
+                true,
+                true,
+                scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+                    Ok(voice_law_tone(mut pcm, mut sample, 0.35f32))
+                },
+            )?
+        }
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            client_core.adopt_client_view(mut game.shown, take incoming)
+            let _ = channel.try_send(game.session.demand, true)
+        }
+        sync_live_voice_listening(mut game, voice)
+        if voice_law_has_talker(game.shown.view.vm.talkers, source.client_id, true) {
+            saw_muted_sq_talker = true
+        }
+        tick_match_audio(
+            mut receiver,
+            map,
+            game.shown.view.client_id,
+            game.shown.view.own,
+            game.shown.view.vm,
+            game.shown.view.iv,
+            mut game.shown.view.audio,
+            mut game.shown.view.voip,
+            near_cam,
+            MatchMusic,
+            client_core.default_mixer_volumes(),
+            now,
+            600u64,
+        )?
+        muted_radio_rms = std.float.max(
+            muted_radio_rms,
+            client_audio.stereo_rms(receiver.game.radio, client_audio.AUDIO_BLOCK_FRAMES),
+        )
+    }
+    require(
+        receiver.voip.squad_frames_mixed == 0u64
+            && float.eq(muted_radio_rms, 0.0f64)
+            && !saw_muted_sq_talker,
+        "muted squad channel must mix 0 frames, keep radio RMS 0 and never enter vm.talkers",
+    )?
+    // While Squad stays muted, Nearby plays uninterrupted and surfaces its Nearby talker plate.
+    let prox_before_1 = receiver.voip.proximity_frames_mixed
+    client_audio.reset_voice_capture(mut sender.capture)
+    let t1b = host.mono_ns(clk)
+    let mut saw_near_plate = false
+    for step in 0u64 .. 36u64 {
+        host.sleep_until(clk, t1b + (step + 1u64) * 5000000u64)
+        let now = host.mono_ns(clk)
+        if step < 24u64 {
+            let _ = queue_bridge_voice(
+                mut sender.capture,
+                mut sender.voip,
+                a.requests,
+                input.settings.mic,
+                true,
+                false,
+                scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+                    Ok(voice_law_tone(mut pcm, mut sample, 0.35f32))
+                },
+            )?
+        }
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            client_core.adopt_client_view(mut game.shown, take incoming)
+            let _ = channel.try_send(game.session.demand, true)
+        }
+        sync_live_voice_listening(mut game, voice)
+        if voice_law_has_talker(game.shown.view.vm.talkers, source.client_id, false) {
+            saw_near_plate = true
+        }
+        tick_match_audio(
+            mut receiver,
+            map,
+            game.shown.view.client_id,
+            game.shown.view.own,
+            game.shown.view.vm,
+            game.shown.view.iv,
+            mut game.shown.view.audio,
+            mut game.shown.view.voip,
+            near_cam,
+            MatchMusic,
+            client_core.default_mixer_volumes(),
+            now,
+            600u64,
+        )?
+    }
+    require(
+        receiver.voip.squad_frames_mixed == 0u64
+            && receiver.voip.proximity_frames_mixed > prox_before_1
+            && saw_near_plate,
+        "muting Squad must keep Nearby audio and talker plate uninterrupted",
+    )?
+    // Re-enable Squad while sender is silent: 0 stale Squad talkers or audio frames may surface.
+    voice.hear_squad = true
+    sync_live_voice_listening(mut game, voice)
+    require(
+        !voice_law_has_talker(game.shown.view.vm.talkers, source.client_id, true),
+        "re-enabling hear_squad must not expose any stale squad talker plate",
+    )?
+    let mut reenable_sq_rms = 0.0f64
+    let t2 = host.mono_ns(clk)
+    for step in 0u64 .. 16u64 {
+        host.sleep_until(clk, t2 + (step + 1u64) * 5000000u64)
+        let now = host.mono_ns(clk)
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            client_core.adopt_client_view(mut game.shown, take incoming)
+            let _ = channel.try_send(game.session.demand, true)
+        }
+        sync_live_voice_listening(mut game, voice)
+        require(
+            !voice_law_has_talker(game.shown.view.vm.talkers, source.client_id, true),
+            "post-unmute adopted views must not expose stale squad talkers",
+        )?
+        tick_match_audio(
+            mut receiver,
+            map,
+            game.shown.view.client_id,
+            game.shown.view.own,
+            game.shown.view.vm,
+            game.shown.view.iv,
+            mut game.shown.view.audio,
+            mut game.shown.view.voip,
+            near_cam,
+            MatchMusic,
+            client_core.default_mixer_volumes(),
+            now,
+            600u64,
+        )?
+        reenable_sq_rms = std.float.max(
+            reenable_sq_rms,
+            client_audio.stereo_rms(receiver.game.radio, client_audio.AUDIO_BLOCK_FRAMES),
+        )
+    }
+    require(
+        receiver.voip.squad_frames_mixed == 0u64 && float.eq(reenable_sq_rms, 0.0f64),
+        "re-enabling Squad after muted period must play 0 stale frames",
+    )?
+
+    // Phase 2: Delayed un-adopted ClientView + queued session frames + rapid toggle on Squad.
+    // Capture un-adopted ClientViews carrying Squad frames, rapidly toggle Squad off then back on,
+    // adopt those buffered views, and assert 0 stale audio/plates; then verify fresh Squad audio.
+    client_audio.reset_voice_capture(mut sender.capture)
+    let mut pending_sq: List[client_core.ClientView] = list.new()
+    let t3 = host.mono_ns(clk)
+    for step in 0u64 .. 32u64 {
+        host.sleep_until(clk, t3 + (step + 1u64) * 5000000u64)
+        if step < 24u64 {
+            let _ = queue_bridge_voice(
+                mut sender.capture,
+                mut sender.voip,
+                a.requests,
+                input.settings.mic,
+                true,
+                true,
+                scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+                    Ok(voice_law_tone(mut pcm, mut sample, 0.35f32))
+                },
+            )?
+        }
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            if incoming.voip.in_count > 0u64 {
+                list.push(mut pending_sq, take incoming)
+            }
+            let _ = channel.try_send(game.session.demand, true)
+        }
+    }
+    require(
+        list.len(pending_sq) > 0u64,
+        "could not capture un-adopted ClientViews carrying squad frames",
+    )?
+    // Rapid toggle off -> on BEFORE adopting the buffered views or waiting for SessionCore.
+    voice.hear_squad = false
+    sync_live_voice_listening(mut game, voice)
+    voice.hear_squad = true
+    sync_live_voice_listening(mut game, voice)
+    while let Some(take buffered) = list.pop(mut pending_sq) {
+        client_core.adopt_client_view(mut game.shown, take buffered)
+    }
+    require(
+        !voice_law_has_talker(game.shown.view.vm.talkers, source.client_id, true),
+        "adopting delayed pre-toggle ClientViews must not surface stale squad talkers",
+    )?
+    let sq_before_delayed = receiver.voip.squad_frames_mixed
+    let mut delayed_sq_rms = 0.0f64
+    let t4 = host.mono_ns(clk)
+    for step in 0u64 .. 16u64 {
+        host.sleep_until(clk, t4 + (step + 1u64) * 5000000u64)
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            client_core.adopt_client_view(mut game.shown, take incoming)
+            let _ = channel.try_send(game.session.demand, true)
+        }
+        sync_live_voice_listening(mut game, voice)
+        require(
+            !voice_law_has_talker(game.shown.view.vm.talkers, source.client_id, true),
+            "queued session data from before rapid toggle must not surface squad talkers",
+        )?
+        tick_match_audio(
+            mut receiver,
+            map,
+            game.shown.view.client_id,
+            game.shown.view.own,
+            game.shown.view.vm,
+            game.shown.view.iv,
+            mut game.shown.view.audio,
+            mut game.shown.view.voip,
+            near_cam,
+            MatchMusic,
+            client_core.default_mixer_volumes(),
+            host.mono_ns(clk),
+            600u64,
+        )?
+        delayed_sq_rms = std.float.max(
+            delayed_sq_rms,
+            client_audio.stereo_rms(receiver.game.radio, client_audio.AUDIO_BLOCK_FRAMES),
+        )
+    }
+    require(
+        receiver.voip.squad_frames_mixed == sq_before_delayed && float.eq(delayed_sq_rms, 0.0f64),
+        "delayed views and rapid mute toggle must play 0 stale squad audio frames",
+    )?
+    // Fresh Squad audio sent AFTER re-enable must play cleanly and surface a fresh talker plate.
+    client_audio.reset_voice_capture(mut sender.capture)
+    let mut fresh_sq_rms = 0.0f64
+    let mut saw_fresh_sq_plate = false
+    let t4b = host.mono_ns(clk)
+    for step in 0u64 .. 36u64 {
+        host.sleep_until(clk, t4b + (step + 1u64) * 5000000u64)
+        let now = host.mono_ns(clk)
+        if step < 24u64 {
+            let _ = queue_bridge_voice(
+                mut sender.capture,
+                mut sender.voip,
+                a.requests,
+                input.settings.mic,
+                true,
+                true,
+                scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+                    Ok(voice_law_tone(mut pcm, mut sample, 0.35f32))
+                },
+            )?
+        }
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            client_core.adopt_client_view(mut game.shown, take incoming)
+            let _ = channel.try_send(game.session.demand, true)
+        }
+        sync_live_voice_listening(mut game, voice)
+        if voice_law_has_talker(game.shown.view.vm.talkers, source.client_id, true) {
+            saw_fresh_sq_plate = true
+        }
+        tick_match_audio(
+            mut receiver,
+            map,
+            game.shown.view.client_id,
+            game.shown.view.own,
+            game.shown.view.vm,
+            game.shown.view.iv,
+            mut game.shown.view.audio,
+            mut game.shown.view.voip,
+            near_cam,
+            MatchMusic,
+            client_core.default_mixer_volumes(),
+            now,
+            600u64,
+        )?
+        fresh_sq_rms = std.float.max(
+            fresh_sq_rms,
+            client_audio.stereo_rms(receiver.game.radio, client_audio.AUDIO_BLOCK_FRAMES),
+        )
+    }
+    require(
+        receiver.voip.squad_frames_mixed > sq_before_delayed
+            && float.gt(fresh_sq_rms, 0.003f64)
+            && saw_fresh_sq_plate,
+        "fresh Squad audio after re-enable must decode, mix audibly and show talker plate",
+    )?
+
+    // Phase 3: Symmetric test on Nearby channel (hear_squad = true, hear_near = false).
+    // Mute Nearby: Nearby drops with 0 plates, Squad plays uninterrupted; delayed Nearby views +
+    // rapid toggle drop all stale Nearby frames/plates; fresh Nearby audio plays after re-enable.
+    voice.hear_squad = true
+    voice.hear_near = false
+    sync_live_voice_listening(mut game, voice)
+    let prox_before_mute = receiver.voip.proximity_frames_mixed
+    let sq_before_near_mute = receiver.voip.squad_frames_mixed
+    client_audio.reset_voice_capture(mut sender.capture)
+    let t5 = host.mono_ns(clk)
+    let mut saw_muted_near_plate = false
+    for step in 0u64 .. 36u64 {
+        host.sleep_until(clk, t5 + (step + 1u64) * 5000000u64)
+        let now = host.mono_ns(clk)
+        if step < 24u64 {
+            let _ = queue_bridge_voice(
+                mut sender.capture,
+                mut sender.voip,
+                a.requests,
+                input.settings.mic,
+                true,
+                false,
+                scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+                    Ok(voice_law_tone(mut pcm, mut sample, 0.35f32))
+                },
+            )?
+        }
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            client_core.adopt_client_view(mut game.shown, take incoming)
+            let _ = channel.try_send(game.session.demand, true)
+        }
+        sync_live_voice_listening(mut game, voice)
+        if voice_law_has_talker(game.shown.view.vm.talkers, source.client_id, false) {
+            saw_muted_near_plate = true
+        }
+        tick_match_audio(
+            mut receiver,
+            map,
+            game.shown.view.client_id,
+            game.shown.view.own,
+            game.shown.view.vm,
+            game.shown.view.iv,
+            mut game.shown.view.audio,
+            mut game.shown.view.voip,
+            near_cam,
+            MatchMusic,
+            client_core.default_mixer_volumes(),
+            now,
+            600u64,
+        )?
+    }
+    require(
+        receiver.voip.proximity_frames_mixed == prox_before_mute && !saw_muted_near_plate,
+        "muting Nearby must drop Nearby frames and never surface Nearby talker plates",
+    )?
+    // Squad continues uninterrupted while Nearby is muted.
+    client_audio.reset_voice_capture(mut sender.capture)
+    let mut sq_during_near_mute_rms = 0.0f64
+    let t5b = host.mono_ns(clk)
+    for step in 0u64 .. 36u64 {
+        host.sleep_until(clk, t5b + (step + 1u64) * 5000000u64)
+        let now = host.mono_ns(clk)
+        if step < 24u64 {
+            let _ = queue_bridge_voice(
+                mut sender.capture,
+                mut sender.voip,
+                a.requests,
+                input.settings.mic,
+                true,
+                true,
+                scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+                    Ok(voice_law_tone(mut pcm, mut sample, 0.35f32))
+                },
+            )?
+        }
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            client_core.adopt_client_view(mut game.shown, take incoming)
+            let _ = channel.try_send(game.session.demand, true)
+        }
+        sync_live_voice_listening(mut game, voice)
+        tick_match_audio(
+            mut receiver,
+            map,
+            game.shown.view.client_id,
+            game.shown.view.own,
+            game.shown.view.vm,
+            game.shown.view.iv,
+            mut game.shown.view.audio,
+            mut game.shown.view.voip,
+            near_cam,
+            MatchMusic,
+            client_core.default_mixer_volumes(),
+            now,
+            600u64,
+        )?
+        sq_during_near_mute_rms = std.float.max(
+            sq_during_near_mute_rms,
+            client_audio.stereo_rms(receiver.game.radio, client_audio.AUDIO_BLOCK_FRAMES),
+        )
+    }
+    require(
+        receiver.voip.squad_frames_mixed > sq_before_near_mute
+            && float.gt(sq_during_near_mute_rms, 0.003f64)
+            && receiver.voip.proximity_frames_mixed == prox_before_mute,
+        "muting Nearby must keep Squad audio uninterrupted",
+    )?
+    // Re-enable Nearby and capture delayed Nearby ClientViews + rapid toggle.
+    voice.hear_near = true
+    sync_live_voice_listening(mut game, voice)
+    let mut pending_near: List[client_core.ClientView] = list.new()
+    client_audio.reset_voice_capture(mut sender.capture)
+    let t6 = host.mono_ns(clk)
+    for step in 0u64 .. 32u64 {
+        host.sleep_until(clk, t6 + (step + 1u64) * 5000000u64)
+        if step < 24u64 {
+            let _ = queue_bridge_voice(
+                mut sender.capture,
+                mut sender.voip,
+                a.requests,
+                input.settings.mic,
+                true,
+                false,
+                scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+                    Ok(voice_law_tone(mut pcm, mut sample, 0.35f32))
+                },
+            )?
+        }
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            if incoming.voip.in_count > 0u64 {
+                list.push(mut pending_near, take incoming)
+            }
+            let _ = channel.try_send(game.session.demand, true)
+        }
+    }
+    require(
+        list.len(pending_near) > 0u64,
+        "could not capture un-adopted ClientViews carrying nearby frames",
+    )?
+    voice.hear_near = false
+    sync_live_voice_listening(mut game, voice)
+    voice.hear_near = true
+    sync_live_voice_listening(mut game, voice)
+    while let Some(take buffered) = list.pop(mut pending_near) {
+        client_core.adopt_client_view(mut game.shown, take buffered)
+    }
+    let prox_before_delayed = receiver.voip.proximity_frames_mixed
+    let t6b = host.mono_ns(clk)
+    for step in 0u64 .. 16u64 {
+        host.sleep_until(clk, t6b + (step + 1u64) * 5000000u64)
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            client_core.adopt_client_view(mut game.shown, take incoming)
+            let _ = channel.try_send(game.session.demand, true)
+        }
+        sync_live_voice_listening(mut game, voice)
+        require(
+            !voice_law_has_talker(game.shown.view.vm.talkers, source.client_id, false),
+            "delayed views and rapid toggle on Nearby must not surface stale talker plates",
+        )?
+        tick_match_audio(
+            mut receiver,
+            map,
+            game.shown.view.client_id,
+            game.shown.view.own,
+            game.shown.view.vm,
+            game.shown.view.iv,
+            mut game.shown.view.audio,
+            mut game.shown.view.voip,
+            near_cam,
+            MatchMusic,
+            client_core.default_mixer_volumes(),
+            host.mono_ns(clk),
+            600u64,
+        )?
+    }
+    require(
+        receiver.voip.proximity_frames_mixed == prox_before_delayed,
+        "delayed views and rapid toggle on Nearby must play 0 stale nearby frames",
+    )?
+    // Fresh Nearby audio sent AFTER re-enable must play spatially and surface its talker plate.
+    client_audio.reset_voice_capture(mut sender.capture)
+    let mut saw_fresh_near_plate = false
+    let t7 = host.mono_ns(clk)
+    for step in 0u64 .. 36u64 {
+        host.sleep_until(clk, t7 + (step + 1u64) * 5000000u64)
+        let now = host.mono_ns(clk)
+        if step < 24u64 {
+            let _ = queue_bridge_voice(
+                mut sender.capture,
+                mut sender.voip,
+                a.requests,
+                input.settings.mic,
+                true,
+                false,
+                scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+                    Ok(voice_law_tone(mut pcm, mut sample, 0.35f32))
+                },
+            )?
+        }
+        if let Ok(take incoming) = channel.try_receive(game.session.pictures) {
+            client_core.adopt_client_view(mut game.shown, take incoming)
+            let _ = channel.try_send(game.session.demand, true)
+        }
+        sync_live_voice_listening(mut game, voice)
+        if voice_law_has_talker(game.shown.view.vm.talkers, source.client_id, false) {
+            saw_fresh_near_plate = true
+        }
+        tick_match_audio(
+            mut receiver,
+            map,
+            game.shown.view.client_id,
+            game.shown.view.own,
+            game.shown.view.vm,
+            game.shown.view.iv,
+            mut game.shown.view.audio,
+            mut game.shown.view.voip,
+            near_cam,
+            MatchMusic,
+            client_core.default_mixer_volumes(),
+            now,
+            600u64,
+        )?
+    }
+    require(
+        receiver.voip.proximity_frames_mixed > prox_before_delayed && saw_fresh_near_plate,
+        "fresh Nearby audio after re-enable must mix spatially and show its talker plate",
+    )?
+
+    close_audio_bridge(take receiver)
+    close_audio_bridge(take sender)
+    close_live_match(take game)
+    close_desktop_session(take a)
+    let _ = std.task.cancel_join(take worker)
+    Ok(())
+}
+
+@test
+fn law_refused_settings_and_audio_reset_fail_closed(
+    config: Dir,
+    audio: Foreign[miniaudio.Audio],
+    opus: Foreign[opus_dnn.Opus],
+) -> Result[(), String] waits {
+    // Exact 200-byte V17 settings file (magic 0x11535352, 58 binding slots, no voice byte)
+    // where mic was muted (level = 0) and B = Bandage, V = Camera, Caps Lock = PTT.
+    let mut v17: Bytes = list.with_capacity(200u64)
+    list.put_word_le(mut v17, 0x11535352u32)
+    list.put_word_le(mut v17, float.to_bits32(0.1318359375f32))
+    list.put_word_le(mut v17, float.to_bits32(1.0f32))
+    list.put_word_le(mut v17, float.to_bits32(90.0f32))
+    list.put_word_le(mut v17, float.to_bits32(1.0f32))
+    list.put_word_le(mut v17, 1088u32)
+    list.put_word_le(mut v17, 0u32)
+    list.push(mut v17, 100u8)
+    list.push(mut v17, 100u8)
+    list.push(mut v17, 100u8)
+    list.push(mut v17, 100u8)
+    list.push(mut v17, 100u8)
+    list.push(mut v17, 65u8)
+    list.push(mut v17, 100u8)
+    list.push(mut v17, 0u8)
+    list.push(mut v17, 0u8)
+    list.push(mut v17, 0u8)
+    list.push(mut v17, 0u8)
+    list.push(mut v17, 4u8)
+    let v17_bindings: Inline[
+        u16,
+        58,
+    ] = [
+        17u16,
+        0u16,
+        31u16,
+        0u16,
+        30u16,
+        0u16,
+        32u16,
+        0u16,
+        57u16,
+        0u16,
+        42u16,
+        54u16,
+        29u16,
+        46u16,
+        44u16,
+        0u16,
+        512u16,
+        0u16,
+        513u16,
+        0u16,
+        19u16,
+        0u16,
+        18u16,
+        0u16,
+        48u16,
+        0u16,
+        5u16,
+        0u16,
+        2u16,
+        0u16,
+        3u16,
+        0u16,
+        4u16,
+        0u16,
+        34u16,
+        0u16,
+        15u16,
+        0u16,
+        61u16,
+        0u16,
+        58u16,
+        0u16,
+        45u16,
+        0u16,
+        59u16,
+        0u16,
+        20u16,
+        0u16,
+        47u16,
+        0u16,
+        56u16,
+        0u16,
+        6u16,
+        0u16,
+        16u16,
+        0u16,
+        514u16,
+        0u16,
+    ]
+    for code in v17_bindings {
+        list.put_word_le(mut v17, code)
+    }
+    list.put_word_le(mut v17, float.to_bits32(1.0f32))
+    list.put_word_le(mut v17, 2048u16)
+    list.push(mut v17, 100u8)
+    list.push(mut v17, 0u8)
+    list.put_word_le(mut v17, 0u32)
+    list.put_word_le(mut v17, 0u32)
+    list.put_word_le(mut v17, 0u32)
+    list.put_word_le(mut v17, 0u32)
+    list.push(mut v17, 0u8)
+    list.push(mut v17, 100u8)
+    list.push(mut v17, 33u8)
+    for _ in 0u64 .. 17u64 {
+        list.push(mut v17, 0u8)
+    }
+    require(list.len(v17) == 200u64, "V17 fixture must be exactly 200 bytes")?
+    require(
+        option.is_none(client_core.decode_settings(v17)),
+        "decode_settings must refuse V17 record without migrating",
+    )?
+    require(
+        result.is_ok(std.file.replace(config, SETTINGS_FILE, v17)),
+        "writing V17 settings fixture failed",
+    )?
+
+    let (loaded, notice) = load_desktop_settings(config)
+    require(
+        notice == "Unsupported settings; defaults loaded, mic muted in Audio.",
+        "loading V17 file must emit clear mic-muted refusal notice",
+    )?
+    // Verify file on disk is still the 200-byte V17 file (load never overwrites).
+    let mut on_disk: Bytes = list.with_capacity(client_core.SETTINGS_BYTES)
+    require(
+        result
+            .is_ok(std.file.read_bounded(
+            config,
+            mut on_disk,
+            SETTINGS_FILE,
+            client_core.SETTINGS_BYTES,
+        ))
+            && list.len(on_disk) == 200u64,
+        "load_desktop_settings must not overwrite the old file until save",
+    )?
+
+    // Fail closed on microphone while preserving intentional V18 defaults.
+    require(
+        loaded.mic.mode == PushToTalk
+            && loaded.mic.level == 0u8
+            && !loaded.voice.open_near
+            && !loaded.voice.death_send
+            && !loaded.voice.death_receive
+            && loaded.voice.hear_squad
+            && loaded.voice.hear_near,
+        "refused settings must fail closed with mic.level == 0 and conservative voice prefs",
+    )?
+    let mut bridge = open_audio(audio, opus, true)?
+    let (
+        take requests,
+        take rx,
+    ): (Sender[SessionRequest], Receiver[SessionRequest]) = channel.new(8u64)
+    let mut input = client_core.new_controls()
+    input.settings = loaded
+    let mut now = 1000000000u64
+    // Pressing former Camera (V=47), former Bandage (B=48) or Caps Lock (58) must NEVER open mic.
+    for key in [47u32, 48u32, 58u32] {
+        client_core.input_key(mut input, key, true)
+        now += 20000000u64
+        let plate = desktop_voice_tick(
+            mut bridge,
+            audio,
+            requests,
+            input,
+            game_rules.LIFE_ALIVE,
+            2u8,
+            true,
+            now,
+        )
+        require(
+            option.is_none(bridge.mic)
+                && option.is_none(
+                    desktop_voice_intent(input, game_rules.LIFE_ALIVE, 2u8, true).route,
+                )
+                && plate == client_hud.SelfQuiet,
+            "refused settings must keep mic closed on former Camera V, Bandage B and Caps Lock",
+        )?
+        client_core.input_key(mut input, key, false)
+    }
+    require(result.is_err(channel.try_receive(rx)), "refused settings must emit zero voice frames")?
+    // Intentional V18 bindings H (Bandage) and Y (Camera) work without activating voice.
+    client_core.input_key(mut input, 35u32, true)
+    client_core.input_key(mut input, 21u32, true)
+    require(
+        input.buttons & server.BTN_BANDAGE != 0u16
+            && input.camera_toggled
+            && option.is_none(desktop_voice_intent(input, game_rules.LIFE_ALIVE, 2u8, true).route),
+        "new Bandage (H) and Camera (Y) keys must work without triggering voice",
+    )?
+    client_core.reset_game_buttons(mut input)
+
+    // Explicit user input enabling mic in Audio settings activates voice on V and B and persists.
+    require(
+        client_core.edit_settings(
+            mut input.settings,
+            SetMic(client_core.MicSettings(mode: PushToTalk, level: 85u8, threshold: 4u8)),
+        ),
+        "enabling mic level must succeed",
+    )?
+    client_core.input_key(mut input, 47u32, true)
+    now += 20000000u64
+    let _ = desktop_voice_tick(
+        mut bridge,
+        audio,
+        requests,
+        input,
+        game_rules.LIFE_ALIVE,
+        game_rules.UNASSIGNED_SQUAD,
+        true,
+        now,
+    )
+    require(
+        option.is_some(bridge.mic)
+            && desktop_voice_intent(input, game_rules.LIFE_ALIVE, game_rules.UNASSIGNED_SQUAD, true)
+                .route
+                == Some(game_rules.VoiceNear),
+        "explicitly raising mic level must enable Nearby voice on V",
+    )?
+    client_core.input_key(mut input, 47u32, false)
+    save_desktop_settings(config, input.settings)?
+    let (reloaded, reloaded_notice) = load_desktop_settings(config)
+    require(
+        reloaded_notice == "" && reloaded.mic.level == 85u8,
+        "explicit save must persist user-chosen mic level without refusal notice",
+    )?
+    close_audio_bridge(take bridge)
+
+    // ResetTab(AudioTab): narrows OpenMic/open_near/death voice, never silently unmutes.
+    let mut muted_audio = client_core.default_settings()
+    let mut muted_vol = client_core.default_mixer_volumes()
+    muted_vol.voice = 0u8
+    muted_vol.music = 20u8
+    require(
+        client_core.edit_settings(mut muted_audio, SetVolumes(muted_vol))
+            && client_core.edit_settings(
+                mut muted_audio,
+                SetMic(client_core.MicSettings(mode: OpenMic, level: 0u8, threshold: 12u8)),
+            )
+            && client_core.edit_settings(
+                mut muted_audio,
+                SetVoice(client_core.VoicePrefs(
+                    death_send: true,
+                    death_receive: true,
+                    open_near: true,
+                    hear_near: false,
+                    hear_squad: false,
+                )),
+            ),
+        "setting muted audio failed",
+    )?
+    require(
+        client_core.edit_settings(mut muted_audio, ResetTab(AudioTab)),
+        "ResetTab(AudioTab) failed",
+    )?
+    require(
+        muted_audio.mic.mode == PushToTalk
+            && muted_audio.mic.level == 0u8
+            && muted_audio.mic.threshold == 4u8
+            && muted_audio.volumes.music == client_core.default_mixer_volumes().music
+            && muted_audio.volumes.voice == 0u8
+            && !muted_audio.voice.open_near
+            && !muted_audio.voice.death_send
+            && !muted_audio.voice.death_receive
+            && !muted_audio.voice.hear_squad
+            && !muted_audio.voice.hear_near,
+        "ResetTab(AudioTab) must narrow voice without silently unmuting mic, voice volume or channels",
+    )?
+
+    // ResetTab(ControlsTab): restores default bindings without unmuting or widening voice.
+    let mut muted_controls = client_core.refused_default_settings()
+    require(
+        client_core.edit_settings(mut muted_controls, ResetTab(ControlsTab)),
+        "ResetTab(ControlsTab) failed",
+    )?
+    require(
+        muted_controls.mic.level == 0u8
+            && muted_controls.mic.mode == PushToTalk
+            && muted_controls.bindings[2u64 * client_core.ACT_SQUAD_TALK] == 48u16
+            && muted_controls.bindings[2u64 * client_core.ACT_NEAR_TALK] == 47u16,
+        "ResetTab(ControlsTab) must restore default bindings while keeping muted mic muted",
+    )?
+
+    // Refusal notice fits cleanly in Lobby and Pause screens without clipping or allocating.
+    let mut ui = client_hud.new_lobby_overlay()
+    let mut model = client_hud.empty_lobby_model()
+    model.desktop_settings = loaded
+    model.desktop_settings_notice = clone(notice)
+    let screens: Inline[client_hud.LobbyScreen, 2] = [Lobby(Servers), Pause]
+    for screen_init in screens {
+        let mut screen = screen_init
+        let _ = client_hud.render_overlay(
+            mut ui,
+            mut screen,
+            model,
+            ui_im.empty_input(),
+            client_hud.empty_lobby_keys(),
+            1280.0f32,
+            720.0f32,
+        )
+        let budgeted = bound bytes 0 {
+            let _ = client_hud.render_overlay(
+                mut ui,
+                mut screen,
+                model,
+                ui_im.empty_input(),
+                client_hud.empty_lobby_keys(),
+                1280.0f32,
+                720.0f32,
+            )
+        }
+        require(
+            result.is_ok(budgeted) && ui.clipped == 0u64,
+            "settings refusal notice must render in lobby and pause without clipping or allocating",
+        )?
     }
     Ok(())
 }
