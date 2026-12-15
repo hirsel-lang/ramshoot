@@ -1345,7 +1345,7 @@ fn law_audio_bridge_routes_gunshot_and_blast_without_allocating(
     let mut volumes = client_core.default_mixer_volumes()
     volumes.ambience = 0u8
     for i in 0u64 .. 4u64 {
-        let mut bridge = open_audio(audio, opus, true)?
+        let mut bridge = open_audio(audio, opus, true, system_audio_choices())?
         // Leave exactly one block free at the refill watermark so output is the event onset.
         for _ in 0u64 .. 7u64 {
             bridge.block_offset = 0u64
@@ -1658,7 +1658,7 @@ fn law_playback_keeps_48k_through_a_100ms_render_stall(
     clock: Clock,
     out: Stdout,
 ) -> Result[(), String] waits {
-    let mut bridge = open_audio(audio, opus, true)?
+    let mut bridge = open_audio(audio, opus, true, system_audio_choices())?
     let map = conquest_map.generate_riverfront_map(MAP_SEED)
     let hud = client_core.new_hud_model(
         0u16,
@@ -1770,7 +1770,7 @@ fn law_missing_music_leaves_audio_bridge_running(
     opus: Foreign[opus_dnn.Opus],
     cwd: Dir,
 ) -> Result[(), String] waits {
-    let mut bridge = open_audio(audio, opus, true)?
+    let mut bridge = open_audio(audio, opus, true, system_audio_choices())?
     let decoder = scoped fn(
         take _pack: client_audio.MusicPack,
     ) -> Result[client_audio.MusicBus, client_audio.MusicError] {
@@ -1798,7 +1798,7 @@ fn law_settings_music_level_sets_the_music_bus_gain(
     stereo: Foreign[opus_native.Opus],
     assets: Dir,
 ) -> Result[(), String] waits {
-    let mut bridge = open_audio(audio, opus, true)?
+    let mut bridge = open_audio(audio, opus, true, system_audio_choices())?
     let pack = match read_desktop_music_pack(assets) {
         Some(take decoded) => take decoded,
         None => return Error("read the law soundtrack"),
@@ -1840,13 +1840,13 @@ fn law_settings_music_level_sets_the_music_bus_gain(
     Ok(())
 }
 
-/// bug: native audio backend availability or playback/capture device enumeration fails in headless
-///      environments, mismatches `miniaudio@1.1.0` direct queries, or clips/allocates when rendered
-///      in the Audio settings tab.
-/// oracle: `open_audio` and `probe_audio_devices` match direct `miniaudio.backend_availability`,
-///         `miniaudio.list_playback_devices`, and `miniaudio.list_capture_devices` counts, names
-///         and default endpoints, and the Audio tab renders the Backend/Output/Input rows inside
-///         `bound bytes 0` with zero clipped labels.
+/// bug: the shell lists devices out of step with their host IDs, so a pick opens another device;
+///      a chosen device that is missing silently falls back to the system default or to a twin
+///      with the same name; or the Audio tab cannot show, stage, cancel and apply a choice without
+///      allocating or clipping at 640x360.
+/// oracle: `miniaudio.list_playback_devices` and `list_capture_devices` (names, IDs, default),
+///         a hand-built listing with two same-named devices and a missing one, and the picker's
+///         rows as a player presses them.
 @test
 fn law_audio_device_enumeration_wires_into_bridge_and_settings(
     audio: Foreign[miniaudio.Audio],
@@ -1859,77 +1859,213 @@ fn law_audio_device_enumeration_wires_into_bridge_and_settings(
     let Ok(take out_list) = miniaudio.list_playback_devices(audio, miniaudio.MAX_DEVICES) else {
         return Error("miniaudio.list_playback_devices must succeed")
     }
-    let Ok(take in_list) = miniaudio.list_capture_devices(audio, miniaudio.MAX_DEVICES) else {
-        return Error("miniaudio.list_capture_devices must succeed")
-    }
-    let bridge = open_audio(audio, opus, true)?
-    let inv = clone_audio_devices(bridge.devices)
-    close_audio_bridge(take bridge)
-    require(inv.probed, "open_audio must probe audio device inventory")?
-    require(inv.null_fallback, "null_audio open must report null_fallback")?
+    let mut desk = new_audio_desk(system_audio_choices(), false)
+    let inv = probe_audio_devices(audio, mut desk)
+    require(inv.host_available == avail.host_available, "host_available must match the backend")?
+    let n = list.len(out_list.devices)
     require(
-        inv.host_available == avail.host_available,
-        "host_available must match backend_availability",
+        inv.playback.count == out_list.total_found
+            && list.len(inv.playback.names) == n
+            && list.len(desk.playback_ids) == n,
+        "the playback listing and its IDs must match list_playback_devices",
     )?
-    require(
-        inv.playback_count == out_list.total_found
-            && list.len(inv.playback_devices) == list.len(out_list.devices),
-        "playback device inventory must match list_playback_devices",
-    )?
-    require(
-        inv.capture_count == in_list.total_found
-            && list.len(inv.capture_devices) == list.len(in_list.devices),
-        "capture device inventory must match list_capture_devices",
-    )?
-    // Verify both the live probed inventory and a populated multi-device fixture render cleanly
-    // in the Audio settings tab under `bound bytes 0` with zero clipping.
-    let mut populated = clone_audio_devices(inv)
-    populated.probed = true
-    populated.backend_name = "PipeWire"
-    populated.host_available = true
-    populated.null_fallback = false
-    populated.playback_default = "Built-in Audio Analog Stereo"
-    populated.playback_count = 2u64
-    populated.capture_default = "USB Condenser Microphone Mono"
-    populated.capture_count = 2u64
-    let mut model = law_poster_model(false)?
-    let mut ui = client_hud.new_lobby_overlay()
-    let mut screen: client_hud.LobbyScreen = Lobby(Servers)
-    let (w, h) = (1280.0f32, 720.0f32)
-    let keys = client_hud.empty_lobby_keys()
-    let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Settings", w, h)? else {
-        return Error("Opening settings must not act")
-    }
-    let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Audio", w, h)? else {
-        return Error("Choosing Audio tab must not act")
-    }
-    for test_inv in [inv, populated] {
-        model.audio_devices = clone_audio_devices(test_inv)
-        ui.first_row = 1000u64
-        for row_name in ["Backend", "Output", "Input"] {
-            ui.probe = clone(row_name)
-            let Ok(LobbyIdle) = (
-                bound bytes 0 {
-                    client_hud.menu_frame(
-                        mut ui,
-                        mut screen,
-                        model,
-                        ui_im.empty_input(),
-                        keys,
-                        w,
-                        h,
-                    )
-                }
-            ) else {
-                return Error("Audio settings device rows failed zero-byte frame budget")
-            }
-            require(ui.clipped == 0u64, "Audio settings device row clipped a label")?
-            require(
-                option.is_some(ui.probe_hit),
-                "Audio settings must render Backend/Output/Input rows",
-            )?
-            law_poster_vertices(ui.ctx.draw_list, w, h)
+    for i in 0u64 .. n {
+        let dev = out_list.devices[i]
+        require(
+            inv.playback.names[i] == dev.name && desk.playback_ids[i] == dev.id,
+            "each listed name must sit at its own device's ID",
+        )?
+        let Some(NamedDevice(id, _)) = desk_pick_choice(desk, inv, OutputSide, PickListed(i)) else {
+            return Error("a listed pick must name a device")
         }
+        require(id == dev.id, "a listed pick must carry that device's ID")?
+    }
+    let mut host_default: Option[u64] = None
+    for i in 0u64 .. n {
+        if out_list.devices[i].is_default {
+            host_default = Some(i)
+            break
+        }
+    }
+    require(inv.playback.default_at == host_default, "the default must be the host's default")?
+    require(
+        option.is_none(desk_pick_choice(desk, inv, OutputSide, PickListed(n))),
+        "a pick past the listing must pick nothing",
+    )?
+
+    // Two headsets share a name; the chosen one is the second, by ID.
+    let mut twins = client_hud.empty_audio_endpoints()
+    twins.names = ["Headset", "Headset"]
+    let ids: List[String] = ["usb-a", "usb-b"]
+    mark_chosen(mut twins, ids, NamedDevice("usb-b", "Headset"), false)
+    require(
+        twins.chosen_at == Some(1u64) && twins.status == client_hud.EndpointReady,
+        "a chosen device is found by its ID, not by a twin's name",
+    )?
+    mark_chosen(mut twins, ids, NamedDevice("usb-gone", "Old DAC"), false)
+    require(
+        option.is_none(twins.chosen_at)
+            && twins.status == client_hud.EndpointNotConnected
+            && twins.chosen == "Old DAC",
+        "a chosen device that is not listed stays chosen and not connected",
+    )?
+    mark_chosen(mut twins, ids, NamedDevice("usb-a", "Headset"), true)
+    require(
+        twins.status == client_hud.EndpointUnavailable,
+        "null audio cannot open a chosen device",
+    )?
+
+    // A chosen output that cannot open plays nothing: no default device starts in its place.
+    let mut bridge = open_audio(
+        audio,
+        opus,
+        true,
+        AudioChoices(output: NamedDevice("usb-gone", "Old DAC"), input: SystemDevice),
+    )?
+    require(!bridge_output_live(bridge), "an unavailable chosen output must not be live")?
+    tick_menu_audio_bridge(mut bridge, LobbyMusic, client_core.default_mixer_volumes(), 0u64)?
+    start_primed_bridge(mut bridge)?
+    require(
+        !bridge.started && bridge.frames_played == 0u64,
+        "an unavailable chosen output must not start or take PCM",
+    )?
+    close_audio_bridge(take bridge)
+
+    // The picker: a missing chosen output, long and duplicate names, more rows than fit.
+    let mut model = law_poster_model(false)?
+    model.audio_devices.probed = true
+    model.audio_devices.backend_name = "PipeWire"
+    model.audio_devices.host_available = true
+    let mut out = client_hud.empty_audio_endpoints()
+    out
+        .names = [
+        "Built-in Audio Analog Stereo",
+        "Headset",
+        "Headset",
+        "HDMI / DisplayPort 2 Output (Navi 31 HDMI/DP Audio) – Monitor With A Very Long Name",
+        "",
+        "Speakers 6",
+        "Speakers 7",
+        "Speakers 8",
+        "Speakers 9",
+        "Speakers 10",
+        "Speakers 11",
+    ]
+    out.count = 11u64
+    out.default_at = Some(0u64)
+    out.chosen = "Old DAC"
+    out.status = client_hud.EndpointNotConnected
+    model.audio_devices.playback = take out
+    model.audio_devices.capture.names = ["USB Condenser Microphone Mono"]
+    model.audio_devices.capture.count = 1u64
+    model.audio_devices.capture.default_at = Some(0u64)
+    let keys = client_hud.empty_lobby_keys()
+    for (w, h) in [(640.0f32, 360.0f32), (1280.0f32, 720.0f32)] {
+        let mut ui = client_hud.new_lobby_overlay()
+        let mut screen: client_hud.LobbyScreen = Lobby(Servers)
+        let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Settings", w, h)? else {
+            return Error("Opening settings must not act")
+        }
+        let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Audio", w, h)? else {
+            return Error("Choosing Audio tab must not act")
+        }
+        for row_name in ["Output", "Input", "Backend"] {
+            law_settings_reveal(mut ui, mut screen, model, row_name, w, h)?
+            require(ui.clipped == 0u64, "an Audio device row clipped a label")?
+        }
+        ui.first_row = 0u64
+        let RefreshAudioDevices = law_poster_press(
+            mut ui,
+            mut screen,
+            model,
+            "Output",
+            w,
+            h,
+        )? else {
+            return Error("The Output row must open the picker and list devices again")
+        }
+        let Ok(LobbyIdle) = (
+            bound bytes 0 {
+                client_hud.menu_frame(mut ui, mut screen, model, ui_im.empty_input(), keys, w, h)
+            }
+        ) else {
+            return Error("The device picker must draw within a zero-byte frame budget")
+        }
+        require(ui.clipped == 0u64, "the device picker clipped a label")?
+        law_poster_vertices(ui.ctx.draw_list, w, h)
+        law_poster_find(mut ui, mut screen, model, "System default", w, h)?
+        law_poster_find(mut ui, mut screen, model, "Old DAC", w, h)?
+        require(
+            result.is_err(law_poster_find(mut ui, mut screen, model, "Speakers 11", w, h)),
+            "the picker must page rows that do not fit",
+        )?
+        law_settings_reveal(mut ui, mut screen, model, "Speakers 11", w, h)?
+
+        // Picking only stages; Cancel leaves the output as it was.
+        let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Speakers 11", w, h)? else {
+            return Error("Picking a device must only stage it")
+        }
+        let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Cancel", w, h)? else {
+            return Error("Cancel must not apply the staged device")
+        }
+        require(option.is_none(ui.device_sheet), "Cancel must close the picker")?
+
+        // Apply hands the shell the staged row, by its place in the listing.
+        let RefreshAudioDevices = law_poster_press(
+            mut ui,
+            mut screen,
+            model,
+            "Output",
+            w,
+            h,
+        )? else {
+            return Error("The Output row must open the picker again")
+        }
+        let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Headset", w, h)? else {
+            return Error("Picking a device must only stage it")
+        }
+        let ChooseAudioDevice(
+            OutputSide,
+            PickListed(1u64),
+        ) = law_poster_press(mut ui, mut screen, model, "Apply", w, h)? else {
+            return Error("Apply must choose the staged listed device")
+        }
+        require(option.is_none(ui.device_sheet), "Apply must close the picker")?
+
+        // A missing chosen device can be applied as it is, to try it again; Escape closes.
+        let RefreshAudioDevices = law_poster_press(
+            mut ui,
+            mut screen,
+            model,
+            "Output",
+            w,
+            h,
+        )? else {
+            return Error("The Output row must open the picker again")
+        }
+        let ChooseAudioDevice(
+            OutputSide,
+            PickKept,
+        ) = law_poster_press(mut ui, mut screen, model, "Apply", w, h)? else {
+            return Error("Apply must retry a chosen device that is not connected")
+        }
+        let RefreshAudioDevices = law_poster_press(mut ui, mut screen, model, "Input", w, h)? else {
+            return Error("The Input row must open the microphone picker")
+        }
+        let LobbyIdle = law_poster_input(
+            mut ui,
+            mut screen,
+            model,
+            law_poster_key(b'x'),
+            w,
+            h,
+        ) else {
+            return Error("Escape must close the picker without acting")
+        }
+        require(
+            option.is_none(ui.device_sheet) && ui.settings_open,
+            "Escape must close only the picker",
+        )?
     }
     Ok(())
 }

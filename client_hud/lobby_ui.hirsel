@@ -221,6 +221,11 @@ pub type LobbyAction: cross =
     | DisconnectMatch
     | EditDesktopSettings(client_core.SettingsEdit)
     | SaveDesktopSettings
+    /// Apply and save a device for one side. The shell reopens that endpoint and keeps the choice
+    /// even when the device is not connected.
+    | ChooseAudioDevice(AudioSide, DevicePick)
+    /// List the devices again and retry a chosen device that is not connected or was lost.
+    | RefreshAudioDevices
     /// The answer to "Keep these display settings?": true keeps them, false reverts.
     | ResolveDisplayTrial(bool)
     /// A windowed size chosen on the Video tab, in logical units.
@@ -260,18 +265,60 @@ pub type InviteInput: cross {
     count: u64,
 }
 
-/// Live audio backend and device inventory queried by the desktop shell from `miniaudio@1.1.0`.
+/// What became of the endpoint the player chose for one direction.
+pub type AudioEndpointStatus: key + cross =
+/// The host's default endpoint, wherever the system routes it.
+    EndpointSystem
+    /// The chosen device is listed, or open and streaming.
+    | EndpointReady
+    /// The chosen device was not found when listed or opened. It stays chosen and nothing takes
+    /// its place.
+    | EndpointNotConnected
+    /// The chosen device went away while in use. Nothing plays or records until it is back.
+    | EndpointLost
+    /// Null audio: no device opens, so a chosen device cannot either.
+    | EndpointUnavailable
+
+/// The Output or Input picker of the Audio tab.
+pub type AudioSide: key + cross = OutputSide | InputSide
+
+/// The choice a device picker stages: the system default, the device already chosen (kept even
+/// while it is not connected), or a listed device by its index.
+pub type DevicePick: key + cross = PickSystem | PickKept | PickListed(u64)
+
+/// The devices one direction lists, the host default among them and the player's choice. Device
+/// identifiers stay with the shell; this holds only what the menu shows.
+pub type AudioEndpointList {
+    count: u64,
+    names: List[String],
+    /// Index in `names` of the host default, if it is listed.
+    default_at: Option[u64],
+    /// The chosen device's name as saved, or empty for the system default.
+    chosen: String,
+    /// Index in `names` of the chosen device, if it is listed.
+    chosen_at: Option[u64],
+    status: AudioEndpointStatus,
+}
+
+pub fn empty_audio_endpoints() -> AudioEndpointList {
+    AudioEndpointList(
+        count: 0u64,
+        names: list.new(),
+        default_at: None,
+        chosen: "",
+        chosen_at: None,
+        status: EndpointSystem,
+    )
+}
+
+/// The audio backend and the devices the desktop shell listed with `miniaudio`.
 pub type AudioDeviceInventory {
     probed: bool,
     backend_name: String,
     host_available: bool,
     null_fallback: bool,
-    playback_default: String,
-    playback_count: u64,
-    playback_devices: List[String],
-    capture_default: String,
-    capture_count: u64,
-    capture_devices: List[String],
+    playback: AudioEndpointList,
+    capture: AudioEndpointList,
 }
 
 pub fn empty_audio_devices() -> AudioDeviceInventory {
@@ -280,13 +327,17 @@ pub fn empty_audio_devices() -> AudioDeviceInventory {
         backend_name: "",
         host_available: false,
         null_fallback: false,
-        playback_default: "",
-        playback_count: 0u64,
-        playback_devices: list.new(),
-        capture_default: "",
-        capture_count: 0u64,
-        capture_devices: list.new(),
+        playback: empty_audio_endpoints(),
+        capture: empty_audio_endpoints(),
     )
+}
+
+/// The default endpoint's listed name, or empty when none is listed.
+pub fn audio_default_name(e: AudioEndpointList) -> String {
+    match e.default_at {
+        Some(i) if i < list.len(e.names) => clone(e.names[i]),
+        _ => "",
+    }
 }
 
 pub type LobbyOverlayModel {
@@ -423,6 +474,10 @@ pub type LobbyOverlay {
     deploy_peek: Option[(u8, u16)],
     /// The part of the screen the Deploy plate leaves to the world preview.
     deploy_open: Option[ui_im.Rect],
+    /// The device picker open over the Audio tab and the pick it stages until Apply. The picker
+    /// pages with `first_row`.
+    device_sheet: Option[AudioSide],
+    device_pick: DevicePick,
 }
 
 pub fn empty_lobby_model() -> LobbyOverlayModel {
@@ -551,6 +606,8 @@ pub fn new_lobby_overlay() -> LobbyOverlay {
         squad_pick: SquadPanelNone,
         deploy_peek: None,
         deploy_open: None,
+        device_sheet: None,
+        device_pick: PickSystem,
     )
 }
 
@@ -2921,6 +2978,7 @@ fn menu_open_settings(mut ui: LobbyOverlay) -> LobbyAction {
 fn menu_close_settings(mut ui: LobbyOverlay) {
     ui.settings_open = false
     ui.controls_query = no_controls_query()
+    ui.device_sheet = None
     ui.dragging_setting = None
     ui.dragging_volume = None
     ui.bind_slot = None
@@ -4312,6 +4370,7 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
     let mut rows = SettingsRows(next: 0u64, first: ui.first_row, room: room)
     let mut edit: Option[client_core.SettingsEdit] = None
     let mut sized: Option[client_core.ScreenSize] = None
+    let mut picker: Option[AudioSide] = None
     match ui.settings_tab {
         ControlsTab => {
             let b = current.bindings
@@ -4546,6 +4605,17 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
             }
         },
         AudioTab => {
+            let dev = view model.audio_devices
+            if menu_row_shown(mut ui, mut rows) {
+                if menu_device_row(mut ui, mut f, "Output", dev.playback, dev.probed) {
+                    picker = Some(OutputSide)
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                if menu_device_row(mut ui, mut f, "Input", dev.capture, dev.probed) {
+                    picker = Some(InputSide)
+                }
+            }
             let volumes = current.volumes
             let mut levels = volumes
             if menu_row_shown(mut ui, mut rows) {
@@ -4658,13 +4728,12 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
             if voice != current.voice {
                 edit = Some(SetVoice(voice))
             }
-            let dev = view model.audio_devices
             if menu_row_shown(mut ui, mut rows) {
                 let cells = menu_setting_row(mut ui, mut f, "Backend")
                 menu_probe(mut ui, "Backend", cells.control)
                 list.clear(mut ui.text)
                 if !dev.probed {
-                    menu_append(mut ui.text, "System default")
+                    menu_append(mut ui.text, "Not listed yet")
                 } else {
                     if dev.backend_name != "" {
                         menu_append(mut ui.text, dev.backend_name)
@@ -4677,54 +4746,6 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
                         menu_append(mut ui.text, " (host)")
                     } else {
                         menu_append(mut ui.text, " (unavailable)")
-                    }
-                }
-                menu_text(mut ui, ts_small(u), cells.control, ALIGN_LEFT, col_ink_muted(), true)
-            }
-            if menu_row_shown(mut ui, mut rows) {
-                let cells = menu_setting_row(mut ui, mut f, "Output")
-                menu_probe(mut ui, "Output", cells.control)
-                list.clear(mut ui.text)
-                if !dev.probed {
-                    menu_append(mut ui.text, "System default")
-                } else if dev.playback_count == 0u64 {
-                    if dev.null_fallback {
-                        menu_append(mut ui.text, "Null output")
-                    } else {
-                        menu_append(mut ui.text, "No playback device")
-                    }
-                } else {
-                    if dev.playback_default != "" {
-                        menu_append(mut ui.text, dev.playback_default)
-                    } else {
-                        menu_append(mut ui.text, "Default output")
-                    }
-                    if dev.playback_count > 1u64 {
-                        menu_append(mut ui.text, " (+")
-                        menu_number(mut ui.text, dev.playback_count - 1u64)
-                        menu_append(mut ui.text, ")")
-                    }
-                }
-                menu_text(mut ui, ts_small(u), cells.control, ALIGN_LEFT, col_ink_muted(), true)
-            }
-            if menu_row_shown(mut ui, mut rows) {
-                let cells = menu_setting_row(mut ui, mut f, "Input")
-                menu_probe(mut ui, "Input", cells.control)
-                list.clear(mut ui.text)
-                if !dev.probed {
-                    menu_append(mut ui.text, "System default")
-                } else if dev.capture_count == 0u64 {
-                    menu_append(mut ui.text, "No capture device")
-                } else {
-                    if dev.capture_default != "" {
-                        menu_append(mut ui.text, dev.capture_default)
-                    } else {
-                        menu_append(mut ui.text, "Default input")
-                    }
-                    if dev.capture_count > 1u64 {
-                        menu_append(mut ui.text, " (+")
-                        menu_number(mut ui.text, dev.capture_count - 1u64)
-                        menu_append(mut ui.text, ")")
                     }
                 }
                 menu_text(mut ui, ts_small(u), cells.control, ALIGN_LEFT, col_ink_muted(), true)
@@ -4905,6 +4926,19 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
     if let Some(e) = edit {
         return EditDesktopSettings(e)
     }
+    if let Some(side) = picker {
+        let e = match side {
+            OutputSide => menu_device_current(model.audio_devices.playback),
+            InputSide => menu_device_current(model.audio_devices.capture),
+        }
+        ui.device_sheet = Some(side)
+        ui.device_pick = e
+        ui.first_row = 0u64
+        ui.focus = 0u64
+        ui.armed = 0u64
+        // Opening the picker lists the devices again, so one plugged in since shows.
+        return RefreshAudioDevices
+    }
     if let Some(size) = sized {
         return SizeWindow(size.width, size.height)
     }
@@ -4925,6 +4959,404 @@ fn menu_rows_in(height: f32, row_h: f32) -> u64 noalloc {
         (float.to_int(float.floor((height + 0.5f32) / row_h)) : Result[u64, FloatError]),
         0u64,
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audio devices
+// ---------------------------------------------------------------------------------------------
+const DEVICE_ROW_H: f32 = 40.0f32
+
+/// The picker lists at most this many rows at once and pages the rest.
+const DEVICE_ROWS_MAX: u64 = 8u64
+
+/// The pick that keeps an endpoint as it is.
+fn menu_device_current(e: AudioEndpointList) -> DevicePick noalloc {
+    if e.chosen == "" {
+        PickSystem
+    } else {
+        PickKept
+    }
+}
+
+/// The word a chosen endpoint's state shows beside it; empty when it is in use as chosen.
+fn menu_endpoint_tag(status: AudioEndpointStatus) -> String noalloc {
+    match status {
+        EndpointSystem | EndpointReady => "",
+        EndpointNotConnected => "NOT CONNECTED",
+        EndpointLost => "UNPLUGGED",
+        EndpointUnavailable => "UNAVAILABLE",
+    }
+}
+
+fn menu_endpoint_tag_colour(status: AudioEndpointStatus) -> ui_im.Color noalloc {
+    match status {
+        EndpointNotConnected | EndpointLost => col_red_deep(),
+        _ => col_ink_muted(),
+    }
+}
+
+/// Appends " (n)" when another listed device has the same name as device `i`, n counting from 1
+/// in list order, so two identical headsets read apart.
+fn menu_device_ordinal(mut out: Bytes, names: List[String], i: u64) {
+    let mut twins = 0u64
+    let mut ordinal = 0u64
+    for j in 0u64 .. list.len(names) {
+        if names[j] == names[i] {
+            twins += 1u64
+            if j <= i {
+                ordinal += 1u64
+            }
+        }
+    }
+    if twins > 1u64 {
+        menu_append(mut out, " (")
+        menu_number(mut out, ordinal)
+        menu_append(mut out, ")")
+    }
+}
+
+/// Draws device `i`'s name in `bounds`, eliding the name but never its " (n)".
+fn menu_device_text(
+    mut ui: LobbyOverlay,
+    st: TextStyle,
+    bounds: ui_im.Rect,
+    names: List[String],
+    i: u64,
+    color: ui_im.Color,
+) {
+    list.clear(mut ui.text)
+    menu_device_ordinal(mut ui.text, names, i)
+    let suffix_w = text_width(ui.face, st, ui.text)
+    list.clear(mut ui.text)
+    if names[i] == "" {
+        menu_append(mut ui.text, "Unnamed device")
+    } else {
+        menu_append(mut ui.text, names[i])
+    }
+    menu_fit(mut ui, st, std.float.max_f32(bounds.w - suffix_w, 0.0f32), true)
+    menu_device_ordinal(mut ui.text, names, i)
+    menu_text(mut ui, st, bounds, ALIGN_LEFT, color, true)
+}
+
+/// Draws "System default", with the device the system uses now when it is listed.
+fn menu_system_default_text(
+    mut ui: LobbyOverlay,
+    st: TextStyle,
+    bounds: ui_im.Rect,
+    e: AudioEndpointList,
+    color: ui_im.Color,
+) {
+    list.clear(mut ui.text)
+    menu_append(mut ui.text, "System default")
+    if let Some(i) = e.default_at {
+        if i < list.len(e.names) && e.names[i] != "" {
+            menu_append(mut ui.text, " · ")
+            menu_append(mut ui.text, e.names[i])
+        }
+    }
+    menu_text(mut ui, st, bounds, ALIGN_LEFT, color, true)
+}
+
+/// Draws what an endpoint uses now: the system default, or the chosen device under the name it
+/// is listed by, or as saved when it is not listed.
+fn menu_endpoint_text(
+    mut ui: LobbyOverlay,
+    st: TextStyle,
+    bounds: ui_im.Rect,
+    e: AudioEndpointList,
+    color: ui_im.Color,
+) {
+    if e.chosen == "" {
+        menu_system_default_text(mut ui, st, bounds, e, color)
+    } else if let Some(i) = e.chosen_at {
+        if i < list.len(e.names) {
+            menu_device_text(mut ui, st, bounds, e.names, i, color)
+        } else {
+            menu_name(mut ui, st, bounds, e.chosen, ALIGN_LEFT, color)
+        }
+    } else {
+        menu_name(mut ui, st, bounds, e.chosen, ALIGN_LEFT, color)
+    }
+}
+
+/// Draws `tag` right-aligned in `r` in caption type and returns what is left of `r` to its left.
+fn menu_tag_right(
+    mut ui: LobbyOverlay,
+    r: ui_im.Rect,
+    tag: String,
+    color: ui_im.Color,
+) -> ui_im.Rect {
+    if tag == "" {
+        return r
+    }
+    let u = ui.u
+    let tw = px(str_width(ui.face, ts_caption(u), tag)) + 1.0f32
+    let (left, right) = menu_split_right(r, std.float.min_f32(tw, r.w), us(u, 12.0f32))
+    menu_label(mut ui, ts_caption(u), right, tag, ALIGN_RIGHT, color)
+    left
+}
+
+/// A Devices row: the endpoint in use and its state. Pressing it opens the picker.
+fn menu_device_row(
+    mut ui: LobbyOverlay,
+    mut f: Flow,
+    label: String,
+    e: AudioEndpointList,
+    probed: bool,
+) -> bool {
+    let u = ui.u
+    let cells = menu_setting_row(mut ui, mut f, label)
+    let id = menu_next_control(mut ui)
+    let r = snap_rect(menu_band(cells.control, us(u, CONTROL_H)))
+    menu_probe(mut ui, label, r)
+    let hit = menu_activate(mut ui, id, r, probed)
+    if probed && menu_hovered(ui, r) {
+        ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(col_ink(), 20u8))
+    }
+    let edge = if probed {
+        col_ink()
+    } else {
+        col_ink_muted()
+    }
+    draw_frame(mut ui.ctx, r, rule_px(u), edge)
+    let inner = menu_inset_x(r, us(u, 10.0f32))
+    let (body, caret) = menu_split_right(inner, us(u, 12.0f32), us(u, 8.0f32))
+    menu_label(mut ui, ts_small(u), caret, "↓", ALIGN_RIGHT, edge)
+    let text = if probed {
+        menu_tag_right(
+            mut ui,
+            body,
+            menu_endpoint_tag(e.status),
+            menu_endpoint_tag_colour(e.status),
+        )
+    } else {
+        body
+    }
+    if probed {
+        menu_endpoint_text(mut ui, ts_body(u), text, e, col_ink())
+    } else {
+        menu_label(mut ui, ts_body(u), text, "Listing devices…", ALIGN_LEFT, col_ink_muted())
+    }
+    menu_focus_ring(mut ui, id, r)
+    hit
+}
+
+/// What picker row `row` picks: the system default first, then the chosen device when it is not
+/// listed, then the listed devices. The listed chosen device keeps the choice.
+fn menu_device_row_pick(e: AudioEndpointList, kept: bool, row: u64) -> DevicePick noalloc {
+    if row == 0u64 {
+        return PickSystem
+    }
+    if kept && row == 1u64 {
+        return PickKept
+    }
+    let i = row - 1u64 - menu_bool_index(kept)
+    if e.chosen != "" && e.chosen_at == Some(i) {
+        PickKept
+    } else {
+        PickListed(i)
+    }
+}
+
+/// One picker row: a square mark, the device and its tag. Returns whether it was chosen.
+fn menu_device_option(
+    mut ui: LobbyOverlay,
+    bounds: ui_im.Rect,
+    e: AudioEndpointList,
+    kept: bool,
+    row: u64,
+    selected: bool,
+) -> bool {
+    let u = ui.u
+    let id = menu_next_control(mut ui)
+    let r = snap_rect(bounds)
+    let listed = row - order.min(row, 1u64 + menu_bool_index(kept))
+    if row == 0u64 {
+        menu_probe(mut ui, "System default", r)
+    } else if kept && row == 1u64 {
+        menu_probe(mut ui, e.chosen, r)
+    } else {
+        menu_probe(mut ui, e.names[listed], r)
+    }
+    let hit = menu_activate(mut ui, id, r, true)
+    if selected {
+        ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(col_ink(), 28u8))
+    } else if menu_hovered(ui, r) {
+        ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(col_ink(), 14u8))
+    }
+    let t = rule_px(u)
+    let mark_w = us(u, 14.0f32)
+    let mark = snap_rect(ui_im.rect(
+        r.x + us(u, 8.0f32),
+        px(r.y + (r.h - mark_w) * 0.5f32),
+        mark_w,
+        mark_w,
+    ))
+    draw_frame(mut ui.ctx, mark, t, col_ink())
+    if selected {
+        let d = us(u, 4.0f32)
+        ui_im.draw.rect_filled(
+            mut ui.ctx,
+            ui_im.rect(mark.x + d, mark.y + d, mark.w - 2.0f32 * d, mark.h - 2.0f32 * d),
+            col_ink(),
+        )
+    }
+    let x0 = mark.x + mark.w + us(u, 12.0f32)
+    let body = ui_im.rect(x0, r.y, r.x + r.w - us(u, 8.0f32) - x0, r.h)
+    let current = row != 0u64 && menu_device_row_pick(e, kept, row) == PickKept
+        || row == 0u64 && e.chosen == ""
+    let (tag, tag_col) = if current {
+        let word = menu_endpoint_tag(e.status)
+        if word == "" {
+            ("IN USE", col_ink_muted())
+        } else {
+            (word, menu_endpoint_tag_colour(e.status))
+        }
+    } else if row != 0u64 && !(kept && row == 1u64) && e.default_at == Some(listed) {
+        ("DEFAULT", col_ink_muted())
+    } else {
+        ("", col_ink_muted())
+    }
+    let text = menu_tag_right(mut ui, body, tag, tag_col)
+    if row == 0u64 {
+        menu_system_default_text(mut ui, ts_body(u), text, e, col_ink())
+    } else if kept && row == 1u64 {
+        menu_name(mut ui, ts_body(u), text, e.chosen, ALIGN_LEFT, col_ink())
+    } else {
+        menu_device_text(mut ui, ts_body(u), text, e.names, listed, col_ink())
+    }
+    menu_hline(mut ui, r.x, r.y + r.h - t, r.w)
+    menu_focus_ring(mut ui, id, r)
+    hit
+}
+
+/// The device picker over the Audio tab. Choosing a row only stages it; Apply hands the shell
+/// the pick, Cancel or Escape leaves the endpoint as it was.
+fn menu_device_sheet(
+    mut ui: LobbyOverlay,
+    model: LobbyOverlayModel,
+    vw: f32,
+    vh: f32,
+) -> LobbyAction {
+    let Some(side) = ui.device_sheet else {
+        return LobbyIdle
+    }
+    match side {
+        OutputSide => menu_device_sheet_in(mut ui, side, model.audio_devices.playback, vw, vh),
+        InputSide => menu_device_sheet_in(mut ui, side, model.audio_devices.capture, vw, vh),
+    }
+}
+
+fn menu_close_device_sheet(mut ui: LobbyOverlay) {
+    ui.device_sheet = None
+    ui.first_row = 0u64
+    ui.focus = 0u64
+    ui.armed = 0u64
+    ui.keyboard = false
+}
+
+fn menu_device_sheet_in(
+    mut ui: LobbyOverlay,
+    side: AudioSide,
+    e: AudioEndpointList,
+    vw: f32,
+    vh: f32,
+) -> LobbyAction {
+    menu_scrim(mut ui, vw, vh)
+    let u = ui.u
+    let kept = e.chosen != "" && option.is_none(e.chosen_at)
+    let total = 1u64 + menu_bool_index(kept) + list.len(e.names)
+    let fixed = MODAL_HEAD_H + 8.0f32 + LINE_SMALL + 16.0f32 + BUTTON_H
+    let free = (vh - 2.0f32 * us(u, 16.0f32)) / u - 48.0f32 - fixed
+    let room = order.min(
+        order.min(total, order.max(1u64, menu_rows_in(free, DEVICE_ROW_H))),
+        DEVICE_ROWS_MAX,
+    )
+    let content = fixed + ui_im.f32_of(room) * DEVICE_ROW_H
+    let (f0, fill) = menu_modal_w(mut ui, vw, vh, content, 560.0f32)
+    let mut f = f0
+    let (heading, line) = match side {
+        OutputSide => ("Output device", "Game sound and voice play here."),
+        InputSide => ("Microphone", "It opens only while you talk or use open mic."),
+    }
+    menu_modal_head(mut ui, mut f, "AUDIO", heading, line)
+    flow_gap(mut f, us(u, 8.0f32))
+    let last = total - room
+    let list_box = ui_im.rect(f.x, f.y, f.w, us(u, DEVICE_ROW_H) * ui_im.f32_of(room))
+    if ui_im.rect_contains(list_box, ui.ctx.input.pointer) {
+        if float.lt(ui.ctx.input.scroll_delta.y, 0.0f32) {
+            ui.first_row += 1u64
+        } else if float.gt(ui.ctx.input.scroll_delta.y, 0.0f32) {
+            ui.first_row -= order.min(ui.first_row, 1u64)
+        }
+    }
+    ui.first_row = order.min(ui.first_row, last)
+    ui.list_more_above = ui.first_row > 0u64
+    ui.list_more_below = ui.first_row < last
+    ui.list_first = ui.next_id + 1u64
+    for k in 0u64 .. room {
+        let row = ui.first_row + k
+        let pick = menu_device_row_pick(e, kept, row)
+        let r = flow_row(mut f, us(u, DEVICE_ROW_H))
+        if menu_device_option(mut ui, r, e, kept, row, pick == ui.device_pick) {
+            ui.device_pick = pick
+        }
+    }
+    ui.list_last = ui.next_id
+    let more = flow_row(mut f, us(u, LINE_SMALL))
+    if ui.list_more_below || ui.list_more_above {
+        list.clear(mut ui.text)
+        if ui.list_more_below {
+            menu_number(mut ui.text, last - ui.first_row)
+            menu_append(mut ui.text, " more below")
+        } else {
+            menu_number(mut ui.text, ui.first_row)
+            menu_append(mut ui.text, " more above")
+        }
+        menu_text(mut ui, ts_small(u), more, ALIGN_LEFT, col_ink_muted(), false)
+    }
+    flow_gap(mut f, us(u, 16.0f32))
+    let buttons = flow_row(mut f, us(u, BUTTON_H))
+    let gap = us(u, 8.0f32)
+    let refresh = menu_button(
+        mut ui,
+        menu_column(buttons, 0u64, 3u64, gap),
+        "Refresh",
+        Secondary,
+        true,
+    )
+    let cancel = menu_button(
+        mut ui,
+        menu_column(buttons, 1u64, 3u64, gap),
+        "Cancel",
+        Secondary,
+        true,
+    )
+    let retry = e.status == EndpointNotConnected || e.status == EndpointLost
+    let changed = ui.device_pick != menu_device_current(e) || retry
+    let apply = menu_button(
+        mut ui,
+        menu_column(buttons, 2u64, 3u64, gap),
+        "Apply",
+        Primary,
+        changed,
+    )
+    menu_close_sheet(mut ui, f, fill, vh)
+    if apply || (changed && menu_enter(ui)) {
+        let pick = ui.device_pick
+        menu_close_device_sheet(mut ui)
+        return ChooseAudioDevice(side, pick)
+    }
+    if cancel || ui.ctx.input.key_escape {
+        menu_close_device_sheet(mut ui)
+        return LobbyIdle
+    }
+    if refresh {
+        // A listed index may move once the list changes; keep the endpoint as it is instead.
+        ui.device_pick = menu_device_current(e)
+        return RefreshAudioDevices
+    }
+    LobbyIdle
 }
 
 /// The two team plates as the HUD and map will paint them under the chosen palette.
@@ -7225,6 +7657,7 @@ fn menu_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
         ui.dragging_volume = None
         ui.settings_open = false
         ui.controls_query = no_controls_query()
+        ui.device_sheet = None
         ui.squads_open = false
         // A failure's Update button opens the sheet over the lobby it returns to.
         if key > 3u8 {
@@ -7312,6 +7745,8 @@ pub fn menu_frame(
     }
     let action = if let Some(seconds) = trial {
         menu_display_trial(mut ui, seconds, width, height)
+    } else if ui.settings_open && settings_host && option.is_some(ui.device_sheet) {
+        menu_device_sheet(mut ui, model, width, height)
     } else if ui.settings_open && settings_host {
         menu_settings(mut ui, model, width, height)
     } else if ui.room_sheet == PracticeSetup && in_lobby {

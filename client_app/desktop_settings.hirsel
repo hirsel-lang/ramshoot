@@ -67,6 +67,189 @@ fn save_window_size(config: Dir, size: WindowSize) -> Result[(), String] waits {
     }
 }
 
+const AUDIO_DEVICES_FILE: String = "audio_devices"
+
+const AUDIO_DEVICES_RECORD: u32 = 0x01564441u32
+
+/// Magic, then per side a kind byte and, for a chosen device, its length-prefixed ID and name.
+const AUDIO_DEVICES_MAX_BYTES: u64 = 4u64 + 2u64 * (3u64 + 2u64 * miniaudio.MAX_DEVICE_NAME_BYTES)
+
+/// The output or microphone the player chose: the host default, or one device by the host's ID
+/// for it and the name it was listed under. The ID stays in this file and the audio bridge; it is
+/// never shown, logged or sent.
+type DeviceChoice = SystemDevice | NamedDevice(String, String)
+
+type AudioChoices {
+    output: DeviceChoice,
+    input: DeviceChoice,
+}
+
+fn system_audio_choices() -> AudioChoices {
+    AudioChoices(output: SystemDevice, input: SystemDevice)
+}
+
+fn clone_device_choice(c: DeviceChoice) -> DeviceChoice {
+    match c {
+        SystemDevice => SystemDevice,
+        NamedDevice(id, name) => NamedDevice(clone(id), clone(name)),
+    }
+}
+
+fn clone_audio_choices(c: AudioChoices) -> AudioChoices {
+    AudioChoices(output: clone_device_choice(c.output), input: clone_device_choice(c.input))
+}
+
+fn device_choice_name(c: DeviceChoice) -> String {
+    match c {
+        SystemDevice => "",
+        NamedDevice(_, name) => clone(name),
+    }
+}
+
+fn put_choice_text(mut raw: Bytes, text: String) {
+    let b = string.as_bytes(text)
+    list.push(mut raw, (int.narrow(list.len(b)) : u8))
+    for i in 0u64 .. list.len(b) {
+        list.push(mut raw, b[i])
+    }
+}
+
+fn encode_device_choice(mut raw: Bytes, c: DeviceChoice) {
+    match c {
+        SystemDevice => list.push(mut raw, 0u8),
+        NamedDevice(id, name) => {
+            list.push(mut raw, 1u8)
+            put_choice_text(mut raw, id)
+            put_choice_text(mut raw, name)
+        },
+    }
+}
+
+fn valid_device_choice(c: DeviceChoice) -> bool {
+    match c {
+        SystemDevice => true,
+        NamedDevice(id, name) => {
+            let n = list.len(string.as_bytes(id))
+            n > 0u64
+                && n <= miniaudio.MAX_DEVICE_NAME_BYTES
+                && list.len(string.as_bytes(name)) <= miniaudio.MAX_DEVICE_NAME_BYTES
+        },
+    }
+}
+
+/// Reads one length-prefixed UTF-8 text at `at`, moving `at` past it.
+fn take_choice_text(raw: Bytes, mut at: u64) -> Option[String] {
+    if at >= list.len(raw) {
+        return None
+    }
+    let n: u64 = int.widen(raw[at])
+    if n > miniaudio.MAX_DEVICE_NAME_BYTES || at + 1u64 + n > list.len(raw) {
+        return None
+    }
+    let start = at + 1u64
+    at = start + n
+    match string.from_utf8(clone(list.slice(raw, start, at))) {
+        Ok(take text) => Some(take text),
+        Error(_) => None,
+    }
+}
+
+fn take_device_choice(raw: Bytes, mut at: u64) -> Option[DeviceChoice] {
+    if at >= list.len(raw) {
+        return None
+    }
+    let kind = raw[at]
+    at += 1u64
+    if kind == 0u8 {
+        return Some(SystemDevice)
+    }
+    if kind != 1u8 {
+        return None
+    }
+    let Some(take id) = take_choice_text(raw, mut at) else {
+        return None
+    }
+    if id == "" {
+        return None
+    }
+    let Some(take name) = take_choice_text(raw, mut at) else {
+        return None
+    }
+    Some(NamedDevice(take id, take name))
+}
+
+fn encode_audio_choices(mut raw: Bytes, c: AudioChoices) {
+    list.put_word_le(mut raw, AUDIO_DEVICES_RECORD)
+    encode_device_choice(mut raw, c.output)
+    encode_device_choice(mut raw, c.input)
+}
+
+/// Record layout: the u32 magic, then the output and the microphone, each a kind byte (0 the
+/// system default, 1 a chosen device followed by its ID and name, each a length byte and at most
+/// `MAX_DEVICE_NAME_BYTES` of UTF-8, the ID never empty). Anything else, trailing bytes
+/// included, is refused.
+fn decode_audio_choices(raw: Bytes) -> Option[AudioChoices] {
+    if list.len(raw) < 4u64 || (list.word_le(raw, 0u64) : u32) != AUDIO_DEVICES_RECORD {
+        return None
+    }
+    let mut at = 4u64
+    let Some(take output) = take_device_choice(raw, mut at) else {
+        return None
+    }
+    let Some(take input) = take_device_choice(raw, mut at) else {
+        return None
+    }
+    if at != list.len(raw) {
+        return None
+    }
+    Some(AudioChoices(output: take output, input: take input))
+}
+
+/// The saved output and microphone, or the system defaults with a notice when the record cannot
+/// be read. A refused record is never guessed at: both sides fall back to the system default and
+/// the player is told.
+fn load_audio_choices(config: Dir) -> (AudioChoices, String) waits {
+    let mut raw: Bytes = list.with_capacity(AUDIO_DEVICES_MAX_BYTES)
+    match std.file.read_bounded(config, mut raw, AUDIO_DEVICES_FILE, AUDIO_DEVICES_MAX_BYTES) {
+        Error(ReadError(Io(NotFound))) => return (system_audio_choices(), ""),
+        Error(
+            TooLarge(_),
+        ) => return (
+            system_audio_choices(),
+            "Unsupported saved audio devices; using the system default.",
+        ),
+        Error(
+            _,
+        ) => return (
+            system_audio_choices(),
+            "Could not read the saved audio devices; using the system default.",
+        ),
+        Ok(_) => {},
+    }
+    match decode_audio_choices(raw) {
+        Some(take choices) => (take choices, ""),
+        None => (
+            system_audio_choices(),
+            "Unsupported saved audio devices; using the system default.",
+        ),
+    }
+}
+
+fn save_audio_choices(config: Dir, c: AudioChoices) -> Result[(), String] waits {
+    if !valid_device_choice(c.output) || !valid_device_choice(c.input) {
+        return Error("The audio device choice is out of range.")
+    }
+    let mut raw: Bytes = list.with_capacity(AUDIO_DEVICES_MAX_BYTES)
+    encode_audio_choices(mut raw, c)
+    match std.file.replace(config, AUDIO_DEVICES_FILE, raw) {
+        Ok(()) => Ok(()),
+        Error(NotReplaced(_)) => Error("Could not save the audio devices."),
+        Error(
+            Unsynced(_),
+        ) => Error("Audio devices were replaced, but the save could not be synced."),
+    }
+}
+
 const BUILD_VERSION_FILE: String = "VERSION"
 
 /// The longest release tag the menu shows. Release tags are far shorter.
@@ -214,6 +397,9 @@ type DesktopSettingsStartup {
     dir: Dir,
     /// The windowed size the player last left the window at.
     window: WindowSize,
+    /// The output and microphone the player chose, kept apart from the settings record.
+    devices: AudioChoices,
+    devices_notice: String,
 }
 
 type DesktopSettingsSaver {
