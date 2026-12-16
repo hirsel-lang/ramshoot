@@ -196,6 +196,33 @@ It mixes 48 kHz stereo SFX with HRTF, exact `L0`/AND-mip occlusion, and `A8` lis
 LACE. The client mixes squad voice as dry radio and spatializes proximity voice. The `P8`
 12 kb/s target remains part of the audio design.
 
+### 3.7 Supply packs
+
+Every map has ten neutral supply packs out at once, one per route (`server/supplies.hirsel`).
+Even routes hold an ochre ammo case, odd routes a pale bandage roll, and route / 2 is the flag
+the route feeds. Each route has three authored stands (`conquest_map.supply_site`).
+
+- **Pickup.** An alive soldier on foot takes a pack by walking over it: within 1 m horizontally,
+  feet 0.35 m below to 0.55 m above it, and nothing solid on the line to it. Bots pick packs up
+  the same way but never path to them. A pack is taken only when it gives something. The dead,
+  the downed, vehicle crews, and anyone behind a wall or on another floor leave it. When several
+  soldiers stand over one pack, the nearest takes it, then the lowest slot. A soldier takes at
+  most one pack per 0.25 s.
+- **Gain.** A bandage roll gives +1 bandage, up to the class's starting count, and never heals
+  by itself. An ammo case gives one primary magazine of reserve, capped at the weapon's reserve
+  maximum. With the primary full, the case fills the sidearm instead. Cases give no gadgets and
+  no reload. Engineer ammo boxes and medics keep their roles.
+- **Rotation.** A taken pack's route goes dark for 18 s of game time, then returns at another
+  stand. Each route draws from a seeded bag of its three stands, without replacement, and never
+  returns to the stand it just left. A pack whose ground is destroyed goes dark, and the route
+  skips stands that have no support. Packs never float.
+- **Wire.** `SupportView.supplies` sends two bits per route (0 = none, else 1 + stand) for live
+  packs within 60 m of the viewer. The collector alone receives a 3-byte gain block
+  (sequence, kind, amount) for 2 s, so one lost snapshot does not lose it. Reserve ammo rides
+  the aim footer, so pickups and box refills reach the client. The HUD marks usable packs
+  within 25 m and shows a 2.5 s "+N AMMO" or "+N BANDAGE" confirmation once per sequence.
+  Joining or repeated snapshots never show one.
+
 ---
 
 ## 4. Performance, memory, and wire budgets

@@ -1,0 +1,232 @@
+// A socketless match on the real map at `hz`, with soldiers 0..2 present, alive assault riflemen
+// on team A, and every route stocked by one supply step.
+fn supply_fixture(hz: u32) -> MatchServer {
+    let mut cfg = default_test_server_cfg(14266u64, 0x14266c01u64, false)
+    cfg.tick_hz = hz
+    let Ok(take opened) = new_match_core(cfg, 0u64) else {
+        fail("supply core")
+    }
+    let mut srv = take opened
+    for pid in 0u64 .. 3u64 {
+        place_admitted_player(mut srv, pid, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+        srv.peers[pid].active = true
+    }
+    supply_step(mut srv)
+    take srv
+}
+
+fn supply_step(mut srv: MatchServer) {
+    step_supplies(mut srv)
+    srv.server_tick += 1u32
+}
+
+// Stands `pid` with its feet at `p`, out of the way of every other route's pack.
+fn supply_stand(mut srv: MatchServer, pid: u64, p: math3d.Vec3) {
+    game_rules.set_player_position(mut srv.rules, pid, p.x, p.y, p.z)
+}
+
+fn supply_park(mut srv: MatchServer, pid: u64) {
+    // Over the map's west edge strip, far from every authored stand.
+    game_rules.set_player_position(mut srv.rules, pid, 1.0f32, 4.0f32, 1.0f32)
+}
+
+fn supply_live_point(srv: MatchServer, route: u64) -> Result[math3d.Vec3, String] {
+    require(srv.supplies.live[route], "the route's pack must be out")?
+    Ok(supply_site_point(srv.spec.map_id, route, srv.supplies.site[route]))
+}
+
+// Law: a route walks seeded bags of its three sites. Each run of three placements from a fresh
+// bag holds every site once, and no placement repeats the one before it, across bag boundaries
+// too. Different seeds open on different sites (the shuffle is not a fixed order).
+@test
+fn law_supply_routes_draw_each_site_once_per_bag_and_never_repeat() -> Result[(), String] {
+    let mut first_seen = [false; 3]
+    for seed in 0u64 .. 48u64 {
+        let mut st = new_supply_state(int.wrapping_mul(seed, 0x2545f4914f6cdd1du64))
+        for route in 0u64 .. SUPPLY_ROUTES {
+            let mut bag = [false; 3]
+            for n in 0u64 .. 15u64 {
+                let s = supply_draw(mut st, route)
+                require(s < 3u8, "a draw must name one of the three sites")?
+                require(s != st.site[route], "a route must never return to the site it just left")?
+                if n == 0u64 {
+                    first_seen[int.widen(s)] = true
+                }
+                if n % 3u64 == 0u64 {
+                    bag = [false; 3]
+                }
+                require(!bag[int.widen(s)], "a bag must hold each site once")?
+                bag[int.widen(s)] = true
+                st.site[route] = s
+            }
+        }
+    }
+    require(first_seen[0] && first_seen[1] && first_seen[2], "seeds must open routes on every site")
+}
+
+// Law: at 60 and 120 Hz a pickup darkens its route for exactly 18 s of ticks, after which the pack
+// returns at another site of the same route on solid, clear ground. A pack whose ground is blown
+// away goes dark instead of floating and comes back only at a usable site.
+@test
+fn law_supply_pack_restocks_after_18_seconds_elsewhere_and_never_floats() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut srv = supply_fixture(hz)
+        for route in 0u64 .. SUPPLY_ROUTES {
+            let p = supply_live_point(srv, route)?
+            require(
+                supply_site_usable(srv.map.world, p),
+                "a stocked pack must stand on usable ground",
+            )?
+        }
+        for pid in 1u64 .. 3u64 {
+            supply_park(mut srv, pid)
+        }
+        // Route 0 (ammo): soldier 0, out of rifle reserve, walks over it.
+        srv.rules.weapons.primary_reserve[0] = 0u16
+        let left = srv.supplies.site[0]
+        let pack = supply_live_point(srv, 0u64)?
+        supply_stand(mut srv, 0u64, pack)
+        supply_step(mut srv)
+        require(!srv.supplies.live[0], "the taken pack must go dark")?
+        supply_park(mut srv, 0u64)
+        let dark: u64 = 18u64 * int.widen(hz)
+        for _ in 1u64 .. dark {
+            supply_step(mut srv)
+            require(!srv.supplies.live[0], "the route must stay dark for the whole 18 s")?
+        }
+        supply_step(mut srv)
+        require(srv.supplies.live[0], "the route must restock 18 s after the pickup")?
+        require(srv.supplies.site[0] != left, "the pack must return at another site")?
+        // Route 2 (ammo): its ground is blown out from under it.
+        let s2 = srv.supplies.site[2]
+        let p2 = supply_live_point(srv, 2u64)?
+        let vx = conquest_map.meters_to_voxel_floor(p2.x)
+        let vy = conquest_map.meters_to_voxel_floor(p2.y - 0.02f32)
+        let vz = conquest_map.meters_to_voxel_floor(p2.z)
+        require(
+            voxel.world_set_voxel(mut srv.map.world, vx, vy, vz, voxel.MAT_AIR),
+            "the law must carve under the pack",
+        )?
+        supply_step(mut srv)
+        require(!srv.supplies.live[2], "a pack with no ground under it must go dark")?
+        for _ in 0u64 .. dark {
+            supply_step(mut srv)
+        }
+        require(srv.supplies.live[2], "the route must restock at another site")?
+        require(srv.supplies.site[2] != s2, "the route must skip the destroyed site")?
+        require(
+            supply_site_usable(srv.map.world, supply_live_point(srv, 2u64)?),
+            "the restocked pack must stand on usable ground",
+        )?
+    }
+    Ok(())
+}
+
+// Law: only an alive soldier on foot, with a clear line to the pack and something to gain, takes
+// it. Full, dead, downed, seated, walled-off, upstairs and downstairs soldiers standing within the
+// pickup reach leave it in place; the same soldier at the same spot takes it once nothing stands
+// in the way, and gets exactly one rifle magazine, reported to them alone until the gain window
+// ends. Two soldiers equally near: the lower slot takes it; a nearer one beats a lower slot.
+@test
+fn law_supply_pickup_denials_contention_and_gain_report() -> Result[(), String] {
+    let mut srv = supply_fixture(60u32)
+    for pid in 0u64 .. 3u64 {
+        supply_park(mut srv, pid)
+    }
+    let p = supply_live_point(srv, 0u64)?
+    // Within reach but one voxel beyond the pack's own, so a wall fits between them.
+    let spot = math3d.vec3.new(p.x + 0.9f32, p.y, p.z)
+    // Full reserves give nothing.
+    supply_stand(mut srv, 0u64, spot)
+    supply_step(mut srv)
+    require(srv.supplies.live[0], "a soldier with full reserves must leave the pack")?
+    srv.rules.weapons.primary_reserve[0] = 0u16
+    for life in [game_rules.LIFE_DEAD, game_rules.LIFE_DOWNED] {
+        srv.rules.combatants.life_state[0] = life
+        supply_step(mut srv)
+        require(srv.supplies.live[0], "a dead or downed soldier must not take a pack")?
+    }
+    srv.rules.combatants.life_state[0] = game_rules.LIFE_ALIVE
+    require(
+        vehicles.enter_seat(mut srv.battlefield, 0u32, 0u16, 0u64) == Seated,
+        "the law must seat soldier 0",
+    )?
+    supply_step(mut srv)
+    require(srv.supplies.live[0], "a seated soldier must not take a pack")?
+    let _ = vehicles.exit_seat(mut srv.battlefield, 0u16)
+    for dy in [1.5f32, -1.0f32] {
+        supply_stand(mut srv, 0u64, math3d.vec3.new(spot.x, p.y + dy, spot.z))
+        supply_step(mut srv)
+        require(srv.supplies.live[0], "a soldier a floor above or below must not take a pack")?
+    }
+    supply_stand(mut srv, 0u64, spot)
+    // A wall one voxel thick between the soldier and the pack, the soldier's own column open.
+    let wx = conquest_map.meters_to_voxel_floor(p.x + 0.5f32)
+    let vy = conquest_map.meters_to_voxel_floor(p.y + 0.1f32)
+    let vz = conquest_map.meters_to_voxel_floor(p.z)
+    for y in vy .. vy + 4i32 {
+        let _ = voxel.world_set_voxel(mut srv.map.world, wx + 1i32, y, vz, voxel.MAT_AIR)
+    }
+    for y in vy .. vy + 4i32 {
+        require(
+            voxel.world_set_voxel(mut srv.map.world, wx, y, vz, conquest_map.MAT_CONCRETE),
+            "the law must raise the wall",
+        )?
+    }
+    supply_step(mut srv)
+    require(srv.supplies.live[0], "a soldier behind a wall must not take a pack")?
+    for y in vy .. vy + 4i32 {
+        let _ = voxel.world_set_voxel(mut srv.map.world, wx, y, vz, voxel.MAT_AIR)
+    }
+    let at = srv.server_tick
+    supply_step(mut srv)
+    require(!srv.supplies.live[0], "the same soldier with nothing in the way must take it")?
+    // AR: one 30-round magazine into an empty reserve, the magazine in the rifle untouched.
+    require(srv.rules.weapons.primary_reserve[0] == 30u16, "a pack gives one rifle magazine")?
+    let Some(gain) = supply_gain_view(srv, 0u64) else {
+        return Error("the collector must be told of the gain")
+    }
+    require(
+        gain.kind == game_rules.SUPPLY_AMMO && !gain.sidearm && gain.amount == 30u8,
+        "the gain must report a 30-round rifle magazine",
+    )?
+    require(
+        option.is_none(supply_gain_view(srv, 1u64)) && option.is_none(supply_gain_view(srv, 2u64)),
+        "no one else may be told of the gain",
+    )?
+    let window: u32 = int.widen(game_rules.seconds_to_ticks(SUPPLY_GAIN_SHOW_S, 60u32))
+    srv.server_tick = at + window
+    require(option.is_none(supply_gain_view(srv, 0u64)), "the gain report must end after 2 s")?
+    // A slot's next occupant inherits no gain.
+    srv.server_tick = at + 1u32
+    require(option.is_some(supply_gain_view(srv, 0u64)), "the gain must still be sent")?
+    place_admitted_player(mut srv, 0u64, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    require(option.is_none(supply_gain_view(srv, 0u64)), "a new occupant must inherit no gain")?
+    supply_park(mut srv, 0u64)
+    srv.server_tick += 60u32
+    // Route 1 (bandage): soldiers 1 and 2, both short, mirror-equidistant. Slot 1 takes it.
+    let b = supply_live_point(srv, 1u64)?
+    srv.rules.combatants.bandages_left[1] = 1u8
+    srv.rules.combatants.bandages_left[2] = 1u8
+    supply_stand(mut srv, 1u64, math3d.vec3.new(b.x + 0.5f32, b.y, b.z))
+    supply_stand(mut srv, 2u64, math3d.vec3.new(b.x - 0.5f32, b.y, b.z))
+    supply_step(mut srv)
+    require(
+        !srv.supplies.live[1]
+            && srv.rules.combatants.bandages_left[1] == 2u8
+            && srv.rules.combatants.bandages_left[2] == 1u8,
+        "equally near soldiers: the lower slot alone must take the bandage",
+    )?
+    // Route 3 (bandage): soldier 2 nearer than soldier 1 takes it.
+    srv.server_tick += 60u32
+    let c = supply_live_point(srv, 3u64)?
+    supply_stand(mut srv, 1u64, math3d.vec3.new(c.x + 0.6f32, c.y, c.z))
+    supply_stand(mut srv, 2u64, math3d.vec3.new(c.x - 0.2f32, c.y, c.z))
+    supply_step(mut srv)
+    require(
+        !srv.supplies.live[3]
+            && srv.rules.combatants.bandages_left[1] == 2u8
+            && srv.rules.combatants.bandages_left[2] == 2u8,
+        "the nearer soldier must take the bandage over a lower slot",
+    )
+}

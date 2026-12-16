@@ -1,0 +1,361 @@
+// Supply packs: ten neutral packs per map, one per route. Even routes carry ammo, odd routes a
+// bandage; each route has three authored sites (`conquest_map.supply_site`). A route walks a seeded
+// shuffle of its sites without replacement and never reshuffles into the site it just left. After a
+// pickup (or when the ground under a pack is blown away) the route goes dark for SUPPLY_RESTOCK_S of
+// game time and returns at its next usable site. An alive soldier on foot takes a pack by moving over
+// it, only when it gives them something; on contention the nearest takes it, then the lowest slot.
+
+pub const SUPPLY_ROUTES: u64 = conquest_map.SUPPLY_ROUTE_COUNT
+
+pub const SUPPLY_SITES_PER_ROUTE: u64 = conquest_map.SUPPLY_SITES_PER_ROUTE
+
+const _: () = assert(SUPPLY_ROUTES == 10u64 && SUPPLY_SITES_PER_ROUTE == 3u64)
+
+// A route's site before its first stocking.
+const SUPPLY_SITE_NONE: u8 = 3u8
+
+pub const SUPPLY_RESTOCK_S: f32 = 18.0f32
+
+// Horizontal reach from the feet to a pack's centre that takes it.
+pub const SUPPLY_PICKUP_RADIUS_M: f32 = 1.0f32
+
+// Feet may stand this far below a pack's surface (a low step) or above it (a hop over it).
+pub const SUPPLY_PICKUP_BELOW_M: f32 = 0.35f32
+
+pub const SUPPLY_PICKUP_ABOVE_M: f32 = 0.55f32
+
+// Viewers see live packs this close (horizontally); farther packs are not sent.
+pub const SUPPLY_VIEW_RANGE_M: f32 = 60.0f32
+
+// The collector's snapshots carry the last gain this long, so a lost datagram does not lose it.
+pub const SUPPLY_GAIN_SHOW_S: f32 = 2.0f32
+
+// One soldier takes at most one pack per this gap, so each gain gets its own snapshots.
+pub const SUPPLY_PICKUP_GAP_S: f32 = 0.25f32
+
+// A pack needs this clear space above its site (half width, height): the ammo case's footprint,
+// inside the stand voxel.
+const SUPPLY_CLEAR_HALF_M: f32 = 0.22f32
+
+const SUPPLY_CLEAR_HEIGHT_M: f32 = 0.6f32
+
+// A draw tries this many sites before the route waits out another restock: five consecutive draws
+// from three-site bags always cover every site.
+const SUPPLY_DRAW_ATTEMPTS: u32 = 5u32
+
+const _: () = assert(SUPPLY_ROUTES * 2u64 <= 32u64)
+
+// The longest pickup line is about 1.3 m (1 m across, 0.4 m down to 0.85 m up).
+const SUPPLY_LINE_SAMPLES: i32 = 16i32
+
+pub type SupplyState: cross {
+    // Route r's current bag is order[3r .. 3r + 3]; pos[r] is the next index to draw.
+    order: Inline[u8, 30],
+    pos: Inline[u8, 10],
+    live: Inline[bool, 10],
+    // The site the route last stood at (live or not), or SUPPLY_SITE_NONE before its first.
+    site: Inline[u8, 10],
+    dark_ticks: Inline[u16, 10],
+    rng: Inline[u64, 10],
+    // Per soldier: the last gain and its sequence, the tick it stops being sent, and the first tick
+    // the soldier may take the next pack.
+    gain_seq: Inline[u8, 254],
+    gain_kind: Inline[u8, 254],
+    gain_sidearm: Inline[bool, 254],
+    gain_amount: Inline[u8, 254],
+    gain_until: Inline[u32, 254],
+    next_pickup: Inline[u32, 254],
+}
+
+pub fn supply_route_kind(route: u64) -> u8 noalloc {
+    if route % 2u64 == 0u64 {
+        game_rules.SUPPLY_AMMO
+    } else {
+        game_rules.SUPPLY_BANDAGE
+    }
+}
+
+fn supply_mix(x: u64) -> u64 noalloc {
+    let mut z = int.wrapping_add(x, 0x9e3779b97f4a7c15u64)
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+fn supply_next_rand(mut st: SupplyState, route: u64) -> u64 noalloc {
+    st.rng[route] = int.wrapping_add(st.rng[route], 0x9e3779b97f4a7c15u64)
+    supply_mix(st.rng[route])
+}
+
+// Every route starts dark with an empty bag, so the first step stocks all of them.
+pub fn new_supply_state(seed: u64) -> SupplyState noalloc {
+    let mut st = SupplyState(
+        order: [0u8; 30],
+        pos: [3u8; 10],
+        live: [false; 10],
+        site: [SUPPLY_SITE_NONE; 10],
+        dark_ticks: [0u16; 10],
+        rng: [0u64; 10],
+        gain_seq: [0u8; 254],
+        gain_kind: [0u8; 254],
+        gain_sidearm: [false; 254],
+        gain_amount: [0u8; 254],
+        gain_until: [0u32; 254],
+        next_pickup: [0u32; 254],
+    )
+    for r in 0u64 .. SUPPLY_ROUTES {
+        st.rng[r] = supply_mix(seed ^ int.wrapping_mul(r + 1u64, 0xd1b54a32d192ed03u64))
+    }
+    st
+}
+
+// A new occupant of a slot inherits no gain, sequence or pickup gap.
+pub fn reset_supply_gain(mut st: SupplyState, pid: u64) noalloc {
+    if pid < SERVER_MAX_PLAYERS {
+        st.gain_seq[pid] = 0u8
+        st.gain_kind[pid] = 0u8
+        st.gain_sidearm[pid] = false
+        st.gain_amount[pid] = 0u8
+        st.gain_until[pid] = 0u32
+        st.next_pickup[pid] = 0u32
+    }
+}
+
+// Refills route r's bag with a fresh shuffle whose first site is not the one it just left.
+fn supply_reshuffle(mut st: SupplyState, route: u64) noalloc {
+    let base = route * SUPPLY_SITES_PER_ROUTE
+    for k in 0u64 .. SUPPLY_SITES_PER_ROUTE {
+        st.order[base + k] = int.truncate(k)
+    }
+    let mut k = SUPPLY_SITES_PER_ROUTE - 1u64
+    while k > 0u64 {
+        let j = supply_next_rand(mut st, route) % (k + 1u64)
+        let t = st.order[base + k]
+        st.order[base + k] = st.order[base + j]
+        st.order[base + j] = t
+        k -= 1u64
+    }
+    if st.order[base] == st.site[route] {
+        let j = 1u64 + supply_next_rand(mut st, route) % (SUPPLY_SITES_PER_ROUTE - 1u64)
+        let t = st.order[base]
+        st.order[base] = st.order[base + j]
+        st.order[base + j] = t
+    }
+    st.pos[route] = 0u8
+}
+
+fn supply_draw(mut st: SupplyState, route: u64) -> u8 noalloc {
+    if int.widen(st.pos[route]) >= SUPPLY_SITES_PER_ROUTE {
+        supply_reshuffle(mut st, route)
+    }
+    let s = st.order[route * SUPPLY_SITES_PER_ROUTE + int.widen(st.pos[route])]
+    st.pos[route] += 1u8
+    s
+}
+
+// Where a pack at `site` of `route` stands: the middle of the authored stand voxel, whose clear
+// 3x3 footprint `conquest_map.supply_site` guarantees, on its supporting surface.
+pub fn supply_site_point(map_id: u8, route: u64, site: u8) -> math3d.Vec3 noalloc {
+    let corner = conquest_map.supply_site(map_id, route, int.widen(site))
+    let half = conquest_map.VOXEL_SIZE_M * 0.5f32
+    math3d.vec3.new(corner.x + half, corner.y, corner.z + half)
+}
+
+// A pack may stand at `p` while solid ground lies right under it and nothing fills its space.
+pub fn supply_site_usable(world: voxel.World, p: math3d.Vec3) -> bool noalloc {
+    if !voxel.world_is_solid(
+        world,
+        conquest_map.meters_to_voxel_floor(p.x),
+        conquest_map.meters_to_voxel_floor(p.y - 0.02f32),
+        conquest_map.meters_to_voxel_floor(p.z),
+    ) {
+        return false
+    }
+    let min = math3d.vec3.new(p.x - SUPPLY_CLEAR_HALF_M, p.y + 0.01f32, p.z - SUPPLY_CLEAR_HALF_M)
+    let max = math3d.vec3.new(
+        p.x + SUPPLY_CLEAR_HALF_M,
+        p.y + SUPPLY_CLEAR_HEIGHT_M,
+        p.z + SUPPLY_CLEAR_HALF_M,
+    )
+    !physics.voxel_collide.box_has_solid(
+        world,
+        conquest_map.VOXEL_SIZE_M,
+        math3d.Aabb(min: min, max: max),
+    )
+}
+
+// Places route r at its next usable site; with none usable it waits out another restock.
+fn supply_restock(
+    mut st: SupplyState,
+    world: voxel.World,
+    map_id: u8,
+    route: u64,
+    tick_hz: u32,
+) noalloc {
+    for _ in 0u32 .. SUPPLY_DRAW_ATTEMPTS {
+        let s = supply_draw(mut st, route)
+        if supply_site_usable(world, supply_site_point(map_id, route, s)) {
+            st.site[route] = s
+            st.live[route] = true
+            return
+        }
+    }
+    st.dark_ticks[route] = game_rules.seconds_to_ticks(SUPPLY_RESTOCK_S, tick_hz)
+}
+
+fn supply_go_dark(mut st: SupplyState, route: u64, tick_hz: u32) noalloc {
+    st.live[route] = false
+    st.dark_ticks[route] = game_rules.seconds_to_ticks(SUPPLY_RESTOCK_S, tick_hz)
+}
+
+// Whether nothing solid lies on the straight line from `a` to `b`, sampled at SUPPLY_LINE_SAMPLES
+// evenly spaced points (under 0.1 m apart over any reach a pickup allows).
+fn supply_line_clear(world: voxel.World, a: math3d.Vec3, b: math3d.Vec3) -> bool noalloc {
+    let d = math3d.vec3.sub(b, a)
+    for i in 0i32 ..= SUPPLY_LINE_SAMPLES {
+        let t: f32 = (float.from_int(i) : f32) / (float.from_int(SUPPLY_LINE_SAMPLES) : f32)
+        let p = math3d.vec3.add(a, math3d.vec3.scale(d, t))
+        if voxel.world_is_solid(
+            world,
+            conquest_map.meters_to_voxel_floor(p.x),
+            conquest_map.meters_to_voxel_floor(p.y),
+            conquest_map.meters_to_voxel_floor(p.z),
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+// Squared horizontal distance from `pid`'s feet to a pack at `p`, when `pid` can take it now.
+fn supply_reach_sq(
+    srv: MatchServer,
+    occupied: bool,
+    pid: u64,
+    route: u64,
+    p: math3d.Vec3,
+) -> Option[f32] noalloc {
+    if !player_present(srv, pid)
+        || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE
+        || srv.server_tick < srv.supplies.next_pickup[pid] {
+        return None
+    }
+    let fx = srv.rules.combatants.px[pid]
+    let fy = srv.rules.combatants.py[pid]
+    let fz = srv.rules.combatants.pz[pid]
+    let dx = fx - p.x
+    let dz = fz - p.z
+    let d_sq = dx * dx + dz * dz
+    let dy = fy - p.y
+    if float.gt(d_sq, SUPPLY_PICKUP_RADIUS_M * SUPPLY_PICKUP_RADIUS_M)
+        || float.lt(dy, 0.0f32 - SUPPLY_PICKUP_BELOW_M)
+        || float.gt(dy, SUPPLY_PICKUP_ABOVE_M) {
+        return None
+    }
+    let (seat, _) = player_seat(srv.battlefield, int.truncate(pid), occupied)
+    if seat != vehicles.NO_SLOT
+        || !game_rules.supply_useful(srv.rules, pid, supply_route_kind(route)) {
+        return None
+    }
+    let from = math3d.vec3.new(fx, fy + 0.4f32, fz)
+    let to = math3d.vec3.new(p.x, p.y + 0.25f32, p.z)
+    if !supply_line_clear(srv.map.world, from, to) {
+        return None
+    }
+    Some(d_sq)
+}
+
+// One server tick of supply packs: lost ground darkens a pack, dark routes count down and
+// restock, and each live pack goes to the nearest eligible soldier over it (lowest slot on a tie).
+pub fn step_supplies(mut srv: MatchServer) noalloc {
+    let hz = srv.rules.tick_hz
+    let map_id = srv.spec.map_id
+    let occupied = any_vehicle_crew(srv.battlefield)
+    for route in 0u64 .. SUPPLY_ROUTES {
+        if !srv.supplies.live[route] {
+            if srv.supplies.dark_ticks[route] > 0u16 {
+                srv.supplies.dark_ticks[route] -= 1u16
+            }
+            if srv.supplies.dark_ticks[route] == 0u16 {
+                supply_restock(mut srv.supplies, srv.map.world, map_id, route, hz)
+            }
+            if !srv.supplies.live[route] {
+                continue
+            }
+        }
+        let p = supply_site_point(map_id, route, srv.supplies.site[route])
+        if !supply_site_usable(srv.map.world, p) {
+            supply_go_dark(mut srv.supplies, route, hz)
+            continue
+        }
+        let mut best: Option[u64] = None
+        let mut best_sq = 0.0f32
+        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            let Some(d_sq) = supply_reach_sq(srv, occupied, pid, route, p) else {
+                continue
+            }
+            if option.is_none(best) || float.lt(d_sq, best_sq) {
+                best = Some(pid)
+                best_sq = d_sq
+            }
+        }
+        let Some(winner) = best else {
+            continue
+        }
+        let Some(
+            gain,
+        ) = game_rules.take_supply(mut srv.rules, winner, supply_route_kind(route)) else {
+            continue
+        }
+        supply_go_dark(mut srv.supplies, route, hz)
+        srv.supplies.gain_seq[winner] = int.wrapping_add(srv.supplies.gain_seq[winner], 1u8)
+        srv.supplies.gain_kind[winner] = gain.kind
+        srv.supplies.gain_sidearm[winner] = gain.sidearm
+        srv.supplies.gain_amount[winner] = if gain.amount > 255u16 {
+            255u8
+        } else {
+            int.truncate(gain.amount)
+        }
+        srv.supplies.gain_until[
+            winner
+        ] = srv.server_tick + int.widen(game_rules.seconds_to_ticks(SUPPLY_GAIN_SHOW_S, hz))
+        srv.supplies.next_pickup[
+            winner
+        ] = srv.server_tick + int.widen(game_rules.seconds_to_ticks(SUPPLY_PICKUP_GAP_S, hz))
+    }
+}
+
+// The live packs within SUPPLY_VIEW_RANGE_M of `viewer`, two bits per route (route r in bits
+// 2r .. 2r + 1): 1 + the site index, or 0 for a route dark or out of range.
+pub fn supply_view_bits(srv: MatchServer, viewer: u64) -> u32 noalloc {
+    let vx = srv.rules.combatants.px[viewer]
+    let vz = srv.rules.combatants.pz[viewer]
+    let mut bits = 0u32
+    for route in 0u64 .. SUPPLY_ROUTES {
+        let shift: u32 = 2u32 * int.truncate(route)
+        let mut v = 0u32
+        if srv.supplies.live[route] {
+            let p = supply_site_point(srv.spec.map_id, route, srv.supplies.site[route])
+            let dx = p.x - vx
+            let dz = p.z - vz
+            if float.le(dx * dx + dz * dz, SUPPLY_VIEW_RANGE_M * SUPPLY_VIEW_RANGE_M) {
+                v = 1u32 + int.widen(srv.supplies.site[route])
+            }
+        }
+        bits = bits | (v << shift)
+    }
+    bits
+}
+
+// The collector's own last gain while it is still being sent.
+pub fn supply_gain_view(srv: MatchServer, viewer: u64) -> Option[SupplyGainView] noalloc {
+    if srv.server_tick >= srv.supplies.gain_until[viewer] {
+        return None
+    }
+    Some(SupplyGainView(
+        seq: srv.supplies.gain_seq[viewer],
+        kind: srv.supplies.gain_kind[viewer],
+        sidearm: srv.supplies.gain_sidearm[viewer],
+        amount: srv.supplies.gain_amount[viewer],
+    ))
+}

@@ -100,6 +100,8 @@ fn aim_from_frame(f: PredictedFrame) -> server.AimBaseline {
         state: server.weapon_aim_state(f.weapon),
         gadget_mag: f.weapon.gadget_mag,
         gadget_reserve: f.weapon.gadget_reserve,
+        primary_reserve: f.weapon.primary_reserve,
+        secondary_reserve: f.weapon.secondary_reserve,
     )
 }
 
@@ -5028,11 +5030,14 @@ fn append_local_snapshot_trailer(mut out: Bytes, life: u32, weapon_id: u8) {
     list.put_word_le(mut out, float.to_bits32(0.0f32))
     list.put_word_le(mut out, 0u16) // gadget magazine
     list.put_word_le(mut out, 0u16) // gadget reserve
+    list.put_word_le(mut out, 0u16) // primary reserve
+    list.put_word_le(mut out, 0u16) // sidearm reserve
     list.push(mut out, 0u8) // aim flags: no shot receipt
     list.push(mut out, 0u8) // 0 remote shots
-    // World section (29 B: terrain_rev u32, rubble u64, veh_live u8, veh_gen u16, bandages u8,
-    // bandage_prog u8, resupply u8, support_flags u8, 8 x respawn_s u8, box_count u8, world_flags u8).
-    for _ in 0u64 .. 29u64 {
+    // World section (32 B: terrain_rev u32, rubble u64, veh_live u8, veh_gen u16, bandages u8,
+    // bandage_prog u8, resupply u8, support_flags u8, 8 x respawn_s u8, supplies u24 (none),
+    // box_count u8, world_flags u8).
+    for _ in 0u64 .. 32u64 {
         list.push(mut out, 0u8)
     }
     assert(server.append_wave_suffix(mut out, server.empty_wave_suffix()))
@@ -5156,6 +5161,8 @@ fn law_passenger_shot_prediction_and_arc() -> Result[(), String] {
         state: server.weapon_aim_state(out_of_arc.weapon),
         gadget_mag: out_of_arc.weapon.gadget_mag,
         gadget_reserve: out_of_arc.weapon.gadget_reserve,
+        primary_reserve: out_of_arc.weapon.primary_reserve,
+        secondary_reserve: out_of_arc.weapon.secondary_reserve,
     )
     let Ok(outcome) = reconcile_bounded(mut p, replica.map.world, ack11, aim11, None, 12u32) else {
         return Error("passenger reconcile allocated under bound bytes 0")
@@ -7020,4 +7027,160 @@ fn law_session_rose_request_reaches_the_server() -> Result[(), String] {
         host.srv.rose[0].requests[a_id].kind == game_rules.NeedAmmo,
         "a request inside the cooldown must not replace the first",
     )
+}
+
+fn supply_law_marked(s: ClientSession, kind: u8) -> bool {
+    let mut found = false
+    for i in 0u64 .. int.widen(s.core.hud.vm.mark_count) {
+        found = found || s.core.hud.vm.marks[i].kind == kind
+    }
+    found
+}
+
+fn supply_law_drawn(s: ClientSession, at: math3d.Vec3) -> bool {
+    let mut found = false
+    for i in 0u64 .. int.widen(s.core.iv.supply_count) {
+        let p = s.core.iv.supplies[i]
+        found = found || (float.eq(p.x, at.x) && float.eq(p.y, at.y) && float.eq(p.z, at.z))
+    }
+    found
+}
+
+// Law: a supply pickup reaches the collector's client through real snapshots, even when the
+// snapshot carrying it is lost. One assault soldier over loopback UDP, out of rifle reserve, stands
+// 3 m from route 0's ammo pack: the client draws the pack where the server stands it and marks it,
+// and shows no gain. Teleported onto the pack, the server gives one 30-round magazine; the client
+// drops the first snapshot after the pickup, then from the next one predicts the 30-round reserve,
+// stops drawing the pack and shows one "+30" rifle toast, which counts down through the following
+// snapshots (which repeat the same gain) instead of restarting.
+@test
+fn law_supply_pickup_reaches_the_client_through_a_lost_snapshot(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let now_ms: u64 = 20000u64
+    let key = b"ramshoot-client-core-law-ticket-key"
+    let cfg = server.MatchServerConfig(
+        match_id: 14266u64,
+        spec: game_rules.default_match_spec(LAW_SEED),
+        zone: "test",
+        tick_hz: 60u32,
+        shards: 1u64,
+        bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+        cookie_k0: 0x14266a1122334455u64,
+        cookie_k1: 0x99aabbccddeeff66u64,
+        ticket_key: clone(key),
+        enable_fow: false,
+        max_slots_per_source: 254u16,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+    let Ok(take opened) = server.new_match_server(network, clk, tasks, cfg) else {
+        return Error("failed to bind MatchServer for the supply law")
+    }
+    let mut srv = take opened
+    let ticket = fleet_control.grant_join_ticket(
+        key,
+        14266u64,
+        1u64,
+        "collector",
+        "Tester",
+        now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_grant_context(srv.match_epoch, 1u8),
+    )
+    let mut s0 = connect_session(
+        network,
+        clk,
+        mut srv,
+        take ticket,
+        0x14266u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        now_ms,
+    )?
+    let pid: u64 = int.widen(s0.core.client_id)
+    let mut t = 0u32
+    for _ in 0u32 .. 10u32 {
+        t += 1u32
+        let _ = session_send_input(mut s0, clk, gadget_cmd(t, 0u16, false))?
+        departure_tick(mut srv, clk, now_ms)?
+        departure_view(mut s0, clk)?
+    }
+    require(srv.supplies.live[0], "route 0 must be stocked")?
+    let pack = server.supply_site_point(srv.spec.map_id, 0u64, srv.supplies.site[0])
+    srv.rules.weapons.primary_reserve[pid] = 0u16
+    e2e_place(mut srv, pid, pack.x + 3.0f32, pack.y, pack.z)
+    for _ in 0u32 .. 10u32 {
+        t += 1u32
+        let _ = session_send_input(mut s0, clk, gadget_cmd(t, 0u16, false))?
+        departure_tick(mut srv, clk, now_ms)?
+        departure_view(mut s0, clk)?
+    }
+    require(srv.supplies.live[0], "a soldier 3 m off must leave the pack")?
+    require(supply_law_drawn(s0, pack), "the client must draw the pack where the server stands it")?
+    require(
+        supply_law_marked(s0, MARK_SUPPLY_AMMO),
+        "a soldier out of reserve must see the nearby ammo pack marked",
+    )?
+    require(
+        s0.core.predictor.current.weapon.primary_reserve == 0u16,
+        "the client must learn the emptied reserve from the server",
+    )?
+    require(
+        s0.core.hud.vm.supply_toasts[0].ttl_ticks == 0u32
+            && s0.core.hud.vm.supply_toasts[1].ttl_ticks == 0u32,
+        "no gain may show before a pickup",
+    )?
+    e2e_place(mut srv, pid, pack.x, pack.y, pack.z)
+    t += 1u32
+    let _ = session_send_input(mut s0, clk, gadget_cmd(t, 0u16, false))?
+    departure_tick(mut srv, clk, now_ms)?
+    require(!srv.supplies.live[0], "the soldier over the pack must take it")?
+    require(srv.rules.weapons.primary_reserve[pid] == 30u16, "the pack must give one magazine")?
+    let mut lost = 0u64
+    if let Ok(
+        got,
+    ) = receive_datagrams(mut s0.sock, mut s0.rx_buf, mut s0.rx_pkts, clk, 50000000u64) {
+        lost = got
+    }
+    require(lost >= 1u64, "the pickup snapshot must reach the client to be dropped")?
+    session_render(mut s0, clk)
+    require(
+        s0.core.hud.vm.supply_toasts[0].ttl_ticks == 0u32,
+        "the dropped snapshot must not have shown the gain",
+    )?
+    e2e_place(mut srv, pid, pack.x + 3.0f32, pack.y, pack.z)
+    t += 1u32
+    let _ = session_send_input(mut s0, clk, gadget_cmd(t, 0u16, false))?
+    departure_tick(mut srv, clk, now_ms)?
+    departure_view(mut s0, clk)?
+    let toast = s0.core.hud.vm.supply_toasts[0]
+    require(
+        toast.ttl_ticks > 0u32 && toast.amount == 30u8 && !toast.sidearm,
+        "the next snapshot must show one +30 rifle toast",
+    )?
+    require(
+        s0.core.hud.vm.supply_toasts[1].ttl_ticks == 0u32,
+        "an ammo pickup must not show a bandage toast",
+    )?
+    require(
+        s0.core.predictor.current.weapon.primary_reserve == 30u16,
+        "the client must predict the refilled reserve",
+    )?
+    require(!supply_law_drawn(s0, pack), "the client must stop drawing the taken pack")?
+    let mut last = toast.ttl_ticks
+    for _ in 0u32 .. 30u32 {
+        t += 1u32
+        let _ = session_send_input(mut s0, clk, gadget_cmd(t, 0u16, false))?
+        departure_tick(mut srv, clk, now_ms)?
+        departure_view(mut s0, clk)?
+        let now = s0.core.hud.vm.supply_toasts[0].ttl_ticks
+        require(now < last, "a repeated gain must not restart the toast")?
+        last = now
+    }
+    close_session(take s0)
+    server.close_match_server(take srv)
+    Ok(())
 }

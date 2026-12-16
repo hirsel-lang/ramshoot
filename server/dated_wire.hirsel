@@ -16,8 +16,9 @@ pub type InputAim: cross {
     presses: Inline[InputFire, 16],
 }
 
-// The owner's weapon state at the own-state ack tick. The gadget's magazine and reserve ride
-// whatever is in hand, since the netcode own state carries only the active weapon's magazine.
+// The owner's weapon state at the own-state ack tick. The gadget's magazine and every reserve
+// ride whatever is in hand, since the netcode own state carries only the active weapon's magazine
+// and an ammo box or supply pack refills reserves the client cannot predict.
 pub type AimBaseline: cross {
     life: u32,
     raw_yaw_q16: u16,
@@ -26,6 +27,8 @@ pub type AimBaseline: cross {
     state: game_rules.AimWeaponState,
     gadget_mag: u16,
     gadget_reserve: u16,
+    primary_reserve: u16,
+    secondary_reserve: u16,
 }
 
 pub type ShotReceipt: cross {
@@ -75,6 +78,19 @@ pub type SupportView: cross {
     // The placed breaching charges nearest the viewer, at decimetre precision on the wire.
     charge_count: u8,
     charges: Inline[math3d.Vec3, 8],
+    // Live supply packs in the viewer's range: per route r, bits 2r .. 2r + 1 hold 1 + the site
+    // index, or 0 when the route is dark or out of range.
+    supplies: u32,
+    // The viewer's own last supply pack gain, sent for SUPPLY_GAIN_SHOW_S after the pickup.
+    gain: Option[SupplyGainView],
+}
+
+// The last gain a collector's snapshot reports: `seq` changes once per pickup.
+pub type SupplyGainView: cross {
+    seq: u8,
+    kind: u8,
+    sidearm: bool,
+    amount: u8,
 }
 
 pub fn empty_support_view() -> SupportView noalloc {
@@ -85,6 +101,8 @@ pub fn empty_support_view() -> SupportView noalloc {
         boxes: [math3d.vec3.zero(); 4],
         charge_count: 0u8,
         charges: [math3d.vec3.zero(); 8],
+        supplies: 0u32,
+        gain: None,
     )
 }
 
@@ -198,14 +216,22 @@ pub const SHOT_IMPACT_PLAYER: u8 = 2u8
 
 pub const SHOT_IMPACT_VEHICLE: u8 = 3u8
 
-const SNAPSHOT_AIM_BYTES: u64 = 30u64
+const SNAPSHOT_AIM_BYTES: u64 = 34u64
 
 const SHOT_LAUNCH_BYTES: u64 = 38u64
 
 const SHOT_IMPACT_BYTES: u64 = 22u64
 
 // The world section without its ammo boxes and driver block.
-const SNAPSHOT_WORLD_BYTES: u64 = 29u64
+const SNAPSHOT_WORLD_BYTES: u64 = 32u64
+
+// The optional supply gain block after the marks: [seq u8][kind | sidearm << 2 u8][amount u8].
+const SUPPLY_GAIN_BYTES: u64 = 3u64
+
+// Bit 7 of the box count byte flags the supply gain block; its low 3 bits are the count.
+const WORLD_BOX_GAIN: u8 = 128u8
+
+const WORLD_BOX_COUNT_BITS: u8 = 7u8
 
 const BOX_MARK_BYTES: u64 = 6u64
 
@@ -224,7 +250,7 @@ const WORLD_FLAG_PLUMES: u8 = 128u8
 const WORLD_CHARGE_BITS: u8 = 30u8
 
 // Where the world section's box and charge marks start, past its fixed fields.
-const MARKS_AT: u64 = 27u64
+const MARKS_AT: u64 = 30u64
 
 fn box_dm(v: f32) -> u16 noalloc {
     let r: Result[i32, FloatError] = float.to_int(float.round(v * 10.0f32))
@@ -279,6 +305,8 @@ pub fn empty_aim_baseline(life: u32, weapon_id: u8) -> AimBaseline noalloc {
         ),
         gadget_mag: 0u16,
         gadget_reserve: 0u16,
+        primary_reserve: 0u16,
+        secondary_reserve: 0u16,
     )
 }
 
@@ -562,15 +590,18 @@ fn append_snapshot_aim(mut out: Bytes, aim: AimBaseline, receipt: Option[ShotRec
     push_u32_le(mut out, float.to_bits32(aim.state.recoil_yaw_deg))
     push_u16_le(mut out, aim.gadget_mag)
     push_u16_le(mut out, aim.gadget_reserve)
+    push_u16_le(mut out, aim.primary_reserve)
+    push_u16_le(mut out, aim.secondary_reserve)
     let _ = list.push_within(mut out, flags)
 }
 
 // Ends the datagram: `[terrain_revision u32][rubble_live u64][vehicle_live u8]
 // [vehicle_generation u16, 2 bits per slot][bandages_and_ally u8][bandage_progress_q8 u8]
-// [resupply_q8 u8][support_flags u8][vehicle_respawn_s u8 x 8][box x,y,z i16 dm x box_count]
-// [charge x,y,z i16 dm x charge_count][driver block 10 B?][owner motion 20 B?][owner vault 28 B?]
-// [plume record 24 B x plume_count][plume_active u8][plume_count u8]?[box_count u8]
-// [world_flags u8: bit 0 driver block, bits 1..4 charge_count, bit 5 owner motion,
+// [resupply_q8 u8][support_flags u8][vehicle_respawn_s u8 x 8][supplies u24, 2 bits per route]
+// [box x,y,z i16 dm x box_count][charge x,y,z i16 dm x charge_count][supply gain 3 B?]
+// [driver block 10 B?][owner motion 20 B?][owner vault 28 B?]
+// [plume record 24 B x plume_count][plume_active u8][plume_count u8]?
+// [box_count u8: bits 0..2 count, bit 7 supply gain][world_flags u8: bit 0 driver block, bits 1..4 charge_count, bit 5 owner motion,
 // bit 6 owner vault, bit 7 plumes]`.
 fn append_snapshot_world(mut out: Bytes, world: SnapshotWorld) noalloc {
     push_u32_le(mut out, world.terrain_revision)
@@ -595,6 +626,8 @@ fn append_snapshot_world(mut out: Bytes, world: SnapshotWorld) noalloc {
     for i in 0u64 .. 8u64 {
         let _ = list.push_within(mut out, world.vehicle_respawn_s[i])
     }
+    push_u16_le(mut out, int.truncate(world.support.supplies))
+    let _ = list.push_within(mut out, int.truncate(world.support.supplies >> 16u32))
     let box_count = order.min(world.support.box_count, int.truncate(SUPPORT_BOXES_CAP))
     let boxes: u64 = int.widen(box_count)
     for k in 0u64 .. boxes {
@@ -609,6 +642,13 @@ fn append_snapshot_world(mut out: Bytes, world: SnapshotWorld) noalloc {
         push_u16_le(mut out, box_dm(c.x))
         push_u16_le(mut out, box_dm(c.y))
         push_u16_le(mut out, box_dm(c.z))
+    }
+    let mut box_byte = box_count
+    if let Some(g) = world.support.gain {
+        let _ = list.push_within(mut out, g.seq)
+        let _ = list.push_within(mut out, (g.kind & 3u8) | motion_bit(g.sidearm, 4u8))
+        let _ = list.push_within(mut out, g.amount)
+        box_byte = box_byte | WORLD_BOX_GAIN
     }
     let mut flags = charge_count << 1u8
     if let Some(hull) = world.driver {
@@ -655,7 +695,7 @@ fn append_snapshot_world(mut out: Bytes, world: SnapshotWorld) noalloc {
         let _ = list.push_within(mut out, count)
         flags = flags | WORLD_FLAG_PLUMES
     }
-    let _ = list.push_within(mut out, box_count)
+    let _ = list.push_within(mut out, box_byte)
     let _ = list.push_within(mut out, flags)
 }
 
@@ -696,6 +736,7 @@ const SNAPSHOT_TRAILER_CAPACITY: u64 = SNAPSHOT_AIM_BYTES
     + DRIVER_HULL_BYTES
     + SUPPORT_BOXES_CAP * BOX_MARK_BYTES
     + SNAPSHOT_CHARGES_CAP * BOX_MARK_BYTES
+    + SUPPLY_GAIN_BYTES
     + OWNER_MOTION_BYTES
     + OWNER_VAULT_BYTES
     + 2u64
@@ -709,7 +750,11 @@ fn snapshot_world_bytes(src: Bytes) -> Option[u64] noalloc {
         return None
     }
     let flags = src[n - 1u64]
-    let box_count: u64 = int.widen(src[n - 2u64])
+    let box_byte = src[n - 2u64]
+    if box_byte & (WORLD_BOX_GAIN | WORLD_BOX_COUNT_BITS) != box_byte {
+        return None
+    }
+    let box_count: u64 = int.widen(box_byte & WORLD_BOX_COUNT_BITS)
     let charge_count: u64 = int.widen((flags & WORLD_CHARGE_BITS) >> 1u8)
     if box_count > SUPPORT_BOXES_CAP || charge_count > SNAPSHOT_CHARGES_CAP {
         return None
@@ -718,6 +763,9 @@ fn snapshot_world_bytes(src: Bytes) -> Option[u64] noalloc {
         return None
     }
     let mut section = SNAPSHOT_WORLD_BYTES + (box_count + charge_count) * BOX_MARK_BYTES
+    if box_byte & WORLD_BOX_GAIN != 0u8 {
+        section += SUPPLY_GAIN_BYTES
+    }
     if flags & WORLD_FLAG_DRIVER != 0u8 {
         section += DRIVER_HULL_BYTES
     }
@@ -792,7 +840,11 @@ pub fn read_snapshot_world(src: Bytes) -> Option[SnapshotWorld] noalloc {
     for i in 0u64 .. 8u64 {
         vehicle_respawn_s[i] = src[at + 19u64 + i]
     }
-    support.box_count = src[list.len(src) - 2u64]
+    let supplies_lo: u32 = int.widen(read_u16_le(src, at + 27u64))
+    let supplies_hi: u32 = int.widen(src[at + 29u64])
+    support.supplies = supplies_lo | (supplies_hi << 16u32)
+    let box_byte = src[list.len(src) - 2u64]
+    support.box_count = box_byte & WORLD_BOX_COUNT_BITS
     let boxes: u64 = int.widen(support.box_count)
     for k in 0u64 .. boxes {
         let b = at + MARKS_AT + k * BOX_MARK_BYTES
@@ -819,6 +871,17 @@ pub fn read_snapshot_world(src: Bytes) -> Option[SnapshotWorld] noalloc {
     }
     let marks = boxes + charges
     let mut cursor = at + MARKS_AT + marks * BOX_MARK_BYTES
+    if box_byte & WORLD_BOX_GAIN != 0u8 {
+        let kind_byte = src[cursor + 1u64]
+        support
+            .gain = Some(SupplyGainView(
+            seq: src[cursor],
+            kind: kind_byte & 3u8,
+            sidearm: kind_byte & 4u8 != 0u8,
+            amount: src[cursor + 2u64],
+        ))
+        cursor += SUPPLY_GAIN_BYTES
+    }
     let driver = if flags & WORLD_FLAG_DRIVER != 0u8 {
         let d = cursor
         cursor += DRIVER_HULL_BYTES
@@ -950,6 +1013,8 @@ pub fn read_snapshot_aim(
         ),
         gadget_mag: read_u16_le(src, footer + 25u64),
         gadget_reserve: read_u16_le(src, footer + 27u64),
+        primary_reserve: read_u16_le(src, footer + 29u64),
+        secondary_reserve: read_u16_le(src, footer + 31u64),
     )
     if flags == 0u8 {
         return Some((at, aim, None))
