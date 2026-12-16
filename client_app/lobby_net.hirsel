@@ -553,17 +553,20 @@ fn lobby_refusal(status: u16, body: String) -> LobbyFault {
         )
     }
     let (cause, line): (client_hud.JoinFailure, String) = if name == "MatchFull" {
-        (MatchFull, "The lobby has no free seat in this match.")
+        (MatchFull, "Every seat in this match is taken.")
     } else if name == "RoomFull" {
-        (MatchFull, "This room is full.")
+        (MatchFull, "This custom server is full.")
     } else if name == "RoomOpenFailed" {
-        (MatchUnavailable, "The room's match could not start.")
+        (MatchUnavailable, "The custom server's match could not start.")
     } else if name == "NoCapacity" {
-        (MatchFull, "Every match server is busy.")
+        (LobbyBusy, "Every match server is busy.")
     } else if name == "RateLimited" {
         (LobbyBusy, "The lobby is rate limiting this address.")
     } else if name == "NotFound" {
-        (SquadRefused, "No squad has this code.")
+        (
+            SquadRefused,
+            "No squad has this code. A server code goes in Join with invite on the Servers tab.",
+        )
     } else if name == "SquadFull" {
         (SquadRefused, "This squad is full.")
     } else if name == "AlreadyMember" || name == "AlreadyExists" {
@@ -1011,7 +1014,7 @@ fn lobby_room_join(
         )
             ?=> lobby_unreachable
         if status == 404u16 {
-            return Error(LobbyFault(cause: ServerNotFound, detail: "No server has this code."))
+            return Error(LobbyFault(cause: ServerNotFound, detail: ""))
         }
         if status != 200u16 && status != 202u16 {
             return Error(lobby_refusal(status, reply))
@@ -1398,6 +1401,22 @@ fn flow_player(flow: LobbyFlow, choice: client_hud.DeployChoice) -> LobbyPlayer 
     )
 }
 
+fn flow_sentence_done(text: String) -> bool noalloc {
+    let chars = string.as_bytes(text)
+    let n = list.len(chars)
+    n == 0u64 || chars[n - 1u64] == b'.'
+}
+
+/// The failure panel's reason as a sentence: a terse diagnostic gains its full stop.
+fn flow_failure_reason(take detail: String) -> String {
+    if flow_sentence_done(detail) {
+        return take detail
+    }
+    let mut out = take detail
+    string.push(mut out, ".")
+    take out
+}
+
 /// Shows the failure panel. A failed background read the player already dismissed stays quiet.
 fn flow_fail(mut flow: LobbyFlow, cause: client_hud.JoinFailure, take detail: String) {
     if let Background = flow.attempt {
@@ -1409,7 +1428,7 @@ fn flow_fail(mut flow: LobbyFlow, cause: client_hud.JoinFailure, take detail: St
         }
     }
     flow.screen = Failed(cause)
-    flow.model.failure_detail = take detail
+    flow.model.failure_detail = flow_failure_reason(take detail)
 }
 
 fn flow_submit(
@@ -1487,6 +1506,52 @@ fn flow_room_join(
         flow.target_match = 0u64
         flow.model.room_code = take shown
         flow.screen = Waking(0u64, StartingServer)
+    }
+}
+
+/// Joins the listed server `target`: the official match by waking it, a custom server by its code.
+fn flow_join_listed(
+    mut flow: LobbyFlow,
+    worker: LobbyNetwork,
+    choice: client_hud.DeployChoice,
+    action: client_hud.LobbyAction,
+    target: u64,
+    now: u64,
+) {
+    let room = flow_listed_room(flow, target)
+    if room == "" {
+        flow_live_join(mut flow, worker, action, target, now)
+    } else {
+        flow_room_join(mut flow, worker, choice, action, take room, None, now)
+    }
+}
+
+/// A match invite's fresh list has arrived: join `target` only when it is listed and its own Join
+/// button would take the join. An invite never wakes or picks some other match.
+fn flow_invite_listed(
+    mut flow: LobbyFlow,
+    worker: LobbyNetwork,
+    choice: client_hud.DeployChoice,
+    target: u64,
+    now: u64,
+) {
+    let mut found: Option[bool] = None
+    for row in flow.model.servers {
+        if row.match_id == target {
+            found = Some(client_hud.server_joinable(row))
+            break
+        }
+    }
+    match found {
+        None => flow_fail(
+            mut flow,
+            MatchUnavailable,
+            "Your friend's match is not listed now; it may have ended or be between rounds.",
+        ),
+        Some(false) => flow_fail(mut flow, MatchFull, "Your friend's match is full or closing."),
+        Some(
+            true,
+        ) => flow_join_listed(mut flow, worker, choice, JoinMatchByInvite(target), target, now),
     }
 }
 
@@ -1605,14 +1670,7 @@ fn flow_intent(
                 flow_live_join(mut flow, worker, action, target, now)
             },
         },
-        JoinListedMatch(target) => {
-            let room = flow_listed_room(flow, target)
-            if room == "" {
-                flow_live_join(mut flow, worker, action, target, now)
-            } else {
-                flow_room_join(mut flow, worker, choice, action, take room, None, now)
-            }
-        },
+        JoinListedMatch(target) => flow_join_listed(mut flow, worker, choice, action, target, now),
         CreateServer(form) => {
             let settings = fleet_control.RoomSettings(
                 title: client_core.player_name_text(form.title),
@@ -1624,25 +1682,17 @@ fn flow_intent(
             )
             flow_room_join(mut flow, worker, choice, action, "", Some(take settings), now)
         },
-        JoinMatchByInvite(target) => {
-            // Only a match the list shows: an invite never wakes or picks some other match.
-            let mut listed = false
-            for row in flow.model.servers {
-                if row.match_id == target {
-                    listed = true
-                    break
-                }
+        JoinMatchByInvite(_) => {
+            // Decide on a fresh list (flow_invite_listed), never on the one on screen: a background
+            // read in flight gives way, and Retry asks again.
+            if flow.pending_read {
+                flow.pending = None
             }
-            if listed {
-                return flow_intent(mut flow, worker, choice, JoinListedMatch(target), now)
+            if flow_submit(mut flow, worker, Requested(action), RefreshServers) {
+                flow.connection_started_ns = now
+                flow.target_match = 0u64
+                flow.screen = Waking(0u64, FindingMatch)
             }
-            flow.attempt = Requested(action)
-            flow.next_refresh_ns = now
-            flow_fail(
-                mut flow,
-                MatchUnavailable,
-                "The invited match is not listed now. Retry once the list refreshes, or ask for a new invite.",
-            )
         },
         JoinServerByCode(
             code,
@@ -1831,6 +1881,9 @@ fn flow_reply(
         ServersListed(take rows) => {
             flow.model.servers = take rows
             flow.quiet_reads = false
+            if let Requested(JoinMatchByInvite(target)) = flow.attempt {
+                flow_invite_listed(mut flow, worker, choice, target, now)
+            }
         },
         WakeProgress(_) => {},
         ServerPing(_, _, _) => {},
@@ -2002,6 +2055,6 @@ pub fn lobby_flow_connection_failed(
     take detail: String,
 ) {
     flow.screen = Failed(cause)
-    flow.model.failure_detail = take detail
+    flow.model.failure_detail = flow_failure_reason(take detail)
     flow.model.notice = ""
 }

@@ -45,13 +45,13 @@ The [latest release](https://github.com/hirsel-lang/ramshoot/releases/latest) ha
 
 ## Play with friends
 
-Press Esc in an online match and choose **Invite friends**. **Copy invite** copies a short message with the code and where to paste it; **Copy code** copies only the code. What the invite joins depends on how you got into the match:
+Press Esc in an online match to open the match menu (the match keeps running) and choose **Invite friends**. **Copy invite** copies a short message that names what it joins and where to paste it. What the invite joins depends on how you got into the match:
 
-- **Your own server** (created with Create server, listed or private): friends join that server.
-- **A squad** you launched into this match: friends join your squad, which takes them into the match.
-- **A public match**: friends join the same match if it is still listed. The server picks their team.
+- **Your own server** (created with Create server, listed or private): friends join that server. **Copy code** copies the server code alone, which friends can also type into **Join with invite** on the **Servers** tab.
+- **A squad** you launched into this match: friends join your squad, which takes them into the match. **Copy code** copies the squad code alone; friends type it on the **Squad** tab, not the Servers tab.
+- **A public match**: friends join the same match while it is listed, and the server picks their team. A public match has no code to type, so only **Copy invite** is offered.
 
-To join, open the **Servers** tab, click the field under **Join with invite** and paste with Ctrl+V (Cmd+V on macOS). The button shows whether the invite is for a server, a squad or a match; press it or Enter. A bare code you type or paste joins a server from the Servers tab and a squad from the Squad tab. Practice runs on your own computer, so friends cannot join it. To group up before a match, create a squad on the Squad tab and share its invite the same way.
+To join, open the **Servers** tab, click the field under **Join with invite** and paste the whole invite with Ctrl+V (Cmd+V on macOS). The button shows whether the invite is for a server, a squad or a match; press it or Enter. A match invite checks a fresh server list first and joins only that match, and only while it has room. If you are already in a squad, leave it before joining another squad. Practice runs on your own computer, so friends cannot join it. To group up before a match, create a squad on the Squad tab and share its invite the same way.
 
 ## Build from source
 
