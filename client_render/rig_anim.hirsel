@@ -264,6 +264,15 @@ pub opaque type SoldierAnimState {
     pack_pitch: AnimSpring,
     pack_roll: AnimSpring,
     planted: Inline[Option[math3d.Vec3], 2],
+    // Where each foot's ankle left the ground, where that stood from the body, how far back the
+    // swing drifts, where and how far through it the boot was last drawn, and how far through its
+    // stride the foot left: -1 while it bears weight in the gait and -2 while another pose holds it.
+    lift_from: Inline[math3d.Vec3, 2],
+    lift_off: Inline[math3d.Vec3, 2],
+    lift_drift: Inline[math3d.Vec3, 2],
+    lift_at: Inline[math3d.Vec3, 2],
+    lift_s: Inline[f32, 2],
+    lift_u: Inline[f32, 2],
 }
 
 pub type SoldierFootProbes: cross {
@@ -361,6 +370,12 @@ fn empty_soldier_anim_state() -> SoldierAnimState noalloc {
         pack_pitch: rest_anim_spring(),
         pack_roll: rest_anim_spring(),
         planted: [None; 2],
+        lift_from: [math3d.vec3.zero(); 2],
+        lift_off: [math3d.vec3.zero(); 2],
+        lift_drift: [math3d.vec3.zero(); 2],
+        lift_at: [math3d.vec3.zero(); 2],
+        lift_s: [0.0f32; 2],
+        lift_u: [-1.0f32; 2],
     )
 }
 
@@ -567,6 +582,12 @@ fn reset_soldier_sample(sample: SoldierAnimSample) -> SoldierAnimState noalloc {
         pack_pitch: rest_anim_spring(),
         pack_roll: rest_anim_spring(),
         planted: [None; 2],
+        lift_from: [sample.position; 2],
+        lift_off: [math3d.vec3.zero(); 2],
+        lift_drift: [math3d.vec3.zero(); 2],
+        lift_at: [math3d.vec3.zero(); 2],
+        lift_s: [0.0f32; 2],
+        lift_u: [-1.0f32; 2],
     )
 }
 
@@ -793,10 +814,9 @@ fn gait_step(wave: f32) -> f32 noalloc {
     wave / float.sqrt(0.5f32 + 0.5f32 * wave * wave)
 }
 
-// One foot's place in its stride: reach from -1 behind to 1 ahead, knee lift from 0 to 1 and
-// whether it bears weight. Its contact lasts while the body covers twice the foot's reach, the
-// rest of the stride it swings.
-fn soldier_foot_gait(phase: f32, foot: u64, speed: f32) -> (f32, f32, bool) noalloc {
+// How far through its stride a foot is, from 0 at its touchdown to 1 at the next, and the share
+// of the stride it bears weight for: while the body covers twice the foot's reach.
+fn soldier_foot_cycle(phase: f32, foot: u64, speed: f32) -> (f32, f32) noalloc {
     let duty = std.float.min_f32(
         0.5f32,
         SOLDIER_FOOT_REACH_M / client_core.gait_step_length_m(speed),
@@ -810,14 +830,17 @@ fn soldier_foot_gait(phase: f32, foot: u64, speed: f32) -> (f32, f32, bool) noal
         }
     )
         / ANIM_TAU
-    let down = float.lt(u, duty)
-    let warped = if down {
-        math3d.FRAC_PI_2 + math3d.PI * u / duty
+    (u, duty)
+}
+
+// A foot's reach from -1 behind to 1 ahead `u` through its stride: it sweeps back under the body
+// while bearing weight and forward through its swing.
+fn soldier_foot_fore(u: f32, duty: f32) -> f32 noalloc {
+    if float.lt(u, duty) {
+        1.0f32 - 2.0f32 * u / duty
     } else {
-        3.0f32 * math3d.FRAC_PI_2 + math3d.PI * (u - duty) / (1.0f32 - duty)
+        2.0f32 * anim_smooth((u - duty) / (1.0f32 - duty)) - 1.0f32
     }
-    let (wave, lift) = std.float.sin_cos_f32(warped)
-    (gait_step(wave), std.float.max_f32(0.0f32, lift), down)
 }
 
 fn soldier_travel_dir(state: SoldierAnimState) -> (f32, f32) noalloc {
@@ -829,32 +852,99 @@ fn soldier_travel_dir(state: SoldierAnimState) -> (f32, f32) noalloc {
     }
 }
 
+// Where on the ground a foot at `fore` stands, in the body's heading frame.
+fn soldier_foot_offset(state: SoldierAnimState, foot: u64, fore: f32) -> math3d.Vec3 noalloc {
+    let (move_x, move_z) = soldier_travel_dir(state)
+    let speed_w = anim_saturate(state.speed / 0.35f32)
+    let stance_w = 0.112f32 + 0.030f32 * float.abs(move_x) * speed_w
+    let side = if foot == 0u64 {
+        -1.0f32
+    } else {
+        1.0f32
+    }
+    let swing = SOLDIER_FOOT_REACH_M * fore * speed_w
+    // Sidestepping never brings a foot across the body midline.
+    let lateral = std.float.max_f32(
+        stance_w + side * swing * move_x * 0.28f32,
+        SOLDIER_FOOT_LANE_M + 0.02f32,
+    )
+    point(side * lateral, 0.0f32, swing * move_z)
+}
+
+// Most ground a swinging boot drifts back over as it leaves and meets the ground. Up to the ground
+// the body covers in the swing, the boot stays put in the world at both ends of it.
+const SOLDIER_SWING_DRIFT_M: f32 = 1.6f32
+
+// Where a swinging foot would be `s` through its swing at the body's present pace, in the body's
+// heading: from where it stood off the body at lift-off to its spot ahead.
+fn soldier_swing_curve(state: SoldierAnimState, foot: u64, s: f32) -> math3d.Vec3 noalloc {
+    let off = state.lift_off[foot]
+    let drift = state.lift_drift[foot]
+    let w = anim_smooth(s)
+    let bend = s * (1.0f32 - s) * (1.0f32 - 2.0f32 * s)
+    let land = soldier_foot_offset(state, foot, 1.0f32)
+    point(
+        land.x * w - drift.x * bend + off.x * (1.0f32 - w),
+        0.0f32,
+        land.z * w - drift.z * bend + off.z * (1.0f32 - w),
+    )
+}
+
+// Where a swinging foot is `s` through its swing, in the body's heading. It moves only as its
+// stride does: a change of pace bends the rest of its path instead of moving it on the spot.
+fn soldier_swing_rel(state: SoldierAnimState, foot: u64, s: f32) -> math3d.Vec3 noalloc {
+    let then = state.lift_s[foot]
+    let keep = anim_clamp(
+        (1.0f32 - s) / std.float.max_f32(1.0f32 - then, 0.0001f32),
+        0.0f32,
+        1.0f32,
+    )
+    let was = soldier_swing_curve(state, foot, then)
+    let now = soldier_swing_curve(state, foot, s)
+    let last = state.lift_at[foot]
+    point(now.x + (last.x - was.x) * keep, 0.0f32, now.z + (last.z - was.z) * keep)
+}
+
+fn soldier_swing_point(state: SoldierAnimState, foot: u64, s: f32) -> math3d.Vec3 noalloc {
+    math3d.vec3.add(
+        state.position,
+        math3d.quat.rotate_vec3(soldier_heading(state.yaw), soldier_swing_rel(state, foot, s)),
+    )
+}
+
+// Where a foot stands at the body's height, or swinging, where it will land, and how far through
+// its swing it is, below zero while it bears weight. A swing runs from where the foot left the
+// ground to its spot ahead of the body, reached as the stride comes round to its touchdown, and a
+// stop sets it down where it is.
+fn soldier_foot_place(state: SoldierAnimState, foot: u64) -> (math3d.Vec3, f32) noalloc {
+    let (u, duty) = soldier_foot_cycle(state.phase, foot, state.speed)
+    let rotation = soldier_heading(state.yaw)
+    let from_u = state.lift_u[foot]
+    if float.lt(from_u, 0.0f32) || float.lt(u, from_u) {
+        let at = soldier_foot_offset(state, foot, soldier_foot_fore(u, duty))
+        return (math3d.vec3.add(state.position, math3d.quat.rotate_vec3(rotation, at)), -1.0f32)
+    }
+    let s = (u - from_u) / (1.0f32 - from_u)
+    if float.lt(state.speed, 0.06f32) {
+        return (soldier_swing_point(state, foot, s), -1.0f32)
+    }
+    let land = math3d.vec3.add(
+        state.position,
+        math3d.quat.rotate_vec3(rotation, soldier_foot_offset(state, foot, 1.0f32)),
+    )
+    (land, s)
+}
+
 pub fn soldier_foot_probes(pool: SoldierAnimPool, rank: u64) -> Option[SoldierFootProbes] noalloc {
     if rank >= pool.ik_count {
         return None
     }
     let slot = pool.ik[rank].slot
     let state = pool.states[slot]
-    let rotation = soldier_heading(state.yaw)
-    let (move_x, move_z) = soldier_travel_dir(state)
-    let speed_w = anim_saturate(state.speed / 0.35f32)
-    let stance_w = 0.112f32 + 0.030f32 * float.abs(move_x) * speed_w
     let mut origins: Inline[math3d.Vec3, 2] = [math3d.vec3.zero(); 2]
     for foot in 0u64 .. 2u64 {
-        let side = if foot == 0u64 {
-            -1.0f32
-        } else {
-            1.0f32
-        }
-        let (fore, _, _) = soldier_foot_gait(state.phase, foot, state.speed)
-        let swing = SOLDIER_FOOT_REACH_M * fore * speed_w
-        // Sidestepping never brings a probe across the body midline.
-        let lateral = std.float.max_f32(
-            stance_w + side * swing * move_x * 0.28f32,
-            SOLDIER_FOOT_LANE_M + 0.02f32,
-        )
-        let step = point(side * lateral, 0.42f32, swing * move_z)
-        origins[foot] = math3d.vec3.add(state.position, math3d.quat.rotate_vec3(rotation, step))
+        let (at, _) = soldier_foot_place(state, foot)
+        origins[foot] = math3d.vec3.add(at, point(0.0f32, 0.42f32, 0.0f32))
     }
     Some(SoldierFootProbes(slot: slot, origins: origins, max_drop_m: 0.90f32))
 }
@@ -890,6 +980,27 @@ fn anim_two_bone(target: math3d.Vec3, pole: math3d.Vec3, a: f32, b: f32) -> Anim
     let upper = anim_turn_between(down, math3d.vec3.normalize(knee))
     let lower = anim_turn_between(down, math3d.vec3.normalize(math3d.vec3.sub(ankle, knee)))
     AnimLimb(upper: upper, lower: math3d.quat.mul(math3d.quat.conjugate(upper), lower))
+}
+
+// The hip pitch, hip roll and knee bend that put the ankle at `target` from the hip, the knee
+// bending forward.
+fn soldier_leg_angles(target: math3d.Vec3, a: f32, b: f32) -> (f32, f32, f32) noalloc {
+    let raw = math3d.vec3.length(target)
+    let d = anim_clamp(raw, float.abs(a - b) + ANIM_EPS, a + b - ANIM_EPS)
+    let t = if float.gt(raw, ANIM_EPS) {
+        math3d.vec3.scale(target, d / raw)
+    } else {
+        point(0.0f32, -d, 0.0f32)
+    }
+    let knee = -std
+        .float
+        .acos_f32(anim_clamp((d * d - a * a - b * b) / (2.0f32 * a * b), -1.0f32, 1.0f32))
+    let (sk, ck) = std.float.sin_cos_f32(knee)
+    let p = a + b * ck
+    let hip_z = std.float.asin_f32(anim_clamp(t.x / p, -1.0f32, 1.0f32))
+    let reach = p * std.float.cos_f32(hip_z)
+    let hip_x = anim_wrap(std.float.atan2_f32(t.z, t.y) - std.float.atan2_f32(-b * sk, -reach))
+    (hip_x, hip_z, knee)
 }
 
 // A soldier carries their weapon in chest space before the aim pitch: the trigger wrist sits just
@@ -1486,8 +1597,6 @@ pub fn soldier_animation_pose(
     let pelvis_world = math3d.vec3.add(position, math3d.quat.rotate_vec3(rotation, pelvis_pivot))
     let pelvis_rotation = math3d.quat.mul(rotation, pelvis)
     let vault_lead = anim_ramp(vault_p, 0.15f32, 0.55f32) - anim_ramp(vault_p, 0.65f32, 1.0f32)
-    let abs_x = float.abs(move_x)
-    let abs_z = float.abs(move_z)
     let run_speed_w = anim_saturate(state.speed / 5.5f32) * ground_w
     for foot in 0u64 .. 2u64 {
         let side = if foot == 0u64 {
@@ -1495,45 +1604,143 @@ pub fn soldier_animation_pose(
         } else {
             -1.0f32
         }
-        let (fore, swing_lift, down) = soldier_foot_gait(state.phase, foot, state.speed)
-        let support = has_ik && state.stepping && (down || float.lt(state.speed, 0.06f32))
-        let mut target: Option[math3d.Vec3] = None
-        if support {
-            if let Some(heights) = soldier_foot_probes(pool, rank) {
-                if let Some(y) = ground[rank].feet[foot] {
-                    let hit = heights.origins[foot]
-                    if std.float.is_finite(y)
-                        && float.le(y, hit.y)
-                        && float.ge(y, hit.y - heights.max_drop_m) {
-                        target = Some(point(hit.x, y + 0.09f32, hit.z))
-                    }
+        let index = 7u64 + foot * 6u64
+        let hip_pivot = catalog.joints[first + index].pivot
+        let thigh = -catalog.joints[first + index + 1u64].pivot.y
+        let shin = -catalog.joints[first + index + 2u64].pivot.y
+        let (u, duty) = soldier_foot_cycle(state.phase, foot, state.speed)
+        let (at, placed) = soldier_foot_place(state, foot)
+        let mut here_y = state.position.y
+        if has_ik && state.stepping {
+            if let Some(y) = ground[rank].feet[foot] {
+                if std.float.is_finite(y)
+                    && float.le(y, at.y + 0.42f32)
+                    && float.ge(y, at.y + 0.42f32 - 0.90f32) {
+                    here_y = y
                 }
             }
         }
+        // A planted foot lets go once its stride swings it or it trails out of the leg's reach.
+        let overreached = match state.planted[foot] {
+            Some(plant) => {
+                let local = soldier_pelvis_local(plant, pelvis_world, pelvis_rotation)
+                let (move_x, move_z) = soldier_travel_dir(state)
+                let off = math3d.quat.rotate_vec3(
+                    math3d.quat.conjugate(soldier_heading(state.yaw)),
+                    math3d.vec3.sub(plant, state.position),
+                )
+                float.gt(math3d.vec3.length(math3d.vec3.sub(local, hip_pivot)), thigh + shin)
+                    && float.lt(off.x * move_x + off.z * move_z, 0.0f32)
+            },
+            None => false,
+        }
+        let swing = if !walking || !state.stepping {
+            -1.0f32
+        } else if float.lt(state.lift_u[foot], 0.0f32) {
+            if float.ge(state.speed, 0.06f32) && (float.ge(u, duty) || overreached) {
+                let from = option.unwrap_or(
+                    state.planted[foot],
+                    point(at.x, here_y + 0.09f32, at.z),
+                )
+                let off = math3d.quat.rotate_vec3(
+                    math3d.quat.conjugate(soldier_heading(state.yaw)),
+                    math3d.vec3.sub(from, state.position),
+                )
+                // A foot that stood still leaves the ground still; one coming out of another pose
+                // carries on with the body.
+                let covered = 2.0f32 * (1.0f32 - u) * client_core.gait_step_length_m(state.speed)
+                let stride = math3d.vec3.sub(
+                    soldier_foot_offset(state, foot, 1.0f32),
+                    soldier_foot_offset(state, foot, -1.0f32),
+                )
+                pool.states[sample.slot].lift_drift[
+                    foot
+                ] = if float.eq(state.lift_u[foot], -1.0f32) {
+                    math3d.vec3.scale(
+                        stride,
+                        0.5f32
+                            * std.float.min_f32(covered, SOLDIER_SWING_DRIFT_M)
+                            / SOLDIER_FOOT_REACH_M,
+                    )
+                } else {
+                    math3d.vec3.zero()
+                }
+                pool.states[sample.slot].lift_u[foot] = u
+                pool.states[sample.slot].lift_from[foot] = from
+                pool.states[sample.slot].lift_off[foot] = point(off.x, 0.0f32, off.z)
+                pool.states[sample.slot].lift_at[foot] = point(off.x, 0.0f32, off.z)
+                pool.states[sample.slot].lift_s[foot] = 0.0f32
+                0.0f32
+            } else {
+                -1.0f32
+            }
+        } else {
+            placed
+        }
+        if float.lt(swing, 0.0f32) {
+            pool.states[sample.slot].lift_u[foot] = if walking && state.stepping {
+                -1.0f32
+            } else {
+                -2.0f32
+            }
+        }
+        let support = has_ik && float.lt(swing, 0.0f32) && state.stepping
+        let target = if support {
+            Some(point(at.x, here_y + 0.09f32, at.z))
+        } else {
+            None
+        }
+        let mut boot = at
         let (hip_x, hip_z, knee, ankle) = if seated {
             (1.45f32, 0.0f32, -1.5f32, 0.0f32)
         } else {
-            let walk_hip_x = 0.72f32 * crouch_w + (-move_z) * fore * 0.52f32 * amplitude
-            let walk_hip_z = move_x * fore * 0.24f32 * amplitude
-            let raw_walk_knee = -1.16f32 * crouch_w -
-                swing_lift * (0.85f32 * abs_z + 0.55f32 * abs_x) * amplitude
-            let eff_hip_x = walk_hip_x + run_lean
-            let hip_y = 0.90f32 + height
-            let min_ankle_y = 0.098f32 + 0.020f32 * swing_lift * amplitude
-            let max_drop = std.float.max_f32(0.15f32, hip_y - min_ankle_y)
-            let cos_shin = anim_clamp(
-                (max_drop - 0.44f32 * std.float.cos_f32(eff_hip_x)) / 0.37f32,
-                -1.0f32,
-                1.0f32,
+            // Off their feet the legs keep cycling through the stride they left the ground in.
+            let lift = if float.ge(swing, 0.0f32) {
+                swing
+            } else if !state.stepping && float.ge(u, duty) {
+                (u - duty) / (1.0f32 - duty)
+            } else {
+                0.0f32
+            }
+            // A swing caught by a stop comes down as the body slows.
+            let arc = std.float.sin_f32(math3d.PI * lift)
+                * if float.ge(swing, 0.0f32) {
+                    anim_saturate(state.speed / 0.35f32)
+                } else {
+                    1.0f32
+                }
+            if !walking {
+                boot = math3d.vec3.add(
+                    state.position,
+                    math3d.quat.rotate_vec3(rotation, soldier_foot_offset(state, foot, 0.0f32)),
+                )
+            }
+            boot.y = here_y + 0.09f32
+            if float.ge(swing, 0.0f32) {
+                let rel = soldier_swing_rel(pool.states[sample.slot], foot, swing)
+                pool.states[sample.slot].lift_at[foot] = rel
+                pool.states[sample.slot].lift_s[foot] = swing
+                boot = math3d.vec3.add(
+                    state.position,
+                    math3d.quat.rotate_vec3(soldier_heading(state.yaw), rel),
+                )
+                let from_y = pool.states[sample.slot].lift_from[foot].y
+                boot.y = from_y + (here_y + 0.09f32 - from_y) * anim_smooth(swing)
+            }
+            boot.y += 0.26f32 * amplitude * arc
+            let (
+                walk_hip_x,
+                walk_hip_z,
+                walk_knee,
+            ) = soldier_leg_angles(
+                math3d.vec3.sub(
+                    soldier_pelvis_local(boot, pelvis_world, pelvis_rotation),
+                    hip_pivot,
+                ),
+                thigh,
+                shin,
             )
-            let floor_knee = -(std.float.acos_f32(cos_shin) + eff_hip_x)
-            let walk_knee = std.float.min_f32(raw_walk_knee, std.float.min_f32(0.0f32, floor_knee))
-            let toe_clear = anim_ramp(swing_lift, 0.30f32, 0.75f32)
-            let walk_ankle = (
-                -0.16f32 * toe_clear * (1.0f32 - std.float.max_f32(0.0f32, fore))
-                    + 0.12f32 * std.float.max_f32(0.0f32, fore)
-            )
-                * amplitude
+            let walk_ankle = amplitude * arc * (0.12f32 * lift - 0.16f32 * (1.0f32 - lift))
             // Downed, the bent leg's knee rises and both thighs reach the heels to the floor.
             let downed_knee = -0.475f32 + 0.275f32 * side
             let downed_hip = if float.gt(downed_w, 0.0f32) {
