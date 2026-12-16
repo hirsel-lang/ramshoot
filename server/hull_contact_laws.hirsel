@@ -1,0 +1,442 @@
+// Hulls against soldiers on foot through whole server ticks, at 60 and 120 Hz, with movement on
+// one unit and on eight shards:
+// 1. A parked tank stops a soldier sprinting into its nose: he reaches it, never enters it,
+//    neither sinks nor lifts, and takes no harm.
+//    A teammate walking into his back cannot shove him into it, and is held off himself.
+//    A loose rubble cube stops a soldier walking into it until it retires; then he walks on
+//    through where it lay.
+// 2. A tank driven from rest at full throttle kills a soldier standing 14 m ahead, once, at
+//    8 m/s or more, credited to its driver, and the soldier waits to respawn.
+// 3. The same in reverse onto a soldier 14 m behind.
+// 4. A soldier standing half a metre clear of the tank's side as it drives past is untouched.
+// One unit and eight shards agree bit for bit on every soldier's path.
+@test
+fn law_hulls_block_soldiers_and_kill_at_speed_through_the_tick(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        let serial = run_hull_contact_trial(clk, network, tasks, hz, 1u64)?
+        let sharded = run_hull_contact_trial(clk, network, tasks, hz, DEFAULT_MATCH_SHARDS)?
+        require(serial == sharded, "8-shard hull contact diverged from one unit")?
+    }
+    Ok(())
+}
+
+const HC_AHEAD: u64 = 0u64
+
+const HC_DRIVER: u64 = 1u64
+
+const HC_BEHIND: u64 = 2u64
+
+const HC_BESIDE: u64 = 3u64
+
+const HC_TOWARD_NEG_Z: u16 = 49152u16
+
+const HC_TOWARD_POS_Z: u16 = 16384u16
+
+fn run_hull_contact_trial(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+    hz: u32,
+    shards: u64,
+) -> Result[u64, String] waits {
+    let mut cfg = default_test_server_cfg(7301u64, 0x7301c001u64, false)
+    cfg.tick_hz = hz
+    cfg.shards = shards
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = check_hull_contact(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+// Whether the ground cell (gx, gz) and the 7 m across it are flat, bare and open to 3 m up.
+fn hull_lane_row_clear(world: voxel.World, gx: i32, gz: i32) -> bool noalloc {
+    let top = conquest_map.GROUND_TOP_Y
+    for dx in -7i32 ..= 7i32 {
+        if !voxel.world_is_solid(world, gx + dx, top - 1i32, gz) {
+            return false
+        }
+        for y in top .. top + 6i32 {
+            if voxel.world_is_solid(world, gx + dx, y, gz) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// The centre x and first z of an open 40 m run of flat ground along +z, clear of every hull
+// but `tank` by 8 m.
+fn open_hull_lane(srv: MatchServer, tank: u32) -> Option[(f32, f32)] {
+    let half = conquest_map.VOXEL_SIZE_M
+    let mut gx = 16i32
+    while gx < conquest_map.MAP_SIZE_X - 16i32 {
+        let mut run = 0i32
+        for gz in 8i32 .. conquest_map.MAP_SIZE_Z - 8i32 {
+            run = if hull_lane_row_clear(srv.map.world, gx, gz) {
+                run + 1i32
+            } else {
+                0i32
+            }
+            if run < 80i32 {
+                continue
+            }
+            let x = (float.from_int(gx) + 0.5f32) * half
+            let z0 = float.from_int(gz - 79i32) * half
+            let mut clear = true
+            for vi in 0u32 .. srv.battlefield.slot_count {
+                let p = vehicles.vehicle_position_m(srv.battlefield, vi)
+                clear = clear
+                    && (
+                        vi == tank
+                            || !srv.battlefield.slots[vi].active
+                            || float.gt(float.abs(p.x - x), 8.0f32)
+                            || float.lt(p.z, z0 - 8.0f32)
+                            || float.gt(p.z, z0 + 48.0f32)
+                    )
+            }
+            if clear {
+                return Some((x, z0))
+            }
+            run = 0i32
+        }
+        gx += 4i32
+    }
+    None
+}
+
+// One server tick with each trial soldier's stick forward `moves[pid]` at `yaws[pid]`.
+fn hull_trial_tick(
+    mut srv: MatchServer,
+    moves: Inline[i8, 4],
+    yaws: Inline[u16, 4],
+    buttons: Inline[u16, 4],
+) -> Result[(), String] waits {
+    let tick = srv.server_tick + 1u32
+    for pid in 0u64 .. 4u64 {
+        let mut bundle = netcode.types.empty_input_bundle()
+        bundle.end_tick = tick
+        bundle.cmd_count = 1u8
+        let mut cmd = netcode.types.empty_input_cmd(tick)
+        cmd.move_y = moves[pid]
+        cmd.yaw_q16 = yaws[pid]
+        cmd.buttons = buttons[pid]
+        bundle.cmds[0] = cmd
+        let Ok(
+            _,
+        ) = netcode.input.ingest_bundle(
+            mut srv.peers[pid].input_ring,
+            srv.server_tick,
+            bundle,
+        ) else {
+            return Error("hull trial command refused")
+        }
+    }
+    let tick64: u64 = int.widen(tick)
+    let report = server_step_tick_at(mut srv, srv.match_start_ns + tick64 * srv.tick_dt_ns)
+    require(report.bound_zero_ok, "hull trial tick refused bound bytes 0")
+}
+
+// Puts `tank` at rest on the lane facing +z with its centre over (x, z) and lets it settle.
+fn park_trial_tank(mut srv: MatchServer, tank: u32, x: f32, z: f32) -> Result[(), String] waits {
+    let ground = float.from_int(conquest_map.GROUND_TOP_Y) * conquest_map.VOXEL_SIZE_M
+    let body = srv.battlefield.slots[tank].body
+    physics.body.set_transform(
+        mut srv.battlefield.world.bodies,
+        body,
+        math3d.vec3.new(x, ground + 1.1f32, z),
+        physics.math.QUAT_IDENTITY,
+    )
+    physics.body.set_velocity(
+        mut srv.battlefield.world.bodies,
+        body,
+        physics.math.VEC3_ZERO,
+        physics.math.VEC3_ZERO,
+    )
+    let settle = srv.rules.tick_hz
+    for _ in 0u32 .. settle {
+        hull_trial_tick(mut srv, [0i8; 4], [0u16; 4], [0u16; 4])?
+    }
+    let v = vehicles.vehicle_velocity_mps(srv.battlefield, tank)
+    require(
+        float.lt(math3d.vec3.length(v), 0.2f32),
+        "the trial tank did not come to rest on the lane",
+    )
+}
+
+fn place_trial_soldier(mut srv: MatchServer, pid: u64, x: f32, z: f32, yaw_q16: u16) {
+    let ground = float.from_int(conquest_map.GROUND_TOP_Y) * conquest_map.VOXEL_SIZE_M
+    place_law_capsule(
+        mut srv,
+        pid,
+        default_player_capsule(math3d.vec3.new(x, ground, z), capsule_yaw(yaw_q16)),
+    )
+    srv.peer_yaw[pid] = yaw_q16
+}
+
+// How far soldier `pid` stands clear of the parked tank's nose, or 100 m when he is beside it.
+fn nose_gap(srv: MatchServer, pid: u64, tank: u32) -> f32 noalloc {
+    let ch = srv.peer_chars[pid]
+    let hull = vehicles.vehicle_position_m(srv.battlefield, tank)
+    let half = vehicles.kind_half_extents_m(Tank)
+    if float.ge(float.abs(ch.position.x - hull.x), half.x + ch.radius) {
+        return 100.0f32
+    }
+    ch.position.z - ch.radius - (hull.z + half.z)
+}
+
+fn fold_trial_bits(h: u64, f: f32) -> u64 noalloc {
+    let bits: u64 = int.widen(float.to_bits32(f))
+    int.wrapping_mul(h ^ bits, 0x100000001b3u64)
+}
+
+// Drives `tank` with `throttle` for up to `seconds` or until `victim` dies; returns the death
+// tick's hull speed, or None if the victim lived.
+fn drive_trial_tank(
+    mut srv: MatchServer,
+    tank: u32,
+    throttle: i8,
+    victim: u64,
+    seconds: u32,
+) -> Result[Option[f32], String] waits {
+    let mut moves: Inline[i8, 4] = [0i8; 4]
+    moves[HC_DRIVER] = throttle
+    let ticks = seconds * srv.rules.tick_hz
+    for _ in 0u32 .. ticks {
+        hull_trial_tick(mut srv, moves, [0u16; 4], [0u16; 4])?
+        if srv.rules.combatants.life_state[victim] != game_rules.LIFE_ALIVE {
+            let v = vehicles.vehicle_velocity_mps(srv.battlefield, tank)
+            return Ok(Some(math3d.vec3.length(v)))
+        }
+    }
+    Ok(None)
+}
+
+fn require_trial_roadkill(
+    srv: MatchServer,
+    victim: u64,
+    deaths: u32,
+    speed: Option[f32],
+    what: String,
+) -> Result[(), String] {
+    let Some(at) = speed else {
+        return Error(clone(what))
+    }
+    let driver: u16 = int.truncate(HC_DRIVER)
+    require(
+        float.ge(at, game_rules.ROADKILL_LETHAL_MPS)
+            && srv.rules.combatants.life_state[victim] == game_rules.LIFE_DEAD
+            && srv.rules.combatants.deaths[victim] == deaths + 1u32
+            && srv.rules.combatants.respawn_cooldown_ticks[victim] > 0u16
+            && srv.rules.combatants.last_attacker[victim] == driver
+            && srv.rules.combatants.last_hit_weapon[victim] == game_rules.DAMAGE_ROADKILL,
+        what,
+    )
+}
+
+fn check_hull_contact(mut srv: MatchServer) -> Result[u64, String] waits {
+    let Some(tank) = team_tank(srv, game_rules.TEAM_B_U8) else {
+        return Error("the map needs a team B tank")
+    }
+    let Some((x, z0)) = open_hull_lane(srv, tank) else {
+        return Error("the map has no open 40 m lane")
+    }
+    for pid in [HC_AHEAD, HC_DRIVER, HC_BEHIND, HC_BESIDE] {
+        let team = if pid == HC_DRIVER {
+            game_rules.TEAM_B_U8
+        } else {
+            game_rules.TEAM_A_U8
+        }
+        place_admitted_player(mut srv, pid, team, game_rules.CLASS_ASSAULT, None)
+        srv.peers[pid].active = true
+        srv.rules.combatants.spawn_protect_ticks[pid] = 0u16
+    }
+    let half_z = vehicles.kind_half_extents_m(Tank).z
+    let half_x = vehicles.kind_half_extents_m(Tank).x
+    let ground = float.from_int(conquest_map.GROUND_TOP_Y) * conquest_map.VOXEL_SIZE_M
+    let mut h = 0xcbf29ce484222325u64
+
+    // 1. Parked: a sprint into the nose stops at the nose.
+    place_trial_soldier(mut srv, HC_DRIVER, x, z0 + 0.5f32, 0u16)
+    place_trial_soldier(mut srv, HC_BEHIND, x - 2.5f32, z0 + 0.5f32, 0u16)
+    place_trial_soldier(mut srv, HC_BESIDE, x + 2.5f32, z0 + 0.5f32, 0u16)
+    place_trial_soldier(mut srv, HC_AHEAD, x, z0 + 30.0f32, 0u16)
+    park_trial_tank(mut srv, tank, x, z0 + 10.0f32)?
+    place_trial_soldier(mut srv, HC_AHEAD, x, z0 + 10.0f32 + half_z + 3.0f32, HC_TOWARD_NEG_Z)
+    let mut moves: Inline[i8, 4] = [0i8; 4]
+    let mut yaws: Inline[u16, 4] = [0u16; 4]
+    let mut buttons: Inline[u16, 4] = [0u16; 4]
+    moves[HC_AHEAD] = 127i8
+    yaws[HC_AHEAD] = HC_TOWARD_NEG_Z
+    buttons[HC_AHEAD] = netcode.types.BTN_SPRINT
+    let mut nearest = 100.0f32
+    let sprint_ticks = (srv.rules.tick_hz * 3u32) / 2u32
+    for _ in 0u32 .. sprint_ticks {
+        hull_trial_tick(mut srv, moves, yaws, buttons)?
+        let ch = srv.peer_chars[HC_AHEAD]
+        let nose = vehicles.vehicle_position_m(srv.battlefield, tank).z + half_z
+        let gap = ch.position.z - ch.radius - nose
+        nearest = physics.math.min_f32(nearest, gap)
+        require(float.ge(gap, -0.03f32), "a soldier walked into a parked tank")?
+        require(
+            float.ge(ch.position.y, ground - 0.05f32) && float.le(ch.position.y, ground + 0.25f32),
+            "a soldier against a parked tank sank or lifted",
+        )?
+        h = fold_trial_bits(h, ch.position.x)
+        h = fold_trial_bits(h, ch.position.y)
+        h = fold_trial_bits(h, ch.position.z)
+    }
+    require(float.le(nearest, 0.1f32), "the soldier never reached the parked tank")?
+    require(
+        srv.rules.combatants.hp[HC_AHEAD] == game_rules.MAX_HP
+            && srv.rules.combatants.life_state[HC_AHEAD] == game_rules.LIFE_ALIVE,
+        "running into a parked tank hurt the soldier",
+    )?
+    // A teammate walks into his back for a second and a half.
+    let pressed_z = srv.peer_chars[HC_AHEAD].position.z
+    place_trial_soldier(mut srv, HC_BEHIND, x, pressed_z + 2.0f32, HC_TOWARD_NEG_Z)
+    moves = [0i8; 4]
+    buttons = [0u16; 4]
+    moves[HC_BEHIND] = 127i8
+    yaws[HC_BEHIND] = HC_TOWARD_NEG_Z
+    let reach = 2.0f32 * physics.character.CHAR_RADIUS
+    let mut closest = 100.0f32
+    for _ in 0u32 .. sprint_ticks {
+        hull_trial_tick(mut srv, moves, yaws, buttons)?
+        require(
+            float.ge(nose_gap(srv, HC_AHEAD, tank), -0.03f32)
+                && float.ge(nose_gap(srv, HC_BEHIND, tank), -0.03f32),
+            "a shove walked a soldier into a parked tank",
+        )?
+        let a = srv.peer_chars[HC_AHEAD].position
+        let b = srv.peer_chars[HC_BEHIND].position
+        closest = physics.math.min_f32(
+            closest,
+            physics.math.v3_len(physics.math.v3(a.x - b.x, 0.0f32, a.z - b.z)),
+        )
+        for c in [a, b] {
+            h = fold_trial_bits(h, c.x)
+            h = fold_trial_bits(h, c.z)
+        }
+    }
+    require(
+        float.le(closest, reach + 0.02f32),
+        "the teammate never pressed the soldier at the tank",
+    )?
+    place_trial_soldier(mut srv, HC_BEHIND, x - 2.5f32, z0 + 0.5f32, 0u16)
+
+    // A loose rubble cube on the lane past the tank, settled, then walked into.
+    let cube_at = math3d.vec3.new(x, ground + 0.26f32, z0 + 30.0f32)
+    let Some(
+        cube,
+    ) = vehicles.spawn_rubble_cube(
+        mut srv.battlefield.rubble,
+        mut srv.battlefield.world,
+        srv.map.world,
+        srv.server_tick,
+        cube_at,
+        math3d.vec3.zero(),
+        conquest_map.MAT_CONCRETE,
+    ) else {
+        return Error("the lane must admit a rubble cube")
+    }
+    place_trial_soldier(mut srv, HC_BESIDE, x, z0 + 27.0f32, HC_TOWARD_POS_Z)
+    moves = [0i8; 4]
+    moves[HC_BESIDE] = 127i8
+    yaws[HC_BESIDE] = HC_TOWARD_POS_Z
+    let cube_clear = vehicles.RUBBLE_CUBE_M * 0.5f32 + srv.peer_chars[HC_BESIDE].radius
+    let mut nearest_cube = 100.0f32
+    let walk_ticks = srv.rules.tick_hz * 2u32
+    for _ in 0u32 .. walk_ticks {
+        hull_trial_tick(mut srv, moves, yaws, buttons)?
+        let c = vehicles.rubble_position_m(srv.battlefield, cube)
+        let p = srv.peer_chars[HC_BESIDE].position
+        let d = physics.math.v3_len(physics.math.v3(p.x - c.x, 0.0f32, p.z - c.z))
+        nearest_cube = physics.math.min_f32(nearest_cube, d)
+        require(
+            float.ge(d, cube_clear - 0.03f32) || float.ge(p.y, c.y + 0.22f32),
+            "a soldier walked into a rubble cube",
+        )?
+        h = fold_trial_bits(h, p.x)
+        h = fold_trial_bits(h, p.z)
+    }
+    let c = vehicles.rubble_position_m(srv.battlefield, cube)
+    require(
+        srv.battlefield.rubble.live[cube]
+            && float.le(nearest_cube, cube_clear + 0.15f32)
+            && float.lt(srv.peer_chars[HC_BESIDE].position.z, c.z),
+        "a rubble cube must stop the soldier walking into it",
+    )?
+    // The cube leaves the map and retires; the soldier walks on through where it lay.
+    let cube_body = srv.battlefield.rubble.bodies[cube]
+    physics.body.set_transform(
+        mut srv.battlefield.world.bodies,
+        cube_body,
+        math3d.vec3.new(-5.0f32, ground + 5.0f32, -5.0f32),
+        physics.math.QUAT_IDENTITY,
+    )
+    for _ in 0u32 .. walk_ticks {
+        hull_trial_tick(mut srv, moves, yaws, buttons)?
+        let p = srv.peer_chars[HC_BESIDE].position
+        h = fold_trial_bits(h, p.x)
+        h = fold_trial_bits(h, p.z)
+    }
+    require(
+        !srv.battlefield.rubble.live[cube]
+            && float.gt(srv.peer_chars[HC_BESIDE].position.z, c.z + 1.0f32),
+        "a retired rubble cube must stop blocking the soldier",
+    )?
+
+    // 2. Forward from rest onto a soldier 14 m ahead.
+    require(
+        vehicles.enter_seat(mut srv.battlefield, tank, int.truncate(HC_DRIVER), 0u64) == Seated,
+        "the driver must take the tank's wheel",
+    )?
+    park_trial_tank(mut srv, tank, x, z0 + 4.0f32)?
+    place_trial_soldier(mut srv, HC_AHEAD, x, z0 + 4.0f32 + half_z + 14.0f32, 0u16)
+    let ahead_deaths = srv.rules.combatants.deaths[HC_AHEAD]
+    let forward = drive_trial_tank(mut srv, tank, 127i8, HC_AHEAD, 5u32)?
+    require_trial_roadkill(
+        srv,
+        HC_AHEAD,
+        ahead_deaths,
+        forward,
+        "a tank driven 14 m from rest must kill the soldier ahead once, for its driver",
+    )?
+    h = fold_trial_bits(h, option.unwrap_or(forward, 0.0f32))
+
+    // 3. Reverse from rest onto a soldier 14 m behind.
+    place_trial_soldier(mut srv, HC_BESIDE, x + 2.5f32, z0 + 39.0f32, 0u16)
+    park_trial_tank(mut srv, tank, x, z0 + 1.0f32 + half_z + 14.0f32)?
+    place_trial_soldier(mut srv, HC_BEHIND, x, z0 + 1.0f32, 0u16)
+    let behind_deaths = srv.rules.combatants.deaths[HC_BEHIND]
+    let reverse = drive_trial_tank(mut srv, tank, -127i8, HC_BEHIND, 5u32)?
+    require_trial_roadkill(
+        srv,
+        HC_BEHIND,
+        behind_deaths,
+        reverse,
+        "a tank reversed 14 m from rest must kill the soldier behind once, for its driver",
+    )?
+    h = fold_trial_bits(h, option.unwrap_or(reverse, 0.0f32))
+
+    // 4. Past a soldier half a metre clear of its side.
+    park_trial_tank(mut srv, tank, x, z0 + 4.0f32)?
+    let beside_x = x + half_x + srv.peer_chars[HC_BESIDE].radius + 0.5f32
+    place_trial_soldier(mut srv, HC_BESIDE, beside_x, z0 + 20.0f32, 0u16)
+    let passed = drive_trial_tank(mut srv, tank, 127i8, HC_BESIDE, 4u32)?
+    let tail = vehicles.vehicle_position_m(srv.battlefield, tank).z - half_z
+    require(
+        option.is_none(passed)
+            && float.gt(tail, z0 + 20.0f32)
+            && srv.rules.combatants.hp[HC_BESIDE] == game_rules.MAX_HP,
+        "a tank passing half a metre clear hurt the soldier beside it",
+    )?
+    let beside = srv.peer_chars[HC_BESIDE].position
+    h = fold_trial_bits(h, beside.x)
+    h = fold_trial_bits(h, beside.z)
+    Ok(h)
+}

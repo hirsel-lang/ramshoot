@@ -289,7 +289,9 @@ pub type MatchServer {
     // The pad each vehicle slot was built on and rebuilds on (`NO_PAD` for none).
     vehicle_pad: Inline[u8, 8],
     combat_bridge: vehicles.CombatBridge,
-    char_bodies: physics.body.BodyStore,
+    // The hulls and rubble soldiers on foot collide with, as the last snapshot carried them.
+    obstacles: vehicles.ObstacleStore,
+    obstacle_set: vehicles.ObstacleSet,
     fow_engine: netcode.fow.FowEngine,
     fow_flat: netcode.fow.FlatVoxelWorld,
     fow_entities: List[netcode.fow.FowEntity],
@@ -546,7 +548,7 @@ fn build_match(
         }
     }
     let combat_bridge = vehicles.new_combat_bridge(battlefield)
-    let char_bodies = physics.body.new_body_store(1u32)
+    let obstacles = vehicles.new_obstacle_store(battlefield.hulls)
     let fow_cfg = netcode.fow.FowConfig(
         max_entities: SERVER_MAX_ENTITIES,
         fow_hz: SERVER_FOW_HZ,
@@ -744,7 +746,8 @@ fn build_match(
         battlefield: take battlefield,
         vehicle_pad: vehicle_pad,
         combat_bridge: take combat_bridge,
-        char_bodies: take char_bodies,
+        obstacles: take obstacles,
+        obstacle_set: vehicles.empty_obstacle_set(),
         fow_engine: take fow_engine,
         fow_flat: take fow_flat,
         fow_entities: take fow_entities,
@@ -4651,6 +4654,7 @@ fn shatter_window_ahead(
 
 fn prepare_movement(mut srv: MatchServer) {
     srv.tick_carve_start = list.len(srv.carve_journal)
+    sync_movement_obstacles(mut srv)
     // Bots read the world as it stands and deliver next tick's input like any client.
     let mut rose = replace(mut srv.rose, list.new())
     apply_rose_tasks_to_bots(mut srv, mut rose[0])
@@ -5115,96 +5119,6 @@ fn merge_capsule(
     )
     srv.rules.combatants.move_speed_mps[pid] = spd
     srv.rules.combatants.stance[pid] = character_stance_to_u8(next_ch.stance)
-}
-
-// Roadkill: a hull closing on a live soldier on foot at `game_rules.ROADKILL_MIN_MPS` or more
-// strikes him once per contact through the one damage path (`game_rules.apply_roadkill`), credited to its driver or pilot, or to nobody when no
-// one is at the controls. The driver gets the hit marker. Seated soldiers ride inside their hull.
-fn strike_soldiers_with_hulls(mut srv: MatchServer) {
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
-        let was = srv.peer_hull_contact[pid]
-        srv.peer_hull_contact[pid] = 0u8
-        if !player_present(srv, pid)
-            || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE
-            || srv.battlefield.slot_count == 0u32 {
-            srv.peer_exit_grace_mask[pid] = 0u8
-            srv.peer_exit_grace_ticks[pid] = 0u16
-            continue
-        }
-        let pid16: u16 = int.truncate(pid)
-        let (seated, _) = vehicles.find_player_seat(srv.battlefield, pid16)
-        if seated != vehicles.NO_SLOT {
-            srv.peer_exit_grace_mask[pid] = 0u8
-            srv.peer_exit_grace_ticks[pid] = 0u16
-            continue
-        }
-        let mut grace_mask: u8 = 0u8
-        if srv.peer_exit_grace_ticks[pid] > 0u16 {
-            grace_mask = srv.peer_exit_grace_mask[pid]
-            srv.peer_exit_grace_ticks[pid] -= 1u16
-            if srv.peer_exit_grace_ticks[pid] == 0u16 {
-                srv.peer_exit_grace_mask[pid] = 0u8
-            }
-        }
-        let feet = math3d.vec3.new(
-            srv.rules.combatants.px[pid],
-            srv.rules.combatants.py[pid],
-            srv.rules.combatants.pz[pid],
-        )
-        let vel = math3d.vec3.new(srv.peer_vel_x[pid], srv.peer_vel_y[pid], srv.peer_vel_z[pid])
-        for vi in 0u32 .. srv.battlefield.slot_count {
-            if !srv.battlefield.slots[vi].active {
-                continue
-            }
-            let bit: u8 = 1u8 << int.truncate(vi)
-            if (grace_mask & bit) != 0u8 {
-                continue
-            }
-            let Some(
-                closing,
-            ) = vehicles.hull_strike_closing_mps(
-                srv.battlefield,
-                vi,
-                feet,
-                srv.rules.combatants.stance[pid],
-                vel,
-            ) else {
-                continue
-            }
-            // One strike per contact: a hull that already struck him and still touches him
-            // waits until they part.
-            if (was & bit) != 0u8 {
-                srv.peer_hull_contact[pid] = srv.peer_hull_contact[pid] | bit
-                continue
-            }
-            if float.lt(closing, game_rules.ROADKILL_MIN_MPS)
-                || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE {
-                continue
-            }
-            srv.peer_hull_contact[pid] = srv.peer_hull_contact[pid] | bit
-            let seat0 = srv.battlefield.slots[vi].seats[0]
-            let driver = if srv.battlefield.slots[vi].destroyed || seat0 == vehicles.NO_OCCUPANT {
-                game_rules.INVALID_PLAYER_ID
-            } else {
-                seat0
-            }
-            let dmg = game_rules.apply_roadkill(mut srv.rules, driver, pid16, closing)
-            if driver != game_rules.INVALID_PLAYER_ID {
-                let hull = vehicles.vehicle_position_m(srv.battlefield, vi)
-                let bearing = physics.math.b3_atan2(hull.z - feet.z, hull.x - feet.x)
-                emit_hit_damage_event(
-                    mut srv,
-                    driver,
-                    pid16,
-                    game_rules.DAMAGE_ROADKILL,
-                    dmg,
-                    false,
-                    false,
-                    bearing,
-                )
-            }
-        }
-    }
 }
 
 // No pad for a vehicle slot.
@@ -6448,7 +6362,7 @@ fn simulate_movement(mut srv: MatchServer) {
                 step.motion,
                 step.intent,
                 srv.map.world,
-                srv.char_bodies,
+                srv.obstacles.bodies,
                 gravity,
                 srv.tick_hz,
                 srv.rules.dt,
@@ -6574,6 +6488,7 @@ fn step_shard_movement(
         .new(MovementFrame(
         dt: srv.rules.dt,
         steps: srv.movement,
+        obstacles: srv.obstacle_set,
         carves: take carves,
         sessions: srv.peer_session,
         feedback: take feedback,

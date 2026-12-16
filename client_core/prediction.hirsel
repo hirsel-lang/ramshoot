@@ -372,7 +372,9 @@ pub type MovementPredictor {
     tick_hz: u32,
     dt_s: f32,
     gravity: physics.math.Vec3,
-    bodies: physics.body.BodyStore,
+    // The hulls and rubble the local soldier collides with on foot (one entry, kept off the
+    // stack).
+    solids: List[PredictedSolids],
     crowd: server.CrowdView,
     crowd_self: u64,
     history: InputHistory,
@@ -388,6 +390,14 @@ pub type MovementPredictor {
 
 pub fn new_movement_predictor(tick_hz: u32, class_id: u8) -> MovementPredictor {
     let hz_f: f32 = float.from_int(tick_hz)
+    let mut solids: List[PredictedSolids] = list.with_capacity(1u64)
+    list.push(
+        mut solids,
+        PredictedSolids(
+            store: vehicles.new_obstacle_store(vehicles.new_chassis_hulls()),
+            track: empty_obstacle_track(),
+        ),
+    )
     let wp = new_weapon_predictor(class_id, tick_hz)
     let mut cur = empty_predicted_frame()
     cur.class_id = class_id
@@ -396,7 +406,7 @@ pub fn new_movement_predictor(tick_hz: u32, class_id: u8) -> MovementPredictor {
         tick_hz: tick_hz,
         dt_s: 1.0f32 / hz_f,
         gravity: server.soldier_gravity(),
-        bodies: physics.body.new_body_store(1u32),
+        solids: take solids,
         crowd: server.new_crowd_view(),
         crowd_self: server.SERVER_MAX_PLAYERS,
         history: new_input_history(),
@@ -519,6 +529,77 @@ pub fn predictor_set_crowd(
             stance,
         )
     }
+}
+
+// Every replicated solid as last sampled, with the server tick of its sample.
+pub type ObstacleTrack {
+    set: vehicles.ObstacleSet,
+    ticks: Inline[u32, 72],
+}
+
+// The solids placed for the tick being simulated, from `track`.
+pub type PredictedSolids {
+    store: vehicles.ObstacleStore,
+    track: ObstacleTrack,
+}
+
+pub fn empty_obstacle_track() -> ObstacleTrack noalloc {
+    ObstacleTrack(set: vehicles.empty_obstacle_set(), ticks: [0u32; 72])
+}
+
+// Samples older than this (or newer) are carried along their velocity at most this far.
+const OBSTACLE_EXTRAPOLATE_MAX_TICKS: i64 = 15i64
+
+pub fn predictor_set_obstacle_track(mut p: MovementPredictor, track: ObstacleTrack) noalloc {
+    p.solids[0].track = track
+}
+
+// Places the solids as the server collides tick `tick` against them: where they stood at the
+// end of tick `tick - 1`, each sample carried along its velocity to that tick.
+fn place_obstacles(mut p: MovementPredictor, tick: u32) noalloc {
+    let mut set = p.solids[0].track.set
+    let target: i64 = int.widen(tick)
+    for i in 0u32 .. vehicles.OBSTACLE_SOURCES {
+        if set.items[i].kind == vehicles.OBSTACLE_EMPTY {
+            continue
+        }
+        let sampled: i64 = int.widen(p.solids[0].track.ticks[i])
+        let ahead = order.clamp(
+            target - 1i64 - sampled,
+            -OBSTACLE_EXTRAPOLATE_MAX_TICKS,
+            OBSTACLE_EXTRAPOLATE_MAX_TICKS,
+        )
+        if ahead != 0i64 {
+            let ahead_f: f32 = float.from_int(ahead)
+            set.items[i]
+                .pos = physics.math.v3_mul_add(set.items[i].pos, ahead_f * p.dt_s, set.items[i].vel)
+        }
+    }
+    vehicles.sync_obstacle_store(mut p.solids[0].store, set)
+}
+
+// `simulate_frame` for the predictor's own soldier against the solids placed for `cmd.tick`.
+fn simulate_predicted(
+    mut p: MovementPredictor,
+    prev: PredictedFrame,
+    cmd: netcode.types.InputCmd,
+    wave: game_rules.WaveInput,
+    world: voxel.World,
+) -> PredictedFrame {
+    place_obstacles(mut p, cmd.tick)
+    simulate_frame(
+        prev,
+        cmd,
+        wave,
+        world,
+        mut p.weapon,
+        p.solids[0].store.bodies,
+        p.crowd,
+        p.crowd_self,
+        p.gravity,
+        p.tick_hz,
+        p.dt_s,
+    )
 }
 
 // Deterministic one-tick simulation of the local player from `prev` under `cmd`.
@@ -730,19 +811,8 @@ pub fn predictor_step_kit(
             }
         }
     }
-    let next = simulate_frame(
-        p.current,
-        cmd,
-        wave,
-        world,
-        mut p.weapon,
-        p.bodies,
-        p.crowd,
-        p.crowd_self,
-        p.gravity,
-        p.tick_hz,
-        p.dt_s,
-    )
+    let prev = p.current
+    let next = simulate_predicted(mut p, prev, cmd, wave, world)
     history_record(mut p.history, next)
     p.current = next
     next
@@ -1009,19 +1079,7 @@ fn predictor_seed_with_replay(
                 let Some(rec) = history_get(p.history, t) else {
                     break
                 }
-                let next = simulate_frame(
-                    prev,
-                    rec.cmd,
-                    rec.wave,
-                    world,
-                    mut p.weapon,
-                    p.bodies,
-                    p.crowd,
-                    p.crowd_self,
-                    p.gravity,
-                    p.tick_hz,
-                    p.dt_s,
-                )
+                let next = simulate_predicted(mut p, prev, rec.cmd, rec.wave, world)
                 history_record(mut p.history, next)
                 prev = next
                 t += 1u32
@@ -1119,19 +1177,7 @@ pub fn reconcile_with_snapshot(
                 let Some(rec) = history_get(p.history, t) else {
                     break
                 }
-                let next = simulate_frame(
-                    prev,
-                    rec.cmd,
-                    rec.wave,
-                    world,
-                    mut p.weapon,
-                    p.bodies,
-                    p.crowd,
-                    p.crowd_self,
-                    p.gravity,
-                    p.tick_hz,
-                    p.dt_s,
-                )
+                let next = simulate_predicted(mut p, prev, rec.cmd, rec.wave, world)
                 history_record(mut p.history, next)
                 prev = next
                 replayed += 1u32
@@ -1207,19 +1253,7 @@ pub fn reconcile_with_snapshot(
             let Some(rec) = history_get(p.history, t) else {
                 break
             }
-            let next = simulate_frame(
-                prev,
-                rec.cmd,
-                rec.wave,
-                world,
-                mut p.weapon,
-                p.bodies,
-                p.crowd,
-                p.crowd_self,
-                p.gravity,
-                p.tick_hz,
-                p.dt_s,
-            )
+            let next = simulate_predicted(mut p, prev, rec.cmd, rec.wave, world)
             history_record(mut p.history, next)
             prev = next
             replayed += 1u32

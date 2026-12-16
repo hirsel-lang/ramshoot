@@ -1,0 +1,388 @@
+// The solid vehicles and rubble that soldiers on foot collide with, as kinematic bodies in a
+// standalone `physics.body.BodyStore` handed to the character controller.
+//
+// Server movement and client prediction both build their `ObstacleSet` from replicated entity
+// states, so the two step every capsule against the same quantized shapes. Each hull has two
+// fixed body slots (body, turret) and each rubble cube one, so a slot index never changes meaning
+// and a soldier standing on a deck keeps its ground body from tick to tick. Unused slots are parked
+// far below the map, outside every capsule's bounds.
+pub const OBSTACLE_HULLS: u32 = 8u32
+
+pub const OBSTACLE_RUBBLE: u32 = 64u32
+
+pub const OBSTACLE_SOURCES: u32 = 72u32
+
+pub const OBSTACLE_SLOTS: u32 = 80u32
+
+pub const OBSTACLE_EMPTY: u8 = 0u8
+
+pub const OBSTACLE_JEEP: u8 = 1u8
+
+pub const OBSTACLE_TANK: u8 = 2u8
+
+pub const OBSTACLE_HELI: u8 = 3u8
+
+pub const OBSTACLE_RUBBLE_CUBE: u8 = 4u8
+
+// How far below the hull floor the side walls of a jeep or tank reach: down to 3 cm above flat
+// ground at rest, covering the wheels and tracks, so a prone soldier cannot lie under a hull and a
+// capsule walking into its side meets a vertical wall rather than a floor edge it could ride up.
+const GROUND_SKIN_M: f32 = 0.03
+
+const PART_NONE: u8 = 0u8
+
+const PART_JEEP: u8 = 1u8
+
+const PART_TANK: u8 = 2u8
+
+const PART_TURRET: u8 = 3u8
+
+const PART_HELI: u8 = 4u8
+
+const PART_RUBBLE: u8 = 5u8
+
+const PARK_Y_M: f32 = -400.0
+
+// One replicated solid: a hull at its body pose (with the turret's yaw for a tank) or a rubble
+// cube. Velocity is linear only; hull spin is not replicated.
+pub type Obstacle: shareable + cross {
+    kind: u8,
+    pos: math3d.Vec3,
+    rot: math3d.Quat,
+    vel: math3d.Vec3,
+    turret_yaw: f32,
+}
+
+// Hull slots `0..8` then rubble slots `8..72`.
+pub type ObstacleSet: shareable + cross {
+    items: Inline[Obstacle, 72],
+}
+
+pub type ObstacleStore {
+    bodies: physics.body.BodyStore,
+    ids: Inline[physics.body.BodyId, 80],
+    parts: Inline[u8, 80],
+    shapes: Inline[physics.shape.Shape, 6],
+}
+
+pub const EMPTY_OBSTACLE: Obstacle = Obstacle(
+    kind: 0u8,
+    pos: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0),
+    rot: math3d.Quat(x: 0.0, y: 0.0, z: 0.0, w: 1.0),
+    vel: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0),
+    turret_yaw: 0.0,
+)
+
+pub fn empty_obstacle_set() -> ObstacleSet noalloc {
+    ObstacleSet(items: [EMPTY_OBSTACLE; 72])
+}
+
+pub fn obstacle_kind(kind: conquest_map.VehicleKind) -> u8 noalloc {
+    match kind {
+        Jeep => OBSTACLE_JEEP,
+        Tank => OBSTACLE_TANK,
+        Heli => OBSTACLE_HELI,
+    }
+}
+
+// The set `seconds` later, every solid carried along its velocity.
+pub fn advance_obstacle_set(set: ObstacleSet, seconds: f32) -> ObstacleSet noalloc {
+    let mut out = set
+    for i in 0u64 .. 72u64 {
+        if set.items[i].kind != OBSTACLE_EMPTY {
+            out.items[i].pos = physics.math.v3_mul_add(set.items[i].pos, seconds, set.items[i].vel)
+        }
+    }
+    out
+}
+
+fn obstacle_material() -> physics.shape.ShapeMaterial noalloc {
+    physics.shape.ShapeMaterial(
+        friction: 0.6,
+        restitution: 0.0,
+        rolling_resistance: 0.0,
+        density: 1.0,
+    )
+}
+
+// A jeep or tank body as a box: the chassis' width and length, from its deck down to
+// `GROUND_SKIN_M` above the ground it rests on. Returns the box centre's height in the body frame
+// and its half extents.
+fn hull_box(kind: conquest_map.VehicleKind) -> (f32, math3d.Vec3) noalloc {
+    let h = kind_half_extents_m(kind)
+    let ride = kind_ride_dims(kind)
+    let bottom = ride.floor_y_m - ride.clearance_m + GROUND_SKIN_M
+    let half_y = 0.5 * (h.y - bottom)
+    (bottom + half_y, v3(h.x, half_y, h.z))
+}
+
+fn part_shapes(
+    hulls: Inline[physics.shape.SmallHull, 3],
+) -> Inline[physics.shape.Shape, 6] noalloc {
+    let m = obstacle_material()
+    let (_, jeep) = hull_box(Jeep)
+    let (_, tank) = hull_box(Tank)
+    let r = 0.5 * RUBBLE_CUBE_M
+    [
+        physics.shape.make_box(v3(r, r, r), m),
+        physics.shape.make_box(jeep, m),
+        physics.shape.make_box(tank, m),
+        physics.shape.make_box(turret_half_extents(), m),
+        physics.shape.Shape(kind: Hull(hulls[kind_index(Heli)]), material: m),
+        physics.shape.make_box(v3(r, r, r), m),
+    ]
+}
+
+fn obstacle_park_position(slot: u32) -> math3d.Vec3 noalloc {
+    let fs: f32 = float.from_int(slot)
+    v3(16.0 * fs, PARK_Y_M, -400.0)
+}
+
+// One kinematic body per slot, all parked. Allocates the store once.
+pub fn new_obstacle_store(hulls: Inline[physics.shape.SmallHull, 3]) -> ObstacleStore {
+    let shapes = part_shapes(hulls)
+    let mut bodies = physics.body.new_body_store(OBSTACLE_SLOTS)
+    let mut ids: Inline[physics.body.BodyId, 80] = [physics.body.BODY_ID_NULL; 80]
+    for i in 0u32 .. OBSTACLE_SLOTS {
+        let mut def = physics.body.default_body_def(Kinematic, shapes[0u64])
+        def.position = obstacle_park_position(i)
+        def.enable_sleep = false
+        ids[i] = physics.body.add_body(mut bodies, def)
+    }
+    ObstacleStore(bodies: take bodies, ids: ids, parts: [PART_NONE; 80], shapes: shapes)
+}
+
+fn hull_part(kind: u8) -> u8 noalloc {
+    if kind == OBSTACLE_JEEP {
+        PART_JEEP
+    } else if kind == OBSTACLE_TANK {
+        PART_TANK
+    } else if kind == OBSTACLE_HELI {
+        PART_HELI
+    } else {
+        PART_NONE
+    }
+}
+
+// The part's body pose given its hull's pose.
+fn part_transform(
+    part: u8,
+    hull: physics.math.Transform,
+    turret_yaw: f32,
+) -> physics.math.Transform noalloc {
+    if part == PART_JEEP {
+        let (cy, _) = hull_box(Jeep)
+        physics.math.tf_mul(
+            hull,
+            physics.math.Transform(p: v3(0.0, cy, 0.0), q: physics.math.QUAT_IDENTITY),
+        )
+    } else if part == PART_TANK {
+        let (cy, _) = hull_box(Tank)
+        physics.math.tf_mul(
+            hull,
+            physics.math.Transform(p: v3(0.0, cy, 0.0), q: physics.math.QUAT_IDENTITY),
+        )
+    } else if part == PART_TURRET {
+        turret_transform(hull, turret_yaw)
+    } else {
+        hull
+    }
+}
+
+fn place_part(
+    mut st: ObstacleStore,
+    slot: u32,
+    part: u8,
+    xf: physics.math.Transform,
+    vel: math3d.Vec3,
+) noalloc {
+    let si = slot
+    let id = st.ids[si]
+    if part != st.parts[si] {
+        let pi: u64 = int.widen(part)
+        let sh = st.shapes[pi]
+        st.bodies.metas.shape[si] = sh
+        st.bodies.sims.local_center[si] = physics.shape.shape_mass_properties(sh).center
+        st.parts[si] = part
+        if part == PART_NONE {
+            physics.body.set_transform(
+                mut st.bodies,
+                id,
+                obstacle_park_position(slot),
+                physics.math.QUAT_IDENTITY,
+            )
+            physics.body.set_velocity(
+                mut st.bodies,
+                id,
+                physics.math.VEC3_ZERO,
+                physics.math.VEC3_ZERO,
+            )
+            return
+        }
+    }
+    if part == PART_NONE {
+        return
+    }
+    physics.body.set_transform(mut st.bodies, id, xf.p, xf.q)
+    physics.body.set_velocity(mut st.bodies, id, vel, physics.math.VEC3_ZERO)
+}
+
+// Moves every slot to `set`: present solids to their poses, absent ones to the parking lot.
+pub fn sync_obstacle_store(mut st: ObstacleStore, set: ObstacleSet) noalloc {
+    for vi in 0u32 .. OBSTACLE_HULLS {
+        let o = set.items[vi]
+        let hull = physics.math.Transform(p: o.pos, q: o.rot)
+        let body = hull_part(o.kind)
+        let turret = if o.kind == OBSTACLE_TANK {
+            PART_TURRET
+        } else {
+            PART_NONE
+        }
+        place_part(mut st, 2u32 * vi, body, part_transform(body, hull, o.turret_yaw), o.vel)
+        place_part(
+            mut st,
+            2u32 * vi + 1u32,
+            turret,
+            part_transform(turret, hull, o.turret_yaw),
+            o.vel,
+        )
+    }
+    for ri in 0u32 .. OBSTACLE_RUBBLE {
+        let o = set.items[OBSTACLE_HULLS + ri]
+        let part = if o.kind == OBSTACLE_RUBBLE_CUBE {
+            PART_RUBBLE
+        } else {
+            PART_NONE
+        }
+        place_part(
+            mut st,
+            2u32 * OBSTACLE_HULLS + ri,
+            part,
+            physics.math.Transform(p: o.pos, q: o.rot),
+            o.vel,
+        )
+    }
+}
+
+// The hull index (`0..8`) a body slot belongs to, or None for rubble.
+pub fn obstacle_slot_hull(slot: u32) -> Option[u32] noalloc {
+    if slot < 2u32 * OBSTACLE_HULLS {
+        Some(slot / 2u32)
+    } else {
+        None
+    }
+}
+
+// No point of any hull's solid parts lies farther than this from its body origin.
+pub const HULL_REACH_M: f32 = 4.0
+
+// A capsule closer to a hull part than this touches it.
+pub const HULL_CONTACT_SKIN_M: f32 = 0.05
+
+// A hull's contact with a soldier after this tick's vehicle step: how fast the hull's touching
+// point advances on him (m/s, along the line from the hull to him as they stood before the step,
+// so a fresh impact at any angle or a reversing tail counts and a hull sliding past does not),
+// and how deep it presses into his capsule (m; negative while just short of touching).
+pub type HullContact {
+    closing_mps: f32,
+    depth_m: f32,
+}
+
+fn part_kind(
+    hulls: Inline[physics.shape.SmallHull, 3],
+    part: u8,
+) -> (physics.shape.ShapeKind, math3d.Vec3) noalloc {
+    if part == PART_JEEP {
+        let (_, h) = hull_box(Jeep)
+        (Box(half_extents: h), physics.math.VEC3_ZERO)
+    } else if part == PART_TANK {
+        let (_, h) = hull_box(Tank)
+        (Box(half_extents: h), physics.math.VEC3_ZERO)
+    } else if part == PART_TURRET {
+        (Box(half_extents: turret_half_extents()), physics.math.VEC3_ZERO)
+    } else {
+        let hull = hulls[kind_index(Heli)]
+        (Hull(hull), hull.center)
+    }
+}
+
+fn part_contact(
+    bf: Battlefield,
+    slot: u32,
+    part: u8,
+    cap: math3d.Capsule,
+    dt: f32,
+) -> Option[HullContact] noalloc {
+    let s = bf.slots[slot]
+    let hull_xf = vehicle_transform_phys(bf, slot)
+    let xf = part_transform(part, hull_xf, s.turret_yaw)
+    let (kind, local_center) = part_kind(bf.hulls, part)
+    let cap_kind: physics.shape.ShapeKind = Capsule(cap)
+    let cap_xf = physics.math.Transform(p: physics.math.VEC3_ZERO, q: physics.math.QUAT_IDENTITY)
+    let wm = physics.narrowphase.collide_shapes(
+        kind,
+        xf,
+        physics.math.tf_point(xf, local_center),
+        cap_kind,
+        cap_xf,
+        physics.math.v3_lerp(cap.a, cap.b, 0.5),
+    )
+    if wm.point_count == 0u32 {
+        return None
+    }
+    let mut best = wm.points[0u64]
+    for k in 1u32 .. wm.point_count {
+        if float.lt(wm.points[k].separation, best.separation) {
+            best = wm.points[k]
+        }
+    }
+    if float.gt(best.separation, HULL_CONTACT_SKIN_M) {
+        return None
+    }
+    let v_lin = physics.body.get_linear_velocity(bf.world.bodies, s.body)
+    let w = physics.body.get_angular_velocity(bf.world.bodies, s.body)
+    let before = physics.math.Transform(p: physics.math.v3_mul_add(xf.p, -dt, v_lin), q: xf.q)
+    let apart = physics.narrowphase.shape_distance(kind, before, cap_kind, cap_xf)
+    let n = if float.gt(apart.distance, 1.0e-4) {
+        apart.normal
+    } else {
+        wm.normal
+    }
+    let r = physics.math.v3_sub(best.point, bf.world.bodies.sims.center[s.body.index])
+    let v_point = physics.math.v3_add(v_lin, physics.math.v3_cross(w, r))
+    Some(HullContact(closing_mps: physics.math.v3_dot(v_point, n), depth_m: -best.separation))
+}
+
+// Hull `slot`'s contact with the capsule `cap` (map meters) at the hull's pose after this tick's
+// step of `dt` seconds: its body and, for a tank, its turret, as soldiers collide with them. The
+// fastest-closing touching part decides the closing speed; the deepest decides the depth.
+pub fn hull_contact(
+    bf: Battlefield,
+    slot: u32,
+    cap: math3d.Capsule,
+    dt: f32,
+) -> Option[HullContact] noalloc {
+    let s = bf.slots[slot]
+    let body = hull_part(obstacle_kind(s.kind))
+    let mut out: Option[HullContact] = part_contact(bf, slot, body, cap, dt)
+    if s.kind == Tank {
+        if let Some(t) = part_contact(bf, slot, PART_TURRET, cap, dt) {
+            out = match out {
+                Some(
+                    b,
+                ) => Some(HullContact(
+                    closing_mps: float.max_f32(b.closing_mps, t.closing_mps),
+                    depth_m: float.max_f32(b.depth_m, t.depth_m),
+                )),
+                None => Some(t),
+            }
+        }
+    }
+    out
+}
+
+// The soldier capsule hull contact tests use: on foot at `feet_m` in `stance`
+// (`game_rules.STANCE_*`).
+pub fn soldier_capsule_m(feet_m: math3d.Vec3, stance: u8) -> math3d.Capsule noalloc {
+    infantry_capsule_m(feet_m, stance)
+}

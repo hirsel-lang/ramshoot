@@ -1,0 +1,250 @@
+// Soldiers on foot against hulls and rubble: the solid set movement collides with, and the
+// roadkill strikes hulls deal after the vehicle step.
+//
+// Movement on tick t collides with the solids as the previous tick's snapshot carried them, read
+// back from the replicated entity states, so the server, its shards and every client's prediction
+// step a capsule against the same quantized shapes. Strikes read the hulls' exact poses after this
+// tick's step.
+
+// Deeper than this into a hull that still advances on him, a soldier is pinned against something
+// the hull cannot push him past, and dies as from a lethal strike.
+pub const ROADKILL_CRUSH_DEPTH_M: f32 = 0.25f32
+
+// The slowest advance that crushes a pinned soldier.
+pub const ROADKILL_CRUSH_MIN_MPS: f32 = 0.5f32
+
+fn wire_m(mm: i32) -> f32 noalloc {
+    let f: f32 = float.from_int(mm)
+    f / 1000.0f32
+}
+
+fn wire_mps(cms: i16) -> f32 noalloc {
+    let f: f32 = float.from_int(cms)
+    f / 100.0f32
+}
+
+fn wire_pos(st: netcode.types.NetEntityState) -> math3d.Vec3 noalloc {
+    math3d.vec3.new(wire_m(st.pos_x_mm), wire_m(st.pos_y_mm), wire_m(st.pos_z_mm))
+}
+
+fn wire_vel(st: netcode.types.NetEntityState) -> math3d.Vec3 noalloc {
+    math3d.vec3.new(wire_mps(st.vel_x_cms), wire_mps(st.vel_y_cms), wire_mps(st.vel_z_cms))
+}
+
+// A replicated vehicle entity as the solid it is to soldiers, wrecks included.
+pub fn vehicle_obstacle(st: netcode.types.NetEntityState) -> vehicles.Obstacle noalloc {
+    let (_, kind_u8, _, _) = unpack_vehicle_status(st.anim_stance_health)
+    let kind = vehicle_kind_from_u8(kind_u8)
+    let (rot, _) = unpack_body_rotation(st.yaw_pitch, st.event_seq_type)
+    let turret_yaw = match kind {
+        Tank => {
+            let (yaw, _) = unpack_turret_angles(st.vehicle_seat)
+            yaw
+        },
+        _ => 0.0f32,
+    }
+    vehicles.Obstacle(
+        kind: vehicles.obstacle_kind(kind),
+        pos: wire_pos(st),
+        rot: rot,
+        vel: wire_vel(st),
+        turret_yaw: turret_yaw,
+    )
+}
+
+// A replicated rubble cube as the solid it is to soldiers.
+pub fn rubble_obstacle(st: netcode.types.NetEntityState) -> vehicles.Obstacle noalloc {
+    let (rot, _) = unpack_body_rotation(st.yaw_pitch, st.event_seq_type)
+    vehicles.Obstacle(
+        kind: vehicles.OBSTACLE_RUBBLE_CUBE,
+        pos: wire_pos(st),
+        rot: rot,
+        vel: wire_vel(st),
+        turret_yaw: 0.0f32,
+    )
+}
+
+// The solids in the last built snapshot.
+fn snapshot_obstacles(snap: SnapshotFrame) -> vehicles.ObstacleSet noalloc {
+    let mut set = vehicles.empty_obstacle_set()
+    let base: u64 = int.widen(SERVER_VEHICLE_ENTITY_BASE)
+    for vi in 0u64 .. SERVER_MAX_VEHICLES {
+        let eid = base + vi
+        if snap.kinematics[eid].active {
+            set.items[vi] = vehicle_obstacle(snap.entities[eid])
+        }
+    }
+    let hulls: u64 = int.widen(vehicles.OBSTACLE_HULLS)
+    for ri in 0u64 .. int.widen(vehicles.OBSTACLE_RUBBLE) {
+        let eid = SERVER_RUBBLE_ENTITY_BASE + ri
+        if snap.kinematics[eid].active {
+            set.items[hulls + ri] = rubble_obstacle(snap.entities[eid])
+        }
+    }
+    set
+}
+
+// Moves the movement solids to the last snapshot's hulls and rubble; run before anything this
+// tick moves a soldier.
+fn sync_movement_obstacles(mut srv: MatchServer) noalloc {
+    srv.obstacle_set = snapshot_obstacles(srv.snapshot)
+    vehicles.sync_obstacle_store(mut srv.obstacles, srv.obstacle_set)
+}
+
+// Bit `vi` set for every live hull whose fastest point could close on a soldier at
+// `game_rules.ROADKILL_MIN_MPS` or crush one.
+fn striking_hulls(bf: vehicles.Battlefield) -> u8 noalloc {
+    let mut mask: u8 = 0u8
+    for vi in 0u32 .. bf.slot_count {
+        if !bf.slots[vi].active {
+            continue
+        }
+        let body = bf.slots[vi].body
+        let v = physics.math.v3_len(physics.body.get_linear_velocity(bf.world.bodies, body))
+        let w = physics.math.v3_len(physics.body.get_angular_velocity(bf.world.bodies, body))
+        if float.ge(v + w * vehicles.HULL_REACH_M, ROADKILL_CRUSH_MIN_MPS) {
+            mask = mask | (1u8 << int.truncate(vi))
+        }
+    }
+    mask
+}
+
+// Roadkill: a hull closing on a live soldier on foot at `game_rules.ROADKILL_MIN_MPS` or more
+// strikes him once per contact through the one damage path (`game_rules.apply_roadkill`),
+// credited to its driver or pilot, or to nobody when no one is at the controls. A strike at
+// `game_rules.ROADKILL_LETHAL_MPS` or more, or a hull still advancing on a soldier it has pinned
+// `ROADKILL_CRUSH_DEPTH_M` deep, kills outright even within a contact that already struck. A
+// downed body, struck where it lies, is finished only by an opposing driver's strike at
+// `game_rules.ROADKILL_LETHAL_MPS`. The driver gets the hit marker. Seated soldiers ride inside
+// their hull.
+fn strike_soldiers_with_hulls(mut srv: MatchServer) {
+    let striking = striking_hulls(srv.battlefield)
+    let dt = srv.rules.dt
+    let reach = vehicles.HULL_REACH_M + physics.character.stance_height(Stand)
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        let was = srv.peer_hull_contact[pid]
+        srv.peer_hull_contact[pid] = 0u8
+        let life = srv.rules.combatants.life_state[pid]
+        let downed = life == game_rules.LIFE_DOWNED
+        if !player_present(srv, pid)
+            || (life != game_rules.LIFE_ALIVE && !downed)
+            || srv.battlefield.slot_count == 0u32 {
+            srv.peer_exit_grace_mask[pid] = 0u8
+            srv.peer_exit_grace_ticks[pid] = 0u16
+            continue
+        }
+        let pid16: u16 = int.truncate(pid)
+        let (seated, _) = vehicles.find_player_seat(srv.battlefield, pid16)
+        if seated != vehicles.NO_SLOT {
+            srv.peer_exit_grace_mask[pid] = 0u8
+            srv.peer_exit_grace_ticks[pid] = 0u16
+            continue
+        }
+        let mut grace_mask: u8 = 0u8
+        if srv.peer_exit_grace_ticks[pid] > 0u16 {
+            grace_mask = srv.peer_exit_grace_mask[pid]
+            srv.peer_exit_grace_ticks[pid] -= 1u16
+            if srv.peer_exit_grace_ticks[pid] == 0u16 {
+                srv.peer_exit_grace_mask[pid] = 0u8
+            }
+        }
+        if (striking & (grace_mask ^ 0xFFu8)) == 0u8 {
+            continue
+        }
+        let feet = math3d.vec3.new(
+            srv.rules.combatants.px[pid],
+            srv.rules.combatants.py[pid],
+            srv.rules.combatants.pz[pid],
+        )
+        let (cap, legs) = if downed {
+            let q: f32 = float.from_int(body_yaw_q16(srv, pid))
+            vehicles.downed_hitbox_capsules(feet, q * (math3d.TAU / 65536.0f32))
+        } else {
+            let c = vehicles.soldier_capsule_m(feet, srv.rules.combatants.stance[pid])
+            (c, c)
+        }
+        for vi in 0u32 .. srv.battlefield.slot_count {
+            let bit: u8 = 1u8 << int.truncate(vi)
+            if (striking & bit) == 0u8 || (grace_mask & bit) != 0u8 {
+                continue
+            }
+            let hull = vehicles.vehicle_position_m(srv.battlefield, vi)
+            if float.gt(physics.math.v3_len_sq(physics.math.v3_sub(hull, feet)), reach * reach) {
+                continue
+            }
+            let Some(contact) = body_contact(srv.battlefield, vi, cap, legs, downed, dt) else {
+                continue
+            }
+            let lethal = float.ge(contact.closing_mps, game_rules.ROADKILL_LETHAL_MPS)
+                || (
+                    !downed
+                        && float.ge(contact.depth_m, ROADKILL_CRUSH_DEPTH_M)
+                        && float.ge(contact.closing_mps, ROADKILL_CRUSH_MIN_MPS)
+                )
+            // One strike per contact: a hull that already struck him and still touches him
+            // waits until they part, unless it now kills.
+            if (was & bit) != 0u8 && !lethal {
+                srv.peer_hull_contact[pid] = srv.peer_hull_contact[pid] | bit
+                continue
+            }
+            if (!lethal && (downed || float.lt(contact.closing_mps, game_rules.ROADKILL_MIN_MPS)))
+                || srv.rules.combatants.life_state[pid] != life {
+                continue
+            }
+            srv.peer_hull_contact[pid] = srv.peer_hull_contact[pid] | bit
+            let seat0 = srv.battlefield.slots[vi].seats[0]
+            let driver = if srv.battlefield.slots[vi].destroyed || seat0 == vehicles.NO_OCCUPANT {
+                game_rules.INVALID_PLAYER_ID
+            } else {
+                seat0
+            }
+            let closing = if lethal {
+                float.max_f32(contact.closing_mps, game_rules.ROADKILL_LETHAL_MPS)
+            } else {
+                contact.closing_mps
+            }
+            let dmg = game_rules.apply_roadkill(mut srv.rules, driver, pid16, closing)
+            if driver != game_rules.INVALID_PLAYER_ID && (dmg > 0i32 || !downed) {
+                let bearing = physics.math.b3_atan2(hull.z - feet.z, hull.x - feet.x)
+                emit_hit_damage_event(
+                    mut srv,
+                    driver,
+                    pid16,
+                    game_rules.DAMAGE_ROADKILL,
+                    dmg,
+                    false,
+                    false,
+                    bearing,
+                )
+            }
+        }
+    }
+}
+
+// The hull's contact with a body: a standing soldier's one capsule, or the deeper and faster of a
+// downed body's two.
+fn body_contact(
+    bf: vehicles.Battlefield,
+    slot: u32,
+    cap: math3d.Capsule,
+    legs: math3d.Capsule,
+    downed: bool,
+    dt: f32,
+) -> Option[vehicles.HullContact] noalloc {
+    let first = vehicles.hull_contact(bf, slot, cap, dt)
+    if !downed {
+        return first
+    }
+    let Some(second) = vehicles.hull_contact(bf, slot, legs, dt) else {
+        return first
+    }
+    match first {
+        Some(
+            c,
+        ) => Some(vehicles.HullContact(
+            closing_mps: float.max_f32(c.closing_mps, second.closing_mps),
+            depth_m: float.max_f32(c.depth_m, second.depth_m),
+        )),
+        None => Some(second),
+    }
+}
