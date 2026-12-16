@@ -43,6 +43,16 @@ The [latest release](https://github.com/hirsel-lang/ramshoot/releases/latest) ha
 - **Linux:** extract the tarball and run `./play-ramshoot.sh` inside it.
 - **macOS:** open the `.dmg` and drag `Ramshoot.app` onto `Applications`. The alpha is ad-hoc signed, not notarized, so clear the download quarantine once before the first launch: `xattr -dr com.apple.quarantine /Applications/Ramshoot.app`. The install command needs no such step, because `curl` does not quarantine what it downloads.
 
+## Play with friends
+
+Press Esc in an online match and choose **Invite friends**. **Copy invite** copies a short message with the code and where to paste it; **Copy code** copies only the code. What the invite joins depends on how you got into the match:
+
+- **Your own server** (created with Create server, listed or private): friends join that server.
+- **A squad** you launched into this match: friends join your squad, which takes them into the match.
+- **A public match**: friends join the same match if it is still listed. The server picks their team.
+
+To join, open the **Servers** tab, click the field under **Join with invite** and paste with Ctrl+V (Cmd+V on macOS). The button shows whether the invite is for a server, a squad or a match; press it or Enter. A bare code you type or paste joins a server from the Servers tab and a squad from the Squad tab. Practice runs on your own computer, so friends cannot join it. To group up before a match, create a squad on the Squad tab and share its invite the same way.
+
 ## Build from source
 
 Install the [Hirsel toolchain](https://hirsel.ai/) and run these commands from the repository root on Linux x86-64. The client needs a Wayland session and a Vulkan 1.3 driver.

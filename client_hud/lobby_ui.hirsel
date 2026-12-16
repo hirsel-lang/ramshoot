@@ -204,10 +204,13 @@ pub type LobbyAction: cross =
     | JoinListedMatch(u64)
     | RequestSquad
     | JoinSquadByCode(InviteInput)
-    | CopySquadCode
-    | CopyServerCode
-    /// Copy the browser invite link (`/play/?room=` or `/play/?squad=`) for the server or squad.
-    | CopyInviteLink
+    /// Join the listed official match a pasted match invite names (`read_invite`).
+    | JoinMatchByInvite(u64)
+    /// Copy the code alone for what `share_kind` says can be shared (`invite_code_copy`).
+    | CopyCode
+    /// Copy a self-contained text invite for what `share_kind` says can be shared: who is asking,
+    /// where to paste it, and the labelled code that `read_invite` reads back.
+    | CopyInvite
     // Ctrl/Cmd+V in a code field: the shell reads the clipboard into it with `paste_invite`.
     | PasteCode
     | LeaveCurrentSquad
@@ -264,6 +267,20 @@ pub type InviteInput: cross {
     letters: Inline[u8, 6],
     count: u64,
 }
+
+/// What the invite field holds. A bare code (typed, or pasted alone) joins what the field is for:
+/// a server on the Servers tab, a squad on the Squad tab. A whole invite pasted from Copy invite
+/// names its own destination, which the field's Join button then says.
+pub type InviteSource: key + cross = BareCode | ServerInvite | SquadInvite | MatchInvite(u64)
+
+/// What can be passed on to friends from where the player is. `ShareOffline` is a practice
+/// match, which nobody else can join; `ShareNothing` is a lobby with no squad.
+pub type ShareKind: key + cross =
+    ShareNothing
+    | ShareOffline
+    | ShareServer
+    | ShareSquad
+    | ShareMatch
 
 /// What became of the endpoint the player chose for one direction.
 pub type AudioEndpointStatus: key + cross =
@@ -374,8 +391,13 @@ pub type LobbyOverlayModel {
     /// for the official server.
     room_code: String,
     clipboard: ClipboardNote,
-    /// Whether the clipboard note is for the invite link rather than the code.
+    /// Whether the clipboard note is for the long-text button (Copy invite, or the release link)
+    /// rather than Copy code.
     clipboard_link: bool,
+    /// The match and lobby squad the last join ticket named, 0 for none: what is being played,
+    /// which a lobby squad from before is not.
+    joined_match: u64,
+    joined_squad: u64,
     /// Frozen end-of-round outcome, 4 MVP award cards, scoreboard and next rotation spec.
     match_result: MatchResultSummary,
     /// Whole seconds remaining on the MatchResult "NEXT MATCH" countdown.
@@ -424,6 +446,7 @@ pub type LobbyOverlay {
     deploy_map_markers: List[ui_im.hud.MinimapMarker],
     quick_choice: DeployChoice,
     code: InviteInput,
+    code_source: InviteSource,
     editing_code: bool,
     /// The name being typed, in the first-launch prompt or the Player settings tab. The shell
     /// puts a suggestion here when the player has no name yet.
@@ -468,8 +491,10 @@ pub type LobbyOverlay {
     paste_target: PasteTarget,
     /// The vote card picked on MatchResult and not yet taken by the shell.
     vote_pick: Option[u8],
-    /// The Squads sheet is open over the Pause screen.
+    /// The Team squads sheet is open over the Pause screen.
     squads_open: bool,
+    /// The Invite friends sheet is open over the Pause screen.
+    invite_open: bool,
     /// The Updates sheet is open over the lobby.
     updates_open: bool,
     /// The Squads sheet button pressed and not yet taken by the shell.
@@ -516,6 +541,8 @@ pub fn empty_lobby_model() -> LobbyOverlayModel {
         room_code: "",
         clipboard: NoClipboardNote,
         clipboard_link: false,
+        joined_match: 0u64,
+        joined_squad: 0u64,
         match_result: empty_match_result(),
         next_match_wait: 0u64,
         ballot: None,
@@ -567,6 +594,7 @@ pub fn new_lobby_overlay() -> LobbyOverlay {
         deploy_map_markers: list.with_capacity(0u64),
         quick_choice: initial_deploy_choice(),
         code: InviteInput(letters: [0u8; 6], count: 0u64),
+        code_source: BareCode,
         editing_code: false,
         name_draft: client_core.no_player_name(),
         sort_by: SortPing,
@@ -612,6 +640,7 @@ pub fn new_lobby_overlay() -> LobbyOverlay {
         paste_target: PasteNone,
         vote_pick: None,
         squads_open: false,
+        invite_open: false,
         updates_open: false,
         squad_pick: SquadPanelNone,
         deploy_peek: None,
@@ -796,6 +825,266 @@ pub fn invite_input_text(code: InviteInput) -> String {
         list.push(mut out, code.letters[i])
     }
     result.unwrap_or(string.from_utf8(take out), "")
+}
+
+/// What the player can pass on from here. In a match: the custom server's code, the lobby squad's
+/// code only when that squad's launch seated this player, else the official match being played;
+/// a practice match has nothing to share. In the lobby: the server being joined, else the squad.
+pub fn share_kind(model: LobbyOverlayModel, in_match: bool) -> ShareKind noalloc {
+    if room_code_shareable(model.room_code) {
+        return ShareServer
+    }
+    if in_match {
+        if model.joined_match == 0u64 {
+            return ShareOffline
+        }
+        if let Some(squad) = model.squad {
+            if model.joined_squad != 0u64 && squad.squad_id == model.joined_squad {
+                return ShareSquad
+            }
+        }
+        return ShareMatch
+    }
+    if option.is_some(model.squad) {
+        ShareSquad
+    } else {
+        ShareNothing
+    }
+}
+
+/// Whether `code` is a custom server's invite code (the squad code form a friend can type). A
+/// public room's code is not: friends reach that match through its listing, by match code.
+pub fn room_code_shareable(code: String) -> bool noalloc {
+    let raw = string.as_bytes(code)
+    option.is_some(invite_code_span(raw, 0u64, list.len(raw)))
+}
+
+/// Where a recipient pastes an invite, as the invite and the share sheet both say it.
+pub const INVITE_HOW: String =
+    "In Ramshoot, paste this whole message into Join with invite on the Servers tab, then press Join."
+
+const INVITE_SERVER_LABEL: String = "Server code: "
+
+const INVITE_SQUAD_LABEL: String = "Squad code: "
+
+const INVITE_MATCH_LABEL: String = "Match code: "
+
+/// The index of match `id` in the server list, if it shows it.
+fn listed_match_at(model: LobbyOverlayModel, id: u64) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(model.servers) {
+        if model.servers[i].match_id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// The text Copy invite puts on the clipboard for `kind`: one line on what it joins, where to
+/// paste it, and the labelled code `read_invite` reads back. None when there is nothing to share.
+pub fn invite_message(model: LobbyOverlayModel, kind: ShareKind) -> Option[String] {
+    let mut out: Bytes = list.with_capacity(320u64)
+    match kind {
+        ShareServer => {
+            menu_append(mut out, "Join my Ramshoot server.\n")
+            menu_append(mut out, INVITE_HOW)
+            menu_append(mut out, "\n")
+            menu_append(mut out, INVITE_SERVER_LABEL)
+            menu_append(mut out, model.room_code)
+        },
+        ShareSquad => match model.squad {
+            Some(squad) => {
+                if model.joined_squad != 0u64 && squad.squad_id == model.joined_squad {
+                    menu_append(
+                        mut out,
+                        "Join my Ramshoot squad. We are in a match: joining the squad takes you into it.\n",
+                    )
+                } else {
+                    menu_append(mut out, "Join my Ramshoot squad.\n")
+                }
+                menu_append(mut out, INVITE_HOW)
+                menu_append(mut out, "\n")
+                menu_append(mut out, INVITE_SQUAD_LABEL)
+                menu_append(mut out, squad.invite_code)
+            },
+            None => return None,
+        },
+        ShareMatch => {
+            if model.joined_match == 0u64 {
+                return None
+            }
+            menu_append(mut out, "Join my Ramshoot match")
+            if let Some(i) = listed_match_at(model, model.joined_match) {
+                menu_append(mut out, " on ")
+                menu_append(mut out, model.servers[i].name)
+            }
+            menu_append(mut out, ". The server picks your team.\n")
+            menu_append(mut out, INVITE_HOW)
+            menu_append(mut out, "\n")
+            menu_append(mut out, INVITE_MATCH_LABEL)
+            menu_number(mut out, model.joined_match)
+        },
+        ShareNothing | ShareOffline => return None,
+    }
+    result.ok(string.from_utf8(take out))
+}
+
+/// The code Copy code puts on the clipboard for `kind`: a server or squad code alone, which the
+/// field it is pasted into joins, or the labelled match code (a bare number names nothing).
+pub fn invite_code_copy(model: LobbyOverlayModel, kind: ShareKind) -> Option[String] {
+    match kind {
+        ShareServer => Some(clone(model.room_code)),
+        ShareSquad => match model.squad {
+            Some(squad) => Some(clone(squad.invite_code)),
+            None => None,
+        },
+        ShareMatch => if model.joined_match == 0u64 {
+            None
+        } else {
+            let mut out: Bytes = list.with_capacity(40u64)
+            menu_append(mut out, INVITE_MATCH_LABEL)
+            menu_number(mut out, model.joined_match)
+            result.ok(string.from_utf8(take out))
+        },
+        ShareNothing | ShareOffline => None,
+    }
+}
+
+fn invite_lower(ch: u8) -> u8 noalloc {
+    if ch >= b'A' && ch <= b'Z' {
+        ch + 32u8
+    } else {
+        ch
+    }
+}
+
+fn invite_word_byte(ch: u8) -> bool noalloc {
+    (ch >= b'0' && ch <= b'9') || (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z')
+}
+
+/// Whether `text` holds `label` (any case) at `at`.
+fn invite_label_at(text: Bytes, at: u64, label: String) -> bool noalloc {
+    let l = string.as_bytes(label)
+    if at + list.len(l) > list.len(text) {
+        return false
+    }
+    for i in 0u64 .. list.len(l) {
+        if invite_lower(text[at + i]) != l[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The six code letters of `text[from..to]`, which must be exactly a code: three letters, an
+/// optional hyphen or space, three letters.
+fn invite_code_span(text: Bytes, from: u64, to: u64) -> Option[InviteInput] noalloc {
+    let mut code = InviteInput(letters: [0u8; 6], count: 0u64)
+    let mut i = from
+    while i < to {
+        let ch = text[i]
+        if (ch == b'-' || ch == b' ')
+            && code.count == 3u64
+            && i + 1u64 < to
+            && text[i - 1u64] != b'-'
+            && text[i - 1u64] != b' ' {
+            i += 1u64
+            continue
+        }
+        let before = code.count
+        invite_push(mut code, ch)
+        if code.count == before {
+            return None
+        }
+        i += 1u64
+    }
+    if code.count == 6u64 {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+/// Reads a pasted invite: the last "server code", "squad code" or "match code" label in `text`
+/// and the code after it, or else `text` that is nothing but a code (surrounding blanks aside),
+/// which is a `BareCode`. Anything else is not an invite: no code letters are fished out of
+/// other words.
+pub fn read_invite(text: Bytes) -> Option[(InviteSource, InviteInput)] noalloc {
+    let n = list.len(text)
+    let empty = InviteInput(letters: [0u8; 6], count: 0u64)
+    let labels: Inline[String, 3] = ["server code", "squad code", "match code"]
+    let mut found = n
+    let mut which = 0u64
+    for at in 0u64 .. n {
+        for k in 0u64 .. 3u64 {
+            if invite_label_at(text, at, labels[k])
+                && (at == 0u64 || !invite_word_byte(text[at - 1u64])) {
+                found = at
+                which = k
+            }
+        }
+    }
+    if found < n {
+        let mut i = found + list.len(string.as_bytes(labels[which]))
+        while i < n && (text[i] == b' ' || text[i] == b':' || text[i] == 9u8) {
+            i += 1u64
+        }
+        if which == 2u64 {
+            let mut id = 0u64
+            let mut digits = 0u64
+            while i < n && text[i] >= b'0' && text[i] <= b'9' && digits < 19u64 {
+                id = id * 10u64 + int.widen(text[i] - b'0')
+                digits += 1u64
+                i += 1u64
+            }
+            if digits == 0u64 || id == 0u64 || (i < n && invite_word_byte(text[i])) {
+                return None
+            }
+            return Some((MatchInvite(id), empty))
+        }
+        // Up to seven characters (three letters, a hyphen or space, three letters), less any
+        // trailing blank; a letter running on past them makes it some longer word, not a code.
+        let mut stop = i
+        while stop < n
+            && stop < i + 7u64
+            && (invite_word_byte(text[stop]) || text[stop] == b'-' || text[stop] == b' ') {
+            stop += 1u64
+        }
+        let mut end = stop
+        while end > i && text[end - 1u64] == b' ' {
+            end -= 1u64
+        }
+        if end == stop && stop < n && invite_word_byte(text[stop]) {
+            return None
+        }
+        let Some(code) = invite_code_span(text, i, end) else {
+            return None
+        }
+        let source = if which == 0u64 {
+            ServerInvite
+        } else {
+            SquadInvite
+        }
+        return Some((source, code))
+    }
+    let mut from = 0u64
+    let mut to = n
+    while from < to
+        && (text[from] == b' ' || text[from] == 10u8 || text[from] == 13u8 || text[from] == 9u8) {
+        from += 1u64
+    }
+    while to > from
+        && (
+            text[to - 1u64] == b' '
+                || text[to - 1u64] == 10u8
+                || text[to - 1u64] == 13u8
+                || text[to - 1u64] == 9u8
+        ) {
+        to -= 1u64
+    }
+    match invite_code_span(text, from, to) {
+        Some(code) => Some((BareCode, code)),
+        None => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3012,18 +3301,23 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     if ui.confirm_leave {
         return menu_confirm_leave(mut ui, vw, vh)
     }
+    let kind = share_kind(model, true)
+    let shareable = kind != ShareOffline && kind != ShareNothing
+    if ui.invite_open && shareable {
+        return menu_invite_sheet(mut ui, model, vw, vh)
+    }
+    ui.invite_open = false
     menu_scrim(mut ui, vw, vh)
     let has_notice = model.notice != ""
     let has_audio = menu_has_status_line(model)
-    let has_invite = menu_has_invite(model)
     let mut content = MODAL_HEAD_H
         + 24.0f32
-        + 4.0f32 * BUTTON_H
-        + 3.0f32 * 8.0f32
+        + 5.0f32 * BUTTON_H
+        + 4.0f32 * 8.0f32
         + 33.0f32
         + BUTTON_H
-    if has_invite {
-        content = content + INVITE_ROWS_H
+    if !shareable {
+        content = content + 4.0f32 + LINE_SMALL
     }
     if has_notice {
         content = content + 8.0f32 + LINE_SMALL
@@ -3034,11 +3328,12 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     let (f0, fill) = menu_modal(mut ui, vw, vh, content)
     let mut f = f0
     let u = ui.u
-    menu_modal_head(mut ui, mut f, "LIVE MATCH", "Paused", "The match keeps running.")
-    let mut copied: LobbyAction = LobbyIdle
-    if has_invite {
-        copied = menu_invite_rows(mut ui, mut f, model)
+    let (eyebrow, line) = if shareable {
+        ("LIVE MATCH", "The match keeps running.")
+    } else {
+        ("PRACTICE", "The match keeps running.")
     }
+    menu_modal_head(mut ui, mut f, eyebrow, "Paused", line)
     if has_notice {
         flow_gap(mut f, us(u, 8.0f32))
         menu_name(
@@ -3054,6 +3349,25 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     let gap = us(u, 8.0f32)
     let resume = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Resume", Primary, true)
     flow_gap(mut f, gap)
+    let invite = menu_button(
+        mut ui,
+        flow_row(mut f, us(u, BUTTON_H)),
+        "Invite friends",
+        Secondary,
+        shareable,
+    )
+    if !shareable {
+        flow_gap(mut f, us(u, 4.0f32))
+        menu_name(
+            mut ui,
+            ts_small(u),
+            flow_row(mut f, us(u, LINE_SMALL)),
+            "Practice is offline, so friends cannot join it.",
+            ALIGN_LEFT,
+            col_ink_muted(),
+        )
+    }
+    flow_gap(mut f, gap)
     let redeploy = menu_button(
         mut ui,
         flow_row(mut f, us(u, BUTTON_H)),
@@ -3062,7 +3376,13 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
         true,
     )
     flow_gap(mut f, gap)
-    let squads = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Squads", Secondary, true)
+    let squads = menu_button(
+        mut ui,
+        flow_row(mut f, us(u, BUTTON_H)),
+        "Team squads",
+        Secondary,
+        true,
+    )
     flow_gap(mut f, gap)
     let settings = menu_button(
         mut ui,
@@ -3089,6 +3409,12 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     if resume || ui.ctx.input.key_escape || menu_enter(ui) {
         return ResumeMatch
     }
+    if invite {
+        ui.invite_open = true
+        ui.focus = 0u64
+        ui.armed = 0u64
+        return LobbyIdle
+    }
     if redeploy {
         return RedeployMatch
     }
@@ -3098,9 +3424,6 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
         ui.focus = 0u64
         ui.armed = 0u64
         return LobbyIdle
-    }
-    if menu_acted(copied) {
-        return copied
     }
     if settings {
         return menu_open_settings(mut ui)
@@ -3352,7 +3675,7 @@ fn menu_squads(
         mut ui,
         mut f,
         "LIVE MATCH",
-        "Squads",
+        "Team squads",
         "Five seats a squad. A locked squad takes no one new.",
     )
     flow_gap(mut f, us(u, 8.0f32))
@@ -3496,66 +3819,156 @@ pub fn render_squad_sheet(
 /// Height (units) of `menu_invite_rows`.
 const INVITE_ROWS_H: f32 = 8.0f32 + LINE_SMALL + 4.0f32 + 40.0f32
 
-/// Whether there is a server or squad code to pass on.
-fn menu_has_invite(model: LobbyOverlayModel) -> bool {
-    model.room_code != "" || option.is_some(model.squad)
-}
-
-/// "Server code ABC-DEF" (or the squad's code) over Copy code and Copy link, for the player to
-/// pass on to friends; returns the copy pressed.
+/// "Server code ABC-DEF" over Copy invite and Copy code while a custom server is being joined, for
+/// the player to pass on before it is up; returns the copy pressed.
 fn menu_invite_rows(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel) -> LobbyAction {
     let u = ui.u
-    let gap = us(u, 8.0f32)
-    let server = model.room_code != ""
-    flow_gap(mut f, gap)
+    flow_gap(mut f, us(u, 8.0f32))
     let line = flow_row(mut f, us(u, LINE_SMALL))
     list.clear(mut ui.text)
-    if server {
-        menu_probe_in(mut ui, "Server code", model.room_code, line)
-        menu_append(mut ui.text, "Server code ")
-        menu_append(mut ui.text, model.room_code)
-    } else if let Some(squad) = model.squad {
-        menu_probe_in(mut ui, "Squad code", squad.invite_code, line)
-        menu_append(mut ui.text, "Squad code ")
-        menu_append(mut ui.text, squad.invite_code)
-    }
+    menu_probe_in(mut ui, "Server code", model.room_code, line)
+    menu_append(mut ui.text, "Server code ")
+    menu_append(mut ui.text, model.room_code)
     menu_text(mut ui, ts_small(u), line, ALIGN_LEFT, col_ink(), true)
     flow_gap(mut f, us(u, 4.0f32))
-    let pressed = menu_copy_buttons(mut ui, flow_row(mut f, us(u, 40.0f32)), model)
-    if pressed == 1u8 && server {
-        CopyServerCode
-    } else if pressed == 1u8 {
-        CopySquadCode
-    } else if pressed == 2u8 {
-        CopyInviteLink
+    menu_copy_buttons(mut ui, flow_row(mut f, us(u, 40.0f32)), model, Secondary)
+}
+
+/// Copy invite and Copy code side by side in `r`, the one the clipboard note is for showing it;
+/// returns CopyInvite, CopyCode or LobbyIdle.
+fn menu_copy_buttons(
+    mut ui: LobbyOverlay,
+    r: ui_im.Rect,
+    model: LobbyOverlayModel,
+    invite_look: Look,
+) -> LobbyAction {
+    let gap = us(ui.u, 8.0f32)
+    let invite_label = if model.clipboard_link {
+        menu_copy_label(model.clipboard, CopyInviteButton)
+    } else {
+        "Copy invite"
+    }
+    let code_label = if model.clipboard_link {
+        "Copy code"
+    } else {
+        menu_copy_label(model.clipboard, CopyCodeButton)
+    }
+    let invite = menu_button(
+        mut ui,
+        menu_column(r, 0u64, 2u64, gap),
+        invite_label,
+        invite_look,
+        true,
+    )
+    let raw = menu_button(mut ui, menu_column(r, 1u64, 2u64, gap), code_label, Secondary, true)
+    if invite {
+        CopyInvite
+    } else if raw {
+        CopyCode
     } else {
         LobbyIdle
     }
 }
 
-/// Copy code and Copy link side by side in `r`, the one the clipboard note is for showing it;
-/// returns 1 when the code was pressed, 2 for the link and 0 for neither.
-fn menu_copy_buttons(mut ui: LobbyOverlay, r: ui_im.Rect, model: LobbyOverlayModel) -> u8 {
-    let gap = us(ui.u, 8.0f32)
-    let code_label = if model.clipboard_link {
-        "Copy code"
-    } else {
-        menu_copy_label(model.clipboard, false)
+/// The Invite friends sheet over Pause: what friends join, the code, Copy invite and Copy code,
+/// and where friends paste it. Back or Escape returns to Pause.
+fn menu_invite_sheet(
+    mut ui: LobbyOverlay,
+    model: LobbyOverlayModel,
+    vw: f32,
+    vh: f32,
+) -> LobbyAction {
+    menu_scrim(mut ui, vw, vh)
+    let kind = share_kind(model, true)
+    let content = MODAL_HEAD_H
+        + 8.0f32
+        + LINE_CAPTION
+        + 4.0f32
+        + 56.0f32
+        + 8.0f32
+        + 40.0f32
+        + 12.0f32
+        + 2.0f32 * LINE_SMALL
+        + 24.0f32
+        + BUTTON_H
+    let (f0, fill) = menu_modal_w(mut ui, vw, vh, content, 480.0f32)
+    let mut f = f0
+    let u = ui.u
+    let (heading, line, caption) = match kind {
+        ShareServer => (
+            "Invite to this server",
+            "Friends join this server. The server picks their team.",
+            "SERVER CODE",
+        ),
+        ShareSquad => (
+            "Invite to your squad",
+            "Friends join your squad, which takes them into this match.",
+            "SQUAD CODE",
+        ),
+        _ => (
+            "Invite to this match",
+            "Friends join this public match. The server picks their team.",
+            "MATCH CODE",
+        ),
     }
-    let link_label = if model.clipboard_link {
-        menu_copy_label(model.clipboard, true)
-    } else {
-        "Copy link"
+    menu_modal_head(mut ui, mut f, "INVITE FRIENDS", heading, line)
+    flow_gap(mut f, us(u, 8.0f32))
+    menu_caption(mut ui, mut f, caption)
+    flow_gap(mut f, us(u, 4.0f32))
+    let plate = snap_rect(flow_row(mut f, us(u, 56.0f32)))
+    ui_im.draw.rect_filled(mut ui.ctx, plate, col_ochre())
+    list.clear(mut ui.text)
+    match kind {
+        ShareServer => menu_append(mut ui.text, model.room_code),
+        ShareSquad => if let Some(squad) = model.squad {
+            menu_append(mut ui.text, squad.invite_code)
+        },
+        _ => menu_number(mut ui.text, model.joined_match),
     }
-    let code = menu_button(mut ui, menu_column(r, 0u64, 2u64, gap), code_label, Secondary, true)
-    let link = menu_button(mut ui, menu_column(r, 1u64, 2u64, gap), link_label, Secondary, true)
-    if code {
-        1u8
-    } else if link {
-        2u8
-    } else {
-        0u8
+    menu_probe(mut ui, "Invite code", plate)
+    menu_text(
+        mut ui,
+        ts_figure(u),
+        menu_inset_x(plate, us(u, 16.0f32)),
+        ALIGN_LEFT,
+        col_ink(),
+        true,
+    )
+    // A match number alone names nothing to the player: the plate says which server it is.
+    if kind == ShareMatch {
+        if let Some(i) = listed_match_at(model, model.joined_match) {
+            let named = ui_im.rect(
+                plate.x + us(u, 96.0f32),
+                plate.y,
+                plate.w - us(u, 96.0f32 + 16.0f32),
+                plate.h,
+            )
+            list.clear(mut ui.text)
+            menu_append(mut ui.text, model.servers[i].name)
+            menu_text(mut ui, ts_body(u), named, ALIGN_RIGHT, col_ink(), true)
+        }
     }
+    flow_gap(mut f, us(u, 8.0f32))
+    let copied = menu_copy_buttons(mut ui, flow_row(mut f, us(u, 40.0f32)), model, Primary)
+    flow_gap(mut f, us(u, 12.0f32))
+    menu_paragraph(
+        mut ui,
+        mut f,
+        ts_small(u),
+        "Friends paste the whole invite into Join with invite on the Servers tab. Copy code gives the code alone.",
+        us(u, LINE_SMALL),
+        2u64,
+        col_ink_muted(),
+    )
+    flow_gap(mut f, us(u, 24.0f32))
+    let back = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Back", Secondary, true)
+    menu_close_sheet(mut ui, f, fill, vh)
+    if back || ui.ctx.input.key_escape {
+        ui.invite_open = false
+        ui.focus = 0u64
+        return LobbyIdle
+    }
+    copied
 }
 
 fn menu_acted(action: LobbyAction) -> bool {
@@ -3598,7 +4011,7 @@ fn menu_waking(
     vh: f32,
 ) -> LobbyAction {
     menu_scrim(mut ui, vw, vh)
-    let has_invite = menu_has_invite(model)
+    let has_invite = room_code_shareable(model.room_code)
     let mut content = MODAL_HEAD_H -
         LINE_SMALL
         + 16.0f32
@@ -4108,7 +4521,7 @@ fn menu_updates(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32
     let row = flow_row(mut f, us(u, BUTTON_H))
     let gap = us(u, 8.0f32)
     let copy_label = if model.clipboard_link {
-        menu_copy_label(model.clipboard, true)
+        menu_copy_label(model.clipboard, CopyLinkButton)
     } else {
         "Copy link"
     }
@@ -6370,7 +6783,18 @@ fn menu_servers(
     if let Some(id) = target {
         if !float.gt(
             f.y
-                + us(u, 4.0f32 + LINE_SMALL + 8.0f32 + 40.0f32 + 16.0f32 + 36.0f32 + 80.0f32)
+                + us(
+                    u,
+                    4.0f32
+                        + LINE_SMALL
+                        + 12.0f32
+                        + LINE_CAPTION
+                        + 4.0f32
+                        + 40.0f32
+                        + 16.0f32
+                        + 36.0f32
+                        + 80.0f32,
+                )
                 + footer_h,
             floor + 0.5f32,
         ) {
@@ -6393,12 +6817,32 @@ fn menu_servers(
             }
         }
     }
-    flow_gap(mut f, gap)
-    let (field, join_box) = menu_split_right(flow_row(mut f, us(u, 40.0f32)), us(u, 120.0f32), gap)
-    let editing = menu_code_field(mut ui, field, false, model.clipboard)
-    let complete = ui.code.count == 6u64
-    let join_code = menu_button(mut ui, join_box, "Join code", Secondary, complete)
-        || (editing && ui.ctx.input.key_enter && complete)
+    // The field's caption, when a short window still keeps a server row under it; the field's
+    // placeholder names it either way.
+    if float.gt(
+        f.y
+            + us(
+                u,
+                12.0f32 + LINE_CAPTION + 4.0f32 + 40.0f32 + 16.0f32 + 36.0f32 + 8.0f32 + 80.0f32,
+            )
+            + footer_h,
+        floor + 0.5f32,
+    ) {
+        flow_gap(mut f, gap)
+    } else {
+        flow_gap(mut f, us(u, 12.0f32))
+        menu_caption(mut ui, mut f, "JOIN WITH INVITE")
+        flow_gap(mut f, us(u, 4.0f32))
+    }
+    let join_code = menu_invite_join(
+        mut ui,
+        flow_row(mut f, us(u, 40.0f32)),
+        us(u, 128.0f32),
+        false,
+        Secondary,
+        model.clipboard,
+    )
+    let editing = ui.editing_code
     flow_gap(mut f, us(u, 16.0f32))
     let (
         sort_box,
@@ -6511,12 +6955,8 @@ fn menu_servers(
         ui.focus = 0u64
         return LobbyIdle
     }
-    if join_code {
-        let code = ui.code
-        ui.code = InviteInput(letters: [0u8; 6], count: 0u64)
-        ui.editing_code = false
-        ui.focus = 0u64
-        return JoinServerByCode(code)
+    if menu_acted(join_code) {
+        return join_code
     }
     if create {
         ui.room_form.title = model.desktop_settings.name
@@ -6538,12 +6978,21 @@ fn menu_servers(
     }
 }
 
-fn menu_update_invite(mut code: InviteInput, input: ui_im.InputState) {
-    if input.key_backspace && code.count > 0u64 {
-        code.count -= 1u64
+/// Typing edits a bare code. Typing over a pasted invite starts a new bare code, so the field
+/// never joins a destination the player can no longer see.
+fn menu_update_invite(mut ui: LobbyOverlay) {
+    let backspace = ui.ctx.input.key_backspace
+    let typed = backspace || list.len(ui.ctx.input.text_input) > 0u64
+    if typed && ui.code_source != BareCode {
+        ui.code = InviteInput(letters: [0u8; 6], count: 0u64)
+        ui.code_source = BareCode
+        return
     }
-    for ch in input.text_input {
-        invite_push(mut code, ch)
+    if backspace && ui.code.count > 0u64 {
+        ui.code.count -= 1u64
+    }
+    for ch in ui.ctx.input.text_input {
+        invite_push(mut ui.code, ch)
     }
 }
 
@@ -6566,18 +7015,22 @@ fn invite_push(mut code: InviteInput, ch: u8) noalloc {
     }
 }
 
-/// Replaces the code being typed with the code letters of pasted `text`, so "abc-def" and
-/// " ABCDEF\n" both give ABC-DEF; returns whether it held any.
+/// Replaces the field with the invite `read_invite` finds in pasted `text`: a whole invite from
+/// Copy invite, or a code alone (" kqx-7pm\n" gives KQX-7PM). Text that is neither empties the
+/// field, so Join cannot submit what was there before, and returns false. Pasting never joins.
 pub fn paste_invite(mut ui: LobbyOverlay, text: Bytes) -> bool {
-    let mut code = InviteInput(letters: [0u8; 6], count: 0u64)
-    for ch in text {
-        invite_push(mut code, ch)
+    match read_invite(text) {
+        Some((source, code)) => {
+            ui.code = code
+            ui.code_source = source
+            true
+        },
+        None => {
+            ui.code = InviteInput(letters: [0u8; 6], count: 0u64)
+            ui.code_source = BareCode
+            false
+        },
     }
-    if code.count == 0u64 {
-        return false
-    }
-    ui.code = code
-    true
 }
 
 /// Replaces the player or room name being typed with the valid name characters of pasted `text`;
@@ -6603,15 +7056,18 @@ pub fn paste_clipboard(mut ui: LobbyOverlay, text: Bytes) -> bool {
     }
 }
 
-/// A copy button's label: the clipboard note when it is for this button, else Copy code or link.
-fn menu_copy_label(note: ClipboardNote, link: bool) -> String noalloc {
+/// Which copy button a label is for.
+type CopyButton: key = CopyCodeButton | CopyInviteButton | CopyLinkButton
+
+/// A copy button's label: the clipboard note when it is for this button, else what it copies.
+fn menu_copy_label(note: ClipboardNote, button: CopyButton) -> String noalloc {
     match note {
         Copied => "Copied",
         CopyFailed => "Copy failed",
-        _ => if link {
-            "Copy link"
-        } else {
-            "Copy code"
+        _ => match button {
+            CopyCodeButton => "Copy code",
+            CopyInviteButton => "Copy invite",
+            CopyLinkButton => "Copy link",
         },
     }
 }
@@ -6640,7 +7096,7 @@ fn menu_code_field(
         if ui.paste_key {
             ui.paste_target = PasteInviteCode
         } else {
-            menu_update_invite(mut ui.code, ui.ctx.input)
+            menu_update_invite(mut ui)
         }
     }
     let t = rule_px(u)
@@ -6649,41 +7105,103 @@ fn menu_code_field(
     } else {
         draw_frame(mut ui.ctx, box, t, col_ink())
     }
-    list.clear(mut ui.text)
-    for i in 0u64 .. 6u64 {
-        if i == 3u64 {
-            let _ = list.push_within(mut ui.text, b'-')
-        }
-        let ch = if i < ui.code.count {
-            ui.code.letters[i]
-        } else {
-            b'_'
-        }
-        let _ = list.push_within(mut ui.text, ch)
-    }
-    let code_color = if ui.code.count == 0u64 {
-        col_ink_muted()
+    let inner = menu_inset_x(box, us(u, 16.0f32))
+    if let MatchInvite(id) = ui.code_source {
+        list.clear(mut ui.text)
+        menu_append(mut ui.text, "Match ")
+        menu_number(mut ui.text, id)
+        menu_text(mut ui, ts_body(u), inner, ALIGN_LEFT, col_ink(), true)
+    } else if ui.code.count == 0u64 && !ui.editing_code {
+        menu_label(mut ui, ts_body(u), inner, "Paste invite or code", ALIGN_LEFT, col_ink_muted())
     } else {
-        col_ink()
+        list.clear(mut ui.text)
+        for i in 0u64 .. 6u64 {
+            if i == 3u64 {
+                let _ = list.push_within(mut ui.text, b'-')
+            }
+            let ch = if i < ui.code.count {
+                ui.code.letters[i]
+            } else {
+                b'_'
+            }
+            let _ = list.push_within(mut ui.text, ch)
+        }
+        let code_color = if ui.code.count == 0u64 {
+            col_ink_muted()
+        } else {
+            col_ink()
+        }
+        menu_text(mut ui, ts_title(u), inner, ALIGN_LEFT, code_color, false)
     }
-    menu_text(mut ui, ts_title(u), menu_inset_x(box, us(u, 16.0f32)), ALIGN_LEFT, code_color, false)
     let paste_note = match note {
-        NothingToPaste => "No code to paste",
-        PasteFailed => "Paste failed",
-        _ => "",
+        NothingToPaste => "No invite or code found",
+        PasteFailed => "Could not read the clipboard",
+        _ => match ui.code_source {
+            BareCode => "",
+            ServerInvite => "SERVER INVITE",
+            SquadInvite => "SQUAD INVITE",
+            MatchInvite(_) => "MATCH INVITE",
+        },
+    }
+    let note_color = match note {
+        NothingToPaste | PasteFailed => col_red_deep(),
+        _ => col_ink_muted(),
     }
     if paste_note != "" {
-        menu_label(
-            mut ui,
-            ts_small(u),
-            menu_inset_x(box, us(u, 16.0f32)),
-            paste_note,
-            ALIGN_RIGHT,
-            col_red_deep(),
-        )
+        menu_label(mut ui, ts_small(u), inner, paste_note, ALIGN_RIGHT, note_color)
     }
     menu_focus_ring(mut ui, field_id, box)
     ui.editing_code
+}
+
+/// The invite field and its Join button in `row`. A bare code joins what the field is for (a
+/// squad when `squad_field`, else a server); a pasted invite joins what it names, and the button
+/// says which before it is pressed. Joining empties the field.
+fn menu_invite_join(
+    mut ui: LobbyOverlay,
+    row: ui_im.Rect,
+    button_w: f32,
+    squad_field: bool,
+    style: Look,
+    note: ClipboardNote,
+) -> LobbyAction {
+    let (field, join_box) = menu_split_right(row, button_w, us(ui.u, 8.0f32))
+    let editing = menu_code_field(mut ui, field, false, note)
+    let source = ui.code_source
+    let ready = match source {
+        MatchInvite(_) => true,
+        _ => ui.code.count == 6u64,
+    }
+    let label = match source {
+        BareCode => if squad_field {
+            "Join squad"
+        } else {
+            "Join server"
+        },
+        ServerInvite => "Join server",
+        SquadInvite => "Join squad",
+        MatchInvite(_) => "Join match",
+    }
+    let pressed = menu_button(mut ui, join_box, label, style, ready)
+        || (editing && ui.ctx.input.key_enter && ready)
+    if !pressed {
+        return LobbyIdle
+    }
+    let code = ui.code
+    ui.code = InviteInput(letters: [0u8; 6], count: 0u64)
+    ui.code_source = BareCode
+    ui.editing_code = false
+    ui.focus = 0u64
+    match source {
+        MatchInvite(id) => JoinMatchByInvite(id),
+        ServerInvite => JoinServerByCode(code),
+        SquadInvite => JoinSquadByCode(code),
+        BareCode => if squad_field {
+            JoinSquadByCode(code)
+        } else {
+            JoinServerByCode(code)
+        },
+    }
 }
 
 fn menu_room_counts(bots: bool) -> Inline[u8, 5] noalloc {
@@ -6918,13 +7436,19 @@ fn menu_squad(
             col_ink(),
         )
         flow_gap(mut f, gap)
-        let pressed = menu_copy_buttons(mut ui, flow_row(mut f, us(u, 40.0f32)), model)
-        if pressed == 1u8 {
-            return CopySquadCode
+        let copied = menu_copy_buttons(mut ui, flow_row(mut f, us(u, 40.0f32)), model, Secondary)
+        if menu_acted(copied) {
+            return copied
         }
-        if pressed == 2u8 {
-            return CopyInviteLink
-        }
+        flow_gap(mut f, us(u, 4.0f32))
+        menu_name(
+            mut ui,
+            ts_small(u),
+            flow_row(mut f, us(u, LINE_SMALL)),
+            "Friends paste the invite into Join with invite on the Servers tab.",
+            ALIGN_LEFT,
+            col_ink_muted(),
+        )
         flow_gap(mut f, gap)
         if menu_button(mut ui, flow_row(mut f, us(u, 40.0f32)), "Leave squad", Secondary, true) {
             return LeaveCurrentSquad
@@ -7006,12 +7530,16 @@ fn menu_squad(
     flow_gap(mut f, us(u, 24.0f32))
     menu_caption(mut ui, mut f, "JOIN A SQUAD")
     flow_gap(mut f, us(u, 4.0f32))
-    let (field, join_box) = menu_split_right(flow_row(mut f, us(u, 48.0f32)), us(u, 104.0f32), gap)
-    let _ = menu_code_field(mut ui, field, false, model.clipboard)
-    let complete = ui.code.count == 6u64
-    if menu_button(mut ui, join_box, "Join", Primary, complete)
-        || (ui.editing_code && ui.ctx.input.key_enter && complete) {
-        return JoinSquadByCode(ui.code)
+    let joined = menu_invite_join(
+        mut ui,
+        flow_row(mut f, us(u, 48.0f32)),
+        us(u, 120.0f32),
+        true,
+        Primary,
+        model.clipboard,
+    )
+    if menu_acted(joined) {
+        return joined
     }
     if menu_enter(ui) && !ui.editing_code {
         return RequestSquad
@@ -8397,6 +8925,7 @@ fn menu_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
         }
         // The Servers and Squad tabs each have a code field; a typed code stays with its tab.
         ui.code = InviteInput(letters: [0u8; 6], count: 0u64)
+        ui.code_source = BareCode
         ui.screen_key = key
         ui.armed = 0u64
         ui.confirm_leave = false
@@ -8410,6 +8939,7 @@ fn menu_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
         ui.dragging_list = false
         ui.settings_anchor = None
         ui.squads_open = false
+        ui.invite_open = false
         // A failure's Update button opens the sheet over the lobby it returns to.
         if key > 3u8 {
             ui.updates_open = false
