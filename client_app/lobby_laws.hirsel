@@ -3221,9 +3221,11 @@ fn law_settle(
 }
 
 // A limit held every new lobby request, so the panel's own advice (join a server, join a squad by
-// its code) could not be taken, and a custom-server limit blocked creating a squad. Through the
-// real lobby worker: a refused create holds only another create of its kind; a squad create and
-// a squad join by code still reach the lobby at once.
+// its code) could not be taken, and a custom-server limit blocked creating a squad; then one held
+// limit at a time, so a squad limit overwrote the custom-server one and the held create reached
+// the lobby again. Through the real lobby worker: a refused create holds only another create of
+// its kind, with its own reason and deadline while a squad limit also holds; a squad create and a
+// squad join by code still reach the lobby at once; each hold ends at its own deadline.
 @test
 fn law_a_limit_holds_its_own_request_and_leaves_the_others_open(
     network: Net,
@@ -3291,6 +3293,7 @@ fn law_a_limit_holds_its_own_request_and_leaves_the_others_open(
         flow.model.failure_detail == "Your network already has two custom servers open.",
         "the custom-server limit must say how many servers the network has open",
     )?
+    let rooms_until = flow.retry_at_ns
     law_settle(mut flow, worker, clk, create, 1000000000u64)
     let Failed(LobbyLimited) = flow.screen else {
         return Error("another create during the wait must show the limit again")
@@ -3299,6 +3302,23 @@ fn law_a_limit_holds_its_own_request_and_leaves_the_others_open(
     require(
         flow.model.failure_detail == "Your network already has two open squads.",
         "a squad create must reach the lobby while only custom servers are limited",
+    )?
+    let squads_until = flow.retry_at_ns
+    law_settle(mut flow, worker, clk, create, 1000000000u64)
+    let Failed(LobbyLimited) = flow.screen else {
+        return Error("a create after a squad limit must still show its own limit")
+    }
+    require(
+        flow.model.failure_detail == "Your network already has two custom servers open."
+            && flow.retry_at_ns == rooms_until,
+        "a squad limit must not replace the custom-server limit's reason or deadline",
+    )?
+    require(
+        squads_until > rooms_until
+            && flow_held(flow, create, rooms_until) == 0u64
+            && flow_held(flow, RequestSquad, rooms_until) != 0u64
+            && flow_held(flow, RequestSquad, squads_until) == 0u64,
+        "each limit must end at its own deadline",
     )?
     let code = client_hud.InviteInput(letters: [b'W', b'R', b'K', b'4', b'A', b'9'], count: 6u64)
     law_settle(mut flow, worker, clk, JoinSquadByCode(code), 5000000000u64)
@@ -3324,8 +3344,9 @@ fn law_a_limit_holds_its_own_request_and_leaves_the_others_open(
 // A squad this process held stayed in the lobby after the app closed, keeping the player's seat
 // and one of the network's two open squads until it idled out half an hour later. Through the
 // real lobby worker: exit leaves the squad once, naming only this player, so the other members
-// keep the squad; exit without a squad asks nothing; and a lobby that never answers holds exit
-// no longer than the leave's budget.
+// keep the squad; a leave already sent is waited out rather than cancelled or sent again; exit
+// without a squad asks nothing; and a lobby that never answers holds exit no longer than the
+// leave's budget.
 @test
 fn law_exit_leaves_the_held_squad_within_its_budget(
     network: Net,
@@ -3344,7 +3365,7 @@ fn law_exit_leaves_the_held_squad_within_its_budget(
         LawScriptStub(
             listener: take listener,
             clock: clk,
-            answers: [("200 OK", "{}")],
+            answers: [("200 OK", "{}"), ("200 OK", "{}")],
             idle_ns: 1000000000u64,
         ),
         law_script_stub,
@@ -3364,12 +3385,25 @@ fn law_exit_leaves_the_held_squad_within_its_budget(
     held.model = law_poster_model(true)?
     held.credentials = Some(LobbyCredentials(player_id: "P-ALPHA", member_token: clone(token)))
     lobby_flow_exit(mut held, worker, clk, EXIT_LEAVE_NS)
-    stop_lobby_network(take worker)
     require(option.is_none(held.model.squad), "exit must leave the squad it held")?
+    let mut leaving = new_lobby_flow("P-ALPHA")
+    leaving.model = law_poster_model(true)?
+    leaving.credentials = Some(LobbyCredentials(player_id: "P-ALPHA", member_token: clone(token)))
+    let choice = client_hud.initial_deploy_choice()
+    let _ = tick_lobby_flow(mut leaving, worker, choice, LeaveCurrentSquad, host.mono_ns(clk))
+    require(option.is_some(leaving.pending), "the leave must be in flight when exit begins")?
+    lobby_flow_exit(mut leaving, worker, clk, EXIT_LEAVE_NS)
+    stop_lobby_network(take worker)
+    require(option.is_none(leaving.model.squad), "exit must wait out a leave already sent")?
     let Ok(seen) = task.join(take stub) else {
         return Error("the lobby stub stopped")
     }
-    require(list.len(seen) == 1u64, "exit must leave once, and ask nothing without a squad")?
+    require(
+        list.len(seen) == 2u64,
+        "exit must leave once per squad, and ask nothing without a squad",
+    )?
+    let (again, _) = seen[1u64]
+    require(std.string.contains(again, "/leave "), "the leave in flight must be the only one")?
     let (line, body) = seen[0u64]
     let fields = lobby_object(body)?
     require(

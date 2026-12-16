@@ -1492,12 +1492,20 @@ pub type LobbyFlow {
     quiet_reads: bool,
     /// Until when the failure panel's Retry stays closed, as the refusal asked.
     retry_at_ns: u64,
-    /// Until when a rate limit the player's own request met holds new requests of the same kind
-    /// (`held_kind`, a `HOLD_` kind), and the panel that names it meanwhile.
-    held_until_ns: u64,
-    held_kind: u8,
-    held_detail: String,
-    held_action: String,
+    /// The rate limits the player's own requests met, one per `HOLD_` kind (index 0 unused),
+    /// each with its own deadline and the panel that names it meanwhile.
+    holds: List[LobbyHold],
+}
+
+/// A rate limit holding one kind of lobby request until `until_ns`, with its panel's lines.
+pub type LobbyHold {
+    until_ns: u64,
+    detail: String,
+    action: String,
+}
+
+fn no_hold() -> LobbyHold {
+    LobbyHold(until_ns: 0u64, detail: "", action: "")
 }
 
 pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
@@ -1521,10 +1529,7 @@ pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
         attempt: Background,
         quiet_reads: false,
         retry_at_ns: 0u64,
-        held_until_ns: 0u64,
-        held_kind: HOLD_NONE,
-        held_detail: "",
-        held_action: "",
+        holds: [no_hold(), no_hold(), no_hold(), no_hold(), no_hold(), no_hold(), no_hold()],
     )
 }
 
@@ -1603,10 +1608,11 @@ fn flow_fault(mut flow: LobbyFlow, take fault: LobbyFault, now: u64) {
         } else {
             HOLD_NONE
         }
-        flow.held_until_ns = until
-        flow.held_kind = kind
-        flow.held_detail = clone(detail)
-        flow.held_action = clone(action)
+        if kind != HOLD_NONE {
+            flow.holds[
+                int.widen(kind)
+            ] = LobbyHold(until_ns: until, detail: clone(detail), action: clone(action))
+        }
     }
     if flow_fail(mut flow, cause, take detail) {
         flow.model.failure_action = take action
@@ -1643,26 +1649,30 @@ fn flow_hold_kind(action: client_hud.LobbyAction) -> u8 noalloc {
     }
 }
 
-/// Whether the rate limit held now refuses `action` again.
-fn flow_held(flow: LobbyFlow, action: client_hud.LobbyAction, now: u64) -> bool noalloc {
-    if now >= flow.held_until_ns || flow.held_kind == HOLD_NONE {
-        return false
-    }
+/// The hold that refuses `action` again now: its kind's own, else the seat hold for a request
+/// that takes a seat; 0 for none.
+fn flow_held(flow: LobbyFlow, action: client_hud.LobbyAction, now: u64) -> u64 noalloc {
     let kind = flow_hold_kind(action)
     if kind == HOLD_NONE {
-        return false
+        return 0u64
     }
-    if flow.held_kind == HOLD_SEAT {
-        // A squad request takes no seat.
-        return kind != HOLD_SQUAD_CREATE
-            && !(
-                match action {
-                    JoinSquadByCode(_) => true,
-                    _ => false,
-                }
-            )
+    let own: u64 = int.widen(kind)
+    if now < flow.holds[own].until_ns {
+        return own
     }
-    kind == flow.held_kind
+    // A squad request takes no seat.
+    let seated = kind != HOLD_SQUAD_CREATE
+        && !(
+            match action {
+                JoinSquadByCode(_) => true,
+                _ => false,
+            }
+        )
+    let seat: u64 = int.widen(HOLD_SEAT)
+    if seated && now < flow.holds[seat].until_ns {
+        return seat
+    }
+    0u64
 }
 
 fn flow_submit(
@@ -1881,14 +1891,15 @@ fn flow_intent(
     action: client_hud.LobbyAction,
     now: u64,
 ) -> LobbyHostAction {
-    if flow_held(flow, action, now) {
-        // The lobby just refused this network's requests for a while: name the limit again, and
-        // Retry takes this request once the wait is over.
+    let held = flow_held(flow, action, now)
+    if held != 0u64 {
+        // The lobby just refused this kind of request for a while: name that limit again, and
+        // Retry takes this request once its wait is over.
         flow.attempt = Requested(action)
-        let detail = clone(flow.held_detail)
+        let detail = clone(flow.holds[held].detail)
         let _ = flow_fail(mut flow, LobbyLimited, take detail)
-        flow.model.failure_action = clone(flow.held_action)
-        flow.retry_at_ns = flow.held_until_ns
+        flow.model.failure_action = clone(flow.holds[held].action)
+        flow.retry_at_ns = flow.holds[held].until_ns
         return NoLobbyHostAction
     }
     match action {
@@ -2332,7 +2343,8 @@ pub const EXIT_LEAVE_NS: u64 = 500000000u64
 
 /// On app exit, leaves the squad this process joined so it does not hold a place in it, or in the
 /// network's open squads, until it idles out. A squad request still in flight is answered first,
-/// so a squad joined at the last moment is left too; a leave already in flight is not repeated.
+/// so a squad joined at the last moment is left too; a leave already in flight is waited out, not
+/// repeated.
 /// Best effort: the whole exit waits at most `budget_ns`, whatever the lobby does.
 pub fn lobby_flow_exit(
     mut flow: LobbyFlow,
@@ -2342,10 +2354,29 @@ pub fn lobby_flow_exit(
 ) waits {
     let deadline = host.mono_ns(clk) + budget_ns
     if let Some(id) = flow.pending {
-        let enrolling = match flow.attempt {
-            Requested(RequestSquad) | Requested(JoinSquadByCode(_)) => true,
-            Requested(LeaveCurrentSquad) => return,
-            _ => false,
+        let (enrolling, leaving) = match flow.attempt {
+            Requested(RequestSquad) | Requested(JoinSquadByCode(_)) => (true, false),
+            Requested(LeaveCurrentSquad) => (false, true),
+            _ => (false, false),
+        }
+        if leaving {
+            // Stopping the worker would cancel the leave: give it the rest of the budget.
+            while host.mono_ns(clk) < deadline {
+                if let Ok(take reply) = lobby_net_poll(worker) {
+                    let LobbyNetReply(id: reply_id, event: take event) = take reply
+                    if reply_id == id {
+                        if let SquadLeft = event {
+                            flow.model.squad = None
+                            flow.credentials = None
+                        }
+                        break
+                    }
+                } else {
+                    std.clock.sleep_ns(clk, 5000000u64)
+                }
+            }
+            flow.pending = None
+            return
         }
         if enrolling {
             let mut answered = false
