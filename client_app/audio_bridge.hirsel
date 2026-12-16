@@ -71,7 +71,37 @@ fn listed_endpoints(
             e.default_at = Some(i)
         }
     }
+    e.twins = twin_ranks(e.names, ids)
     e
+}
+
+/// Each listed device's number among the devices sharing its name, from 1 in host ID order, or 0
+/// when its name is its own. The order of IDs does not change when the host lists the same devices
+/// in another order, so a headset keeps its number across replugs and restarts.
+fn twin_ranks(names: List[String], ids: List[String]) -> List[u64] {
+    let n = list.len(names)
+    let mut ranks: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let mut twins = 0u64
+        let mut below = 0u64
+        for j in 0u64 .. n {
+            if names[j] == names[i] {
+                twins += 1u64
+                if ids[j] < ids[i] {
+                    below += 1u64
+                }
+            }
+        }
+        list.push(
+            mut ranks,
+            if twins > 1u64 {
+                below + 1u64
+            } else {
+                0u64
+            },
+        )
+    }
+    take ranks
 }
 
 /// Marks the chosen device in a fresh listing: where it is listed, and whether it can open. A
@@ -116,11 +146,21 @@ pub fn clone_audio_endpoints(src: client_hud.AudioEndpointList) -> client_hud.Au
     client_hud.AudioEndpointList(
         count: src.count,
         names: clone_string_list(src.names),
+        twins: clone_rank_list(src.twins),
         default_at: src.default_at,
         chosen: clone(src.chosen),
         chosen_at: src.chosen_at,
         status: src.status,
     )
+}
+
+fn clone_rank_list(src: List[u64]) -> List[u64] {
+    let n = list.len(src)
+    let mut out: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut out, src[i])
+    }
+    take out
 }
 
 fn clone_string_list(src: List[String]) -> List[String] {
@@ -298,7 +338,8 @@ fn bridge_output_mixing(bridge: AudioBridge) -> bool {
     bridge_output_live(bridge) && miniaudio.device_state(bridge.playback) != Lost
 }
 
-/// Whether the menu's copy of the devices is behind the bridge's: a status or a listing changed.
+/// Whether the menu's copy of the devices is behind the bridge's: a status, a listing or its order
+/// changed.
 pub fn audio_devices_moved(
     shown: client_hud.AudioDeviceInventory,
     live: client_hud.AudioDeviceInventory,
@@ -309,6 +350,10 @@ pub fn audio_devices_moved(
         || shown.capture.count != live.capture.count
         || shown.playback.chosen_at != live.playback.chosen_at
         || shown.capture.chosen_at != live.capture.chosen_at
+        || shown.playback.names != live.playback.names
+        || shown.capture.names != live.capture.names
+        || shown.playback.twins != live.playback.twins
+        || shown.capture.twins != live.capture.twins
 }
 
 /// Opens the chosen output afresh, after the choice changed or the chosen device came back. The
@@ -332,29 +377,59 @@ fn reopen_bridge_output(mut bridge: AudioBridge, grant: Foreign[miniaudio.Audio]
     bridge.underruns = 0u64
 }
 
-/// Lists the devices again. A chosen output that was missing or unplugged and is listed again
-/// reopens, and a chosen microphone that was may open again on the next press.
-pub fn refresh_bridge_devices(mut bridge: AudioBridge, grant: Foreign[miniaudio.Audio]) waits {
+/// Whether two choices name the same device: both the system default, or one host ID.
+fn same_device(a: DeviceChoice, b: DeviceChoice) -> bool {
+    match a {
+        SystemDevice => match b {
+            SystemDevice => true,
+            _ => false,
+        },
+        NamedDevice(x, _) => match b {
+            NamedDevice(y, _) => x == y,
+            _ => false,
+        },
+    }
+}
+
+/// Lists the devices again and carries each side's state over. The output reopens once, by its
+/// ID, when `reopen_output` asks or when the chosen device was missing, unplugged or failed to
+/// open and is listed again; one still gone stays unplugged. `reset_input` closes the microphone
+/// so it opens on the next press; otherwise a chosen microphone that is listed again after it
+/// failed may open on the next press. A side that needs neither keeps running as it is.
+fn reprobe_bridge_devices(
+    mut bridge: AudioBridge,
+    grant: Foreign[miniaudio.Audio],
+    reopen_output: bool,
+    reset_input: bool,
+) waits {
     let was_out = bridge.devices.playback.status
     let was_in = bridge.devices.capture.status
     bridge.devices = probe_audio_devices(grant, mut bridge.desk)
-    let back_out = was_out == EndpointNotConnected || was_out == EndpointLost
-    if back_out && bridge.devices.playback.status == EndpointReady {
+    let now_out = bridge.devices.playback.status
+    if reopen_output || (now_out == EndpointReady && was_out != EndpointReady) {
         reopen_bridge_output(mut bridge, grant)
-    } else if was_out == EndpointLost && bridge.devices.playback.status == EndpointNotConnected {
-        // Still gone: say it was unplugged rather than never found.
+    } else if was_out == EndpointLost && now_out == EndpointNotConnected {
         bridge.devices.playback.status = EndpointLost
     }
-    let back_in = was_in == EndpointNotConnected || was_in == EndpointLost
-    if back_in && bridge.devices.capture.status == EndpointReady {
+    let now_in = bridge.devices.capture.status
+    if reset_input {
+        close_bridge_mic(mut bridge)
         bridge.mic_failed = false
-    } else if was_in == EndpointLost && bridge.devices.capture.status == EndpointNotConnected {
+    } else if now_in == EndpointReady && was_in != EndpointReady {
+        bridge.mic_failed = false
+    } else if was_in == EndpointLost && now_in == EndpointNotConnected {
         bridge.devices.capture.status = EndpointLost
     }
 }
 
+/// The picker's Refresh: lists the devices again and recovers a chosen device that came back.
+pub fn refresh_bridge_devices(mut bridge: AudioBridge, grant: Foreign[miniaudio.Audio]) waits {
+    reprobe_bridge_devices(mut bridge, grant, false, false)
+}
+
 /// Applies a picked output or microphone: the output reopens on it now, the microphone opens on
-/// it the next time the player talks.
+/// it the next time the player talks. Applying the device already chosen retries it when it is
+/// not working and leaves it alone when it is. The other side is recovered as Refresh would.
 pub fn choose_bridge_device(
     mut bridge: AudioBridge,
     grant: Foreign[miniaudio.Audio],
@@ -363,15 +438,15 @@ pub fn choose_bridge_device(
 ) waits {
     match side {
         OutputSide => {
+            let reopen = !same_device(bridge.desk.choices.output, choice)
+                || !bridge_output_mixing(bridge)
             bridge.desk.choices.output = take choice
-            bridge.devices = probe_audio_devices(grant, mut bridge.desk)
-            reopen_bridge_output(mut bridge, grant)
+            reprobe_bridge_devices(mut bridge, grant, reopen, false)
         },
         InputSide => {
+            let keep = same_device(bridge.desk.choices.input, choice) && bridge.mic_started
             bridge.desk.choices.input = take choice
-            close_bridge_mic(mut bridge)
-            bridge.devices = probe_audio_devices(grant, mut bridge.desk)
-            bridge.mic_failed = false
+            reprobe_bridge_devices(mut bridge, grant, false, !keep)
         },
     }
 }
@@ -459,14 +534,42 @@ pub fn close_audio_bridge(take bridge: AudioBridge) waits {
 
 const MIC_FAILURE_NOTICE: String = "MIC UNAVAILABLE (CAPTURE ERROR)"
 
+const MIC_NOT_CONNECTED_NOTICE: String = "MIC NOT CONNECTED"
+
+const MIC_UNPLUGGED_NOTICE: String = "MIC UNPLUGGED"
+
+/// What the lobby says about the microphone: why it failed, naming a chosen device that was never
+/// found or was unplugged, or nothing once it is not failed. The failure ends when the microphone
+/// starts, another one is chosen, or the chosen one is listed again.
+pub fn bridge_mic_notice(bridge: AudioBridge) -> String noalloc {
+    if !bridge.mic_failed {
+        return ""
+    }
+    match bridge.devices.capture.status {
+        EndpointNotConnected => MIC_NOT_CONNECTED_NOTICE,
+        EndpointLost => MIC_UNPLUGGED_NOTICE,
+        _ => MIC_FAILURE_NOTICE,
+    }
+}
+
+pub fn is_mic_notice(notice: String) -> bool noalloc {
+    notice == MIC_FAILURE_NOTICE
+        || notice == MIC_NOT_CONNECTED_NOTICE
+        || notice == MIC_UNPLUGGED_NOTICE
+}
+
 const MIC_RETRY_NS: u64 = 2000000000u64
 
-/// Shows the capture failure while the mic is failed and clears only that notice once a retry
-/// opens it, leaving any other audio notice in place.
-fn settle_mic_notice(mut notice: String, mic_failed: bool) noalloc {
-    if mic_failed {
-        notice = MIC_FAILURE_NOTICE
-    } else if notice == MIC_FAILURE_NOTICE {
+/// Shows the bridge's mic notice (`bridge_mic_notice`) while the mic is failed and clears only a
+/// mic notice once a retry opens it or its chosen device is listed again, leaving any other audio
+/// notice in place.
+fn settle_mic_notice(mut notice: String, bridge: AudioBridge) noalloc {
+    let mic = bridge_mic_notice(bridge)
+    if mic != "" {
+        if notice != mic {
+            notice = mic
+        }
+    } else if is_mic_notice(notice) {
         notice = ""
     }
 }
