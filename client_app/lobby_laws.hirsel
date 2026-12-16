@@ -179,6 +179,9 @@ fn law_poster_model(squad: bool) -> Result[client_hud.LobbyOverlayModel, String]
     model
         .failure_detail =
         "This server needs revision 5; this client has revision 4. The lobby answered HTTP 400 ClientOutdated after 5000 ms."
+    // The longest next step a refusal names, and the longest pause Retry counts down.
+    model.failure_action = "Join one from the list, or retry once an empty one closes."
+    model.retry_wait_s = 120u64
     model.audio_notice = "MUTED (PLAYBACK ERROR)"
     model.desktop_settings_notice = "SETTINGS NOT SAVED (DISK FULL)"
     model.deploy_wait = 5u64
@@ -258,7 +261,7 @@ fn law_poster_screens_fit_every_label_without_allocating() -> Result[(), String]
     let keys = client_hud.empty_lobby_keys()
     let screens: Inline[
         client_hud.LobbyScreen,
-        16,
+        17,
     ] = [
         Lobby(Servers),
         Lobby(Squad),
@@ -271,7 +274,8 @@ fn law_poster_screens_fit_every_label_without_allocating() -> Result[(), String]
         Failed(MatchFull),
         Failed(MatchUnavailable),
         Failed(GrantRefused),
-        Failed(LobbyBusy),
+        Failed(ServersBusy),
+        Failed(LobbyLimited),
         Failed(SquadRefused),
         Failed(ConnectionLost),
         Failed(RequestFailed),
@@ -2892,6 +2896,309 @@ fn law_room_create_waits_for_its_match_and_names_an_unknown_room(
             && string.byte_len(lobby_text(bound, "recipient_hex")?) == 64u64
             && lobby_number(bound, "carrier")? == int.widen(fleet_control.GRANT_NATIVE),
         "the join after bind must name the match and its recipient",
+    )
+}
+
+/// A lobby on loopback that answers `/status.json` as accepting and every other request with the
+/// next of `answers` (status line, body); once they are used up, it stops when no request comes
+/// for `idle_ns`. It returns each answered request as its request line and body.
+type LawScriptStub: send {
+    listener: Listener,
+    clock: Clock,
+    answers: List[(String, String)],
+    idle_ns: u64,
+}
+
+fn law_script_stub(take stub: LawScriptStub) -> List[(String, String)] waits {
+    let LawScriptStub(listener: take listener, clock, answers: take answers, idle_ns) = take stub
+    let mut l = take listener
+    let mut seen: List[(String, String)] = list.new()
+    loop {
+        let wait = if list.len(seen) < list.len(answers) {
+            20000000000u64
+        } else {
+            idle_ns
+        }
+        let until = At(clock, host.mono_ns(clock) + wait)
+        let Ok((take sock, _)) = host.accept(mut l, until) else {
+            return take seen
+        }
+        let (take reader, take writer) = net.split(take sock)
+        let mut input = take reader
+        let mut output = take writer
+        let Some((line, body)) = law_stub_request(mut input, until) else {
+            continue
+        }
+        if std.string.starts_with(line, "GET /status.json ") {
+            let _ = law_stub_answer(
+                mut output,
+                "200 OK",
+                "{\"accepting\":true,\"match_id\":1}",
+                until,
+            )
+            continue
+        }
+        let at = list.len(seen)
+        list.push(mut seen, (take line, take body))
+        if at < list.len(answers) {
+            let (status, reply) = answers[at]
+            let _ = law_stub_answer(mut output, status, reply, until)
+        } else {
+            let _ = law_stub_answer(mut output, "500 Internal Server Error", "{}", until)
+        }
+    }
+}
+
+fn law_script_origin(port: u16) -> String {
+    let mut origin = string.from("http://127.0.0.1:")
+    string.push(mut origin, "\(port)")
+    take origin
+}
+
+// The reported "Lobby busy" panel named this address and let Retry fire again at once, and Retry
+// after a create whose room had started opened a second room. Through the real lobby worker: a
+// join refused by the lobby's join limit names that limit, Retry stays closed for the wait the
+// lobby asked, then rejoins the room the create opened instead of creating another; a room that
+// is gone by then lets the next Retry create afresh.
+@test
+fn law_create_retry_waits_out_a_limit_and_rejoins_its_room(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let Ok(
+        (take listener, local),
+    ) = host.listen(network, Addr(ip: net.LOCALHOST_V4, port: 0u16), 8u16) else {
+        return Error("could not listen for the lobby stub")
+    }
+    let stub = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        LawScriptStub(
+            listener: take listener,
+            clock: clk,
+            answers: [
+                ("202 Accepted", LAW_ROOM_STARTING),
+                (
+                    "429 Too Many Requests",
+                    "{\"error\":\"RateLimited\",\"reason\":\"Mint\",\"retry_ms\":1500}",
+                ),
+                ("404 Not Found", "{\"error\":\"NotFound\"}"),
+            ],
+            idle_ns: 1000000000u64,
+        ),
+        law_script_stub,
+    )
+    let worker = start_lobby_network(
+        network,
+        clk,
+        rnd,
+        tasks,
+        System,
+        law_script_origin(local.port),
+    )
+    let mut flow = new_lobby_flow("P-ALPHA")
+    flow.model.servers = lobby_decode_servers(LAW_LOBBY_DIRECTORY)?
+    client_core.type_player_name(mut flow.model.desktop_settings.name, b"Rookie_42", false)
+    flow.next_refresh_ns = host.mono_ns(clk) + 60000000000u64
+    let mut ui = client_hud.new_lobby_overlay()
+    let choice = client_hud.initial_deploy_choice()
+    let _ = law_poster_press(
+        mut ui,
+        mut flow.screen,
+        flow.model,
+        "Create server",
+        1280.0f32,
+        720.0f32,
+    )?
+    let create = law_poster_press(
+        mut ui,
+        mut flow.screen,
+        flow.model,
+        "Create",
+        1280.0f32,
+        720.0f32,
+    )?
+    let _ = tick_lobby_flow(mut flow, worker, choice, create, host.mono_ns(clk))
+    let until = host.mono_ns(clk) + 10000000000u64
+    while host.mono_ns(clk) < until {
+        let _ = tick_lobby_flow(mut flow, worker, choice, LobbyIdle, host.mono_ns(clk))
+        if let Failed(_) = flow.screen {
+            break
+        }
+        std.clock.sleep_ns(clk, 5000000u64)
+    }
+    let Failed(LobbyLimited) = flow.screen else {
+        return Error("a join the lobby's join limit refused must name the limit")
+    }
+    require(
+        flow.model.failure_detail == "Too many joins came from your network just now."
+            && flow.model.retry_wait_s == 2u64,
+        "the limit panel must name the join limit and count down the wait the lobby asked",
+    )?
+    let pressed = law_poster_press(
+        mut ui,
+        mut flow.screen,
+        flow.model,
+        "Retry",
+        1280.0f32,
+        720.0f32,
+    )?
+    let LobbyIdle = pressed else {
+        return Error("Retry must stay closed while the lobby's wait runs")
+    }
+    let _ = tick_lobby_flow(mut flow, worker, choice, RetryFailed, host.mono_ns(clk))
+    let Failed(LobbyLimited) = flow.screen else {
+        return Error("a Retry during the wait must not ask the lobby again")
+    }
+    let open = host.mono_ns(clk) + 3000000000u64
+    while host.mono_ns(clk) < open && flow.model.retry_wait_s > 0u64 {
+        let _ = tick_lobby_flow(mut flow, worker, choice, LobbyIdle, host.mono_ns(clk))
+        std.clock.sleep_ns(clk, 20000000u64)
+    }
+    let retry = law_poster_press(mut ui, mut flow.screen, flow.model, "Retry", 1280.0f32, 720.0f32)?
+    let RetryFailed = retry else {
+        return Error("Retry must open once the lobby's wait is over")
+    }
+    let _ = tick_lobby_flow(mut flow, worker, choice, retry, host.mono_ns(clk))
+    let gone = host.mono_ns(clk) + 10000000000u64
+    while host.mono_ns(clk) < gone {
+        let _ = tick_lobby_flow(mut flow, worker, choice, LobbyIdle, host.mono_ns(clk))
+        if let Failed(_) = flow.screen {
+            break
+        }
+        std.clock.sleep_ns(clk, 5000000u64)
+    }
+    stop_lobby_network(take worker)
+    let Failed(ServerNotFound) = flow.screen else {
+        return Error("the rejoined room the lobby no longer knows must be named as not found")
+    }
+    require(flow.model.room_code == "", "Retry after the created room is gone must create again")?
+    let Ok(seen) = task.join(take stub) else {
+        return Error("the lobby stub stopped")
+    }
+    require(list.len(seen) == 3u64, "the client must create once, join, and join once more")?
+    let (opened, _) = seen[0u64]
+    let (first, _) = seen[1u64]
+    let (again, body) = seen[2u64]
+    require(
+        std.string.starts_with(opened, "POST /api/v1/rooms/create ")
+            && std.string.starts_with(first, "POST /api/v1/rooms ")
+            && std.string.starts_with(again, "POST /api/v1/rooms ")
+            && lobby_text(lobby_object(body)?, "room")? == "KQX-7PM",
+        "Retry must rejoin the room the create opened, not open another",
+    )
+}
+
+// The lobby's refusals keep capacity and limits apart, and a lobby that names no limit still
+// gets a pause: an older lobby's bare RateLimited, a timed limit's own retry_ms, and NoCapacity.
+@test
+fn law_lobby_refusals_tell_limits_from_capacity() -> Result[(), String] {
+    let old = lobby_refusal(429u16, "{\"error\":\"RateLimited\"}")
+    require(
+        match old.cause {
+            LobbyLimited => true,
+            _ => false,
+        }
+            && old.detail == ""
+            && old.wait_ms == 15000u64,
+        "an older lobby's bare limit must read as a limit with the general copy and a pause",
+    )?
+    let timed = lobby_refusal(
+        429u16,
+        "{\"error\":\"RateLimited\",\"reason\":\"Create\",\"retry_ms\":30000}",
+    )
+    require(
+        timed.wait_ms == 30000u64
+            && timed.detail != ""
+            && !string.contains(timed.detail, "address"),
+        "a timed limit must wait as long as the lobby asks and name the limit, not an address",
+    )?
+    let busy = lobby_refusal(503u16, "{\"error\":\"NoCapacity\",\"retry_ms\":5000}")
+    require(
+        match busy.cause {
+            ServersBusy => true,
+            _ => false,
+        },
+        "no free match server is capacity, not a limit on this network",
+    )
+}
+
+/// Ticks `flow` against `worker` for `span_ns`.
+fn law_tick_for(mut flow: LobbyFlow, worker: LobbyNetwork, clk: Clock, span_ns: u64) waits {
+    let choice = client_hud.initial_deploy_choice()
+    let until = host.mono_ns(clk) + span_ns
+    while host.mono_ns(clk) < until {
+        let _ = tick_lobby_flow(mut flow, worker, choice, LobbyIdle, host.mono_ns(clk))
+        std.clock.sleep_ns(clk, 10000000u64)
+    }
+}
+
+// A squad that ended while the client was away used to be read every second for good, each
+// read charging this network's squad-code lookups (which leaving and deploying need too). Through
+// the real lobby worker: a bare 404 from in front of the lobby keeps the squad and backs off once
+// dismissed, and the lobby's own NotFound forgets the squad, after which it is not read again.
+@test
+fn law_squad_reads_stop_once_the_lobby_forgets_the_squad(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let Ok(
+        (take listener, local),
+    ) = host.listen(network, Addr(ip: net.LOCALHOST_V4, port: 0u16), 8u16) else {
+        return Error("could not listen for the lobby stub")
+    }
+    let stub = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        LawScriptStub(
+            listener: take listener,
+            clock: clk,
+            answers: [
+                ("404 Not Found", "<html>Not Found</html>"),
+                ("404 Not Found", "{\"error\":\"NotFound\"}"),
+            ],
+            idle_ns: 1000000000u64,
+        ),
+        law_script_stub,
+    )
+    let choice = client_hud.initial_deploy_choice()
+    let blip = start_lobby_network(network, clk, rnd, tasks, System, law_script_origin(local.port))
+    let mut kept = new_lobby_flow("P-ALPHA")
+    kept.model = law_poster_model(true)?
+    kept.next_refresh_ns = host.mono_ns(clk) + 60000000000u64
+    law_tick_for(mut kept, blip, clk, 1500000000u64)
+    let Failed(_) = kept.screen else {
+        return Error("a failed squad read the player has not dismissed must show its panel")
+    }
+    let _ = tick_lobby_flow(mut kept, blip, choice, DismissFailed, host.mono_ns(clk))
+    law_tick_for(mut kept, blip, clk, 2500000000u64)
+    stop_lobby_network(take blip)
+    require(option.is_some(kept.model.squad), "a bare 404 must not forget the squad")?
+    let ended = start_lobby_network(network, clk, rnd, tasks, System, law_script_origin(local.port))
+    let mut gone = new_lobby_flow("P-ALPHA")
+    gone.model = law_poster_model(true)?
+    gone.next_refresh_ns = host.mono_ns(clk) + 60000000000u64
+    law_tick_for(mut gone, ended, clk, 2500000000u64)
+    stop_lobby_network(take ended)
+    require(option.is_none(gone.model.squad), "the lobby's NotFound must forget the squad")?
+    let Lobby(_) = gone.screen else {
+        return Error("a squad that ended is not a failure to show")
+    }
+    let Ok(seen) = task.join(take stub) else {
+        return Error("the lobby stub stopped")
+    }
+    for (line, _) in seen {
+        if !std.string.starts_with(line, "GET /api/v1/squads/") {
+            return Error("only squad reads were expected")
+        }
+    }
+    require(
+        list.len(seen) == 2u64,
+        "a dismissed failed read must back off, and a forgotten squad must not be read again",
     )
 }
 

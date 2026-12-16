@@ -48,12 +48,17 @@ pub type LobbyNetEvent: send =
     // The room being joined has this code and is starting.
     | RoomStarting(String)
     | RoomJoined(String, LobbyTicket)
+    // The lobby has no squad with this code any more.
+    | SquadGone(String)
     | LobbyNetFailed(LobbyFault)
 
-/// A failed lobby request: what the panel names and the specific line under it.
+/// A failed lobby request: what the panel names, the specific line under it, the next step when
+/// the answer names one ("" for the cause's own), and how long Retry waits before asking again.
 pub type LobbyFault: send {
     cause: client_hud.JoinFailure,
     detail: String,
+    action: String,
+    wait_ms: u64,
 }
 
 pub type LobbyNetRequest: send {
@@ -517,24 +522,98 @@ fn lobby_http(
     Ok((std.http_client.status(head), take body_text))
 }
 
+fn lobby_fault_of(cause: client_hud.JoinFailure, take detail: String) -> LobbyFault {
+    LobbyFault(cause: cause, detail: take detail, action: "", wait_ms: 0u64)
+}
+
 fn lobby_fault(take message: String) -> LobbyFault {
-    LobbyFault(cause: RequestFailed, detail: take message)
+    lobby_fault_of(RequestFailed, take message)
 }
 
 fn lobby_unreachable(take message: String) -> LobbyFault {
-    LobbyFault(cause: ServerUnreachable, detail: take message)
+    lobby_fault_of(ServerUnreachable, take message)
+}
+
+/// The shortest and longest pause Retry keeps after a timed refusal, whatever `retry_ms` says.
+const LOBBY_WAIT_MIN_MS: u64 = 1000u64
+
+const LOBBY_WAIT_MAX_MS: u64 = 120000u64
+
+/// A rate-limit refusal: the limit its `reason` names, the next step and how long Retry waits.
+/// Timed limits carry `retry_ms`; a count limit, or an older lobby that names no reason, gets a
+/// pause of the client's own so a press cannot repeat the refused request at once.
+fn lobby_limit(reason: String, retry_ms: u64) -> LobbyFault {
+    let (detail, action, wait): (String, String, u64) = if reason == "Create" {
+        ("Too many squads or servers were created from your network just now.", "", 15000u64)
+    } else if reason == "Invite" {
+        ("Too many squad code lookups came from your network just now.", "", 15000u64)
+    } else if reason == "Join" {
+        (
+            "Too many codes were tried from your network just now.",
+            "Check the code, then retry when the timer ends.",
+            15000u64,
+        )
+    } else if reason == "Mint" {
+        ("Too many joins came from your network just now.", "", 5000u64)
+    } else if reason == "ActiveRooms" {
+        (
+            "Your network already has the most custom servers open.",
+            "Join one from the list, or retry once an empty one closes.",
+            5000u64,
+        )
+    } else if reason == "ActiveSquads" {
+        (
+            "Your network already has the most squads open.",
+            "Leave your other squad, or join one by its code.",
+            5000u64,
+        )
+    } else if reason == "PendingJoins" {
+        ("Your network has too many joins still starting.", "", 10000u64)
+    } else {
+        ("", "", 15000u64)
+    }
+    let timed = reason == "Create" || reason == "Invite" || reason == "Join" || reason == "Mint"
+    let hinted = if timed && retry_ms > 0u64 {
+        retry_ms
+    } else {
+        wait
+    }
+    LobbyFault(
+        cause: LobbyLimited,
+        detail: detail,
+        action: action,
+        wait_ms: order.clamp(hinted, LOBBY_WAIT_MIN_MS, LOBBY_WAIT_MAX_MS),
+    )
 }
 
 /// Names a refused lobby request from the server's `error` and the revision it asks for.
 fn lobby_refusal(status: u16, body: String) -> LobbyFault {
-    let (name, revision) = match lobby_object(body) {
+    let (name, revision, reason, retry_ms) = match lobby_object(body) {
         Ok(
             take fields,
         ) => (
             result.unwrap_or(lobby_text(fields, "error"), ""),
             result.unwrap_or(lobby_number(fields, "revision"), 0u64),
+            result.unwrap_or(lobby_text(fields, "reason"), ""),
+            result.unwrap_or(lobby_number(fields, "retry_ms"), 0u64),
         ),
-        Error(_) => ("", 0u64),
+        Error(_) => ("", 0u64, "", 0u64),
+    }
+    if name == "RateLimited" {
+        return lobby_limit(reason, retry_ms)
+    }
+    if name == "NoCapacity" {
+        let mut fault = lobby_fault_of(ServersBusy, "")
+        fault.wait_ms = order.clamp(
+            if retry_ms > 0u64 {
+                retry_ms
+            } else {
+                5000u64
+            },
+            LOBBY_WAIT_MIN_MS,
+            LOBBY_WAIT_MAX_MS,
+        )
+        return take fault
     }
     let ours: u64 = int.widen(fleet_control.GRANT_REVISION)
     if name == "ClientOutdated" {
@@ -543,13 +622,13 @@ fn lobby_refusal(status: u16, body: String) -> LobbyFault {
         string.push(mut detail, "; this client has revision ")
         string.push(mut detail, "\(ours)")
         string.push(mut detail, ".")
-        return LobbyFault(
-            cause: if revision > ours {
+        return lobby_fault_of(
+            if revision > ours {
                 ClientOutdated
             } else {
                 ServerOutdated
             },
-            detail: take detail,
+            take detail,
         )
     }
     let (cause, line): (client_hud.JoinFailure, String) = if name == "MatchFull" {
@@ -558,10 +637,6 @@ fn lobby_refusal(status: u16, body: String) -> LobbyFault {
         (MatchFull, "This custom server is full.")
     } else if name == "RoomOpenFailed" {
         (MatchUnavailable, "The custom server's match could not start.")
-    } else if name == "NoCapacity" {
-        (LobbyBusy, "Every match server is busy.")
-    } else if name == "RateLimited" {
-        (LobbyBusy, "The lobby is rate limiting this address.")
     } else if name == "NotFound" {
         (
             SquadRefused,
@@ -581,7 +656,7 @@ fn lobby_refusal(status: u16, body: String) -> LobbyFault {
         (RequestFailed, "")
     }
     if line != "" {
-        return LobbyFault(cause: cause, detail: line)
+        return lobby_fault_of(cause, take line)
     }
     let mut detail = string.from("The lobby answered HTTP ")
     string.push(mut detail, "\(status)")
@@ -590,7 +665,7 @@ fn lobby_refusal(status: u16, body: String) -> LobbyFault {
         string.push(mut detail, name)
     }
     string.push(mut detail, ".")
-    LobbyFault(cause: cause, detail: take detail)
+    lobby_fault_of(cause, take detail)
 }
 
 fn lobby_request(
@@ -751,6 +826,15 @@ fn lobby_wake(
     Error(lobby_unreachable("The server did not wake within 15 seconds."))
 }
 
+/// Whether a roster answer says the lobby has no such squad: its own `NotFound`, never a bare 404
+/// from something in front of the lobby.
+fn lobby_squad_gone(body: String) -> bool {
+    match lobby_object(body) {
+        Ok(fields) => result.unwrap_or(lobby_text(fields, "error"), "") == "NotFound",
+        Error(_) => false,
+    }
+}
+
 fn lobby_execute(
     client: std.http_client.Client,
     worker: LobbyNetWorker,
@@ -769,12 +853,23 @@ fn lobby_execute(
             code,
         ) => lobby_enroll(client, worker, player, lobby_code(code) ?=> lobby_squad_fault, false),
         ReadSquad(code) => {
-            let data = lobby_request(
+            let (
+                status,
+                take data,
+            ) = lobby_http(
                 client,
-                worker,
+                worker.origin,
                 lobby_squad_path(code, "") ?=> lobby_fault,
                 [],
-            )?
+                host.mono_ns(worker.clock) + 5000000000u64,
+            )
+                ?=> lobby_unreachable
+            if status == 404u16 && lobby_squad_gone(data) {
+                return Ok(SquadGone(clone(code)))
+            }
+            if status != 200u16 {
+                return Error(lobby_refusal(status, data))
+            }
             Ok(SquadUpdated(lobby_decode_roster(data) ?=> lobby_fault, None))
         },
         LaunchSquad(code, creds, match_id, squad_id) => {
@@ -1014,7 +1109,7 @@ fn lobby_room_join(
         )
             ?=> lobby_unreachable
         if status == 404u16 {
-            return Error(LobbyFault(cause: ServerNotFound, detail: ""))
+            return Error(lobby_fault_of(ServerNotFound, ""))
         }
         if status != 200u16 && status != 202u16 {
             return Error(lobby_refusal(status, reply))
@@ -1051,11 +1146,11 @@ fn lobby_room_join(
 }
 
 fn lobby_refused_grant(take message: String) -> LobbyFault {
-    LobbyFault(cause: GrantRefused, detail: take message)
+    lobby_fault_of(GrantRefused, take message)
 }
 
 fn lobby_squad_fault(take message: String) -> LobbyFault {
-    LobbyFault(cause: SquadRefused, detail: take message)
+    lobby_fault_of(SquadRefused, take message)
 }
 
 fn lobby_decode_roster(data: String) -> Result[client_hud.LobbySquad, String] {
@@ -1279,7 +1374,7 @@ fn direct_lobby_event(
 
 /// The panel's heading and detail as one line, for the `--connect` path that has no panel.
 fn lobby_fault_text(take fault: LobbyFault) -> String {
-    let LobbyFault(cause, detail: take detail) = take fault
+    let LobbyFault(cause, detail: take detail, ..) = take fault
     let mut text = string.from(client_hud.join_failure_heading(cause))
     if detail != "" {
         string.push(mut text, ": ")
@@ -1367,6 +1462,13 @@ pub type LobbyFlow {
     attempt: LobbyAttempt,
     /// Set when the player dismissed a failed background read, until a read succeeds.
     quiet_reads: bool,
+    /// Until when the failure panel's Retry stays closed, as the refusal asked.
+    retry_at_ns: u64,
+    /// Until when a rate limit the player's own request met holds every new lobby request, and
+    /// the panel that names it meanwhile.
+    held_until_ns: u64,
+    held_detail: String,
+    held_action: String,
 }
 
 pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
@@ -1389,6 +1491,10 @@ pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
         return_tab: Servers,
         attempt: Background,
         quiet_reads: false,
+        retry_at_ns: 0u64,
+        held_until_ns: 0u64,
+        held_detail: "",
+        held_action: "",
     )
 }
 
@@ -1417,18 +1523,58 @@ fn flow_failure_reason(take detail: String) -> String {
     take out
 }
 
-/// Shows the failure panel. A failed background read the player already dismissed stays quiet.
-fn flow_fail(mut flow: LobbyFlow, cause: client_hud.JoinFailure, take detail: String) {
+/// Shows the failure panel, whose Retry may ask again at once. A failed background read the
+/// player already dismissed stays quiet; the answer is whether the panel shows.
+fn flow_fail(mut flow: LobbyFlow, cause: client_hud.JoinFailure, take detail: String) -> bool {
     if let Background = flow.attempt {
         if flow.quiet_reads {
-            return
+            return false
         }
         if let Lobby(_) = flow.screen {} else {
-            return
+            return false
         }
     }
     flow.screen = Failed(cause)
     flow.model.failure_detail = flow_failure_reason(take detail)
+    flow.model.failure_action = ""
+    flow.retry_at_ns = 0u64
+    true
+}
+
+/// The least a failed background read waits before the lobby is read again.
+const BACKGROUND_BACKOFF_NS: u64 = 15000000000u64
+
+/// A refused lobby request. Background reads back off for at least `BACKGROUND_BACKOFF_NS` or the
+/// wait the refusal asks; a rate limit the player's own request met holds new requests that long.
+fn flow_fault(mut flow: LobbyFlow, take fault: LobbyFault, now: u64) {
+    let LobbyFault(cause, detail: take detail, action: take action, wait_ms) = take fault
+    let until = now + wait_ms * 1000000u64
+    let limited = match cause {
+        LobbyLimited => true,
+        _ => false,
+    }
+    if let Background = flow.attempt {
+        let quiet = order.max(until, now + BACKGROUND_BACKOFF_NS)
+        flow.next_refresh_ns = order.max(flow.next_refresh_ns, quiet)
+        flow.next_roster_ns = order.max(flow.next_roster_ns, quiet)
+    } else if limited {
+        flow.held_until_ns = until
+        flow.held_detail = clone(detail)
+        flow.held_action = clone(action)
+    }
+    if flow_fail(mut flow, cause, take detail) {
+        flow.model.failure_action = take action
+        flow.retry_at_ns = until
+    }
+}
+
+/// Whether `action` sends the lobby a request a rate limit would refuse again.
+fn flow_lobby_request(action: client_hud.LobbyAction) -> bool noalloc {
+    match action {
+        QuickPlay | JoinListedMatch(_) | CreateServer(_) | JoinMatchByInvite(_) => true,
+        JoinServerByCode(_) | RequestSquad | JoinSquadByCode(_) | LaunchCurrentSquad => true,
+        _ => false,
+    }
 }
 
 fn flow_submit(
@@ -1456,7 +1602,7 @@ fn flow_submit(
     }
     if !read {
         flow.attempt = attempt
-        flow_fail(mut flow, RequestFailed, "The lobby command queue is busy.")
+        let _ = flow_fail(mut flow, RequestFailed, "The lobby command queue is busy.")
     }
     false
 }
@@ -1543,12 +1689,16 @@ fn flow_invite_listed(
         }
     }
     match found {
-        None => flow_fail(
-            mut flow,
-            MatchUnavailable,
-            "Your friend's match is not listed now; it may have ended or be between rounds.",
-        ),
-        Some(false) => flow_fail(mut flow, MatchFull, "Your friend's match is full or closing."),
+        None => {
+            let _ = flow_fail(
+                mut flow,
+                MatchUnavailable,
+                "Your friend's match is not listed now; it may have ended or be between rounds.",
+            )
+        },
+        Some(false) => {
+            let _ = flow_fail(mut flow, MatchFull, "Your friend's match is full or closing.")
+        },
         Some(
             true,
         ) => flow_join_listed(mut flow, worker, choice, JoinMatchByInvite(target), target, now),
@@ -1643,6 +1793,16 @@ fn flow_intent(
     action: client_hud.LobbyAction,
     now: u64,
 ) -> LobbyHostAction {
+    if now < flow.held_until_ns && flow_lobby_request(action) {
+        // The lobby just refused this network's requests for a while: name the limit again, and
+        // Retry takes this request once the wait is over.
+        flow.attempt = Requested(action)
+        let detail = clone(flow.held_detail)
+        let _ = flow_fail(mut flow, LobbyLimited, take detail)
+        flow.model.failure_action = clone(flow.held_action)
+        flow.retry_at_ns = flow.held_until_ns
+        return NoLobbyHostAction
+    }
     match action {
         OpenTab(tab) => {
             flow.return_tab = tab
@@ -1714,9 +1874,22 @@ fn flow_intent(
             return CloseLobbyMatch
         },
         RetryFailed => {
+            if now < flow.retry_at_ns {
+                return NoLobbyHostAction
+            }
             flow.screen = Lobby(flow.return_tab)
             match flow.attempt {
-                Requested(again) => return flow_intent(mut flow, worker, choice, again, now),
+                Requested(again) => {
+                    // A room this create already opened is joined again, not opened twice.
+                    if let CreateServer(_) = again {
+                        if flow.model.room_code != "" {
+                            let code = clone(flow.model.room_code)
+                            flow_room_join(mut flow, worker, choice, again, take code, None, now)
+                            return NoLobbyHostAction
+                        }
+                    }
+                    return flow_intent(mut flow, worker, choice, again, now)
+                },
                 Background => {
                     flow.next_refresh_ns = now
                     flow.next_roster_ns = now
@@ -1784,7 +1957,11 @@ fn flow_intent(
                 }
             } else {
                 flow.attempt = Requested(action)
-                flow_fail(mut flow, MatchUnavailable, "The lobby lists no match for the squad yet.")
+                let _ = flow_fail(
+                    mut flow,
+                    MatchUnavailable,
+                    "The lobby lists no match for the squad yet.",
+                )
             }
         },
         SubmitLoadout(request) => return SendDeployLoadout(request),
@@ -1889,7 +2066,7 @@ fn flow_reply(
         ServerPing(_, _, _) => {},
         ServerAwake(match_id) => {
             if flow.target_match != 0u64 && flow.target_match != match_id {
-                flow_fail(mut flow, MatchUnavailable, "The server woke a different match.")
+                let _ = flow_fail(mut flow, MatchUnavailable, "The server woke a different match.")
             } else {
                 let player = flow_player(flow, choice)
                 let attempt = flow.attempt
@@ -1927,9 +2104,29 @@ fn flow_reply(
             flow.model.room_code = take code
             return flow_connect(mut flow, take ticket, now)
         },
+        SquadGone(code) => {
+            flow.quiet_reads = false
+            let ours = match flow.model.squad {
+                Some(squad) => squad.invite_code == code,
+                None => false,
+            }
+            if ours {
+                flow.model.squad = None
+                flow.credentials = None
+                flow.observed_epoch = 0u64
+            }
+        },
         LobbyNetFailed(take fault) => {
-            let LobbyFault(cause, detail: take detail) = take fault
-            flow_fail(mut flow, cause, take detail)
+            // A created room that failed to start or closed is gone: Retry creates another.
+            if let Requested(CreateServer(_)) = flow.attempt {
+                match fault.cause {
+                    ServerNotFound | MatchUnavailable => {
+                        flow.model.room_code = ""
+                    },
+                    _ => {},
+                }
+            }
+            flow_fault(mut flow, take fault, now)
         },
     }
     NoLobbyHostAction
@@ -2019,6 +2216,11 @@ pub fn tick_lobby_flow(
         let elapsed = flow_progress(flow, now)
         flow.screen = Waking(elapsed, stage)
     }
+    flow.model.retry_wait_s = if now < flow.retry_at_ns {
+        (flow.retry_at_ns - now + 999999999u64) / 1000000000u64
+    } else {
+        0u64
+    }
     if let Lobby(_) = flow.screen {
         if option.is_none(flow.pending) {
             if now >= flow.next_refresh_ns {
@@ -2056,5 +2258,7 @@ pub fn lobby_flow_connection_failed(
 ) {
     flow.screen = Failed(cause)
     flow.model.failure_detail = flow_failure_reason(take detail)
+    flow.model.failure_action = ""
+    flow.retry_at_ns = 0u64
     flow.model.notice = ""
 }
