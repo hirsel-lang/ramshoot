@@ -49,9 +49,11 @@ Press Esc in an online match to open the match menu (the match keeps running) an
 
 - **Your own server** (created with Create server, listed or private): friends join that server. **Copy code** copies the server code alone, which friends can also type into **Join with invite** on the **Servers** tab.
 - **A squad** you launched into this match: friends join your squad, which takes them into the match. **Copy code** copies the squad code alone; friends type it on the **Squad** tab, not the Servers tab.
-- **A public match**: friends join the same match while it is listed, and the server picks their team. A public match has no code to type, so only **Copy invite** is offered.
+- **A public match**: friends join the same match while it is listed. A public match has no code to type, so only **Copy invite** is offered.
 
 To join, open the **Servers** tab, click the field under **Join with invite** and paste the whole invite with Ctrl+V (Cmd+V on macOS). The button shows whether the invite is for a server, a squad or a match; press it or Enter. A match invite checks a fresh server list first and joins only that match, and only while it has room. If you are already in a squad, leave it before joining another squad. Practice runs on your own computer, so friends cannot join it. To group up before a match, create a squad on the Squad tab and share its invite the same way.
+
+The server puts each new player on a team. To play on the other side, choose **Switch to Team A** or **Switch to Team B** in the match menu or on the Deploy screen, then confirm. You leave your squad and redeploy on the new side, and your score and stats come with you. Switching while you are in play counts as a death, as a redeploy does, so it can cost your old team a ticket. If the switch would make the teams uneven, a bot on the other side swaps with you; it is not counted as a death. When the teams are even and the other side has no bot, you stay. A squad that came in as a party keeps its side, and you cannot switch while you are down.
 
 ## Build from source
 

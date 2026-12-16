@@ -223,6 +223,33 @@ the route feeds. Each route has three authored stands (`conquest_map.supply_site
   within 25 m and shows a 2.5 s "+N AMMO" or "+N BANDAGE" confirmation once per sequence.
   Joining or repeated snapshots never show one.
 
+### 3.8 Switching sides
+
+A player moves to the other team with one Wave command, `SwitchSide` (op 10), whose argument is
+the side they want (`server/side_switch.hirsel`). The match server decides it inside the command
+and applies all of it or none of it, keeping the session and every earned stat.
+
+- **Idempotence.** The round ledger answers a repeated request from its cache and drops an older
+  one. Asking for the side the player is already on succeeds and changes nothing, so a resend
+  never switches back. A match server serves one round, so no request outlives it.
+- **Balance.** The move goes ahead plainly only when the wanted side has fewer players than the
+  current one, bots included. Otherwise a bot on the wanted side trades places: a dead one first,
+  then one on foot, then a crew member; never a downed bot, nor one in a locked or party squad.
+  A human is never moved. With even teams and no such bot, the answer is `CommandFull`.
+- **Refusals.** `CommandExpired` once the round ended, `CommandDowned` while down,
+  `CommandForbidden` in a party squad (its side is part of the lobby reservation), and
+  `CommandLimited` within 10 s of the last switch.
+- **Consequences.** A soldier in play pays the voluntary redeploy on the team they leave: a death,
+  that team's usual ticket, and the attacker's credit if one is pending. A dead soldier keeps their
+  respawn wait. One still choosing a first spawn moves to the new HQ. A traded bot leaves without
+  a death, ticket or credit and redeploys after 3 s.
+- **Team-only state.** Both soldiers leave their seat and squad, and lose rounds in flight,
+  charges, ammo box, squad tasks, radio talkers and markers. Damage credit either way is
+  cleared, so a former enemy's later death is never a teamkill. Utilities expire on their own
+  because their owner's team changed. The client drops its squad roster, squad command and squad
+  markers when its own team changes. The menu names the target side and the cost before the
+  player confirms.
+
 ---
 
 ## 4. Performance, memory, and wire budgets

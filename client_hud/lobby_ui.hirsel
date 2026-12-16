@@ -379,6 +379,11 @@ pub type LobbyOverlayModel {
     deploy_wait: u64,
     deploying: bool,
     team: u8,
+    /// The player's life state and whether a death costs their team a ticket in this mode.
+    life_state: u8,
+    death_costs_ticket: bool,
+    /// The last Switch sides request and the server's answer to it.
+    side_switch: client_core.SideSwitchView,
     has_water: bool,
     active_flags: u8,
     flag_owners: Inline[u8, 5],
@@ -473,6 +478,14 @@ pub type LobbyOverlay {
     list_more_above: bool,
     list_more_below: bool,
     confirm_leave: bool,
+    /// The Switch sides sheet is open, and whether switching now ends the player's life.
+    switch_open: bool,
+    switch_costs_life: bool,
+    /// The answer the sheet already showed when Switch was pressed, so only a newer one counts;
+    /// None until pressed.
+    switch_sent: Option[u16],
+    /// The side the Switch button asked for and the shell has not yet taken.
+    switch_pick: Option[u8],
     clipped: u64,
     probe: String,
     probe_hit: Option[ui_im.Rect],
@@ -535,6 +548,13 @@ pub fn empty_lobby_model() -> LobbyOverlayModel {
         deploy_wait: 0u64,
         deploying: false,
         team: game_rules.TEAM_NONE_U8,
+        life_state: game_rules.LIFE_DEAD,
+        death_costs_ticket: true,
+        side_switch: client_core.SideSwitchView(
+            team: game_rules.TEAM_NONE_U8,
+            pending: false,
+            result: None,
+        ),
         has_water: true,
         active_flags: 31u8,
         flag_owners: [0u8; 5],
@@ -621,6 +641,10 @@ pub fn new_lobby_overlay() -> LobbyOverlay {
         list_more_above: false,
         list_more_below: false,
         confirm_leave: false,
+        switch_open: false,
+        switch_costs_life: false,
+        switch_sent: None,
+        switch_pick: None,
         clipped: 0u64,
         probe: "",
         probe_hit: None,
@@ -665,6 +689,16 @@ pub fn take_lobby_vote(mut ui: LobbyOverlay) -> Option[u8] noalloc {
     replace(mut ui.vote_pick, None)
 }
 
+/// The side the player confirmed switching to since the last call, for the shell to send.
+pub fn take_lobby_switch(mut ui: LobbyOverlay) -> Option[u8] noalloc {
+    replace(mut ui.switch_pick, None)
+}
+
+/// The shell could not send the switch: the sheet offers it again.
+pub fn forget_lobby_switch(mut ui: LobbyOverlay) noalloc {
+    ui.switch_sent = None
+}
+
 /// The Squads sheet button pressed since the last call, for the shell to send.
 pub fn take_lobby_squad_action(mut ui: LobbyOverlay) -> SquadPanelAction noalloc {
     replace(mut ui.squad_pick, SquadPanelNone)
@@ -707,6 +741,11 @@ pub fn lobby_deploy_targets(
     interp: client_core.InterpView,
 ) noalloc {
     model.team = vm.local_team
+    model.life_state = vm.life_state
+    // Breakthrough drains only the attackers' tickets, and Team A attacks.
+    model
+        .death_costs_ticket = vm.spec.mode != game_rules.MODE_BREAKTHROUGH
+        || vm.local_team == game_rules.TEAM_A_U8
     model.has_water = vm.has_water
     model.active_flags = vm.active_flags
     for i in 0u64 .. 5u64 {
@@ -924,7 +963,7 @@ pub fn invite_message(model: LobbyOverlayModel, kind: ShareKind) -> Option[Strin
                 menu_append(mut out, " on ")
                 menu_append(mut out, model.servers[i].name)
             }
-            menu_append(mut out, ". The server picks your team.\n")
+            menu_append(mut out, ". On the other team? Esc, then Switch sides.\n")
             menu_append(mut out, INVITE_HOW)
             menu_append(mut out, "\n")
             menu_append(mut out, INVITE_MATCH_LABEL)
@@ -3101,6 +3140,168 @@ fn menu_confirm_leave(mut ui: LobbyOverlay, vw: f32, vh: f32) -> LobbyAction {
     LobbyIdle
 }
 
+fn close_switch_sheet(mut ui: LobbyOverlay) noalloc {
+    ui.switch_open = false
+    ui.switch_sent = None
+}
+
+fn open_switch_sheet(mut ui: LobbyOverlay, costs_life: bool) noalloc {
+    ui.switch_open = true
+    ui.switch_costs_life = costs_life
+    ui.switch_sent = None
+    ui.focus = 0u64
+    ui.armed = 0u64
+}
+
+/// Why the server kept the player on their side, naming the side they asked for.
+pub fn side_switch_refusal(status: game_rules.CommandStatus, target: u8) -> String noalloc {
+    match status {
+        CommandFull => if target == game_rules.TEAM_B_U8 {
+            "Team B has no bot to swap with you, and the teams are even."
+        } else {
+            "Team A has no bot to swap with you, and the teams are even."
+        },
+        CommandForbidden => "Your party squad keeps its side.",
+        CommandDowned => "You can't switch while you are down.",
+        CommandExpired => "The round is over.",
+        CommandLimited => "You just switched. Wait a few seconds.",
+        _ => "The server couldn't switch you. Try again.",
+    }
+}
+
+/// The answer to this sheet's request once it arrived: None while none has.
+fn switch_answer(
+    ui: LobbyOverlay,
+    model: LobbyOverlayModel,
+) -> Option[game_rules.CommandStatus] noalloc {
+    let Some(before) = ui.switch_sent else {
+        return None
+    }
+    let seen = model.side_switch
+    if seen.pending {
+        return None
+    }
+    let Some(reply) = seen.result else {
+        return None
+    }
+    if reply.request == before {
+        return None
+    }
+    Some(reply.status)
+}
+
+/// Up to two wrapped lines of small text in a fixed two-line slot, probed as the player reads it.
+fn menu_sheet_lines(mut ui: LobbyOverlay, mut f: Flow, text: String, color: ui_im.Color) {
+    let u = ui.u
+    let line_h = us(u, LINE_SMALL)
+    menu_probe(mut ui, text, ui_im.rect(f.x, f.y, f.w, 2.0f32 * line_h))
+    let mut block = Flow(x: f.x, y: f.y, w: f.w)
+    menu_paragraph(mut ui, mut block, ts_small(u), text, line_h, 2u64, color)
+    flow_gap(mut f, 2.0f32 * line_h)
+}
+
+/// Switching sides takes a second, explicit choice that names the side and what it costs.
+fn menu_confirm_switch(
+    mut ui: LobbyOverlay,
+    model: LobbyOverlayModel,
+    vw: f32,
+    vh: f32,
+) -> LobbyAction {
+    let target = game_rules.swap_team(model.team)
+    let answer = switch_answer(ui, model)
+    if answer == Some(game_rules.CommandApplied) {
+        close_switch_sheet(mut ui)
+        return LobbyIdle
+    }
+    menu_scrim(mut ui, vw, vh)
+    let body = 4.0f32 * LINE_SMALL + 4.0f32
+    let (
+        f0,
+        fill,
+    ) = menu_modal(mut ui, vw, vh, MODAL_HEAD_H - LINE_SMALL + body + 24.0f32 + BUTTON_H)
+    let mut f = f0
+    let u = ui.u
+    let refused = option.is_some(answer)
+    let heading = if refused {
+        if target == game_rules.TEAM_B_U8 {
+            "Can't switch to Team B"
+        } else {
+            "Can't switch to Team A"
+        }
+    } else if target == game_rules.TEAM_B_U8 {
+        "Switch to Team B?"
+    } else {
+        "Switch to Team A?"
+    }
+    let line = match answer {
+        Some(status) => side_switch_refusal(status, target),
+        None => "You'll leave your current squad and redeploy.",
+    }
+    menu_modal_head(mut ui, mut f, "SWITCH SIDES", heading, "")
+    flow_gap(mut f, us(u, 4.0f32))
+    menu_sheet_lines(mut ui, mut f, line, col_ink_muted())
+    let cost = if refused {
+        ""
+    } else if option.is_some(ui.switch_sent) {
+        "Asking the server…"
+    } else if !ui.switch_costs_life {
+        "Your score and stats come with you."
+    } else if !model.death_costs_ticket {
+        "Counts as a death. Your score and stats come with you."
+    } else if model.team == game_rules.TEAM_B_U8 {
+        "Counts as a death and costs Team B a ticket."
+    } else {
+        "Counts as a death and costs Team A a ticket."
+    }
+    let tone = if ui.switch_costs_life && !refused && option.is_none(ui.switch_sent) {
+        col_red_deep()
+    } else {
+        col_ink_muted()
+    }
+    menu_sheet_lines(mut ui, mut f, cost, tone)
+    flow_gap(mut f, us(u, 24.0f32))
+    let row = flow_row(mut f, us(u, BUTTON_H))
+    let gap = us(u, 8.0f32)
+    let waiting = option.is_some(ui.switch_sent) && !refused
+    let stay = menu_button(
+        mut ui,
+        menu_column(row, 0u64, 2u64, gap),
+        if refused {
+            "Back"
+        } else {
+            "Stay"
+        },
+        Secondary,
+        true,
+    )
+    let go = menu_button(
+        mut ui,
+        menu_column(row, 1u64, 2u64, gap),
+        if refused {
+            "Try again"
+        } else {
+            "Switch"
+        },
+        Primary,
+        !waiting,
+    )
+    menu_close_sheet(mut ui, f, fill, vh)
+    if go && !waiting {
+        let before = match model.side_switch.result {
+            Some(r) => r.request,
+            None => 0u16,
+        }
+        ui.switch_sent = Some(before)
+        ui.switch_pick = Some(target)
+        return LobbyIdle
+    }
+    if stay || ui.ctx.input.key_escape {
+        close_switch_sheet(mut ui)
+        ui.focus = 0u64
+    }
+    LobbyIdle
+}
+
 /// After a window-mode change the previous mode comes back unless the player keeps the new one
 /// within the time shown, so a mode the display cannot show undoes itself.
 fn menu_display_trial(mut ui: LobbyOverlay, seconds: u64, vw: f32, vh: f32) -> LobbyAction {
@@ -3323,6 +3524,9 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     if ui.confirm_leave {
         return menu_confirm_leave(mut ui, vw, vh)
     }
+    if ui.switch_open {
+        return menu_confirm_switch(mut ui, model, vw, vh)
+    }
     let kind = share_kind(model, true)
     let shareable = kind != ShareOffline && kind != ShareNothing
     if ui.invite_open && shareable {
@@ -3390,12 +3594,24 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
         )
     }
     flow_gap(mut f, gap)
+    let life_row = flow_row(mut f, us(u, BUTTON_H))
     let redeploy = menu_button(
         mut ui,
-        flow_row(mut f, us(u, BUTTON_H)),
+        menu_column(life_row, 0u64, 2u64, gap),
         "Redeploy",
         Secondary,
         true,
+    )
+    let switch = menu_button(
+        mut ui,
+        menu_column(life_row, 1u64, 2u64, gap),
+        if model.team == game_rules.TEAM_B_U8 {
+            "Switch to Team A"
+        } else {
+            "Switch to Team B"
+        },
+        Secondary,
+        model.team != game_rules.TEAM_NONE_U8,
     )
     flow_gap(mut f, gap)
     let squads = menu_button(
@@ -3439,6 +3655,10 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     }
     if redeploy {
         return RedeployMatch
+    }
+    if switch {
+        open_switch_sheet(mut ui, model.life_state != game_rules.LIFE_DEAD)
+        return LobbyIdle
     }
     if squads {
         ui.squads_open = true
@@ -3654,6 +3874,7 @@ pub fn squad_sheet_status(squads: client_core.SquadViewState) -> (String, bool) 
             ),
             CommandLimited => ("Too many changes at once. Wait a moment.", true),
             CommandExpired => ("The round is over.", true),
+            CommandDowned => ("Not while you are down.", true),
             CommandInvalid => ("The server refused that change.", true),
         }
     }
@@ -3673,7 +3894,7 @@ pub fn squad_sheet_status(squads: client_core.SquadViewState) -> (String, bool) 
 /// Whether the shell draws the Squads sheet with `render_squad_sheet` instead of `render_overlay`.
 pub fn squad_sheet_showing(ui: LobbyOverlay, screen: LobbyScreen) -> bool noalloc {
     match screen {
-        Pause => ui.squads_open && !ui.settings_open && !ui.confirm_leave,
+        Pause => ui.squads_open && !ui.settings_open && !ui.confirm_leave && !ui.switch_open,
         _ => false,
     }
 }
@@ -3920,7 +4141,7 @@ fn menu_invite_sheet(
     let u = ui.u
     let (line, caption, how) = match kind {
         ShareServer => (
-            "Friends join this custom server; the server picks their team.",
+            "Friends join this server and can switch to your side.",
             "SERVER CODE",
             "Friends paste the invite, or type the code, into Join with invite on the Servers tab.",
         ),
@@ -3930,7 +4151,7 @@ fn menu_invite_sheet(
             "Friends paste the invite on the Servers tab, or type the code on the Squad tab.",
         ),
         _ => (
-            "Friends join while it is listed; the server picks their team.",
+            "Friends join while it is listed and can switch to your side.",
             "MATCH",
             "Friends paste the invite into Join with invite on the Servers tab.",
         ),
@@ -7902,7 +8123,9 @@ pub fn deploy_peek_target(
     let Some((kind, target)) = ui.deploy_peek else {
         return None
     }
-    if ui.confirm_leave || (kind == choice.spawn_kind && target == choice.spawn_target) {
+    if ui.confirm_leave
+        || ui.switch_open
+        || (kind == choice.spawn_kind && target == choice.spawn_target) {
         return None
     }
     Some(spawn_preview(kind, target, vm))
@@ -7914,7 +8137,7 @@ pub fn deploy_open_region(ui: LobbyOverlay, screen: LobbyScreen) -> Option[ui_im
     let DeploySelect(_) = screen else {
         return None
     }
-    if ui.confirm_leave {
+    if ui.confirm_leave || ui.switch_open {
         return None
     }
     ui.deploy_open
@@ -8514,6 +8737,9 @@ fn menu_deploy(
     if ui.confirm_leave {
         return menu_confirm_leave(mut ui, vw, vh)
     }
+    if ui.switch_open {
+        return menu_confirm_switch(mut ui, model, vw, vh)
+    }
     ui.deploy_peek = None
     let u = ui.u
     let pad = us(u, 24.0f32)
@@ -8578,8 +8804,22 @@ fn menu_deploy(
         ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, us(u, 4.0f32)), col_signal_red())
     }
     let mut f = Flow(x: x + pad, y: y + banner_h + pad, w: inner_w)
-    let head = flow_row(mut f, us(u, 40.0f32))
+    let (
+        head,
+        switch_box,
+    ) = menu_split_right(flow_row(mut f, us(u, 40.0f32)), us(u, 176.0f32), us(u, 8.0f32))
     flow_gap(mut f, us(u, 16.0f32))
+    let switch = menu_button(
+        mut ui,
+        switch_box,
+        if model.team == game_rules.TEAM_B_U8 {
+            "Switch to Team A"
+        } else {
+            "Switch to Team B"
+        },
+        Secondary,
+        model.team != game_rules.TEAM_NONE_U8 && !model.deploying,
+    )
     menu_label(
         mut ui,
         ts_heading(u),
@@ -8648,6 +8888,11 @@ fn menu_deploy(
                 0u8
             },
         ))
+    }
+    if switch {
+        // Only a redeploy asked for from play still has a life to end.
+        open_switch_sheet(mut ui, choice.redeploy && model.life_state == game_rules.LIFE_ALIVE)
+        return LobbyIdle
     }
     if leave || ui.ctx.input.key_escape {
         ui.confirm_leave = true
@@ -9209,6 +9454,10 @@ fn menu_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
         ui.screen_key = key
         ui.armed = 0u64
         ui.confirm_leave = false
+        // Switching from Pause ends the life and opens Deploy; the sheet follows until answered.
+        if key != 5u8 && key != 7u8 {
+            close_switch_sheet(mut ui)
+        }
         ui.editing_code = false
         ui.room_sheet = NoRoomSheet
         ui.dragging_volume = None

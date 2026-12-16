@@ -1,0 +1,171 @@
+// Moves a soldier to the other team in one command, keeping every stat they earned. A move that
+// would leave the teams further apart trades with a bot on the wanted side instead; a human is
+// never moved for someone else.
+pub const SWITCH_SIDE_INTERVAL_NS: u64 = 10000000000u64
+
+const SWITCH_REDEPLOY_S: u32 = 3u32
+
+fn side_count(srv: MatchServer, team: u8) -> u64 noalloc {
+    let mut n = 0u64
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if player_present(srv, i) && srv.rules.combatants.team[i] == team {
+            n += 1u64
+        }
+    }
+    n
+}
+
+// The bot on `team` that is cheapest to move: dead first, then on foot, then crewing a hull.
+// Downed bots, and bots in a locked or party squad, stay.
+fn switch_trade_bot(srv: MatchServer, team: u8) -> Option[u64] noalloc {
+    let mut best: Option[u64] = None
+    let mut best_cost = 3u8
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_none(srv.bots[i]) || srv.rules.combatants.team[i] != team {
+            continue
+        }
+        let life = srv.rules.combatants.life_state[i]
+        if life == game_rules.LIFE_DOWNED {
+            continue
+        }
+        let sid: u64 = int.widen(srv.rules.combatants.squad_id[i])
+        if sid < game_rules.MAX_SQUADS
+            && (srv.rules.squads.squads[sid].locked || srv.lobby_squad_map[sid] != 0u64) {
+            continue
+        }
+        let (vslot, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(i))
+        let cost = if life == game_rules.LIFE_DEAD {
+            0u8
+        } else if vslot == vehicles.NO_SLOT {
+            1u8
+        } else {
+            2u8
+        }
+        if cost < best_cost {
+            best = Some(i)
+            best_cost = cost
+        }
+    }
+    best
+}
+
+// Drops everything `slot` holds as a member of its current team: seat, squad, rounds in flight,
+// charges, ammo box, squad tasks, radio and markers, and any damage credit either way.
+fn leave_side(mut srv: MatchServer, slot: u64) {
+    let id: u16 = int.truncate(slot)
+    let _ = vehicles.exit_seat(mut srv.battlefield, id)
+    vehicles.clear_shooter_bullets(mut srv.bullets, id)
+    vehicles.clear_owner_rounds(mut srv.rounds, id)
+    clear_owner_charges(mut srv.charges, slot)
+    game_rules.clear_ammo_box(mut srv.rules, slot)
+    clear_rose_for_player(mut srv.rose[0], slot)
+    game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
+    let mut actions = replace(mut srv.squad_actions, list.new())
+    invalidate_departed_member(mut srv, mut actions[0], slot)
+    srv.squad_actions = take actions
+    game_rules.clear_damage_attribution(mut srv.rules, slot)
+    for q in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.rules.combatants.last_attacker[q] == id {
+            srv.rules.combatants.last_attacker[q] = game_rules.INVALID_PLAYER_ID
+        }
+        if srv.rules.combatants.assist_attacker[q] == id {
+            srv.rules.combatants.assist_attacker[q] = game_rules.INVALID_PLAYER_ID
+        }
+    }
+}
+
+fn join_side(mut srv: MatchServer, slot: u64, team: u8) {
+    srv.rules.combatants.team[slot] = team
+    let _ = squad_auto_fill_open(mut srv, slot, team)
+}
+
+// A traded bot leaves the field without dying: no death, ticket or credit for anyone. It
+// redeploys for its new team after the usual short wait.
+fn trade_bot_side(mut srv: MatchServer, bot: u64, team: u8) {
+    let Some(was) = srv.bots[bot] else {
+        return
+    }
+    leave_side(mut srv, bot)
+    if srv.rules.combatants.life_state[bot] != game_rules.LIFE_DEAD {
+        srv.rules.combatants.life_state[bot] = game_rules.LIFE_DEAD
+        srv.rules.combatants.hp[bot] = 0i32
+        srv.rules.combatants.bleeding[bot] = 0u8
+        srv.rules.combatants.medic_call[bot] = 0u8
+        srv.rules.combatants.revive_held[bot] = 0u8
+        srv.rules.combatants.resupply_ticks[bot] = 0u16
+        srv.rules.combatants.respawn_cooldown_ticks[
+            bot
+        ] = int.narrow(SWITCH_REDEPLOY_S * srv.tick_hz)
+    }
+    join_side(mut srv, bot, team)
+    srv.bots[bot] = Some(new_match_bot(srv, bot, was.rank))
+}
+
+// Decides one Switch sides request for the human in `slot` and applies it whole, or not at all.
+// Asking for the side they are on is Applied and changes nothing, so a resent request never
+// switches back. A soldier in play pays the voluntary redeploy first, on the team they leave; one
+// still choosing a spawn moves to the new HQ; a dead one keeps their respawn wait.
+pub fn switch_side(
+    mut srv: MatchServer,
+    slot: u64,
+    desired: u8,
+    now_ns: u64,
+) -> game_rules.CommandStatus {
+    if slot >= SERVER_MAX_PLAYERS
+        || !srv.peers[slot].active
+        || (desired != game_rules.TEAM_A_U8 && desired != game_rules.TEAM_B_U8) {
+        return game_rules.CommandInvalid
+    }
+    let from = srv.rules.combatants.team[slot]
+    if from == desired {
+        return game_rules.CommandApplied
+    }
+    if from != game_rules.TEAM_A_U8 && from != game_rules.TEAM_B_U8 {
+        return game_rules.CommandInvalid
+    }
+    let ended = match srv.rules.conquest.phase {
+        Ended(_) => true,
+        _ => false,
+    }
+    if ended {
+        return game_rules.CommandExpired
+    }
+    let life = srv.rules.combatants.life_state[slot]
+    if life == game_rules.LIFE_DOWNED {
+        return game_rules.CommandDowned
+    }
+    let sid: u64 = int.widen(srv.rules.combatants.squad_id[slot])
+    if sid < game_rules.MAX_SQUADS && srv.lobby_squad_map[sid] != 0u64 {
+        return game_rules.CommandForbidden
+    }
+    let last = srv.peer_switch_ns[slot]
+    if last != 0u64 && now_ns < last + SWITCH_SIDE_INTERVAL_NS {
+        return game_rules.CommandLimited
+    }
+    let trade = if side_count(srv, desired) < side_count(srv, from) {
+        None
+    } else {
+        let Some(bot) = switch_trade_bot(srv, desired) else {
+            return game_rules.CommandFull
+        }
+        Some(bot)
+    }
+    let selecting = srv.peer_deploy_seq[slot] == 0u8 && srv.peer_ack_input_tick[slot] == 0u32
+    if life == game_rules.LIFE_ALIVE && !selecting {
+        let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
+        let _ = game_rules.finalize_death_with_cause(mut srv.rules, slot, game_rules.DeathRedeploy)
+        srv.rules.combatants.respawn_cooldown_ticks[
+            slot
+        ] = int.narrow(SWITCH_REDEPLOY_S * srv.tick_hz)
+    }
+    leave_side(mut srv, slot)
+    if let Some(bot) = trade {
+        trade_bot_side(mut srv, bot, from)
+    }
+    join_side(mut srv, slot, desired)
+    if life == game_rules.LIFE_ALIVE && selecting {
+        stand_at_hq(mut srv, slot, desired)
+    }
+    srv.peer_switch_ns[slot] = now_ns
+    game_rules.CommandApplied
+}
