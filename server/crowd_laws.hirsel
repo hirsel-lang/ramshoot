@@ -1,0 +1,300 @@
+fn crowd_fixture(n: u64) -> MatchServer {
+    let mut srv = placement_fixture()
+    srv.map.world = movement_flat_world()
+    for i in 0u64 .. n {
+        srv.peers[i].active = true
+        srv.rules.combatants.team[i] = game_rules.TEAM_A_U8
+        srv.rules.combatants.life_state[i] = game_rules.LIFE_ALIVE
+    }
+    take srv
+}
+
+fn crowd_put(mut srv: MatchServer, pid: u64, x: f32, y: f32, z: f32) {
+    merge_capsule(
+        mut srv,
+        pid,
+        default_player_capsule(math3d.vec3.new(x, y, z), 0.0f32),
+        TRAVERSAL_ZERO,
+    )
+}
+
+// Yaw 0 faces +x; `move_y` 127 walks there, 0 stands.
+fn crowd_input(mut srv: MatchServer, pid: u64, move_y: i8) -> Result[(), String] {
+    let tick = srv.server_tick + 1u32
+    let mut bundle = netcode.types.empty_input_bundle()
+    bundle.end_tick = tick
+    bundle.cmd_count = 1u8
+    bundle.cmds[0] = netcode.types.empty_input_cmd(tick)
+    bundle.cmds[0].move_y = move_y
+    let Ok(
+        _,
+    ) = netcode.input.ingest_bundle(mut srv.peers[pid].input_ring, srv.server_tick, bundle) else {
+        return Error("crowd law input refused")
+    }
+    Ok(())
+}
+
+fn crowd_gap(srv: MatchServer, a: u64, b: u64) -> f32 noalloc {
+    let dx = srv.peer_chars[a].position.x - srv.peer_chars[b].position.x
+    let dz = srv.peer_chars[a].position.z - srv.peer_chars[b].position.z
+    float.sqrt(dx * dx + dz * dz)
+}
+
+fn crowd_step_len(before: physics.math.Vec3, after: physics.math.Vec3) -> f32 noalloc {
+    let dx = after.x - before.x
+    let dz = after.z - before.z
+    float.sqrt(dx * dx + dz * dz)
+}
+
+// Every pair of standing soldiers ends a tick exactly two radii apart (to the wire's millimetre):
+// the walker is held back and the soldier he walks into gives way at CROWD_PUSH_MPS, never faster,
+// and is given no speed of his own.
+@test
+fn law_crowd_walker_is_held_and_shoulders_a_stander_aside() -> Result[(), String] {
+    let mut srv = crowd_fixture(2u64)
+    crowd_put(mut srv, 0u64, 40.0f32, 4.0f32, 50.0f32)
+    crowd_put(mut srv, 1u64, 42.0f32, 4.0f32, 50.0f32)
+    let reach = 2.0f32 * physics.character.CHAR_RADIUS
+    let push = CROWD_PUSH_MPS * srv.rules.dt
+    let mut contact_ticks = 0u32
+    for _ in 0u32 .. 90u32 {
+        crowd_input(mut srv, 0u64, 127i8)?
+        crowd_input(mut srv, 1u64, 0i8)?
+        let b0 = srv.peer_chars[1].position
+        law_sim_tick(mut srv)
+        let b1 = srv.peer_chars[1].position
+        let gap = crowd_gap(srv, 0u64, 1u64)
+        require(float.ge(gap, reach - 0.002f32), "the walker overlapped the stander: gap \(gap)")?
+        require(
+            float.le(crowd_step_len(b0, b1), push + 0.0001f32),
+            "the stander was shoved faster than the crowd push",
+        )?
+        require(
+            float.eq(srv.peer_vel_x[1], 0.0f32) && float.eq(srv.peer_vel_z[1], 0.0f32),
+            "the stander was given speed",
+        )?
+        if float.gt(b1.x, b0.x) {
+            contact_ticks += 1u32
+        }
+    }
+    let shoved = srv.peer_chars[1].position.x - 42.0f32
+    require(
+        contact_ticks > 40u32
+            && float.gt(
+                shoved,
+                0.6f32,
+            ), "the stander held the walker for good: \(contact_ticks) ticks, \(shoved) m",
+    )
+}
+
+// A stack with nobody walking parts at the push pace however many stand on one spot, and ends
+// with every pair two radii apart.
+@test
+fn law_crowd_stack_parts_at_the_push_pace() -> Result[(), String] {
+    let mut srv = crowd_fixture(3u64)
+    for i in 0u64 .. 3u64 {
+        crowd_put(mut srv, i, 40.0f32, 4.0f32, 50.0f32)
+    }
+    let push = CROWD_PUSH_MPS * srv.rules.dt
+    for _ in 0u32 .. 90u32 {
+        let mut before = [physics.math.VEC3_ZERO; 3]
+        for i in 0u64 .. 3u64 {
+            crowd_input(mut srv, i, 0i8)?
+            before[i] = srv.peer_chars[i].position
+        }
+        law_sim_tick(mut srv)
+        for i in 0u64 .. 3u64 {
+            let step = crowd_step_len(before[i], srv.peer_chars[i].position)
+            require(
+                float.le(step, push + 0.0001f32), "a stacked soldier moved \(step) m in a tick",
+            )?
+        }
+    }
+    let reach = 2.0f32 * physics.character.CHAR_RADIUS - 0.002f32
+    require(
+        float.ge(crowd_gap(srv, 0u64, 1u64), reach)
+            && float.ge(crowd_gap(srv, 0u64, 2u64), reach)
+            && float.ge(crowd_gap(srv, 1u64, 2u64), reach),
+        "the stack did not part",
+    )
+}
+
+// Soldiers touch only where their standing columns share height: one on the floor above, one
+// standing on the other's head and a downed one never push.
+@test
+fn law_crowd_ignores_other_floors_and_the_downed() -> Result[(), String] {
+    let mut srv = crowd_fixture(6u64)
+    // A slab at 6.0..6.5 m over x 42..45, z 49..52; two metres of headroom under it.
+    movement_fill(mut srv.map.world, 84i32, 90i32, 12i32, 13i32, 98i32, 104i32)
+    crowd_put(mut srv, 0u64, 43.5f32, 4.0f32, 50.5f32)
+    crowd_put(mut srv, 1u64, 43.5f32, 6.5f32, 50.5f32)
+    crowd_put(mut srv, 2u64, 30.0f32, 4.0f32, 30.0f32)
+    crowd_put(mut srv, 3u64, 30.0f32, 4.0f32, 30.0f32)
+    srv.rules.combatants.life_state[3] = game_rules.LIFE_DOWNED
+    srv.rules.combatants.downed_ticks[3] = int.narrow(15u32 * srv.tick_hz)
+    let mut start = [physics.math.VEC3_ZERO; 4]
+    for i in 0u64 .. 4u64 {
+        start[i] = srv.peer_chars[i].position
+    }
+    for _ in 0u32 .. 30u32 {
+        for i in 0u64 .. 4u64 {
+            crowd_input(mut srv, i, 0i8)?
+        }
+        law_sim_tick(mut srv)
+    }
+    for i in 0u64 .. 4u64 {
+        let p = srv.peer_chars[i].position
+        require(
+            float.to_bits32(p.x) == float.to_bits32(start[i].x)
+                && float.to_bits32(p.z)
+                    == float.to_bits32(
+                        start[i].z,
+                    ), "soldier \(i) was pushed by one he cannot touch",
+        )?
+    }
+    Ok(())
+}
+
+// A soldier with his back to a wall is never pushed into it; whoever walks into him stops short
+// by at most one tick's push, and stepping back off leaves them two radii apart. Two stacked at
+// the wall part along it.
+@test
+fn law_crowd_never_shifts_a_soldier_into_a_wall() -> Result[(), String] {
+    let mut srv = crowd_fixture(4u64)
+    // A wall from x = 45 m, 2.5 m tall, across z 45..55.
+    movement_fill(mut srv.map.world, 90i32, 92i32, 8i32, 13i32, 90i32, 110i32)
+    let face = 45.0f32 - physics.character.CHAR_RADIUS
+    let reach = 2.0f32 * physics.character.CHAR_RADIUS
+    let push = CROWD_PUSH_MPS * srv.rules.dt
+    crowd_put(mut srv, 0u64, 42.0f32, 4.0f32, 50.0f32)
+    crowd_put(mut srv, 1u64, face - 0.02f32, 4.0f32, 50.0f32)
+    crowd_put(mut srv, 2u64, face - 0.02f32, 4.0f32, 47.0f32)
+    crowd_put(mut srv, 3u64, face - 0.02f32, 4.0f32, 47.0f32)
+    for tick in 0u32 .. 120u32 {
+        crowd_input(
+            mut srv,
+            0u64,
+            if tick < 90u32 {
+                127i8
+            } else {
+                0i8
+            },
+        )?
+        for i in 1u64 .. 4u64 {
+            crowd_input(mut srv, i, 0i8)?
+        }
+        law_sim_tick(mut srv)
+        for i in 1u64 .. 4u64 {
+            require(
+                float.le(
+                    srv.peer_chars[i].position.x,
+                    face + 0.001f32,
+                ), "soldier \(i) was pushed into the wall",
+            )?
+        }
+        require(
+            float.ge(crowd_gap(srv, 0u64, 1u64), reach - push - 0.002f32),
+            "the walker pressed through the soldier at the wall",
+        )?
+    }
+    require(
+        float.ge(crowd_gap(srv, 0u64, 1u64), reach - 0.002f32),
+        "the walker was left overlapping after stepping back",
+    )?
+    require(
+        float.ge(crowd_gap(srv, 2u64, 3u64), reach - 0.002f32),
+        "the stack at the wall did not part",
+    )
+}
+
+fn crowd_vis_set(mut srv: MatchServer, viewer: u64, target: u64, seen: bool) {
+    let words = (SERVER_MAX_ENTITIES + 63u64) >> 6u64
+    let idx = viewer * words + (target >> 6u64)
+    let bit = 1u64 << (target & 63u64)
+    if seen {
+        srv.snapshot.visibility[idx] = srv.snapshot.visibility[idx] | bit
+    } else {
+        srv.snapshot.visibility[idx] = srv.snapshot.visibility[idx] & (bit ^ 0xFFFFFFFFFFFFFFFFu64)
+    }
+}
+
+// Under fog of war an enemy is solid only to a soldier who sees him: a pair blind to each other
+// stays stacked, and when only one sees the other only that one gives way.
+@test
+fn law_crowd_enemy_counts_only_for_a_soldier_who_sees_him() -> Result[(), String] {
+    let mut srv = crowd_fixture(2u64)
+    srv.rules.combatants.team[1] = game_rules.TEAM_B_U8
+    crowd_put(mut srv, 0u64, 40.0f32, 4.0f32, 50.0f32)
+    crowd_put(mut srv, 1u64, 40.0f32, 4.0f32, 50.0f32)
+    let mut bits: List[u64] = list.new()
+    list.fill(mut bits, SERVER_MAX_ENTITIES * ((SERVER_MAX_ENTITIES + 63u64) >> 6u64), 0u64)
+    srv.snapshot.visibility = take bits
+    srv.snapshot.use_fow = true
+    for i in 0u64 .. 2u64 {
+        srv.snapshot.kinematics[i].active = true
+        srv.snapshot.kinematics[i].team = srv.rules.combatants.team[i]
+    }
+    let start = srv.peer_chars[0].position
+    let blind = bound bytes 0 {
+        for _ in 0u32 .. 10u32 {
+            settle_soldiers(mut srv)
+        }
+    }
+    require(result.is_ok(blind), "settling the crowd allocated")?
+    for i in 0u64 .. 2u64 {
+        require(
+            float.to_bits32(srv.peer_chars[i].position.x) == float.to_bits32(start.x)
+                && float.to_bits32(srv.peer_chars[i].position.z)
+                    == float.to_bits32(start.z), "an unseen enemy pushed soldier \(i)",
+        )?
+    }
+    crowd_vis_set(mut srv, 0u64, 1u64, true)
+    for _ in 0u32 .. 10u32 {
+        settle_soldiers(mut srv)
+    }
+    let b = srv.peer_chars[1].position
+    require(
+        float.gt(crowd_step_len(start, srv.peer_chars[0].position), 0.05f32)
+            && float.to_bits32(b.x) == float.to_bits32(start.x)
+            && float.to_bits32(b.z) == float.to_bits32(start.z),
+        "only the soldier who sees the other may give way",
+    )
+}
+
+// 254 soldiers packed half a metre apart settle with no allocation, nobody moving faster than the
+// push in any tick, and spread until no two stand closer than 0.6 m.
+@test
+fn law_crowd_of_254_settles_without_allocating() -> Result[(), String] {
+    let mut srv = crowd_fixture(SERVER_MAX_PLAYERS)
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if i % 2u64 == 1u64 {
+            srv.rules.combatants.team[i] = game_rules.TEAM_B_U8
+        }
+        let gx: f32 = float.from_int(i % 16u64)
+        let gz: f32 = float.from_int(i / 16u64)
+        crowd_put(mut srv, i, 30.0f32 + 0.5f32 * gx, 4.0f32, 30.0f32 + 0.5f32 * gz)
+    }
+    let push = CROWD_PUSH_MPS * srv.rules.dt
+    let mut before = [physics.math.VEC3_ZERO; 254]
+    for _ in 0u32 .. 300u32 {
+        for i in 0u64 .. SERVER_MAX_PLAYERS {
+            crowd_input(mut srv, i, 0i8)?
+            before[i] = srv.peer_chars[i].position
+        }
+        let ticked = bound bytes 0 {
+            law_sim_tick(mut srv)
+        }
+        require(result.is_ok(ticked), "a crowd tick allocated")?
+        for i in 0u64 .. SERVER_MAX_PLAYERS {
+            let step = crowd_step_len(before[i], srv.peer_chars[i].position)
+            require(float.le(step, push + 0.0001f32), "soldier \(i) moved \(step) m in a tick")?
+        }
+    }
+    let mut closest = 100.0f32
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        for j in i + 1u64 .. SERVER_MAX_PLAYERS {
+            closest = float.min_f32(closest, crowd_gap(srv, i, j))
+        }
+    }
+    require(float.ge(closest, 0.6f32), "the crowd stayed packed: closest pair \(closest) m")
+}

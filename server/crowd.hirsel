@@ -1,0 +1,464 @@
+// Soldiers on foot are solid to each other. Once every soldier has moved for the tick, two whose
+// standing columns overlap are eased apart along the ground: a soldier who walks in is held back, a
+// soldier who stands is shouldered aside at CROWD_PUSH_MPS, and a stack nobody walks into parts at
+// that pace. Columns must share CROWD_MIN_OVERLAP_M of height, so a floor or a flight of stairs
+// apart never touches. An enemy is solid only to a soldier who sees him. Each soldier reads the
+// others as the wire carries them, so the client predicts its own soldier against the same numbers.
+// A shift is horizontal, never adds speed, is capped per tick even in a pile, and is refused where
+// the capsule would not fit the world or its bodies.
+
+pub const CROWD_PUSH_MPS: f32 = 1.0f32
+
+pub const CROWD_MAX_SHIFT_M: f32 = 0.25f32
+
+const CROWD_MIN_OVERLAP_M: f32 = 0.1f32
+
+const CROWD_CLOSING_MPS: f32 = 0.05f32
+
+const CROWD_FIT_TOLERANCE_M: f32 = 0.0f32
+
+pub const CROWD_CONTACTS: u64 = 16u64
+
+// 32 x 16 one-metre cells tile the floor plan; a 3 x 3 query never meets itself.
+const CROWD_GRID_X: u64 = 32u64
+
+const CROWD_GRID_Z: u64 = 16u64
+
+const CROWD_BUCKETS: u64 = CROWD_GRID_X * CROWD_GRID_Z
+
+pub type CrowdView {
+    live: Inline[bool, 254],
+    x: Inline[f32, 254],
+    y: Inline[f32, 254],
+    z: Inline[f32, 254],
+    vx: Inline[f32, 254],
+    vz: Inline[f32, 254],
+    stance: Inline[u8, 254],
+}
+
+pub fn new_crowd_view() -> CrowdView noalloc {
+    CrowdView(
+        live: [false; 254],
+        x: [0.0f32; 254],
+        y: [0.0f32; 254],
+        z: [0.0f32; 254],
+        vx: [0.0f32; 254],
+        vz: [0.0f32; 254],
+        stance: [0u8; 254],
+    )
+}
+
+pub fn crowd_view_clear(mut v: CrowdView) noalloc {
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        v.live[i] = false
+    }
+}
+
+// Enters soldier `id` at the wire's millimetre position and centimetre velocity.
+pub fn crowd_view_set(
+    mut v: CrowdView,
+    id: u64,
+    x_mm: i32,
+    y_mm: i32,
+    z_mm: i32,
+    vx_cms: i16,
+    vz_cms: i16,
+    stance: u8,
+) noalloc {
+    if id >= SERVER_MAX_PLAYERS {
+        return
+    }
+    let x: f32 = float.from_int(x_mm)
+    let y: f32 = float.from_int(y_mm)
+    let z: f32 = float.from_int(z_mm)
+    let vx: f32 = float.from_int(vx_cms)
+    let vz: f32 = float.from_int(vz_cms)
+    v.live[id] = true
+    v.x[id] = x * 0.001f32
+    v.y[id] = y * 0.001f32
+    v.z[id] = z * 0.001f32
+    v.vx[id] = vx * 0.01f32
+    v.vz[id] = vz * 0.01f32
+    v.stance[id] = stance
+}
+
+pub type CrowdContacts {
+    ids: Inline[u16, 16],
+    count: u64,
+}
+
+pub fn crowd_contacts_empty() -> CrowdContacts noalloc {
+    CrowdContacts(ids: [0u16; 16], count: 0u64)
+}
+
+// Keeps the CROWD_CONTACTS lowest ids in ascending order, so every side folds them alike.
+pub fn crowd_note_contact(mut c: CrowdContacts, id: u16) noalloc {
+    let mut at = c.count
+    while at > 0u64 && c.ids[at - 1u64] > id {
+        at -= 1u64
+    }
+    if at >= CROWD_CONTACTS {
+        return
+    }
+    let mut k = if c.count < CROWD_CONTACTS {
+        c.count
+    } else {
+        CROWD_CONTACTS - 1u64
+    }
+    while k > at {
+        c.ids[k] = c.ids[k - 1u64]
+        k -= 1u64
+    }
+    c.ids[at] = id
+    if c.count < CROWD_CONTACTS {
+        c.count += 1u64
+    }
+}
+
+fn crowd_height(stance: u8) -> f32 noalloc {
+    physics.character.stance_height(u8_to_character_stance(stance))
+}
+
+fn crowd_radius(stance: u8) -> f32 noalloc {
+    float.min_f32(physics.character.CHAR_RADIUS, 0.5f32 * crowd_height(stance))
+}
+
+pub fn crowd_touching(
+    crowd: CrowdView,
+    pos: physics.math.Vec3,
+    stance: u8,
+    j: u64,
+) -> bool noalloc {
+    if j >= SERVER_MAX_PLAYERS || !crowd.live[j] {
+        return false
+    }
+    let dx = pos.x - crowd.x[j]
+    let dz = pos.z - crowd.z[j]
+    let reach = crowd_radius(stance) + crowd_radius(crowd.stance[j])
+    if !float.lt(dx * dx + dz * dz, reach * reach) {
+        return false
+    }
+    let top = float.min_f32(
+        pos.y + crowd_height(stance),
+        crowd.y[j] + crowd_height(crowd.stance[j]),
+    )
+    let bottom = float.max_f32(pos.y, crowd.y[j])
+    float.gt(top - bottom, CROWD_MIN_OVERLAP_M)
+}
+
+// Two soldiers on the same spot part along a direction fixed by their pair, opposite for each.
+fn crowd_apart(self_id: u64, other: u64) -> (f32, f32) noalloc {
+    let lo = order.min(self_id, other)
+    let hi = order.max(self_id, other)
+    let d = 0.70710677f32
+    let xs: Inline[f32, 8] = [1.0f32, d, 0.0f32, -d, -1.0f32, -d, 0.0f32, d]
+    let zs: Inline[f32, 8] = [0.0f32, d, 1.0f32, d, 0.0f32, -d, -1.0f32, -d]
+    let k = (lo * 5u64 + hi * 3u64) & 7u64
+    if self_id < other {
+        (xs[k], zs[k])
+    } else {
+        (-xs[k], -zs[k])
+    }
+}
+
+// How far this soldier gives way along the contact normal for overlap `pen`.
+fn crowd_share(pen: f32, push: f32, self_closing: bool, other_closing: bool) -> f32 noalloc {
+    if self_closing && other_closing {
+        0.5f32 * pen
+    } else if self_closing {
+        float.max_f32(0.0f32, pen - push)
+    } else if other_closing {
+        float.min_f32(pen, push)
+    } else {
+        float.min_f32(0.5f32 * pen, push)
+    }
+}
+
+fn crowd_shift(
+    ch: physics.character.Character,
+    sx: f32,
+    sz: f32,
+    static_world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+) -> physics.character.Character noalloc {
+    for t in 0u64 .. 3u64 {
+        let ox = if t == 2u64 {
+            0.0f32
+        } else {
+            sx
+        }
+        let oz = if t == 1u64 {
+            0.0f32
+        } else {
+            sz
+        }
+        if float.eq(ox, 0.0f32) && float.eq(oz, 0.0f32) {
+            continue
+        }
+        let mut moved = ch
+        moved.position.x = ch.position.x + ox
+        moved.position.z = ch.position.z + oz
+        let kept = keep_inside_map(mut moved)
+        if capsule_fits(
+            kept.stance,
+            CROWD_FIT_TOLERANCE_M,
+            kept.position,
+            kept.radius,
+            static_world,
+            bodies,
+        ) {
+            return kept
+        }
+    }
+    ch
+}
+
+// Settles soldier `self_id` against `contacts` (ascending ids in `crowd`). Closing speed into a
+// soldier being walked into is dropped; nothing else of the velocity changes.
+pub fn crowd_settle(
+    ch: physics.character.Character,
+    self_id: u64,
+    crowd: CrowdView,
+    contacts: CrowdContacts,
+    world: voxel.World,
+    bodies: physics.body.BodyStore,
+    dt: f32,
+) -> physics.character.Character noalloc {
+    if contacts.count == 0u64 {
+        return ch
+    }
+    let stance = character_stance_to_u8(ch.stance)
+    let push = CROWD_PUSH_MPS * dt
+    let mut sx = 0.0f32
+    let mut sz = 0.0f32
+    let mut most = 0.0f32
+    let mut vel = ch.velocity
+    for k in 0u64 .. contacts.count {
+        let j: u64 = int.widen(contacts.ids[k])
+        let dx = ch.position.x - crowd.x[j]
+        let dz = ch.position.z - crowd.z[j]
+        let dist = float.sqrt(dx * dx + dz * dz)
+        let (nx, nz) = if float.gt(dist, 0.0001f32) {
+            (dx / dist, dz / dist)
+        } else {
+            crowd_apart(self_id, j)
+        }
+        let pen = float.max_f32(0.0f32, crowd_radius(stance) + crowd_radius(crowd.stance[j]) - dist)
+        let self_closing = float.lt(ch.velocity.x * nx + ch.velocity.z * nz, -CROWD_CLOSING_MPS)
+        let other_closing = float.gt(crowd.vx[j] * nx + crowd.vz[j] * nz, CROWD_CLOSING_MPS)
+        let share = crowd_share(pen, push, self_closing, other_closing)
+        // Two pressing into each other each step to their own right, so a head-on pair passes.
+        let aside = if self_closing && other_closing && float.gt(pen, 0.0f32) {
+            push
+        } else {
+            0.0f32
+        }
+        // Idle pairs weigh by depth so a deep overlap is never traded for a shallow one.
+        let weight = if self_closing || other_closing {
+            share
+        } else {
+            0.5f32 * pen
+        }
+        sx += weight * nx - aside * nz
+        sz += weight * nz + aside * nx
+        most = float.max_f32(most, float.sqrt(share * share + aside * aside))
+        if self_closing {
+            let along = vel.x * nx + vel.z * nz
+            if float.lt(along, 0.0f32) {
+                vel.x -= along * nx
+                vel.z -= along * nz
+            }
+        }
+    }
+    let cap = float.min_f32(most, CROWD_MAX_SHIFT_M)
+    let len = float.sqrt(sx * sx + sz * sz)
+    if float.gt(len, cap) {
+        let s = cap / len
+        sx *= s
+        sz *= s
+    }
+    let mut out = ch
+    out.velocity = vel
+    if float.eq(sx, 0.0f32) && float.eq(sz, 0.0f32) {
+        return out
+    }
+    physics.voxel_collide.with_static_world(
+        world,
+        conquest_map.VOXEL_SIZE_M,
+        fn(static_world: physics.shape.StaticWorld) -> physics.character.Character noalloc {
+            crowd_shift(out, sx, sz, static_world, bodies)
+        },
+    )
+}
+
+pub type CrowdScratch {
+    rows: CrowdView,
+    cell_x: Inline[u64, 254],
+    cell_z: Inline[u64, 254],
+    start: Inline[u16, 513],
+    fill: Inline[u16, 512],
+    order: Inline[u16, 254],
+    moved: Inline[bool, 254],
+    px: Inline[f32, 254],
+    pz: Inline[f32, 254],
+    vx: Inline[f32, 254],
+    vz: Inline[f32, 254],
+}
+
+pub fn new_crowd_scratch() -> CrowdScratch noalloc {
+    CrowdScratch(
+        rows: new_crowd_view(),
+        cell_x: [0u64; 254],
+        cell_z: [0u64; 254],
+        start: [0u16; 513],
+        fill: [0u16; 512],
+        order: [0u16; 254],
+        moved: [false; 254],
+        px: [0.0f32; 254],
+        pz: [0.0f32; 254],
+        vx: [0.0f32; 254],
+        vz: [0.0f32; 254],
+    )
+}
+
+fn crowd_cell(v: f32) -> u64 noalloc {
+    let c: Result[i64, FloatError] = float.to_int(float.floor(v))
+    let ci = order.clamp(result.unwrap_or(c, 0i64), 0i64, 1048576i64)
+    int.truncate(ci + 1i64)
+}
+
+fn crowd_bucket(cx: u64, cz: u64) -> u64 noalloc {
+    (cx % CROWD_GRID_X) + CROWD_GRID_X * (cz % CROWD_GRID_Z)
+}
+
+fn crowd_eligible(srv: MatchServer, pid: u64, occupied: bool) -> bool noalloc {
+    if !player_present(srv, pid)
+        || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE
+        || soldier_vaulting(srv.peer_chars[pid]) {
+        return false
+    }
+    let (slot, _) = player_seat(srv.battlefield, int.truncate(pid), occupied)
+    slot == vehicles.NO_SLOT
+}
+
+// Runs once per tick after every soldier's move, on the serial and the sharded path alike.
+fn settle_soldiers(mut srv: MatchServer) noalloc {
+    crowd_view_clear(mut srv.crowd[0].rows)
+    for b in 0u64 .. CROWD_BUCKETS + 1u64 {
+        srv.crowd[0].start[b] = 0u16
+    }
+    let occupied = any_vehicle_crew(srv.battlefield)
+    let mut any = false
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        srv.crowd[0].moved[pid] = false
+        if !crowd_eligible(srv, pid, occupied) {
+            continue
+        }
+        let ch = srv.peer_chars[pid]
+        crowd_view_set(
+            mut srv.crowd[0].rows,
+            pid,
+            f32_to_mm(ch.position.x),
+            f32_to_mm(ch.position.y),
+            f32_to_mm(ch.position.z),
+            f32_to_cms(ch.velocity.x),
+            f32_to_cms(ch.velocity.z),
+            character_stance_to_u8(ch.stance),
+        )
+        let cx = crowd_cell(srv.crowd[0].rows.x[pid])
+        let cz = crowd_cell(srv.crowd[0].rows.z[pid])
+        srv.crowd[0].cell_x[pid] = cx
+        srv.crowd[0].cell_z[pid] = cz
+        srv.crowd[0].start[crowd_bucket(cx, cz) + 1u64] += 1u16
+        any = true
+    }
+    if !any {
+        return
+    }
+    for b in 0u64 .. CROWD_BUCKETS {
+        srv.crowd[0].start[b + 1u64] += srv.crowd[0].start[b]
+        srv.crowd[0].fill[b] = srv.crowd[0].start[b]
+    }
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if !srv.crowd[0].rows.live[pid] {
+            continue
+        }
+        let b = crowd_bucket(srv.crowd[0].cell_x[pid], srv.crowd[0].cell_z[pid])
+        let at: u64 = int.widen(srv.crowd[0].fill[b])
+        srv.crowd[0].order[at] = int.truncate(pid)
+        srv.crowd[0].fill[b] += 1u16
+    }
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if !srv.crowd[0].rows.live[pid] {
+            continue
+        }
+        let ch = srv.peer_chars[pid]
+        let stance = character_stance_to_u8(ch.stance)
+        let cx = srv.crowd[0].cell_x[pid]
+        let cz = srv.crowd[0].cell_z[pid]
+        let mut contacts = crowd_contacts_empty()
+        for oz in 0u64 .. 3u64 {
+            for ox in 0u64 .. 3u64 {
+                if cx + ox < 1u64 || cz + oz < 1u64 {
+                    continue
+                }
+                let qx = cx + ox - 1u64
+                let qz = cz + oz - 1u64
+                let b = crowd_bucket(qx, qz)
+                let lo: u64 = int.widen(srv.crowd[0].start[b])
+                let hi: u64 = int.widen(srv.crowd[0].start[b + 1u64])
+                for e in lo .. hi {
+                    let j: u64 = int.widen(srv.crowd[0].order[e])
+                    if j == pid
+                        || srv.crowd[0].cell_x[j] != qx
+                        || srv.crowd[0].cell_z[j] != qz
+                        || !crowd_touching(srv.crowd[0].rows, ch.position, stance, j) {
+                        continue
+                    }
+                    if srv.rules.combatants.team[j] != srv.rules.combatants.team[pid]
+                        && !frame_viewer_sees_soldier(srv.snapshot, pid, j) {
+                        continue
+                    }
+                    crowd_note_contact(mut contacts, int.truncate(j))
+                }
+            }
+        }
+        if contacts.count == 0u64 {
+            continue
+        }
+        let out = crowd_settle(
+            ch,
+            pid,
+            srv.crowd[0].rows,
+            contacts,
+            srv.map.world,
+            srv.battlefield.world.bodies,
+            srv.rules.dt,
+        )
+        srv.crowd[0].moved[pid] = true
+        srv.crowd[0].px[pid] = out.position.x
+        srv.crowd[0].pz[pid] = out.position.z
+        srv.crowd[0].vx[pid] = out.velocity.x
+        srv.crowd[0].vz[pid] = out.velocity.z
+    }
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if !srv.crowd[0].moved[pid] {
+            continue
+        }
+        let x = srv.crowd[0].px[pid]
+        let z = srv.crowd[0].pz[pid]
+        let vx = srv.crowd[0].vx[pid]
+        let vz = srv.crowd[0].vz[pid]
+        srv.peer_chars[pid].position.x = x
+        srv.peer_chars[pid].position.z = z
+        srv.peer_chars[pid].velocity.x = vx
+        srv.peer_chars[pid].velocity.z = vz
+        srv.rules.combatants.px[pid] = x
+        srv.rules.combatants.pz[pid] = z
+        srv.peer_last_px[pid] = x
+        srv.peer_last_pz[pid] = z
+        srv.peer_vel_x[pid] = vx
+        srv.peer_vel_z[pid] = vz
+        srv.rules.combatants.move_speed_mps[pid] = float.sqrt(vx * vx + vz * vz)
+    }
+}
