@@ -5222,6 +5222,7 @@ fn law_reserve(seats: Sender[SeatRequest], claim: u64, expires_ms: u64) -> Recei
             source: Some(net.LOCALHOST_V4),
             claim: claim,
             expires_ms: expires_ms,
+            pay: Prepaid,
             reply: take reply,
         )),
     )
@@ -5495,6 +5496,188 @@ fn law_reserve_served(
     take answer
 }
 
+// Serves one room-join seat request: its reservation and whether the caller owes a token, or None
+// when the match refused it.
+fn law_paid_reserve(
+    mut srv: MatchServer,
+    seats: Sender[SeatRequest],
+    inbox: Receiver[SeatRequest],
+    claim: u64,
+    pay: SeatPay,
+    expires_ms: u64,
+    now_ms: u64,
+) -> Option[(u64, bool)] {
+    let (take reply, take answer): (Sender[SeatGrant], Receiver[SeatGrant]) = channel.new(1u64)
+    let sent = channel.try_send(
+        seats,
+        Reserve(SeatReserve(
+            source: Some(net.LOCALHOST_V4),
+            claim: claim,
+            expires_ms: expires_ms,
+            pay: pay,
+            reply: take reply,
+        )),
+    )
+    assert(result.is_ok(sent))
+    serve_seat_requests(mut srv, inbox, now_ms)
+    match channel.try_receive(answer) {
+        Ok(Held(held)) => Some((held.reservation, held.charged)),
+        _ => None,
+    }
+}
+
+fn law_charged(answer: Option[(u64, bool)]) -> Option[bool] {
+    match answer {
+        Some((_, charged)) => Some(charged),
+        None => None,
+    }
+}
+
+// A room join costs one token however often it is retried: each paid opening covers one bound
+// completion, a bound request with no paid opening before it pays, and coverage never piles up
+// or outlives its hold. A request whose caller cannot pay is refused before it changes the hold,
+// so the tickets already signed for it still admit and its deadline stays where it was.
+@test
+fn law_seat_holds_cover_one_completion_per_paid_opening(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let now_ms = 50000u64
+    let Ok(
+        take opened,
+    ) = new_match_server(
+        network,
+        clk,
+        tasks,
+        default_test_server_cfg(14064u64, 0x14064a01u64, false),
+    ) else {
+        return Error("failed to bind MatchServer on 127.0.0.1:0")
+    }
+    let mut srv = take opened
+    if let Error(_) = enable_seats(mut srv, SeatPolicy(humans: 4u16, fill: 4u16)) {
+        return Error("could not enable seats")
+    }
+    let (take seats, take inbox): (Sender[SeatRequest], Receiver[SeatRequest]) = channel.new(64u64)
+    let short = now_ms + 1000u64
+    let long = now_ms + 30000u64
+    // A join opened and completed twice over pays once per pair; the completions ride on the
+    // openings even for a caller with nothing left to pay.
+    let Some(
+        (first, opened_paid),
+    ) = law_paid_reserve(mut srv, seats, inbox, 1u64, Opening(true), short, now_ms) else {
+        return Error("an opening its caller paid for was refused")
+    }
+    let completed = law_charged(law_paid_reserve(
+        mut srv,
+        seats,
+        inbox,
+        1u64,
+        Completing(false),
+        short,
+        now_ms,
+    ))
+    let reopened = law_charged(law_paid_reserve(
+        mut srv,
+        seats,
+        inbox,
+        1u64,
+        Opening(true),
+        short,
+        now_ms,
+    ))
+    let Some(
+        (newest, recompleted_paid),
+    ) = law_paid_reserve(mut srv, seats, inbox, 1u64, Completing(false), short, now_ms) else {
+        return Error("a completion after a repeated paid opening was refused")
+    }
+    require(
+        opened_paid && completed == Some(false) && reopened == Some(true) && !recompleted_paid,
+        "a repeated opening and completion did not cost one token per pair",
+    )?
+    // The completion is used up: a bound request with no paid opening before it, and any request
+    // whose caller cannot pay, is refused without touching the hold.
+    let bound_unpaid = law_paid_reserve(
+        mut srv,
+        seats,
+        inbox,
+        1u64,
+        Completing(false),
+        long,
+        now_ms,
+    )
+    let mut opening_unpaid = false
+    for _ in 0u64 .. 4u64 {
+        opening_unpaid = opening_unpaid
+            || option
+                .is_some(law_paid_reserve(
+                mut srv,
+                seats,
+                inbox,
+                1u64,
+                Opening(false),
+                long,
+                now_ms,
+            ))
+    }
+    require(
+        option.is_none(bound_unpaid) && !opening_unpaid,
+        "a request whose caller could not pay was granted",
+    )?
+    require(
+        option.is_some(seat_hold(srv, first, now_ms))
+            && option.is_some(seat_hold(srv, newest, short - 1u64))
+            && option.is_none(seat_hold(srv, newest, short)),
+        "a refused request dropped a signed reservation or moved the hold's deadline",
+    )?
+    require(
+        law_charged(law_paid_reserve(mut srv, seats, inbox, 1u64, Completing(true), short, now_ms))
+            == Some(true),
+        "a bound request with no paid opening before it was not charged",
+    )?
+    // Two openings leave one completion, not two.
+    let mut costs: List[Option[bool]] = list.new()
+    list.push(
+        mut costs,
+        law_charged(law_paid_reserve(mut srv, seats, inbox, 2u64, Opening(true), short, now_ms)),
+    )
+    list.push(
+        mut costs,
+        law_charged(law_paid_reserve(mut srv, seats, inbox, 2u64, Opening(true), short, now_ms)),
+    )
+    list.push(
+        mut costs,
+        law_charged(law_paid_reserve(mut srv, seats, inbox, 2u64, Completing(true), short, now_ms)),
+    )
+    list.push(
+        mut costs,
+        law_charged(law_paid_reserve(mut srv, seats, inbox, 2u64, Completing(true), short, now_ms)),
+    )
+    require(
+        costs == [Some(true), Some(true), Some(false), Some(true)],
+        "paid openings piled up more than one completion",
+    )?
+    // A completion goes with its hold: once the hold lapses, a bound request finds nothing paid.
+    let _ = law_paid_reserve(mut srv, seats, inbox, 3u64, Opening(true), now_ms + 5u64, now_ms)
+    let later = now_ms + 10u64
+    let stale = law_paid_reserve(mut srv, seats, inbox, 3u64, Completing(false), long, later)
+    let fresh = law_charged(law_paid_reserve(
+        mut srv,
+        seats,
+        inbox,
+        3u64,
+        Completing(true),
+        long,
+        later,
+    ))
+    require(
+        option.is_none(stale) && fresh == Some(true),
+        "a paid completion outlived its lapsed hold",
+    )?
+    close_match_server(take srv)
+    Ok(())
+}
+
 // One anonymous address can hold no more seats than it may occupy, so a burst of anonymous mints
 // cannot lock a room. Its retried join gets its hold back instead of adding one, and squad joins,
 // which name no address, are not charged to it.
@@ -5532,6 +5715,7 @@ fn law_anonymous_address_holds_no_more_seats_than_it_may_occupy(
             source: Some(net.LOCALHOST_V4),
             claim: 300u64,
             expires_ms: now_ms + 30000u64,
+            pay: Prepaid,
             reply: take reply,
         )),
     )
@@ -5554,6 +5738,7 @@ fn law_anonymous_address_holds_no_more_seats_than_it_may_occupy(
             source: None,
             claim: 301u64,
             expires_ms: now_ms + 30000u64,
+            pay: Prepaid,
             reply: take squad_reply,
         )),
     )

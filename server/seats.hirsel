@@ -17,12 +17,25 @@ pub type SeatHeld: send {
     // Humans in the match and holds still promised when this hold was set, counted apart.
     joined: u16,
     held: u16,
-    // Reservations this hold has handed out, this one included: 1 for a new hold, 2 for the
-    // first request that reached it again. Saturates.
-    issued: u16,
+    // Whether the caller owes one token for this reservation: false when it paid before asking
+    // or completes a join the hold's paid request already covered.
+    charged: bool,
 }
 
-pub type SeatGrant: send = Held(SeatHeld) | SeatsFull | SourceHoldsFull
+// Unpaid: the request had to pay and its caller could not, so the match changed nothing.
+pub type SeatGrant: send = Held(SeatHeld) | SeatsFull | SourceHoldsFull | Unpaid
+
+// What a seat request costs its caller. A room join pays one token per join: the unbound request
+// that takes or renews the hold pays and leaves the hold one paid completion, and the next request
+// bound to that hold uses it up instead of paying. A request that must pay says whether its caller
+// can, so the match decides the cost and the change together and a refused request changes nothing.
+pub type SeatPay: send =
+// Paid before it asked, as a squad mint is.
+    Prepaid
+    // An unbound room join, which pays.
+    | Opening(bool)
+    // A bound room join, which uses the hold's paid completion or pays.
+    | Completing(bool)
 
 pub type SeatReserve: send {
     // The address of an anonymous join. It may hold no more seats than it may occupy. A squad
@@ -32,6 +45,7 @@ pub type SeatReserve: send {
     // mint never holds two seats. Zero claims nothing.
     claim: u64,
     expires_ms: u64,
+    pay: SeatPay,
     reply: Sender[SeatGrant],
 }
 
@@ -50,8 +64,10 @@ type SeatHold {
     // The seated slot this claim already holds. A reconnect takes that seat over at admission, so
     // its hold needs no second seat while the old connection is still seated.
     rejoins: Option[u16],
-    // Reservations handed out on this hold, saturating.
-    issued: u16,
+    // One completion the hold's last paid opening covers, until a bound request uses it. At most
+    // one is outstanding, and it goes with the hold, so it never outlives the reservations it paid
+    // for.
+    paid_completion: bool,
 }
 
 type SeatBook {
@@ -280,22 +296,54 @@ pub fn serve_seat_requests(mut srv: MatchServer, inbox: Receiver[SeatRequest], n
     srv.seats = Some(take book)
 }
 
+// Whether a request on a hold with this paid completion is charged, or None when it must pay and
+// its caller cannot.
+fn seat_charge(pay: SeatPay, paid_completion: bool) -> Option[bool] noalloc {
+    match pay {
+        Prepaid => Some(false),
+        Opening(can_pay) => if can_pay {
+            Some(true)
+        } else {
+            None
+        },
+        Completing(can_pay) => if paid_completion {
+            Some(false)
+        } else if can_pay {
+            Some(true)
+        } else {
+            None
+        },
+    }
+}
+
+// The hold's paid completion once a granted request has been served.
+fn completion_after(pay: SeatPay, paid_completion: bool) -> bool noalloc {
+    match pay {
+        Prepaid => paid_completion,
+        Opening(_) => true,
+        Completing(_) => false,
+    }
+}
+
 fn reserve_hold(srv: MatchServer, mut book: SeatBook, reserve: SeatReserve) -> SeatGrant {
     if let Some(i) = claim_hold(book, reserve.claim) {
+        let Some(charged) = seat_charge(reserve.pay, book.holds[i].paid_completion) else {
+            return Unpaid
+        }
         book.next_reservation += 1u64
         for j in 1u64 .. HOLD_RESERVATIONS {
             book.holds[i].reservations[j - 1u64] = book.holds[i].reservations[j]
         }
         book.holds[i].reservations[HOLD_RESERVATIONS - 1u64] = book.next_reservation
         book.holds[i].expires_ms = order.max(book.holds[i].expires_ms, reserve.expires_ms)
-        book.holds[i].issued = int.saturating_add(book.holds[i].issued, 1u16)
+        book.holds[i].paid_completion = completion_after(reserve.pay, book.holds[i].paid_completion)
         return Held(SeatHeld(
             match_id: srv.match_id,
             epoch: srv.match_epoch,
             reservation: book.next_reservation,
             joined: srv.active_players - srv.bot_count,
             held: counted_holds(srv, book),
-            issued: book.holds[i].issued,
+            charged: charged,
         ))
     }
     let rejoins = seated_claim(srv, reserve.claim)
@@ -305,6 +353,9 @@ fn reserve_hold(srv: MatchServer, mut book: SeatBook, reserve: SeatReserve) -> S
     }
     if source_holds(book, reserve.source) >= srv.max_slots_per_source {
         return SourceHoldsFull
+    }
+    let Some(charged) = seat_charge(reserve.pay, false) else {
+        return Unpaid
     }
     book.next_reservation += 1u64
     let mut reservations: Inline[u64, 4] = [0u64; 4]
@@ -317,7 +368,7 @@ fn reserve_hold(srv: MatchServer, mut book: SeatBook, reserve: SeatReserve) -> S
             source: reserve.source,
             expires_ms: reserve.expires_ms,
             rejoins: rejoins,
-            issued: 1u16,
+            paid_completion: completion_after(reserve.pay, false),
         ),
     )
     Held(SeatHeld(
@@ -326,7 +377,7 @@ fn reserve_hold(srv: MatchServer, mut book: SeatBook, reserve: SeatReserve) -> S
         reservation: book.next_reservation,
         joined: humans,
         held: counted_holds(srv, book),
-        issued: 1u16,
+        charged: charged,
     ))
 }
 
