@@ -10,6 +10,16 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# Where bubblewrap works, rerun over a read-only host with private /tmp, HOME, PIDs and loopback,
+# so channel counts see only this run. The checkout is bound last so one under /tmp stays visible.
+isolation=(--ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --ro-bind "$root" "$root"
+    --unshare-pid --unshare-net --die-with-parent --setenv TMPDIR /tmp --setenv HOME /tmp
+    --setenv RAMSHOOT_TEST_ISOLATED 1)
+if [[ -z ${RAMSHOOT_TEST_ISOLATED-} ]] && command -v bwrap >/dev/null 2>&1 &&
+    bwrap "${isolation[@]}" -- true 2>/dev/null; then
+    exec bwrap "${isolation[@]}" -- bash "$root/deploy/test-client-update.sh" "$@"
+fi
+printf 'isolation: %s\n' "$([[ -n ${RAMSHOOT_TEST_ISOLATED-} ]] && echo bwrap || echo none)"
 work=$(mktemp -d)
 server_pid=
 cleanup() {
@@ -29,6 +39,136 @@ check() { if eval "$2"; then pass "$1"; else fail "$1"; fi; }
 mkdir -p "$work/bin" "$work/scripts" "$work/releases"
 cc -O2 -Wall -Wextra -Werror -DRAMSHOOT_UPDATE_TESTING \
     "$root/deploy/linux-client.c" "$root/deploy/client-update.c" -o "$work/bin/ramshoot-client"
+
+# settle PIDFILE -- PROGRAM ARGS...: runs PROGRAM as a child subreaper and exits once every
+# descendant has exited. Helpers double-fork away from the game and exec into the games they
+# restart, so a /proc scan can miss both sides of a handoff; orphans reparent here instead. After
+# 30 s it names what is left, kills only its own children and exits 1.
+cat > "$work/scripts/settle.c" <<'C'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int own_child(pid_t pid, char comm[64]) {
+    char path[64], line[256];
+    snprintf(path, sizeof path, "/proc/%d/comm", (int)pid);
+    FILE *f = fopen(path, "r");
+    comm[0] = '\0';
+    if (f) {
+        if (fgets(comm, 64, f)) {
+            comm[strcspn(comm, "\n")] = '\0';
+        }
+        fclose(f);
+    }
+    snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
+    f = fopen(path, "r");
+    int ppid = -1;
+    long uid = -1;
+    while (f && fgets(line, sizeof line, f)) {
+        sscanf(line, "PPid: %d", &ppid);
+        sscanf(line, "Uid: %ld", &uid);
+    }
+    if (f) {
+        fclose(f);
+    }
+    return comm[0] && ppid == getpid() && uid == (long)getuid();
+}
+
+static int stop_children(void) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/task/%d/children", (int)getpid());
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        perror("settle: list children");
+        return 0;
+    }
+    int pid, found = 0;
+    while (fscanf(f, "%d", &pid) == 1) {
+        char comm[64];
+        if (own_child(pid, comm)) {
+            fprintf(stderr, "settle: still running %d %s\n", pid, comm);
+            kill(pid, SIGKILL);
+            found = 1;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+// Collects every exited child; true once none is left.
+static int reap(void) {
+    pid_t done;
+    while ((done = waitpid(-1, NULL, WNOHANG)) > 0) {
+    }
+    return done < 0 && errno == ECHILD;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4 || strcmp(argv[2], "--") != 0) {
+        fprintf(stderr, "usage: settle PIDFILE -- PROGRAM ARGS...\n");
+        return 2;
+    }
+    sigset_t chld;
+    sigemptyset(&chld);
+    sigaddset(&chld, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chld, NULL);
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) {
+        perror("settle: become subreaper");
+        return 2;
+    }
+    pid_t child = fork();
+    if (child < 0) {
+        perror("settle: fork");
+        return 2;
+    }
+    if (child == 0) {
+        sigprocmask(SIG_UNBLOCK, &chld, NULL);
+        execv(argv[3], argv + 3);
+        perror("settle: exec");
+        _exit(127);
+    }
+    if (strcmp(argv[1], "-") != 0) {
+        char tmp[4096];
+        snprintf(tmp, sizeof tmp, "%s.tmp", argv[1]);
+        FILE *f = fopen(tmp, "w");
+        if (!f || fprintf(f, "%d\n", (int)child) < 0 || fclose(f) != 0 || rename(tmp, argv[1]) != 0) {
+            perror("settle: pidfile");
+        }
+    }
+    struct timespec now, end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += 30;
+    while (!reap()) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long long left = (end.tv_sec - now.tv_sec) * 1000000000LL + (end.tv_nsec - now.tv_nsec);
+        if (left <= 0) {
+            break;
+        }
+        struct timespec wait = {left / 1000000000LL, left % 1000000000LL};
+        sigtimedwait(&chld, NULL, &wait);
+    }
+    if (reap()) {
+        return 0;
+    }
+    fprintf(stderr, "settle: fixture processes still running after 30 s\n");
+    for (int round = 0; round < 50 && stop_children(); ++round) {
+        struct timespec pause = {0, 100000000};
+        sigtimedwait(&chld, NULL, &pause);
+        if (reap()) {
+            break;
+        }
+    }
+    return 1;
+}
+C
+cc -O2 -Wall -Wextra -Werror "$work/scripts/settle.c" -o "$work/bin/settle"
 
 # --- the stand-in game ---------------------------------------------------------------------
 # Called as: hirsel launcher run <image> -- <game args>. It logs its version and arguments, then
@@ -188,24 +328,6 @@ install_release() {
 
 tree_digest() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum); }
 
-# Processes running a fixture launcher, so a case can wait for its helper to finish.
-fixture_processes() {
-    local pid exe
-    for pid in /proc/[0-9]*; do
-        exe=$(readlink "$pid/exe" 2>/dev/null) || continue
-        [[ $exe == "$work"/* ]] && printf '%s\n' "${pid#/proc/}"
-    done
-    return 0
-}
-
-settle() {
-    for _ in $(seq 300); do
-        [[ -z $(fixture_processes) ]] && return 0
-        sleep 0.1
-    done
-    return 1
-}
-
 # run_case NAME: fresh HOME, plans in $plans, then launch and wait until every process exits.
 new_case() {
     export HOME="$work/case/$1/home"
@@ -219,10 +341,11 @@ new_case() {
     rm -f "$work/releases/slow"
 }
 
+# launch ARGS...: runs the installed launcher and returns once it and everything it started,
+# restarted games and their helpers included, have exited.
 launch() {
     local install=${INSTALL:-$HOME/.local/share/ramshoot}
-    (cd / && "$install/ramshoot-client" "$@") || true
-    settle
+    (cd / && exec "$work/bin/settle" - -- "$install/ramshoot-client" "$@")
 }
 
 log_has() { grep -qxF -- "$1" "$RAMSHOOT_TEST_LOG"; }
@@ -591,15 +714,17 @@ install_release v0.6.0
 before=$(tree_digest "$HOME/.local/share/ramshoot")
 printf 'send update v0.7.0\nawait downloading\nhold\n' > "$plans/v0.6.0.plan"
 : > "$work/releases/slow"
-(cd / && exec "$HOME/.local/share/ramshoot/ramshoot-client") &
-game=$!
+(cd / && exec "$work/bin/settle" "$work/case/signal/game.pid" -- "$HOME/.local/share/ramshoot/ramshoot-client") &
+settling=$!
 for _ in $(seq 100); do grep -q 'status 2 downloading' "$RAMSHOOT_TEST_LOG" && break; sleep 0.1; done
-kill -TERM "$game"
-wait "$game" || true
-settle
+game=$(cat "$work/case/signal/game.pid")
+# Only the recorded settle child, now the stand-in game, and only while it is still that process.
+[[ $(ps -o ppid=,uid=,comm= -p "$game") =~ ^\ *$settling\ +$(id -u)\ +hirsel$ ]] && kill -TERM "$game"
+settled=0
+wait "$settling" || settled=$?
 check 'a stop signal reaches the game, and its helper stops the download and cleans up' \
     'log_has "v0.6.0|term" && [[ $(tree_digest "$HOME/.local/share/ramshoot") == "$before" ]] &&
-     [[ $(leftovers) == 0 ]] && [[ -z $(fixture_processes) ]]'
+     [[ $(leftovers) == 0 ]] && [[ $settled == 0 ]]'
 
 # --- 6. runs without an updater ------------------------------------------------------------
 new_case no-helper
