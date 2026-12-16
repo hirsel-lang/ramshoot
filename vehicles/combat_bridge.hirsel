@@ -1,13 +1,13 @@
 // Lag-compensated bullet flight over `hirsel.ai/physics` `ballistics.PoseRing` (64 ticks):
-// infantry capsules, vehicle model hulls and tank turret OBBs are recorded every tick in a single
-// caller-sized ring (`POSE_CAPACITY` = 254 players + 8 vehicles with a turret each). A shot is
+// infantry capsules (two lying capsules for a downed body), vehicle model hulls and tank turret
+// OBBs are recorded every tick in a single caller-sized ring (`POSE_CAPACITY`). A shot is
 // rewound to the instant its shooter saw (a `RewindSample`, between two recorded frames), traced
 // tick by tick to the present and then flown on later ticks against the map voxels
 // (per-material penetration and ricochet), players, and vehicles.
 // All positions inside the ring are in map meters.
-// 254 players + 8 vehicles, each with a hull and at most one turret, in one caller-sized
-// `PoseRing`.
-pub const POSE_CAPACITY: u32 = 270u32
+// 254 players, each at most two capsules (a downed body), + 8 vehicles, each with a hull and at
+// most one turret, in one caller-sized `PoseRing`.
+pub const POSE_CAPACITY: u32 = 524u32
 
 pub const VEHICLE_ENTITY_BASE: u32 = 1000u32
 
@@ -16,6 +16,18 @@ pub const ZONE_TORSO: u8 = 1u8
 pub const ZONE_HULL: u8 = 3u8
 
 pub const ZONE_TURRET: u8 = 4u8
+
+// A downed body's two capsules: reclined torso and head, and legs along the ground. Zones
+// distinct from the standing torso mean the ring never blends a standing capsule into a lying
+// one: a shot rewound between the last standing frame and the first lying one finds no body.
+pub const ZONE_DOWNED_TORSO: u8 = 5u8
+
+pub const ZONE_DOWNED_LEGS: u8 = 6u8
+
+// Whether a struck hitbox zone is a downed body, which a direct hit finishes.
+pub fn downed_zone(zone: u8) -> bool noalloc {
+    zone == ZONE_DOWNED_TORSO || zone == ZONE_DOWNED_LEGS
+}
 
 pub const SHOT_ENERGY_J: f32 = 3500.0
 
@@ -142,6 +154,54 @@ fn infantry_capsule_m(pos: math3d.Vec3, stance: u8) -> math3d.Capsule noalloc {
     physics.character.character_capsule(pos, physics.character.CHAR_RADIUS, st)
 }
 
+// A downed body at `feet_m` facing gameplay yaw `yaw` (forward is (cos yaw, 0, sin yaw)), as the
+// casualty pose draws it: pelvis on the floor at the feet point, torso and head reclined behind
+// against the pack, legs flat ahead. Returns the torso-and-head capsule, then the legs capsule.
+// Sized to the posed rig by `law_downed_hitbox_matches_downed_pose`; the arms flung to the sides
+// and the tips of the splayed boots stay outside.
+pub fn downed_hitbox_capsules(
+    feet_m: math3d.Vec3,
+    yaw: f32,
+) -> (math3d.Capsule, math3d.Capsule) noalloc {
+    let (sy, cy) = std.float.sin_cos_f32(yaw)
+    (
+        math3d.Capsule(
+            a: body_point(feet_m, cy, sy, DOWNED_HIPS_ALONG_M, DOWNED_TORSO_BASE_UP_M),
+            b: body_point(feet_m, cy, sy, DOWNED_HEAD_ALONG_M, DOWNED_HEAD_UP_M),
+            radius: DOWNED_TORSO_RADIUS_M,
+        ),
+        math3d.Capsule(
+            a: body_point(feet_m, cy, sy, DOWNED_HIPS_ALONG_M, DOWNED_LEGS_BASE_UP_M),
+            b: body_point(feet_m, cy, sy, DOWNED_FEET_ALONG_M, DOWNED_FEET_UP_M),
+            radius: DOWNED_LEGS_RADIUS_M,
+        ),
+    )
+}
+
+fn body_point(feet_m: math3d.Vec3, cy: f32, sy: f32, along: f32, up: f32) -> math3d.Vec3 noalloc {
+    v3(feet_m.x + cy * along, feet_m.y + up, feet_m.z + sy * along)
+}
+
+// Downed capsule ends, metres ahead of and above the feet point. The legs capsule is wide enough
+// for the splayed legs.
+const DOWNED_HIPS_ALONG_M: f32 = -0.06f32
+
+const DOWNED_TORSO_BASE_UP_M: f32 = 0.21f32
+
+const DOWNED_HEAD_ALONG_M: f32 = -0.42f32
+
+const DOWNED_HEAD_UP_M: f32 = 0.62f32
+
+const DOWNED_TORSO_RADIUS_M: f32 = 0.24f32
+
+const DOWNED_LEGS_BASE_UP_M: f32 = 0.18f32
+
+const DOWNED_FEET_ALONG_M: f32 = 0.7f32
+
+const DOWNED_FEET_UP_M: f32 = 0.14f32
+
+const DOWNED_LEGS_RADIUS_M: f32 = 0.285f32
+
 // Whether hull `slot` touches a soldier on foot standing at `feet_m` in `stance`, moving at
 // `soldier_vel`: the hull's closing speed on the soldier (m/s; the hull's velocity at the touch
 // point less the soldier's, along the line from the hull's surface to the soldier), or None when
@@ -195,26 +255,44 @@ pub fn hull_strike_closing_mps(
     Some(float.max_f32(0.0f32, physics.math.v3_dot(rel, n)))
 }
 
-// Records this tick's hitboxes into one caller-sized `PoseFrame`: alive on-foot infantry capsules
-// and live vehicle hull OBBs, plus each tank's turret slewed to its yaw. Seated players are
-// covered by their hull.
+// Records this tick's hitboxes into one caller-sized `PoseFrame`: alive on-foot infantry
+// capsules, each downed body on foot as its two lying capsules along `body_yaw` (the gameplay yaw
+// every player's body faces), and live vehicle hull OBBs, plus each tank's turret slewed to its
+// yaw. Seated players are covered by their hull.
 pub fn record_combat_frame(
     mut cb: CombatBridge,
     bf: Battlefield,
     m: game_rules.ConquestMatch,
+    body_yaw: Inline[f32, 254],
 ) noalloc {
     physics.ballistics.clear_pose_frame(mut cb.frame)
     for pid in 0u64 .. game_rules.MAX_PLAYERS {
-        if m.combatants.life_state[pid] == game_rules.LIFE_ALIVE {
-            let (vs, _) = find_player_seat(bf, int.truncate(pid))
-            if vs == NO_SLOT {
-                let pos = v3(m.combatants.px[pid], m.combatants.py[pid], m.combatants.pz[pid])
-                let cap = infantry_capsule_m(pos, m.combatants.stance[pid])
-                physics.ballistics.push_hitbox(
-                    mut cb.frame,
-                    physics.ballistics.make_capsule_hitbox(int.truncate(pid), ZONE_TORSO, cap),
-                )
-            }
+        let life = m.combatants.life_state[pid]
+        if life == game_rules.LIFE_DEAD {
+            continue
+        }
+        let (vs, _) = find_player_seat(bf, int.truncate(pid))
+        if vs != NO_SLOT {
+            continue
+        }
+        let id: u32 = int.truncate(pid)
+        let pos = v3(m.combatants.px[pid], m.combatants.py[pid], m.combatants.pz[pid])
+        if life == game_rules.LIFE_DOWNED {
+            let (torso, legs) = downed_hitbox_capsules(pos, body_yaw[pid])
+            physics.ballistics.push_hitbox(
+                mut cb.frame,
+                physics.ballistics.make_capsule_hitbox(id, ZONE_DOWNED_TORSO, torso),
+            )
+            physics.ballistics.push_hitbox(
+                mut cb.frame,
+                physics.ballistics.make_capsule_hitbox(id, ZONE_DOWNED_LEGS, legs),
+            )
+        } else {
+            let cap = infantry_capsule_m(pos, m.combatants.stance[pid])
+            physics.ballistics.push_hitbox(
+                mut cb.frame,
+                physics.ballistics.make_capsule_hitbox(id, ZONE_TORSO, cap),
+            )
         }
     }
     let mut si: u32 = 0u32

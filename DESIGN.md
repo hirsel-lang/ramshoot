@@ -250,6 +250,28 @@ and applies all of it or none of it, keeping the session and every earned stat.
   markers when its own team changes. The menu names the target side and the cost before the
   player confirms.
 
+### 3.9 Downed and finishing
+
+Lethal body damage downs a soldier for 15 s instead of killing them (`game_rules.apply_wound`).
+A medic's 2.5 s hold revives them, the bleed clock or a 1.5 s give-up hold ends it, and a down
+scores nothing and costs no ticket.
+
+- **Finish.** A direct hit from an opponent on the downed body ends the revive window. A bullet,
+  or an RPG-7 or tank shell striking the body, calls `game_rules.finish_downed`. The death then
+  goes down the ordinary final-death path. The finisher gets the kill, the downer the usual
+  assist when they are someone else, and the victim's team loses its one deferred ticket.
+- **What never finishes.** Blasts and splash, a harmless hit, a teammate, a world source, and
+  the victim themself. Downed soldiers keep their restrictions: no fire, only the look cone.
+- **Hitbox.** A downed body on foot is recorded in the `PoseRing` as two capsules, from
+  `vehicles.downed_hitbox_capsules` along the body's replicated yaw. One holds the reclined torso
+  and head, the other the splayed legs. Together they cover the casualty pose
+  (`law_downed_hitbox_matches_downed_pose`); the outflung arms stay outside. Their zones differ
+  from the standing torso's, so the ring never blends a standing body into a lying one. Lag
+  compensation therefore hits what the shooter saw: a shot rewound to the standing body before
+  the down wounds no one, and the rest of the volley that downed someone cannot finish them.
+- **HUD.** The finisher sees the kill marker. The victim's death card changes to
+  "FINISHED BY" and the finisher, and the camera holds on them.
+
 ---
 
 ## 4. Performance, memory, and wire budgets

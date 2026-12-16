@@ -4536,7 +4536,8 @@ fn tank_gunner_volleys(
             game_rules.set_player_position(mut srv.rules, driver, at.x, at.y, at.z)
             srv.server_tick += 1u32
             srv.battlefield.tick += 1u32
-            vehicles.record_combat_frame(mut srv.combat_bridge, srv.battlefield, srv.rules)
+            let yaws = body_yaws(srv)
+            vehicles.record_combat_frame(mut srv.combat_bridge, srv.battlefield, srv.rules, yaws)
             let hull = vehicles.vehicle_position_m(srv.battlefield, tank)
             let pivot = math3d.vec3.new(
                 hull.x,
@@ -6660,6 +6661,232 @@ fn exercise_down_report(mut srv: MatchServer) -> Result[(), String] {
     require(
         float.gt(facing, 0.999f32) && float.lt(float.abs(pitch - rise), 0.01f32),
         "the report's look must face the killer from the victim's eye",
+    )
+}
+
+// One small-arms round from `shooter`'s eye toward `target`, launched through the ordinary
+// lag-compensated bullet path; it flies on the next simulated tick.
+fn law_shoot_at(mut srv: MatchServer, shooter: u64, tag: u64, target: math3d.Vec3) -> bool {
+    let origin = math3d.vec3.new(
+        srv.rules.combatants.px[shooter],
+        srv.rules.combatants.py[shooter] + 1.5f32,
+        srv.rules.combatants.pz[shooter],
+    )
+    let rewind = player_rewind_sample(srv, shooter)
+    option
+        .is_some(vehicles.launch_bullet(
+        mut srv.bullets,
+        srv.combat_bridge,
+        srv.battlefield,
+        srv.rules.tick_hz,
+        int.truncate(shooter),
+        game_rules.WPN_ASSAULT_RIFLE,
+        tag,
+        origin,
+        math3d.vec3.normalize(math3d.vec3.sub(target, origin)),
+        rewind,
+    ))
+}
+
+// The middle of `pid`'s downed legs, where the server lays them from the body's replicated yaw.
+fn law_downed_legs_point(srv: MatchServer, pid: u64) -> math3d.Vec3 {
+    let feet = math3d.vec3.new(
+        srv.rules.combatants.px[pid],
+        srv.rules.combatants.py[pid],
+        srv.rules.combatants.pz[pid],
+    )
+    let (_, legs) = vehicles.downed_hitbox_capsules(feet, body_yaws(srv)[pid])
+    math3d.vec3.scale(math3d.vec3.add(legs.a, legs.b), 0.5f32)
+}
+
+fn law_kill_events(srv: MatchServer, slot: u64, victim: u64) -> (u64, u16) noalloc {
+    let mut kills = 0u64
+    let mut actor = game_rules.INVALID_PLAYER_ID
+    for i in 0u64 .. int.widen(srv.peers[slot].ch0_count) {
+        let ev = srv.peers[slot].ch0_queue[i]
+        if ev.kind == CH0_EV_KILL && ev.target_id == int.truncate(victim) {
+            kills += 1u64
+            actor = ev.actor_id
+        }
+    }
+    (kills, actor)
+}
+
+// A soldier downed by one shot is finished by a later direct hit from a second opponent on the
+// downed body, through the real bullet, ring and server tick: the finisher gets the kill, the
+// downer the assist, the victim one death and their team one ticket, and the victim's card names
+// the finisher. Nothing else finishes: a second round of the downing volley (traced against the
+// standing body it was aimed at), a teammate's hit on the body, a harmless direct hit, a blast,
+// a shot at the dead body, and the bleed clock afterwards, none of which may add a death, a
+// kill, an assist or a ticket.
+@test
+fn law_shot_finishes_downed_opponent_once() -> Result[(), String] {
+    let mut srv = result
+        .unwrap(new_match_core(default_test_server_cfg(14274u64, 0x14274f01u64, false), 0u64))
+    let (downer, finisher, victim, mate) = (0u64, 1u64, 2u64, 3u64)
+    let spots: Inline[
+        (u64, u8, f32, f32),
+        4,
+    ] = [
+        (downer, game_rules.TEAM_A_U8, 26.0f32, 51.0f32),
+        (finisher, game_rules.TEAM_A_U8, 26.0f32, 53.0f32),
+        (victim, game_rules.TEAM_B_U8, 33.0f32, 55.0f32),
+        (mate, game_rules.TEAM_B_U8, 26.0f32, 49.0f32),
+    ]
+    for (slot, team, x, z) in spots {
+        place_admitted_player(mut srv, slot, team, game_rules.CLASS_ASSAULT, None)
+        srv.peers[slot].active = true
+        let at = math3d.vec3.new(x, 6.0f32, z)
+        srv.peer_chars[slot] = default_player_capsule(at, 0.0f32)
+        game_rules.set_player_position(mut srv.rules, slot, at.x, at.y, at.z)
+        srv.peer_last_px[slot] = at.x
+        srv.peer_last_py[slot] = at.y
+        srv.peer_last_pz[slot] = at.z
+    }
+    for _ in 0u32 .. srv.tick_hz {
+        law_sim_tick(mut srv)
+    }
+    require(
+        srv.rules.combatants.life_state[victim] == game_rules.LIFE_ALIVE
+            && srv.rules.combatants.spawn_protect_ticks[victim] == 0u16,
+        "the victim stands unprotected before the volley",
+    )?
+    let tickets_b = srv.rules.conquest.tickets_b
+    // The downing volley: two rounds launched together at the standing torso. The first downs;
+    // the second is traced against the same standing frames and must not finish.
+    srv.rules.combatants.hp[victim] = 1i32
+    srv.rules.combatants.armor[victim] = 0u16
+    let chest = math3d.vec3.new(
+        srv.rules.combatants.px[victim],
+        srv.rules.combatants.py[victim] + 1.2f32,
+        srv.rules.combatants.pz[victim],
+    )
+    require(
+        law_shoot_at(mut srv, downer, 10u64, chest) && law_shoot_at(mut srv, downer, 11u64, chest),
+        "the downer's volley launches",
+    )?
+    law_sim_tick(mut srv)
+    law_sim_tick(mut srv)
+    require(
+        srv.rules.combatants.life_state[victim] == game_rules.LIFE_DOWNED
+            && srv.rules.combatants.deaths[victim] == 0u32
+            && srv.rules.combatants.kills[downer] == 0u32
+            && srv.rules.conquest.tickets_b == tickets_b,
+        "the volley downs the victim once, with no kill, death or ticket",
+    )?
+    let downer_score = srv.rules.combatants.score[downer]
+    let finisher_score = srv.rules.combatants.score[finisher]
+    let mate_score = srv.rules.combatants.score[mate]
+    // The victim's teammate hits the downed body squarely: no finish.
+    srv.peers[mate].ch0_count = 0u8
+    let legs = law_downed_legs_point(srv, victim)
+    require(law_shoot_at(mut srv, mate, 20u64, legs), "the teammate's round launches")?
+    law_sim_tick(mut srv)
+    let mut struck = false
+    for i in 0u64 .. int.widen(srv.peers[mate].ch0_count) {
+        let ev = srv.peers[mate].ch0_queue[i]
+        struck = struck
+            || ev.kind == CH0_EV_HIT_DAMAGE
+                && ev.target_id == int.truncate(victim)
+                && ev.flags & HIT_FLAG_FRIENDLY != 0u8
+    }
+    require(struck, "the teammate's round strikes the downed body, flagged friendly")?
+    require(
+        srv.rules.combatants.life_state[victim] == game_rules.LIFE_DOWNED
+            && srv.rules.combatants.kills[mate] == 0u32,
+        "a teammate's hit on a downed body must not finish it",
+    )?
+    // A direct hit that deals nothing, and a blast on the body, finish no one.
+    require(
+        game_rules.finish_downed(
+            mut srv.rules,
+            int.truncate(finisher),
+            int.truncate(victim),
+            game_rules.WPN_ASSAULT_RIFLE,
+            0i32,
+        )
+            == 0i32,
+        "a harmless direct hit reports no damage",
+    )?
+    let _ = game_rules.apply_explosion_damage(
+        mut srv.rules,
+        int.truncate(finisher),
+        int.truncate(victim),
+        game_rules.WPN_RPG7,
+        0.0f32,
+        8.0f32,
+    )
+    require(
+        srv.rules.combatants.life_state[victim] == game_rules.LIFE_DOWNED
+            && srv.rules.conquest.tickets_b == tickets_b,
+        "neither a harmless hit nor a blast may finish the downed body",
+    )?
+    // The second opponent's round on the downed legs finishes.
+    for slot in [downer, finisher, victim, mate] {
+        srv.peers[slot].ch0_count = 0u8
+    }
+    let tickets_b = srv.rules.conquest.tickets_b
+    let tickets_a = srv.rules.conquest.tickets_a
+    let legs = law_downed_legs_point(srv, victim)
+    require(law_shoot_at(mut srv, finisher, 30u64, legs), "the finisher's round launches")?
+    law_sim_tick(mut srv)
+    require(
+        srv.rules.combatants.life_state[victim] == game_rules.LIFE_DEAD
+            && srv.rules.combatants.respawn_cooldown_ticks[victim] > 0u16
+            && srv.rules.combatants.deaths[victim] == 1u32,
+        "the finisher's hit on the downed body is the victim's one final death",
+    )?
+    require(
+        srv.rules.combatants.kills[finisher] == 1u32
+            && srv.rules.combatants.assists[finisher] == 0u32
+            && srv.rules.combatants.kills[downer] == 0u32
+            && srv.rules.combatants.assists[downer] == 1u32
+            && srv.rules.combatants.score[finisher] - finisher_score == game_rules.SCORE_KILL
+            && srv.rules.combatants.score[downer] - downer_score == game_rules.SCORE_ASSIST
+            && srv.rules.combatants.score[mate] == mate_score,
+        "the finisher scores the kill and the downer the assist, once each",
+    )?
+    require(
+        srv.rules.conquest.tickets_b == tickets_b - 1i32
+            && srv.rules.conquest.tickets_a == tickets_a,
+        "the finish costs the victim's team exactly one ticket",
+    )?
+    for slot in [downer, finisher, victim] {
+        let (kills, actor) = law_kill_events(srv, slot, victim)
+        require(
+            kills == 1u64 && actor == int.truncate(finisher),
+            "every client sees one kill of the victim, by the finisher",
+        )?
+    }
+    let mut named = false
+    for i in 0u64 .. int.widen(srv.peers[victim].ch0_count) {
+        let ev = srv.peers[victim].ch0_queue[i]
+        if ev.kind == CH0_EV_DEATH_REPORT {
+            let r = decode_death_report(ev)
+            named = r.killer_id == int.truncate(finisher)
+                && r.weapon_id == game_rules.WPN_ASSAULT_RIFLE
+                && r.killer_team == game_rules.TEAM_A_U8
+        }
+    }
+    require(named, "the victim's death report names the finisher and their weapon")?
+    // The dead body takes no more hits, and the bleed clock never fires again. The flags bleed
+    // tickets meanwhile, so the death count stands for the ticket: only a final death drains one.
+    let body = math3d.vec3.new(
+        srv.rules.combatants.px[victim],
+        srv.rules.combatants.py[victim] + 0.2f32,
+        srv.rules.combatants.pz[victim],
+    )
+    let _ = law_shoot_at(mut srv, downer, 40u64, body)
+    for _ in 0u32 .. srv.tick_hz * 16u32 {
+        law_sim_tick(mut srv)
+    }
+    require(
+        srv.rules.combatants.deaths[victim] == 1u32
+            && srv.rules.combatants.kills[downer] == 0u32
+            && srv.rules.combatants.kills[finisher] == 1u32
+            && srv.rules.combatants.assists[downer] == 1u32
+            && srv.rules.combatants.assists[finisher] == 0u32,
+        "nothing after the finish adds a death, a kill or an assist",
     )
 }
 
@@ -9785,6 +10012,7 @@ fn smg_round_into(tick: u32, victim: u64, zone: game_rules.HitZone) -> vehicles.
         end: BulletEntity(
             entity_id: int.truncate(victim),
             zone: zone,
+            downed: false,
             tick: tick,
             point_m: math3d.vec3.new(43.0f32, 10.0f32, 40.0f32),
             normal: physics.math.VEC3_AXIS_Y,
