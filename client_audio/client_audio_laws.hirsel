@@ -722,11 +722,12 @@ fn law_syllable_loud(seq: u64) -> bool {
     seq % 8u64 < 5u64
 }
 
-// A squad talker speaks in syllables, five loud frames then three quiet ones. A 120 ms stall at the
-// speaker sends frames 20..25 as one burst. Afterwards the talker must come back to within one block
-// of its delay before the burst, skipping only quiet frames: every loud frame still plays.
+// A squad talker speaks in syllables, five loud frames then a three-frame pause of digital silence.
+// A 120 ms stall at the speaker sends frames 20..25 as one burst. Afterwards the talker must come
+// back to within one block of its delay before the burst, skipping only pause frames: every loud
+// frame still plays.
 @test
-fn law_live_voice_sheds_a_burst_backlog_in_quiet_frames(
+fn law_live_voice_sheds_a_burst_backlog_in_pauses(
     opus_f: Foreign[opus_dnn.Opus],
 ) -> Result[(), String] waits {
     let g = conquest_map.generate_riverfront_map(0x14216u64)
@@ -744,7 +745,7 @@ fn law_live_voice_sheds_a_burst_backlog_in_quiet_frames(
         let amp = if law_syllable_loud(seq) {
             0.45f64
         } else {
-            0.002f64
+            0.0f64
         }
         let pcm = synth_voice_tone_f32(200.0, amp, VOIP_FRAME_SAMPLES)
         let Ok(frame) = voip_encode_frame(mut vp, 7u16, int.truncate(seq), true, pcm) else {
@@ -818,6 +819,228 @@ fn law_live_voice_sheds_a_burst_backlog_in_quiet_frames(
     require(loud_skipped == 0u64 && dropped == 0u64, "only quiet frames may be skipped")?
     let kept_up = after <= before + 1u64
     require(kept_up, "the burst left the talker \(after) blocks behind against \(before) before it")
+}
+
+// Utterance position of a frame: 0 loud speech, 1 soft voiced ending, 2 pause.
+fn law_ending_kind(seq: u64) -> u64 {
+    let p = seq % 28u64
+    if p < 10u64 {
+        0u64
+    } else if p < 16u64 {
+        1u64
+    } else {
+        2u64
+    }
+}
+
+// A 140 Hz harmonic voice whose phase runs on across frames, so a soft ending continues the speech.
+fn law_harmonic_frame(seq: u64, amp: f64) -> Bytes {
+    let mut out = alloc_zero_bytes(VOIP_FRAME_SAMPLES * 4u64)
+    let two_pi: f64 = 6.28318530717958647692
+    for i in 0u64 .. VOIP_FRAME_SAMPLES {
+        let t: f64 = float.from_int(seq * VOIP_FRAME_SAMPLES + i) / 48000.0
+        let mut s: f64 = 0.0
+        for k in 1u64 .. 9u64 {
+            let fk: f64 = float.from_int(k)
+            s += std.float.sin(two_pi * 140.0 * fk * t) / fk
+        }
+        write_f32_le(mut out, i, float.narrow(s * amp * 0.5))
+    }
+    out
+}
+
+type LawEndingTrace {
+    played: Inline[bool, 168],
+    level: Inline[f64, 168],
+    behind: Inline[u64, 168],
+    drained: u64,
+    dropped: u64,
+}
+
+fn law_ending_trace() -> LawEndingTrace {
+    LawEndingTrace(
+        played: [false; 168],
+        level: [0.0f64; 168],
+        behind: [0u64; 168],
+        drained: 0u64,
+        dropped: 0u64,
+    )
+}
+
+// Plays the packets through the production receiver and mixer, on time or with frames S..S+5 held
+// at the speaker and delivered together at block S+5, and records which frames played, when and how
+// loud the radio mix was in that block.
+fn law_play_ending(
+    opus_f: Foreign[opus_dnn.Opus],
+    world: voxel.World,
+    mats: voxel.MaterialTable,
+    sent: Inline[client_core.VoipFrame, 168],
+    stall: u64,
+    burst: bool,
+    mut trace: LawEndingTrace,
+) -> Result[(), String] waits {
+    let Ok(take eng0) = create_audio_engine() else {
+        return Error("create_audio_engine failed")
+    }
+    let mut eng = take eng0
+    let Ok(take vp0) = create_voip_pipeline(opus_f) else {
+        return Error("create_voip_pipeline failed")
+    }
+    let mut vp = take vp0
+    let mut hook = client_core.new_voip_hook_state(100u16)
+    let mut spatial_accum = alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 2u64 * 4u64)
+    let mut radio_accum = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    for block in 0u64 .. 182u64 {
+        if block < 168u64 && (!burst || block < stall || block >= stall + 5u64) {
+            let mut seq = block
+            if burst && block == stall + 5u64 {
+                seq = stall
+            }
+            while seq <= block {
+                if !client_core.voip_ingest_inbound(
+                    mut hook,
+                    sent[seq],
+                    int.truncate(block + 1u64),
+                ) {
+                    destroy_voip_pipeline(take vp)
+                    return Error("the hook must accept every delivered frame")
+                }
+                seq += 1u64
+            }
+        }
+        clear_pcm_bytes(mut spatial_accum)
+        clear_pcm_bytes(mut radio_accum)
+        let mixed = vp.squad_frames_mixed
+        let step = bound bytes 0 {
+            voip_drain_and_mix(
+                mut vp,
+                mut hook,
+                mut eng,
+                world,
+                mats,
+                mut spatial_accum,
+                mut radio_accum,
+            )
+        }
+        let Ok(Ok(_)) = step else {
+            destroy_voip_pipeline(take vp)
+            return Error("live voice playout must not allocate")
+        }
+        if vp.squad_frames_mixed > mixed {
+            let seq: u64 = int.widen(int.wrapping_sub(vp.live[0].next, 1u16))
+            if seq < 168u64 {
+                trace.played[seq] = true
+                trace.level[seq] = stereo_rms(radio_accum, AUDIO_BLOCK_FRAMES)
+                trace.behind[seq] = block - seq
+            }
+        }
+    }
+    trace.drained = vp.live_drained
+    trace.dropped = vp.live_dropped
+    destroy_voip_pipeline(take vp)
+    Ok(())
+}
+
+// A squad talker says six utterances of 28 frames: ten loud voiced frames, a six-frame voiced ending
+// 26, 30 or 36 dB below them, then twelve frames of digital silence. A 120 ms stall at the speaker
+// delivers six frames in one burst, at seven phases across the utterance. Against the same packets
+// played on time, the burst may skip only pause frames: every loud and ending frame plays, and each
+// ending frame outside the held six is at least half as loud in the mix as on time. The talker must still be back within
+// one block of its delay before the stall by the second utterance after the burst, and no block
+// may allocate.
+@test
+fn law_live_voice_keeps_soft_voiced_endings_while_draining_a_burst(
+    opus_f: Foreign[opus_dnn.Opus],
+) -> Result[(), String] waits {
+    let g = conquest_map.generate_riverfront_map(0x14216u64)
+    let levels: Inline[u64, 3] = [26u64, 30u64, 36u64]
+    for li in 0u64 .. 3u64 {
+        let db = levels[li]
+        let quiet: f64 = 0.3 * std.float.exp(-float.from_int(db) * 0.1151292546497023)
+        let Ok(take enc0) = create_voip_pipeline(opus_f) else {
+            return Error("create_voip_pipeline failed")
+        }
+        let mut enc = take enc0
+        let mut sent: Inline[client_core.VoipFrame, 168] = [client_core.empty_voip_frame(); 168]
+        for seq in 0u64 .. 168u64 {
+            let kind = law_ending_kind(seq)
+            let amp: f64 = if kind == 0u64 {
+                0.3
+            } else if kind == 1u64 {
+                quiet
+            } else {
+                0.0
+            }
+            let Ok(
+                frame,
+            ) = voip_encode_frame(
+                mut enc,
+                7u16,
+                int.truncate(seq),
+                true,
+                law_harmonic_frame(seq, amp),
+            ) else {
+                destroy_voip_pipeline(take enc)
+                return Error("voip_encode_frame failed")
+            }
+            sent[seq] = frame
+        }
+        destroy_voip_pipeline(take enc)
+        let mut on_time = law_ending_trace()
+        law_play_ending(opus_f, g.world, g.mats, sent, 0u64, false, mut on_time)?
+        require(
+            on_time.drained == 0u64
+                && on_time.dropped
+                    == 0u64, "-\(db) dB on time: \(on_time.drained) drained, \(on_time.dropped) trimmed",
+        )?
+        for seq in 0u64 .. 168u64 {
+            require(on_time.played[seq], "-\(db) dB on time: frame \(seq) did not play")?
+            if law_ending_kind(seq) == 1u64 {
+                require(
+                    float.gt(
+                        on_time.level[seq],
+                        0.0005f64,
+                    ), "-\(db) dB on time: ending frame \(seq) was not audible",
+                )?
+            }
+        }
+        for si in 0u64 .. 7u64 {
+            let stall = 20u64 + 4u64 * si
+            let mut late = law_ending_trace()
+            law_play_ending(opus_f, g.world, g.mats, sent, stall, true, mut late)?
+            require(late.dropped == 0u64, "-\(db) dB stall \(stall): \(late.dropped) trimmed")?
+            for seq in 0u64 .. 168u64 {
+                let kind = law_ending_kind(seq)
+                require(
+                    kind == 2u64
+                        || late.played[
+                            seq
+                        ], "-\(db) dB stall \(stall): frame \(seq) of kind \(kind) was skipped",
+                )?
+                // A held frame decodes straight after the stall's concealment, which the codec
+                // fades out of over a frame or two, so only the ending frames the stall did not
+                // hold are held to their on-time level.
+                if kind == 1u64 && (seq < stall || seq >= stall + 6u64) {
+                    require(
+                        !float.lt(
+                            late.level[seq] * 2.0,
+                            on_time.level[seq],
+                        ), "-\(db) dB stall \(stall): ending frame \(seq) lost level in the mix",
+                    )?
+                }
+            }
+            let before = late.behind[stall - 1u64]
+            let back = ((stall + 5u64) / 28u64 + 2u64) * 28u64
+            let behind = late.behind[back]
+            require(
+                late.drained > 0u64
+                    && behind
+                        <= before
+                            + 1u64, "-\(db) dB stall \(stall): \(behind) blocks behind at frame \(back) against \(before) before, \(late.drained) drained",
+            )?
+        }
+    }
+    Ok(())
 }
 
 // Three squad talkers keep sending while one presenter frame stalls for 120 ms, so nothing drains
