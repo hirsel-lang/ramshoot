@@ -33,12 +33,29 @@ if ! cmp -s "$workflow" "$work/dropped.yml" &&
 else
     fail 'a workflow without fleet_control is refused'
 fi
+for shard_spec in server_app:1/2 server_app:2/2; do
+    slug=${shard_spec//[:\/]/-}
+    grep -v "^ *specs: \"$shard_spec\"\$" "$workflow" > "$work/missing-$slug.yml"
+    if ! cmp -s "$workflow" "$work/missing-$slug.yml" &&
+       ! (cd "$root" && bash deploy/qualify-release.sh --verify-workflow "$work/missing-$slug.yml") 2>/dev/null; then
+        pass "a workflow missing $shard_spec is refused"
+    else
+        fail "a workflow missing $shard_spec is refused"
+    fi
+done
+awk '{ print } /^ *specs: "server_app:1\/2"$/ { print "            kind: qualify"; print "          - name: server-app-dup"; print "            specs: \"server_app:1/2\"" }' "$workflow" > "$work/dup-spec.yml"
+if ! cmp -s "$workflow" "$work/dup-spec.yml" &&
+   ! (cd "$root" && bash deploy/qualify-release.sh --verify-workflow "$work/dup-spec.yml") 2>/dev/null; then
+    pass 'a workflow with a duplicate server_app shard spec is refused'
+else
+    fail 'a workflow with a duplicate server_app shard spec is refused'
+fi
 
 # --list-shards feeds the publish gate, so it must name every entry that has specs,
 # and fail rather than omit one it cannot attribute.
 list_shards() { bash "$root/deploy/qualify-release.sh" --list-shards "$1"; }
 expected_shards=$(list_shards "$workflow")
-awk '{ print } /^ *- name: server-app$/ { print "            # note"; print "" }' "$workflow" > "$work/spaced.yml"
+awk '{ print } /^ *- name: server-app-1$/ { print "            # note"; print "" }' "$workflow" > "$work/spaced.yml"
 if [[ $(grep -c '^ *specs:' "$workflow") == "$(wc -l <<< "$expected_shards")" ]] &&
    ! cmp -s "$workflow" "$work/spaced.yml" &&
    [[ $(list_shards "$work/spaced.yml") == "$expected_shards" ]]; then
@@ -46,11 +63,17 @@ if [[ $(grep -c '^ *specs:' "$workflow") == "$(wc -l <<< "$expected_shards")" ]]
 else
     fail 'a comment or blank line between name and specs keeps the shard'
 fi
-sed 's/^\( *\)- name: server-app$/\1- label: server-app/' "$workflow" > "$work/unnamed.yml"
+sed 's/^\( *\)- name: server-app-1$/\1- label: server-app-1/' "$workflow" > "$work/unnamed.yml"
 if ! cmp -s "$workflow" "$work/unnamed.yml" && ! list_shards "$work/unnamed.yml" >/dev/null 2>&1; then
     pass 'specs without a shard name fail the listing'
 else
     fail 'specs without a shard name fail the listing'
+fi
+sed 's/^\( *\)- name: server-app-2$/\1- name: server-app-1/' "$workflow" > "$work/dup-name.yml"
+if ! cmp -s "$workflow" "$work/dup-name.yml" && ! list_shards "$work/dup-name.yml" >/dev/null 2>&1; then
+    pass 'duplicate shard names fail the listing'
+else
+    fail 'duplicate shard names fail the listing'
 fi
 
 # --- 2. publish gate ---------------------------------------------------------------
@@ -139,7 +162,7 @@ else
     fail 'published: every shard and both builds succeeded'; cat "$work/good.out" >&2
 fi
 
-grep -v 'qualify (server-app)' "$work/jobs-good" > "$work/jobs-unnamed"
+grep -v 'qualify (server-app-1)' "$work/jobs-good" > "$work/jobs-unnamed"
 good_workflow=$workflow
 workflow="$work/unnamed.yml"
 expect_refused 'the workflow at the built commit has an unnamed shard' "$work/jobs-unnamed"
@@ -148,8 +171,24 @@ workflow=$good_workflow
 grep -v 'qualify (fleet-control)' "$work/jobs-good" > "$work/jobs-missing"
 expect_refused 'a qualify shard is absent' "$work/jobs-missing"
 
-sed 's/^success\tqualify (server-app)$/skipped\tqualify (server-app)/' "$work/jobs-good" > "$work/jobs-skipped"
-expect_refused 'a qualify shard was skipped' "$work/jobs-skipped"
+for shard in server-app-1 server-app-2; do
+    grep -v "qualify ($shard)" "$work/jobs-good" > "$work/jobs-missing-$shard"
+    if ! cmp -s "$work/jobs-good" "$work/jobs-missing-$shard"; then
+        expect_refused "$shard shard is absent" "$work/jobs-missing-$shard"
+    else
+        fail "$shard shard present in jobs-good"
+    fi
+done
+
+{ cat "$work/jobs-good"; printf 'success\tqualify (server-app-1)\n'; } > "$work/jobs-dup"
+expect_refused 'a qualify shard is duplicated' "$work/jobs-dup"
+
+sed 's/^success\tqualify (server-app-1)$/skipped\tqualify (server-app-1)/' "$work/jobs-good" > "$work/jobs-skipped"
+if ! cmp -s "$work/jobs-good" "$work/jobs-skipped"; then
+    expect_refused 'a qualify shard was skipped' "$work/jobs-skipped"
+else
+    fail 'server-app-1 shard present in jobs-good for skipped test'
+fi
 
 # --- 3. release matrix -------------------------------------------------------------
 # GitHub's fail-fast cancels running and queued jobs only within one matrix, so the shards
