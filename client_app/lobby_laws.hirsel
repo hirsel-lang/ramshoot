@@ -180,7 +180,7 @@ fn law_poster_model(squad: bool) -> Result[client_hud.LobbyOverlayModel, String]
         .failure_detail =
         "This server needs revision 5; this client has revision 4. The lobby answered HTTP 400 ClientOutdated after 5000 ms."
     // The longest next step a refusal names, and the longest pause Retry counts down.
-    model.failure_action = "Join one from the list, or retry once an empty one closes."
+    model.failure_action = "Join a server from the list, or retry once an empty one closes."
     model.retry_wait_s = 120u64
     model.audio_notice = "MUTED (PLAYBACK ERROR)"
     model.desktop_settings_notice = "SETTINGS NOT SAVED (DISK FULL)"
@@ -3199,6 +3199,204 @@ fn law_squad_reads_stop_once_the_lobby_forgets_the_squad(
     require(
         list.len(seen) == 2u64,
         "a dismissed failed read must back off, and a forgotten squad must not be read again",
+    )
+}
+
+/// Ticks `flow` with `action`, then until it leaves `Waking` and has no request in flight, or
+/// `limit_ns` passes.
+fn law_settle(
+    mut flow: LobbyFlow,
+    worker: LobbyNetwork,
+    clk: Clock,
+    action: client_hud.LobbyAction,
+    limit_ns: u64,
+) waits {
+    let choice = client_hud.initial_deploy_choice()
+    let _ = tick_lobby_flow(mut flow, worker, choice, action, host.mono_ns(clk))
+    let until = host.mono_ns(clk) + limit_ns
+    while host.mono_ns(clk) < until && option.is_some(flow.pending) {
+        let _ = tick_lobby_flow(mut flow, worker, choice, LobbyIdle, host.mono_ns(clk))
+        std.clock.sleep_ns(clk, 5000000u64)
+    }
+}
+
+// A limit held every new lobby request, so the panel's own advice (join a server, join a squad by
+// its code) could not be taken, and a custom-server limit blocked creating a squad. Through the
+// real lobby worker: a refused create holds only another create of its kind; a squad create and
+// a squad join by code still reach the lobby at once.
+@test
+fn law_a_limit_holds_its_own_request_and_leaves_the_others_open(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let Ok(
+        (take listener, local),
+    ) = host.listen(network, Addr(ip: net.LOCALHOST_V4, port: 0u16), 8u16) else {
+        return Error("could not listen for the lobby stub")
+    }
+    let stub = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        LawScriptStub(
+            listener: take listener,
+            clock: clk,
+            answers: [
+                ("429 Too Many Requests", "{\"error\":\"RateLimited\",\"reason\":\"ActiveRooms\"}"),
+                (
+                    "429 Too Many Requests",
+                    "{\"error\":\"RateLimited\",\"reason\":\"ActiveSquads\"}",
+                ),
+                ("404 Not Found", "{\"error\":\"NotFound\"}"),
+            ],
+            idle_ns: 1000000000u64,
+        ),
+        law_script_stub,
+    )
+    let worker = start_lobby_network(
+        network,
+        clk,
+        rnd,
+        tasks,
+        System,
+        law_script_origin(local.port),
+    )
+    let mut flow = new_lobby_flow("P-ALPHA")
+    flow.model.servers = lobby_decode_servers(LAW_LOBBY_DIRECTORY)?
+    client_core.type_player_name(mut flow.model.desktop_settings.name, b"Rookie_42", false)
+    flow.next_refresh_ns = host.mono_ns(clk) + 60000000000u64
+    let mut ui = client_hud.new_lobby_overlay()
+    let _ = law_poster_press(
+        mut ui,
+        mut flow.screen,
+        flow.model,
+        "Create server",
+        1280.0f32,
+        720.0f32,
+    )?
+    let create = law_poster_press(
+        mut ui,
+        mut flow.screen,
+        flow.model,
+        "Create",
+        1280.0f32,
+        720.0f32,
+    )?
+    law_settle(mut flow, worker, clk, create, 5000000000u64)
+    let Failed(LobbyLimited) = flow.screen else {
+        return Error("a create refused by the custom-server limit must name the limit")
+    }
+    require(
+        flow.model.failure_detail == "Your network already has two custom servers open.",
+        "the custom-server limit must say how many servers the network has open",
+    )?
+    law_settle(mut flow, worker, clk, create, 1000000000u64)
+    let Failed(LobbyLimited) = flow.screen else {
+        return Error("another create during the wait must show the limit again")
+    }
+    law_settle(mut flow, worker, clk, RequestSquad, 5000000000u64)
+    require(
+        flow.model.failure_detail == "Your network already has two open squads.",
+        "a squad create must reach the lobby while only custom servers are limited",
+    )?
+    let code = client_hud.InviteInput(letters: [b'W', b'R', b'K', b'4', b'A', b'9'], count: 6u64)
+    law_settle(mut flow, worker, clk, JoinSquadByCode(code), 5000000000u64)
+    stop_lobby_network(take worker)
+    let Failed(SquadRefused) = flow.screen else {
+        return Error("a squad join by code must reach the lobby while squad creates are limited")
+    }
+    let Ok(seen) = task.join(take stub) else {
+        return Error("the lobby stub stopped")
+    }
+    require(list.len(seen) == 3u64, "the held create must not reach the lobby again")?
+    let (rooms, _) = seen[0u64]
+    let (squads, _) = seen[1u64]
+    let (joins, _) = seen[2u64]
+    require(
+        std.string.starts_with(rooms, "POST /api/v1/rooms/create ")
+            && std.string.starts_with(squads, "POST /api/v1/squads ")
+            && std.string.starts_with(joins, "POST /api/v1/squads/join "),
+        "the lobby must see the room create, the squad create and the squad join, in order",
+    )
+}
+
+// A squad this process held stayed in the lobby after the app closed, keeping the player's seat
+// and one of the network's two open squads until it idled out half an hour later. Through the
+// real lobby worker: exit leaves the squad once, naming only this player, so the other members
+// keep the squad; exit without a squad asks nothing; and a lobby that never answers holds exit
+// no longer than the leave's budget.
+@test
+fn law_exit_leaves_the_held_squad_within_its_budget(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let Ok(
+        (take listener, local),
+    ) = host.listen(network, Addr(ip: net.LOCALHOST_V4, port: 0u16), 8u16) else {
+        return Error("could not listen for the lobby stub")
+    }
+    let stub = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        LawScriptStub(
+            listener: take listener,
+            clock: clk,
+            answers: [("200 OK", "{}")],
+            idle_ns: 1000000000u64,
+        ),
+        law_script_stub,
+    )
+    let token = "00112233445566778899aabbccddeeff"
+    let worker = start_lobby_network(
+        network,
+        clk,
+        rnd,
+        tasks,
+        System,
+        law_script_origin(local.port),
+    )
+    let mut alone = new_lobby_flow("P-ALPHA")
+    lobby_flow_exit(mut alone, worker, clk, EXIT_LEAVE_NS)
+    let mut held = new_lobby_flow("P-ALPHA")
+    held.model = law_poster_model(true)?
+    held.credentials = Some(LobbyCredentials(player_id: "P-ALPHA", member_token: clone(token)))
+    lobby_flow_exit(mut held, worker, clk, EXIT_LEAVE_NS)
+    stop_lobby_network(take worker)
+    require(option.is_none(held.model.squad), "exit must leave the squad it held")?
+    let Ok(seen) = task.join(take stub) else {
+        return Error("the lobby stub stopped")
+    }
+    require(list.len(seen) == 1u64, "exit must leave once, and ask nothing without a squad")?
+    let (line, body) = seen[0u64]
+    let fields = lobby_object(body)?
+    require(
+        std.string.starts_with(line, "POST /api/v1/squads/")
+            && std.string.contains(line, "/leave ")
+            && lobby_text(fields, "player_id")? == "P-ALPHA"
+            && lobby_text(fields, "member_token")? == token,
+        "the leave must name only this player and its own member token",
+    )?
+    // A lobby that takes the connection and never answers.
+    let Ok(
+        (take silent, quiet),
+    ) = host.listen(network, Addr(ip: net.LOCALHOST_V4, port: 0u16), 8u16) else {
+        return Error("could not listen for the silent lobby")
+    }
+    let mute = start_lobby_network(network, clk, rnd, tasks, System, law_script_origin(quiet.port))
+    let mut stuck = new_lobby_flow("P-ALPHA")
+    stuck.model = law_poster_model(true)?
+    stuck.credentials = Some(LobbyCredentials(player_id: "P-ALPHA", member_token: clone(token)))
+    let started = host.mono_ns(clk)
+    lobby_flow_exit(mut stuck, mute, clk, EXIT_LEAVE_NS)
+    stop_lobby_network(take mute)
+    let spent = host.mono_ns(clk) - started
+    let _ = take silent
+    require(
+        spent < EXIT_LEAVE_NS + 500000000u64,
+        "a lobby that never answers must not hold exit past the leave's budget",
     )
 }
 

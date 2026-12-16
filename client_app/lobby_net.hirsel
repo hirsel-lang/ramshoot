@@ -53,12 +53,14 @@ pub type LobbyNetEvent: send =
     | LobbyNetFailed(LobbyFault)
 
 /// A failed lobby request: what the panel names, the specific line under it, the next step when
-/// the answer names one ("" for the cause's own), and how long Retry waits before asking again.
+/// the answer names one ("" for the cause's own), how long Retry waits before asking again, and
+/// the limit a rate-limit refusal names ("" for none).
 pub type LobbyFault: send {
     cause: client_hud.JoinFailure,
     detail: String,
     action: String,
     wait_ms: u64,
+    reason: String,
 }
 
 pub type LobbyNetRequest: send {
@@ -523,7 +525,7 @@ fn lobby_http(
 }
 
 fn lobby_fault_of(cause: client_hud.JoinFailure, take detail: String) -> LobbyFault {
-    LobbyFault(cause: cause, detail: take detail, action: "", wait_ms: 0u64)
+    LobbyFault(cause: cause, detail: take detail, action: "", wait_ms: 0u64, reason: "")
 }
 
 fn lobby_fault(take message: String) -> LobbyFault {
@@ -557,14 +559,14 @@ fn lobby_limit(reason: String, retry_ms: u64) -> LobbyFault {
         ("Too many joins came from your network just now.", "", 5000u64)
     } else if reason == "ActiveRooms" {
         (
-            "Your network already has the most custom servers open.",
-            "Join one from the list, or retry once an empty one closes.",
+            "Your network already has two custom servers open.",
+            "Join a server from the list, or retry once an empty one closes.",
             5000u64,
         )
     } else if reason == "ActiveSquads" {
         (
-            "Your network already has the most squads open.",
-            "Leave your other squad, or join one by its code.",
+            "Your network already has two open squads.",
+            "Join a squad by its code, or play without one.",
             5000u64,
         )
     } else if reason == "PendingJoins" {
@@ -583,7 +585,22 @@ fn lobby_limit(reason: String, retry_ms: u64) -> LobbyFault {
         detail: detail,
         action: action,
         wait_ms: order.clamp(hinted, LOBBY_WAIT_MIN_MS, LOBBY_WAIT_MAX_MS),
+        reason: clone(reason),
     )
+}
+
+/// A create refused by the create limit names what was being created: `what` is "squads" or
+/// "custom servers", whose limits are separate.
+fn lobby_created(take fault: LobbyFault, what: String) -> LobbyFault {
+    if fault.reason != "Create" {
+        return take fault
+    }
+    let mut out = take fault
+    let mut detail = string.from("Too many ")
+    string.push(mut detail, what)
+    string.push(mut detail, " were created from your network just now.")
+    out.detail = take detail
+    take out
 }
 
 /// Names a refused lobby request from the server's `error` and the revision it asks for.
@@ -1065,7 +1082,7 @@ fn lobby_room_join(
         )
             ?=> lobby_unreachable
         if status != 202u16 {
-            return Error(lobby_refusal(status, reply))
+            return Error(lobby_created(lobby_refusal(status, reply), "custom servers"))
         }
         let fields = lobby_object(reply) ?=> lobby_fault
         room = lobby_code_text(fields) ?=> lobby_fault
@@ -1214,7 +1231,18 @@ fn lobby_enroll(
         argument,
         create,
     )
-    let data = lobby_request(client, worker, path, take body)?
+    let data = match lobby_request(client, worker, path, take body) {
+        Ok(take text) => take text,
+        Error(take fault) => {
+            return Error(
+                if create {
+                    lobby_created(take fault, "squads")
+                } else {
+                    take fault
+                },
+            )
+        },
+    }
     Ok(lobby_decode_enrolment(data, player.player_id) ?=> lobby_fault)
 }
 
@@ -1464,9 +1492,10 @@ pub type LobbyFlow {
     quiet_reads: bool,
     /// Until when the failure panel's Retry stays closed, as the refusal asked.
     retry_at_ns: u64,
-    /// Until when a rate limit the player's own request met holds every new lobby request, and
-    /// the panel that names it meanwhile.
+    /// Until when a rate limit the player's own request met holds new requests of the same kind
+    /// (`held_kind`, a `HOLD_` kind), and the panel that names it meanwhile.
     held_until_ns: u64,
+    held_kind: u8,
     held_detail: String,
     held_action: String,
 }
@@ -1493,6 +1522,7 @@ pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
         quiet_reads: false,
         retry_at_ns: 0u64,
         held_until_ns: 0u64,
+        held_kind: HOLD_NONE,
         held_detail: "",
         held_action: "",
     )
@@ -1547,7 +1577,13 @@ const BACKGROUND_BACKOFF_NS: u64 = 15000000000u64
 /// A refused lobby request. Background reads back off for at least `BACKGROUND_BACKOFF_NS` or the
 /// wait the refusal asks; a rate limit the player's own request met holds new requests that long.
 fn flow_fault(mut flow: LobbyFlow, take fault: LobbyFault, now: u64) {
-    let LobbyFault(cause, detail: take detail, action: take action, wait_ms) = take fault
+    let LobbyFault(
+        cause,
+        detail: take detail,
+        action: take action,
+        wait_ms,
+        reason: take reason,
+    ) = take fault
     let until = now + wait_ms * 1000000u64
     let limited = match cause {
         LobbyLimited => true,
@@ -1558,7 +1594,17 @@ fn flow_fault(mut flow: LobbyFlow, take fault: LobbyFault, now: u64) {
         flow.next_refresh_ns = order.max(flow.next_refresh_ns, quiet)
         flow.next_roster_ns = order.max(flow.next_roster_ns, quiet)
     } else if limited {
+        // Join limits hold every request that takes a seat; any other limit holds requests of
+        // the kind it refused, so what its panel suggests instead stays open.
+        let kind = if reason == "Mint" || reason == "PendingJoins" {
+            HOLD_SEAT
+        } else if let Requested(refused) = flow.attempt {
+            flow_hold_kind(refused)
+        } else {
+            HOLD_NONE
+        }
         flow.held_until_ns = until
+        flow.held_kind = kind
         flow.held_detail = clone(detail)
         flow.held_action = clone(action)
     }
@@ -1568,13 +1614,55 @@ fn flow_fault(mut flow: LobbyFlow, take fault: LobbyFault, now: u64) {
     }
 }
 
-/// Whether `action` sends the lobby a request a rate limit would refuse again.
-fn flow_lobby_request(action: client_hud.LobbyAction) -> bool noalloc {
+/// Kinds of lobby request a rate limit holds; each matches one of the lobby's limits.
+const HOLD_NONE: u8 = 0u8
+
+const HOLD_ROOM_CREATE: u8 = 1u8
+
+const HOLD_SQUAD_CREATE: u8 = 2u8
+
+/// Joins by a typed squad or server code, which share the lobby's code-join limit.
+const HOLD_CODE_JOIN: u8 = 3u8
+
+/// Every request that takes a match seat.
+const HOLD_SEAT: u8 = 4u8
+
+const HOLD_MATCH_JOIN: u8 = 5u8
+
+const HOLD_SQUAD_DEPLOY: u8 = 6u8
+
+/// The kind of lobby request `action` sends; `HOLD_NONE` for one no limit holds.
+fn flow_hold_kind(action: client_hud.LobbyAction) -> u8 noalloc {
     match action {
-        QuickPlay | JoinListedMatch(_) | CreateServer(_) | JoinMatchByInvite(_) => true,
-        JoinServerByCode(_) | RequestSquad | JoinSquadByCode(_) | LaunchCurrentSquad => true,
-        _ => false,
+        CreateServer(_) => HOLD_ROOM_CREATE,
+        RequestSquad => HOLD_SQUAD_CREATE,
+        JoinSquadByCode(_) | JoinServerByCode(_) => HOLD_CODE_JOIN,
+        QuickPlay | JoinListedMatch(_) | JoinMatchByInvite(_) => HOLD_MATCH_JOIN,
+        LaunchCurrentSquad => HOLD_SQUAD_DEPLOY,
+        _ => HOLD_NONE,
     }
+}
+
+/// Whether the rate limit held now refuses `action` again.
+fn flow_held(flow: LobbyFlow, action: client_hud.LobbyAction, now: u64) -> bool noalloc {
+    if now >= flow.held_until_ns || flow.held_kind == HOLD_NONE {
+        return false
+    }
+    let kind = flow_hold_kind(action)
+    if kind == HOLD_NONE {
+        return false
+    }
+    if flow.held_kind == HOLD_SEAT {
+        // A squad request takes no seat.
+        return kind != HOLD_SQUAD_CREATE
+            && !(
+                match action {
+                    JoinSquadByCode(_) => true,
+                    _ => false,
+                }
+            )
+    }
+    kind == flow.held_kind
 }
 
 fn flow_submit(
@@ -1793,7 +1881,7 @@ fn flow_intent(
     action: client_hud.LobbyAction,
     now: u64,
 ) -> LobbyHostAction {
-    if now < flow.held_until_ns && flow_lobby_request(action) {
+    if flow_held(flow, action, now) {
         // The lobby just refused this network's requests for a while: name the limit again, and
         // Retry takes this request once the wait is over.
         flow.attempt = Requested(action)
@@ -2237,6 +2325,68 @@ pub fn tick_lobby_flow(
         }
     }
     NoLobbyHostAction
+}
+
+/// How long app exit waits for the lobby to take the squad leave.
+pub const EXIT_LEAVE_NS: u64 = 500000000u64
+
+/// On app exit, leaves the squad this process joined so it does not hold a place in it, or in the
+/// network's open squads, until it idles out. A squad request still in flight is answered first,
+/// so a squad joined at the last moment is left too; a leave already in flight is not repeated.
+/// Best effort: the whole exit waits at most `budget_ns`, whatever the lobby does.
+pub fn lobby_flow_exit(
+    mut flow: LobbyFlow,
+    worker: LobbyNetwork,
+    clk: Clock,
+    budget_ns: u64,
+) waits {
+    let deadline = host.mono_ns(clk) + budget_ns
+    if let Some(id) = flow.pending {
+        let enrolling = match flow.attempt {
+            Requested(RequestSquad) | Requested(JoinSquadByCode(_)) => true,
+            Requested(LeaveCurrentSquad) => return,
+            _ => false,
+        }
+        if enrolling {
+            let mut answered = false
+            while !answered && host.mono_ns(clk) < deadline {
+                while let Ok(take reply) = lobby_net_poll(worker) {
+                    let LobbyNetReply(id: reply_id, event: take event) = take reply
+                    if reply_id != id {
+                        continue
+                    }
+                    answered = true
+                    if let SquadUpdated(take roster, take creds) = take event {
+                        flow.model.squad = Some(take roster)
+                        if let Some(take identity) = take creds {
+                            flow.credentials = Some(take identity)
+                        }
+                    }
+                    break
+                }
+                if !answered {
+                    std.clock.sleep_ns(clk, 5000000u64)
+                }
+            }
+        } else {
+            // A wake or room join in flight gives way to the leave.
+            let _ = lobby_net_cancel_wake(worker, id)
+        }
+        flow.pending = None
+    }
+    let Some(take command) = flow_leave_command(flow) else {
+        return
+    }
+    let now = host.mono_ns(clk)
+    if now >= deadline {
+        return
+    }
+    let id = flow.next_request
+    flow.next_request = int.wrapping_add(id, 1u64)
+    if let Ok(SquadLeft) = direct_lobby_event(worker, clk, id, take command, deadline - now) {
+        flow.model.squad = None
+        flow.credentials = None
+    }
 }
 
 /// Call after the UDP handshake has been accepted.
