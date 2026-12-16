@@ -8,6 +8,8 @@
 #   --force                 reinstall even when the installed version matches
 #   --uninstall             remove what this script installed
 #
+# Files you add to or change inside the install are kept: beside it on update, in place on
+# uninstall.
 # macOS (Apple Silicon, macOS 26+): Ramshoot.app in /Applications, or
 # ~/Applications when /Applications is not writable.
 # Linux (x86_64): ~/.local/share/ramshoot, an app launcher entry and icon.
@@ -31,6 +33,7 @@ Installs Ramshoot, or updates an existing install in place.
   --version TAG   install release TAG, such as v0.5.8-alpha (default: latest)
   --force         reinstall even when TAG is already installed
   --uninstall     remove the app, the `ramshoot` command and the launcher entry
+Files you added to or changed in the install are kept, beside it on update.
 EOF
 }
 
@@ -242,6 +245,8 @@ detect_platform() {
             fi
             launcher=$dest/Contents/MacOS/Ramshoot
             version_file=$dest/Contents/Resources/VERSION
+            kept_prefix='Ramshoot kept files'
+            kept_name=Ramshoot
             ;;
         Linux)
             os=linux
@@ -250,15 +255,152 @@ detect_platform() {
             dest=$data_home/ramshoot
             launcher=$dest/ramshoot-client
             version_file=$dest/VERSION
+            kept_prefix=ramshoot-kept-files
+            kept_name=ramshoot
             ;;
     esac
 }
 
+# Refuses a destination the game's updater would see differently: a symbolic link resolves to
+# another folder with another parent, so the two would not share the lock below.
+check_dest() {
+    if [ -L "$dest" ]; then
+        die "$dest is a symbolic link; put the folder it points to in its place, then run this again"
+    fi
+    if [ -e "$dest" ] && [ ! -e "$launcher" ]; then
+        die "$dest exists but is not a Ramshoot install; move it away first"
+    fi
+}
+
+installed_version() {
+    if [ -e "$launcher" ]; then
+        cat "$version_file" 2>/dev/null || echo unknown
+    fi
+}
+
+# newer A B: whether release tag A takes precedence over tag B under SemVer 2.0.0.
+newer() {
+    LC_ALL=C awk -v a="$1" -v b="$2" '
+        function parse(t, core, pre,    i) {
+            if (t !~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/)
+                return 0
+            t = substr(t, 2)
+            i = index(t, "-")
+            split(i ? substr(t, 1, i - 1) : t, core, ".")
+            return 1 + (i ? split(substr(t, i + 1), pre, ".") : 0)
+        }
+        function digits(x) { return x ~ /^[0-9]+$/ }
+        function cmp(x, y) {
+            if (digits(x) && digits(y) && length(x) != length(y))
+                return length(x) < length(y) ? -1 : 1
+            if (digits(x) != digits(y))
+                return digits(x) ? -1 : 1
+            return x < y ? -1 : (x > y)
+        }
+        BEGIN {
+            na = parse(a, ac, ap)
+            nb = parse(b, bc, bp)
+            if (!na || !nb)
+                exit 1
+            for (k = 1; k <= 3; k++)
+                if ((c = cmp(ac[k], bc[k])) != 0)
+                    exit (c > 0 ? 0 : 1)
+            if (na == 1 || nb == 1)
+                exit (na == 1 && nb > 1 ? 0 : 1)
+            for (k = 1; k < na && k < nb; k++)
+                if ((c = cmp(ap[k], bp[k])) != 0)
+                    exit (c > 0 ? 0 : 1)
+            exit (na > nb ? 0 : 1)
+        }'
+}
+
+# Whether to leave the install at version $1 as it is, saying why. Only a release asked for by
+# name may replace a newer one.
+leave_installed() {
+    if [ "$1" = "$tag" ] && [ "$force" = 0 ]; then
+        say "Ramshoot $tag is already installed at $dest"
+    elif [ "$explicit" = 0 ] && [ -n "$1" ] && newer "$1" "$tag"; then
+        say "Ramshoot $1 at $dest is newer than the latest release $tag, so it stays; choose a release with --version"
+    else
+        return 1
+    fi
+}
+
+inode_of() {
+    # shellcheck disable=SC2012 # only the leading inode number is read
+    ls -di "$1" 2>/dev/null | awk '{ print $1 }'
+}
+
+# move_exactly FROM TO renames FROM to the path TO, never into a directory that took TO's place.
+move_exactly() {
+    if [ -e "$2" ] || [ -L "$2" ]; then
+        return 1
+    fi
+    moving=$(inode_of "$1")
+    [ -n "$moving" ] || return 1
+    mv "$1" "$2" || return 1
+    [ "$(inode_of "$2")" = "$moving" ] && return 0
+    if [ "$(inode_of "$2/${1##*/}")" = "$moving" ] && ! mv "$2/${1##*/}" "$1"; then
+        printf 'ramshoot: error: %s went into %s/%s, which appeared meanwhile\n' "$1" "$2" "${1##*/}" >&2
+    fi
+    return 1
+}
+
+# drop_shipped DIR removes from the install at DIR what its release shipped, and nothing else:
+# on Linux each file its SHA256SUMS.txt lists that still holds the listed bytes, on macOS the
+# whole app while its code signature seal verifies. Succeeds when that leaves nothing.
+drop_shipped() {
+    if [ "$os" = macos ]; then
+        if /usr/bin/codesign --verify --deep --strict "$1" >/dev/null 2>&1; then
+            rm -rf "${1:?}"
+        fi
+        [ ! -e "$1" ]
+        return
+    fi
+    sums=$1/SHA256SUMS.txt
+    { [ -f "$sums" ] && [ ! -L "$sums" ]; } || return 1
+    LC_ALL=C awk 'length($0) < 67 || substr($0, 65, 2) != "  " || substr($0, 1, 64) !~ /^[0-9a-f]+$/ { bad = 1 }
+        END { exit bad || NR == 0 }' "$sums" || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        hash=sha256sum
+    else
+        hash='shasum -a 256'
+    fi
+    # shellcheck disable=SC2086 # $hash is a command with its options
+    (cd "$1" && find . -type f ! -path ./SHA256SUMS.txt -exec $hash {} +) |
+        LC_ALL=C awk -v sums="$sums" '
+            BEGIN { while ((getline line < sums) > 0) want[substr(line, 67)] = substr(line, 1, 64) }
+            substr($0, 65, 2) ~ /^ [ *]$/ && substr($0, 67, 2) == "./" {
+                path = substr($0, 69)
+                if (want[path] == substr($0, 1, 64)) print path
+            }' |
+        while IFS= read -r rel; do
+            rm -f "${1:?}/$rel"
+            while case $rel in */*) ;; *) false ;; esac; do
+                rel=${rel%/*}
+                rmdir "$1/$rel" 2>/dev/null || break
+            done
+        done
+    rm -f "${sums:?}"
+    rmdir "$1" 2>/dev/null
+}
+
 uninstall() {
-    if [ -d "$dest" ]; then
-        [ -e "$launcher" ] || die "$dest does not look like a Ramshoot install; remove it by hand"
-        rm -rf "$dest"
-        say "removed $dest"
+    if [ -e "$dest" ]; then
+        parent=$(dirname -- "$dest")
+        lock_parent
+        if [ -e "$parent/.ramshoot-update.journal" ]; then
+            die "the game's last update of $dest is not finished: start Ramshoot once, then run this again"
+        fi
+        check_dest
+        if drop_shipped "$dest"; then
+            say "removed $dest"
+        elif [ -e "$launcher" ]; then
+            say "left $dest in place: it holds files that did not come with Ramshoot; remove it by hand once yours are saved"
+        else
+            say "removed Ramshoot from $dest and kept the files you added or changed there"
+        fi
+        exec 9<&-
     fi
     for dir in "$HOME/.local/bin" /usr/local/bin; do
         if [ -f "$dir/ramshoot" ] && grep -qF "$WRAPPER_MARK" "$dir/ramshoot" 2>/dev/null; then
@@ -302,13 +444,34 @@ lock_parent() {
     die "the game is still updating $dest; run this again once it has finished"
 }
 
-# On any exit before the new version is in place, the previous install goes back.
-finish_install() {
-    if [ -d "$work/old" ] && [ ! -e "$dest" ] && ! mv "$work/old" "$dest"; then
-        printf 'ramshoot: error: your previous install is kept at %s; move it back to %s\n' "$work/old" "$dest" >&2
+# What the previous install held beyond its release stays, beside the new one.
+keep_previous() {
+    if drop_shipped "$work/old"; then
         return
     fi
-    rm -rf "$work"
+    kept=$(mktemp -d "$parent/$kept_prefix.XXXXXX") || return 0
+    if move_exactly "$work/old" "$kept/$kept_name"; then
+        say "kept the files you added to or changed in your previous install at $kept/$kept_name"
+    else
+        rmdir "$kept" 2>/dev/null || true
+    fi
+}
+
+# On any exit the previous install is back in place, or replaced by the new version, or kept
+# and named. The work folder goes only once nothing else is in it.
+finish_install() {
+    rm -rf "${work:?}/x" "${work:?}/${bundle:?}.tar.gz" "${work:?}/SHA256SUMS.txt"
+    if [ "$swapped" = 0 ] && [ -e "$work/old" ]; then
+        move_exactly "$work/old" "$dest" || true
+    fi
+    if [ -e "$work/old" ]; then
+        if [ "$swapped" = 0 ]; then
+            printf 'ramshoot: error: your previous install is kept at %s; move it back to %s\n' "$work/old" "$dest" >&2
+        else
+            printf 'ramshoot: your previous install is kept at %s\n' "$work/old" >&2
+        fi
+    fi
+    rmdir "$work" 2>/dev/null || true
 }
 
 main() {
@@ -328,6 +491,7 @@ main() {
     done
 
     detect_platform
+    check_dest
     if [ "$action" = uninstall ]; then
         uninstall
         return
@@ -335,30 +499,25 @@ main() {
     command -v curl >/dev/null 2>&1 || die "curl is required"
     command -v tar >/dev/null 2>&1 || die "tar is required"
 
+    explicit=1
     if [ -z "$tag" ]; then
+        explicit=0
         tag=$(latest_tag)
     fi
     valid_tag "$tag" || die "not a release tag: $tag"
 
-    current=
-    if [ -e "$launcher" ]; then
-        current=$(cat "$version_file" 2>/dev/null || echo unknown)
-    fi
-    if [ "$current" = "$tag" ] && [ "$force" = 0 ]; then
-        say "Ramshoot $tag is already installed at $dest"
-    else
-        if [ -n "$current" ]; then
-            say "updating Ramshoot $current -> $tag"
+    seen=$(installed_version)
+    if ! leave_installed "$seen"; then
+        if [ -n "$seen" ]; then
+            say "updating Ramshoot $seen -> $tag"
         else
             say "installing Ramshoot $tag"
-        fi
-        if [ -e "$dest" ] && [ ! -e "$launcher" ]; then
-            die "$dest exists but is not a Ramshoot install; move it away first"
         fi
         parent=$(dirname -- "$dest")
         mkdir -p "$parent"
         # Stage next to the destination so the final swap is a rename.
         work=$(mktemp -d "$parent/.ramshoot-install.XXXXXX")
+        swapped=0
         trap finish_install EXIT
         trap 'exit 130' INT TERM
 
@@ -389,20 +548,22 @@ main() {
         if [ -e "$parent/.ramshoot-update.journal" ]; then
             die "the game's last update of $dest is not finished: start Ramshoot once, then run this again"
         fi
-        if [ -e "$dest" ] && [ ! -e "$launcher" ]; then
-            die "$dest exists but is not a Ramshoot install; move it away first"
-        fi
-        current=
-        if [ -e "$launcher" ]; then
-            current=$(cat "$version_file" 2>/dev/null || echo unknown)
-        fi
-        if [ "$current" = "$tag" ] && [ "$force" = 0 ]; then
-            say "Ramshoot $tag is already installed at $dest"
+        check_dest
+        current=$(installed_version)
+        if leave_installed "$current"; then
+            :
+        elif [ "$current" != "$seen" ] && newer "$current" "$tag"; then
+            die "Ramshoot $current was installed at $dest while this waited; run this again to replace it with $tag"
         else
             if [ -e "$dest" ]; then
-                mv "$dest" "$work/old"
+                move_exactly "$dest" "$work/old" || die "could not move $dest aside"
             fi
-            mv "$new" "$dest" || die "could not move Ramshoot $tag into $dest"
+            move_exactly "$new" "$dest" || die "could not move Ramshoot $tag into $dest"
+            swapped=1
+            exec 9<&-
+            if [ -e "$work/old" ]; then
+                keep_previous
+            fi
         fi
         finish_install
         trap - EXIT
