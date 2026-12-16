@@ -115,7 +115,7 @@ type RoomDriver {
     ports_in_use: List[bool],
     next_generation: u64,
     next_sweep: Option[u64],
-    create_sources: netcode.admission.Admission,
+    create_sources: RateGate,
     // Wakes the process's idle shutdown while a room has humans or holds.
     activity: Sender[()],
     // Counts explicit card-0 fallbacks when a room rotated without a locked ballot result.
@@ -128,7 +128,7 @@ fn new_room_driver(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-    take create_sources: netcode.admission.Admission,
+    take create_sources: RateGate,
     take activity: Sender[()],
 ) -> RoomDriver {
     let mut ports_in_use: List[bool] = list.with_capacity(list.len(config.ports))
@@ -548,7 +548,7 @@ fn allocate_room_on_port(
         Ok(Committed(_)) => {},
         Ok(Aborted(aborted)) => {
             return match aborted.value {
-                CreatorRooms => Ok(RateLimited),
+                CreatorRooms => Ok(held_limit(ActiveRooms)),
                 _ => Error(Storage),
             }
         },
@@ -670,11 +670,17 @@ type RoomCaller {
 
 // Takes a seat in a ready room: the owner installs the hold, then the lobby signs a ticket for
 // that hold with the room's own key. A full room answers RoomFull with its code.
+//
+// A join spends one mint token, when it takes its hold: the Bind answer is paid, and the first
+// bound request to reach that hold again completes the join it paid for. Any other request that
+// reaches a hold pays again, and one the address cannot pay for gives its reservation back.
 fn seat_in_room(
     mut driver: RoomDriver,
     at: u64,
     join: RoomJoin,
     caller: RoomCaller,
+    mut mint: RateGate,
+    now_ns: u64,
 ) -> Result[LobbyReply, fleet_control.SquadError] waits {
     if option.is_none(driver.hosts[at].placement)
         || option.is_some(driver.hosts[at].ended_since_ms) {
@@ -694,14 +700,21 @@ fn seat_in_room(
     ) {
         Some(Held(held)) => held,
         Some(SeatsFull) => return Ok(RoomFull(clone(driver.hosts[at].code))),
-        Some(SourceHoldsFull) => return Ok(RateLimited),
+        Some(SourceHoldsFull) => return Ok(held_limit(PendingJoins)),
         None => return Error(Storage),
+    }
+    let bound = join.match_id == Some(driver.hosts[at].match_id)
+    if !bound || held.issued != 2u16 {
+        if let Some(limited) = gate_admit(mut mint, caller.source, now_ns) {
+            let _ = channel.try_send(driver.hosts[at].seats, server.Release(held.reservation))
+            return Ok(RateLimited(limited))
+        }
     }
     // The room's published counts lag the hold by up to a second; a fresh hold restarts its
     // empty grace so retirement never takes a seat just promised.
     driver.hosts[at].empty_since = None
     // The hold is keyed by the join's claim, so the retry bound to this match reaches it again.
-    if join.match_id != Some(driver.hosts[at].match_id) {
+    if !bound {
         return Ok(Bind(clone(driver.hosts[at].code), driver.hosts[at].match_id))
     }
     let room = view driver.hosts[at]
@@ -749,9 +762,11 @@ fn join_named_room(
     code: String,
     join: RoomJoin,
     caller: RoomCaller,
+    mut mint: RateGate,
+    now_ns: u64,
 ) -> Result[LobbyReply, fleet_control.SquadError] waits {
     if let Some(at) = find_host(driver, code) {
-        return seat_in_room(mut driver, at, join, caller)
+        return seat_in_room(mut driver, at, join, caller, mut mint, now_ns)
     }
     if let Some(reason) = take_named_failure(mut driver, code) {
         return Ok(RoomOpenFailed(clone(code), take reason))
@@ -785,14 +800,15 @@ fn create_room(
     if !fleet_control.valid_room_settings(settings) {
         return Error(InvalidArg)
     }
-    if !check_netcode(driver.create_sources, caller.source, now_ns) {
-        return Ok(RateLimited)
+    if let Some(limited) = gate_check(driver.create_sources, caller.source, now_ns) {
+        return Ok(RateLimited(limited))
     }
     let now_ms = now_ns / 1000000u64
     sweep_rooms(mut driver, mut db, tables, now_ms)
     let code = mint_room_code(driver)
     let mut creator = string.new()
     net.push_ip(mut creator, caller.source)
+    reclaim_idle_room(mut driver, mut db, tables, creator, now_ms)
     let answer = allocate_room(
         mut driver,
         mut db,
@@ -805,9 +821,56 @@ fn create_room(
         caller.wall_ms,
     )
     if let Ok(Provisioning(_, _)) = answer {
-        let _ = admit_netcode(mut driver.create_sources, caller.source, now_ns)
+        let _ = gate_admit(mut driver.create_sources, caller.source, now_ns)
     }
     answer
+}
+
+// An address at its named-room limit that opens another retires its oldest own room that has sat
+// empty, with no seat held, for the grace floor, rather than wait out the whole empty grace: a
+// player who leaves a room and makes a new one wants the new one. The limit still holds, and a
+// room anyone is in or has a seat promised in is never taken.
+fn reclaim_idle_room(
+    mut driver: RoomDriver,
+    mut db: store.Db,
+    tables: LobbyTables,
+    creator: String,
+    now_ms: u64,
+) waits {
+    let mut owned = 0u64
+    let mut idle: Option[u64] = None
+    for at in 0u64 .. list.len(driver.hosts) {
+        let room = view driver.hosts[at]
+        if room.class != Named || room.creator != creator {
+            continue
+        }
+        owned += 1u64
+        if idle != None || option.is_none(room.placement) || option.is_some(room.ended_since_ms) {
+            continue
+        }
+        if let Some(since) = room.empty_since {
+            if now_ms >= since + ROOM_GRACE_FLOOR_MS {
+                idle = Some(at)
+            }
+        }
+    }
+    if owned < fleet_control.LIVE_ROOMS_PER_CREATOR {
+        return
+    }
+    let Some(at) = idle else {
+        return
+    }
+    let RoomHost(
+        code: take code,
+        generation,
+        port,
+        task: take worker,
+        stop: take stop,
+        ..,
+    ) = list.remove(mut driver.hosts, at)
+    let _ = channel.try_send(stop, ())
+    let _ = std.task.join(take worker)
+    release_room(mut driver, mut db, tables, code, generation, port)
 }
 
 // One listed room as the server list shows it.
@@ -867,8 +930,10 @@ fn join_public_room(
     tables: LobbyTables,
     join: RoomJoin,
     caller: RoomCaller,
-    now_ms: u64,
+    mut mint: RateGate,
+    now_ns: u64,
 ) -> Result[LobbyReply, fleet_control.SquadError] waits {
+    let now_ms = now_ns / 1000000u64
     // A join bound to a public room asks that room first, so it converges on the hold its unbound
     // attempt took instead of moving to a room that freed a seat meanwhile.
     let mut bound = list.len(driver.hosts)
@@ -879,7 +944,7 @@ fn join_public_room(
         }
     }
     if bound < list.len(driver.hosts) {
-        match seat_in_room(mut driver, bound, join, caller) {
+        match seat_in_room(mut driver, bound, join, caller, mut mint, now_ns) {
             Ok(RoomFull(_)) => {},
             answer => return answer,
         }
@@ -896,7 +961,7 @@ fn join_public_room(
             }
             continue
         }
-        match seat_in_room(mut driver, at, join, caller) {
+        match seat_in_room(mut driver, at, join, caller, mut mint, now_ns) {
             Ok(RoomFull(_)) => {},
             answer => return answer,
         }
@@ -924,10 +989,30 @@ fn join_public_room(
     )
 }
 
-// One room join from the lobby inbox. A join that reaches a room's seats spends the mint budget
-// of its address, so polling a starting room does not; a named join that finds its room full or
-// names a reserved code spends the failed-join budget. An address out of either budget is refused
-// before it reaches a room.
+// Whether a join is bound to the match of the room it names, so it may be completing a join it
+// already paid for. Only a caller that knows the room's code and its match gets past the budget
+// checks this way, and the room still charges every request but that completion.
+fn completes_bound_join(driver: RoomDriver, join: RoomJoin) -> bool {
+    let Some(match_id) = join.match_id else {
+        return false
+    }
+    for room in driver.hosts {
+        let named = match join.code {
+            Some(code) => room.class == Named && room.code == code,
+            None => room.class == Public,
+        }
+        if named && room.match_id == match_id {
+            return true
+        }
+    }
+    false
+}
+
+// One room join from the lobby inbox. A join spends one mint token when it takes its seat hold
+// (see seat_in_room), so polling a starting room or finding every room full does not; a named
+// join that finds its room full or names a code no room has spends the failed-join budget. A join
+// out of either budget is refused before it reaches a room, unless it is bound to the match of the
+// room it names: that one may be completing a join it paid for, so the room decides.
 fn serve_room_join(
     mut driver: RoomDriver,
     mut db: store.Db,
@@ -935,35 +1020,40 @@ fn serve_room_join(
     take join: RoomJoin,
     caller: RoomCaller,
     now_ns: u64,
-    mut mint_sources: netcode.admission.Admission,
-    mut join_sources: netcode.admission.Admission,
+    mut mint_sources: RateGate,
+    mut join_sources: RateGate,
 ) -> Result[LobbyReply, fleet_control.SquadError] waits {
-    if !check_netcode(mint_sources, caller.source, now_ns) {
-        return Ok(RateLimited)
+    sweep_rooms(mut driver, mut db, tables, now_ns / 1000000u64)
+    let checked = !completes_bound_join(driver, join)
+    if checked {
+        if let Some(limited) = gate_check(mint_sources, caller.source, now_ns) {
+            return Ok(RateLimited(limited))
+        }
     }
-    let now_ms = now_ns / 1000000u64
-    sweep_rooms(mut driver, mut db, tables, now_ms)
-    let answer = match join.code {
-        None => join_public_room(mut driver, mut db, tables, join, caller, now_ms),
+    match join.code {
+        None => join_public_room(
+            mut driver,
+            mut db,
+            tables,
+            join,
+            caller,
+            mut mint_sources,
+            now_ns,
+        ),
         Some(code) => {
-            if !check_netcode(join_sources, caller.source, now_ns) {
-                return Ok(RateLimited)
+            if checked {
+                if let Some(limited) = gate_check(join_sources, caller.source, now_ns) {
+                    return Ok(RateLimited(limited))
+                }
             }
-            let named = join_named_room(mut driver, code, join, caller)
+            let named = join_named_room(mut driver, code, join, caller, mut mint_sources, now_ns)
             match named {
                 Ok(RoomFull(_)) | Error(NotFound) => {
-                    let _ = admit_netcode(mut join_sources, caller.source, now_ns)
+                    let _ = gate_admit(mut join_sources, caller.source, now_ns)
                 },
                 _ => {},
             }
             named
         },
     }
-    match answer {
-        Ok(Seat(_)) | Ok(Bind(_, _)) | Ok(RoomFull(_)) => {
-            let _ = admit_netcode(mut mint_sources, caller.source, now_ns)
-        },
-        _ => {},
-    }
-    answer
 }

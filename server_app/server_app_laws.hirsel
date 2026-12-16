@@ -391,6 +391,27 @@ fn law_has(value: String, needle: String) -> bool {
     option.is_some(std.string.find(value, 0u64, needle))
 }
 
+// A 429 every client still reads as RateLimited, naming the limit that refused it, with a retry
+// hint exactly when that limit refills on a clock.
+fn law_limited(status: u16, body: String, reason: String, retry_ms: Option[u64]) -> bool {
+    let Ok(fields) = lobby_fields(body) else {
+        return false
+    }
+    let Ok(error) = required_field(fields, "error", read_json_string) else {
+        return false
+    }
+    let Ok(why) = required_field(fields, "reason", read_json_string) else {
+        return false
+    }
+    if status != 429u16 || error != "RateLimited" || why != reason {
+        return false
+    }
+    match retry_ms {
+        Some(ms) => law_raw(fields, "retry_ms") == "\(ms)",
+        None => option.is_none(map.get(fields, "retry_ms")),
+    }
+}
+
 fn law_text(fields: LobbyFields, name: String) -> String {
     result.unwrap(required_field(fields, name, read_json_string))
 }
@@ -545,7 +566,7 @@ fn law_ticket_mints_are_rate_limited_per_client_address(
         }
     }
     let over = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets", body)?
-    if !(over.status == 429u16 && law_has(over.body, "RateLimited")) {
+    if !law_limited(over.status, over.body, "Mint", Some(2000u64)) {
         return Error("one address minted past its burst")
     }
     // Loopback is not Fly's proxy, so a forged Fly-Client-IP must not buy a fresh bucket.
@@ -559,7 +580,8 @@ fn law_ticket_mints_are_rate_limited_per_client_address(
         body,
         32768u64,
     )?
-    if !(spoofed.status == 429u16) {
+    let spoofed_body = result.unwrap(string.from_utf8(clone(spoofed.body)))
+    if !law_limited(spoofed.status, spoofed_body, "Mint", Some(2000u64)) {
         return Error("a forged Fly-Client-IP reset the mint limit")
     }
     law_stop(take http)
@@ -923,7 +945,7 @@ fn law_squad_create_burst_survives_leave(
         "/api/v1/squads",
         LAW_SQUAD_CREATE,
     )?
-    assert(limited.status == 429u16 && limited.body == "{\"error\":\"RateLimited\"}")
+    assert(law_limited(limited.status, limited.body, "Create", Some(60000u64)))
     let other = law_proxy_op(
         network,
         clk,
@@ -1006,7 +1028,7 @@ fn law_squad_join_code_budget(
         law_squad_api_path(invite, ""),
         "",
     )?
-    assert(read.status == 429u16 && read.body == "{\"error\":\"RateLimited\"}")
+    assert(law_limited(read.status, read.body, "Invite", Some(30000u64)))
     let mut valid = string.from(
         "{\"player_id\":\"mate\",\"name\":\"Mate\",\"class_id\":1,\"weapon_id\":1,",
     )
@@ -1021,7 +1043,7 @@ fn law_squad_join_code_budget(
         "/api/v1/squads/join",
         valid,
     )?
-    assert(limited.status == 429u16 && limited.body == "{\"error\":\"RateLimited\"}")
+    assert(law_limited(limited.status, limited.body, "Join", Some(30000u64)))
     // The rate-limited join must leave the target squad untouched.
     let untouched = law_proxy_op(
         network,
@@ -1078,7 +1100,7 @@ fn law_squad_join_code_budget(
         "/api/v1/squads/join",
         valid,
     )?
-    assert(now_limited.status == 429u16 && now_limited.body == "{\"error\":\"RateLimited\"}")
+    assert(law_limited(now_limited.status, now_limited.body, "Join", Some(30000u64)))
     law_stop(take http)
     Ok(())
 }
@@ -1157,16 +1179,20 @@ fn law_live_squad_limit_follows_creator(
         LAW_SQUAD_CREATE,
     )?
     assert(second.status == 200u16)
-    let third = law_proxy_op(
-        network,
-        clk,
-        http.addr,
-        "192.0.2.1",
-        "POST",
-        "/api/v1/squads",
-        LAW_SQUAD_CREATE,
-    )?
-    assert(third.status == 429u16 && third.body == "{\"error\":\"RateLimited\"}")
+    // An address at its squad limit is told so, as often as it asks, without spending the create
+    // budget it needs once a squad of its own ends.
+    for _ in 0u64 .. 3u64 {
+        let third = law_proxy_op(
+            network,
+            clk,
+            http.addr,
+            "192.0.2.1",
+            "POST",
+            "/api/v1/squads",
+            LAW_SQUAD_CREATE,
+        )?
+        assert(law_limited(third.status, third.body, "ActiveSquads", None))
+    }
     let other = law_proxy_op(
         network,
         clk,
@@ -1197,7 +1223,7 @@ fn law_live_squad_limit_follows_creator(
         "/api/v1/squads",
         LAW_SQUAD_CREATE,
     )?
-    assert(mapped.status == 429u16 && mapped.body == "{\"error\":\"RateLimited\"}")
+    assert(law_limited(mapped.status, mapped.body, "ActiveSquads", None))
     let left = law_proxy_op(
         network,
         clk,
@@ -1218,6 +1244,94 @@ fn law_live_squad_limit_follows_creator(
         LAW_SQUAD_CREATE,
     )?
     assert(replacement.status == 200u16)
+    law_stop(take http)
+    Ok(())
+}
+
+// A squad counts against the address of its leader: when the creator leaves a squad that lives on
+// under a member from another address, the creator's address has both its squads again and the
+// new leader's address carries the squad.
+@test
+fn law_squad_counts_against_its_leaders_address(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let http = law_http_with_proxy(
+        network,
+        clk,
+        rnd,
+        tasks,
+        err,
+        b"leader-lease",
+        law_loopback_proxy,
+    )?
+    let created = law_proxy_op(
+        network,
+        clk,
+        http.addr,
+        "192.0.2.1",
+        "POST",
+        "/api/v1/squads",
+        LAW_SQUAD_CREATE,
+    )?
+    let fields = result.unwrap(lobby_fields(created.body))
+    let code = law_text(fields, "invite_code")
+    let mut join = string.from(
+        "{\"player_id\":\"mate\",\"name\":\"Mate\",\"class_id\":1,\"weapon_id\":1,",
+    )
+    json_text(mut join, "invite_code", code)
+    string.push(mut join, "}")
+    let joined = law_proxy_op(
+        network,
+        clk,
+        http.addr,
+        "192.0.2.3",
+        "POST",
+        "/api/v1/squads/join",
+        join,
+    )?
+    assert(joined.status == 200u16)
+    let left = law_proxy_op(
+        network,
+        clk,
+        http.addr,
+        "192.0.2.1",
+        "POST",
+        law_squad_api_path(code, "/leave"),
+        law_member_json("player_id", "lead", law_text(fields, "member_token"), ""),
+    )?
+    assert(left.status == 200u16)
+    for (source, allowed) in [("192.0.2.1", 2u64), ("192.0.2.3", 1u64)] {
+        for _ in 0u64 .. allowed {
+            let mine = law_proxy_op(
+                network,
+                clk,
+                http.addr,
+                source,
+                "POST",
+                "/api/v1/squads",
+                LAW_SQUAD_CREATE,
+            )?
+            if mine.status != 200u16 {
+                return Error("a squad its creator left still counted against the creator")
+            }
+        }
+        let over = law_proxy_op(
+            network,
+            clk,
+            http.addr,
+            source,
+            "POST",
+            "/api/v1/squads",
+            LAW_SQUAD_CREATE,
+        )?
+        if !law_limited(over.status, over.body, "ActiveSquads", None) {
+            return Error("an address passed its squad limit")
+        }
+    }
     law_stop(take http)
     Ok(())
 }
@@ -2232,7 +2346,7 @@ fn law_retired_room_reopens_as_a_new_owner(
             "/api/v1/rooms",
             law_room_body(Some(clone(solo)), "farm", None),
         )?
-        if reply.status == 429u16 {
+        if law_limited(reply.status, reply.body, "Mint", Some(2000u64)) {
             limited = true
             break
         }
@@ -2258,6 +2372,223 @@ fn law_retired_room_reopens_as_a_new_owner(
         || law_number(result.unwrap(lobby_fields(bound_body)), "match_id")
             != renewed.ticket.match_id {
         return Error("a join bound to the retired owner's match was granted a seat at the new one")
+    }
+    Ok(())
+}
+
+// A room join spends one mint token: the unbound ask that takes the hold pays, and the request
+// bound to that hold completes the join it paid for, so an address with one token left still gets
+// its seat. Reaching the hold again pays again, and an address out of tokens hears when the next
+// one comes.
+@test
+fn law_last_mint_token_completes_a_room_join(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let http = law_room_lobby(
+        network,
+        clk,
+        rnd,
+        tasks,
+        err,
+        b"last-mint-fixture",
+        [0u16],
+        ROOM_EMPTY_GRACE_MS,
+    )?
+    let code = law_created_code(
+        law_create_room(network, clk, http.addr, "203.0.113.30", "Mint_Room", false, 30u64, 0u64)?,
+    )?
+    let spend = law_room_body(Some(clone(code)), "spender", None)
+    let (first, _) = law_join_room(network, clk, http.addr, "203.0.113.31", spend)?
+    // Fifteen unbound asks reach one hold and spend fifteen of the address's sixteen tokens. A
+    // reserve the match misses answers LobbyUnavailable and spends nothing.
+    let mut binds = 1u64
+    for _ in 0u64 .. 64u64 {
+        if binds == 15u64 {
+            break
+        }
+        let reply = law_proxy_op(
+            network,
+            clk,
+            http.addr,
+            "203.0.113.31",
+            "POST",
+            "/api/v1/rooms",
+            spend,
+        )?
+        if reply.status == 202u16 && law_has(reply.body, "\"state\":\"bind\"") {
+            binds += 1u64
+        } else if reply.status != 503u16 {
+            law_stop(take http)
+            return Error("an unbound room join inside the mint budget was refused")
+        }
+    }
+    let last = law_room_seat(
+        network,
+        clk,
+        rnd,
+        http.addr,
+        "203.0.113.31",
+        Some(clone(code)),
+        "last",
+    )
+    let Ok(Ok(take seat)) = last else {
+        law_stop(take http)
+        return Error("a room join with one mint token left did not complete")
+    }
+    let (
+        _,
+        take seed,
+    ) = fleet_control.new_grant_recipient(
+        rnd,
+        fleet_control.GRANT_NATIVE,
+        seat.ticket.match_id,
+        0u64,
+        "last",
+    )?
+    let rebound = law_room_body(Some(clone(code)), "last", Some((seat.ticket.match_id, seed)))
+    let mut again = law_proxy_op(
+        network,
+        clk,
+        http.addr,
+        "203.0.113.31",
+        "POST",
+        "/api/v1/rooms",
+        rebound,
+    )?
+    for _ in 0u64 .. 16u64 {
+        if again.status != 503u16 {
+            break
+        }
+        again = law_proxy_op(
+            network,
+            clk,
+            http.addr,
+            "203.0.113.31",
+            "POST",
+            "/api/v1/rooms",
+            rebound,
+        )?
+    }
+    let fresh = law_proxy_op(
+        network,
+        clk,
+        http.addr,
+        "203.0.113.31",
+        "POST",
+        "/api/v1/rooms",
+        law_room_body(Some(clone(code)), "fresh", None),
+    )?
+    law_stop(take http)
+    if first != 202u16 || binds != 15u64 {
+        return Error("unbound room joins did not each take the one hold")
+    }
+    if !law_limited(again.status, again.body, "Mint", Some(2000u64))
+        || !law_limited(fresh.status, fresh.body, "Mint", Some(2000u64)) {
+        return Error("an address out of mint tokens reached a room seat")
+    }
+    Ok(())
+}
+
+// An address at its named-room limit that makes another room retires its oldest own room left
+// empty past the grace floor, so leaving a room and making a new one works.
+// The limit still holds, and a room with a seat promised is never taken.
+@test
+fn law_room_creator_at_its_limit_reclaims_an_idle_room(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let http = law_room_lobby(
+        network,
+        clk,
+        rnd,
+        tasks,
+        err,
+        b"reclaim-room-fixture",
+        // A free port for every room the creator asks for, so the creator limit is what answers.
+        [0u16, 0u16, 0u16],
+        ROOM_EMPTY_GRACE_MS,
+    )?
+    let creator = "203.0.113.40"
+    let first = law_created_code(
+        law_create_room(network, clk, http.addr, creator, "Left_Room", true, 8u64, 0u64)?,
+    )?
+    let second = law_created_code(
+        law_create_room(network, clk, http.addr, creator, "Kept_Room", true, 8u64, 0u64)?,
+    )?
+    let mut up = false
+    for _ in 0u64 .. 200u64 {
+        let servers = law_proxy_op(
+            network,
+            clk,
+            http.addr,
+            "203.0.113.41",
+            "GET",
+            "/api/v1/servers",
+            "",
+        )?
+        if law_has(servers.body, law_room_field(first))
+            && law_has(servers.body, law_room_field(second)) {
+            up = true
+            break
+        }
+        law_pause(clk, 50u64)
+    }
+    if !up {
+        law_stop(take http)
+        return Error("the created rooms never opened")
+    }
+    // Both rooms sit empty past the 3 s floor; the lobby sweeps about once a second.
+    law_pause(clk, 5000u64)
+    let (
+        held,
+        _,
+    ) = law_join_room(
+        network,
+        clk,
+        http.addr,
+        "203.0.113.41",
+        law_room_body(Some(clone(second)), "guest", None),
+    )?
+    let third = law_create_room(network, clk, http.addr, creator, "New_Room", true, 8u64, 0u64)?
+    let over = law_create_room(network, clk, http.addr, creator, "Over_Room", true, 8u64, 0u64)?
+    let gone = law_proxy_op(
+        network,
+        clk,
+        http.addr,
+        "203.0.113.42",
+        "POST",
+        "/api/v1/rooms",
+        law_room_body(Some(clone(first)), "late", None),
+    )?
+    let (
+        kept,
+        _,
+    ) = law_join_room(
+        network,
+        clk,
+        http.addr,
+        "203.0.113.42",
+        law_room_body(Some(clone(second)), "late", None),
+    )?
+    law_stop(take http)
+    if held != 202u16 || kept != 202u16 {
+        return Error("the room with a promised seat did not stay open")
+    }
+    if option.is_none(result.ok(law_created_code(third))) {
+        return Error("an address at its room limit could not replace a room it left empty")
+    }
+    if !law_limited(over.status, over.body, "ActiveRooms", None) {
+        return Error("an address passed its room limit, or a room with a promised seat was taken")
+    }
+    if gone.status != 404u16 {
+        return Error("the reclaim did not retire the oldest idle room")
     }
     Ok(())
 }
@@ -2376,15 +2707,29 @@ fn law_room_rotates_after_15s_with_bots_and_zero_port_leaks(
     let now_ns = host.mono_ns(clk)
     let Ok(
         take create_limiter,
-    ) = new_admission(
+    ) = new_gate(
         CREATE_RATE,
         CREATE_AGGREGATE_BURST,
         CREATE_AGGREGATE_INTERVAL_MS,
+        CreateBudget,
         rnd,
         now_ns,
     ) else {
         return Error("could not create room admission limiter")
     }
+    let Ok(
+        take mint_limiter,
+    ) = new_gate(
+        MINT_RATE,
+        MINT_AGGREGATE_BURST,
+        MINT_AGGREGATE_INTERVAL_MS,
+        MintBudget,
+        rnd,
+        now_ns,
+    ) else {
+        return Error("could not create room mint limiter")
+    }
+    let mut mint = take mint_limiter
     let (take activity_tx, take _activity_rx): (Sender[()], Receiver[()]) = channel.new(4u64)
     let mut telemetry: List[Latest[Option[MatchSnapshot]]] = list.new()
     list.push(mut telemetry, latest.new(arc.new(None)))
@@ -2504,6 +2849,8 @@ fn law_room_rotates_after_15s_with_bots_and_zero_port_leaks(
                 class_id: 0u8,
             ),
             caller,
+            mut mint,
+            now_ns,
         )
         let Ok(Provisioning(_, _)) = early else {
             return Error("early rejoin during 15 s ceremony must answer Provisioning")
@@ -2644,10 +2991,11 @@ fn law_room_consumes_locked_ballot_winner_seed_and_card0_fallback(
     let now_ns = host.mono_ns(clk)
     let Ok(
         take create_limiter,
-    ) = new_admission(
+    ) = new_gate(
         CREATE_RATE,
         CREATE_AGGREGATE_BURST,
         CREATE_AGGREGATE_INTERVAL_MS,
+        CreateBudget,
         rnd,
         now_ns,
     ) else {

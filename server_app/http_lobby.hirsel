@@ -27,6 +27,43 @@ const INVITE_AGGREGATE_INTERVAL_MS: u64 = 125u64
 
 const RATE_SOURCES_MAX: u64 = 4096u64
 
+// Why the lobby refused an address. The four budgets refill on a clock, so their refusals carry
+// a retry hint; the rest wait on something the address holds ending, which the lobby cannot time.
+// The create budget is spent by squad and room creates.
+type LimitReason: send =
+    CreateBudget
+    // Squad reads and edits that named a code no squad has.
+    | InviteBudget
+    // Squad and room joins by a code that found no squad or room, or a full room.
+    | JoinBudget
+    // Tickets and room seats.
+    | MintBudget
+    // The address keeps its most named rooms open.
+    | ActiveRooms
+    // The address leads its most squads.
+    | ActiveSquads
+    // The address holds its most seats not yet joined in that match.
+    | PendingJoins
+
+type Limited: send {
+    reason: LimitReason,
+    // When a refused budget next refills for this address, at the latest; None when no clock
+    // frees what the address holds.
+    retry_ms: Option[u64],
+}
+
+fn held_limit(reason: LimitReason) -> LobbyReply {
+    RateLimited(Limited(reason: reason, retry_ms: None))
+}
+
+// One per-address budget, with what its refusals tell the caller.
+type RateGate {
+    sources: netcode.admission.Admission,
+    policy: RatePolicy,
+    aggregate_interval_ms: u64,
+    reason: LimitReason,
+}
+
 type MemberEdit: send =
     Ready(bool)
     | Loadout(u8, u8, Option[bool])
@@ -59,7 +96,7 @@ type LobbyReply: send =
     Snapshot(fleet_control.SquadRecord, Option[LobbyTicket])
     | Ticket(LobbyTicket)
     | Left
-    | RateLimited
+    | RateLimited(Limited)
     | Seat(RoomSeat)
     // The room is starting; ask again shortly, bound to its match.
     | Provisioning(String, u64)
@@ -235,26 +272,35 @@ fn lobby_transaction(
             let mut creator = string.new()
             net.push_ip(mut creator, input.source)
             if !creator_has_room(tx, input.tables, creator)? {
-                return Ok(RateLimited)
+                return Ok(held_limit(ActiveSquads))
             }
+            let leader = clone(req.member.player_id)
             let rec = fleet_control.create_squad(mut tx, h, caller, take req)?
             store.put(
                 mut tx,
                 input.tables.leases,
                 rec.squad_id,
-                SquadLease(creator: take creator, due_ms: input.due_ms),
+                SquadLease(
+                    creator: clone(creator),
+                    due_ms: input.due_ms,
+                    members: [LeaseMember(player: take leader, address: take creator)],
+                ),
             )
                 ?=> fleet_control.storage_error
             Ok(Snapshot(take rec, None))
         },
         JoinCode(take req) => {
+            let player = clone(req.member.player_id)
             let rec = fleet_control.join_squad_by_code(mut tx, h, caller, take req)?
             refresh_lease(mut tx, input.tables, rec.squad_id, input.due_ms)?
+            let mut address = string.new()
+            net.push_ip(mut address, input.source)
+            lease_join(mut tx, input.tables, rec.squad_id, take player, take address)?
             Ok(Snapshot(take rec, None))
         },
-        Read(ref) => Ok(Snapshot(fleet_control.squad_by_ref(tx, h, ref, now_ms)?, None)),
+        Read(ref) => Ok(Snapshot(fleet_control.squad_by_ref(tx, h, ref)?, None)),
         Edit(ref, take player, take token, edit) => {
-            let rec = fleet_control.squad_by_ref(tx, h, ref, now_ms)?
+            let rec = fleet_control.squad_by_ref(tx, h, ref)?
             let member = fleet_control.MemberAccess(
                 squad_id: rec.squad_id,
                 player_id: take player,
@@ -319,20 +365,20 @@ fn lobby_transaction(
                     Ok(Snapshot(take r, Some(take ticket)))
                 },
                 Leave => {
+                    let player = clone(member.player_id)
                     fleet_control.leave_squad(mut tx, h, caller, take member)?
-                    if list.len(rec.members) == 1u64 {
-                        let _ = store.delete(mut tx, input.tables.leases, rec.squad_id)
-                            ?=> fleet_control.storage_error
-                    }
+                    lease_depart(mut tx, input.tables, rec.squad_id, take player)?
                     Ok(Left)
                 },
                 Kick(take player_id) => {
+                    let kicked = clone(player_id)
                     fleet_control.kick_squad_member(
                         mut tx,
                         h,
                         caller,
                         fleet_control.KickReq(leader: take member, player_id: take player_id),
                     )?
+                    lease_depart(mut tx, input.tables, rec.squad_id, take kicked)?
                     Ok(Left)
                 },
             }
@@ -424,7 +470,7 @@ fn lobby_authorize(mut tx: store.Tx, input: LobbyCheck) -> Result[(), fleet_cont
             if target != input.match_id {
                 return Error(NotFound)
             }
-            let rec = fleet_control.squad_by_ref(tx, h, ref, input.now_ms)?
+            let rec = fleet_control.squad_by_ref(tx, h, ref)?
             let _ = fleet_control.authorize_member(
                 tx,
                 h,
@@ -443,13 +489,14 @@ fn lobby_authorize(mut tx: store.Tx, input: LobbyCheck) -> Result[(), fleet_cont
     }
 }
 
-fn new_admission(
+fn new_gate(
     policy: RatePolicy,
     aggregate_burst: u64,
     aggregate_interval_ms: u64,
+    reason: LimitReason,
     rnd: Random,
     now_ns: u64,
-) -> Result[netcode.admission.Admission, String] {
+) -> Result[RateGate, String] {
     let mut hash_key: Bytes = list.with_capacity(16u64)
     host.random(rnd, mut hash_key)
     let limits = netcode.admission.Limits(
@@ -465,26 +512,43 @@ fn new_admission(
         list.word_be(hash_key, 8u64),
         now_ns,
     ) {
-        Ok(take limiter) => Ok(take limiter),
+        Ok(
+            take limiter,
+        ) => Ok(RateGate(
+            sources: take limiter,
+            policy: policy,
+            aggregate_interval_ms: aggregate_interval_ms,
+            reason: reason,
+        )),
         Error(_) => Error("could not initialize lobby admission limiter"),
     }
 }
 
-fn check_netcode(limiter: netcode.admission.Admission, source: Ip, now_ns: u64) -> bool noalloc {
-    match netcode.admission.check(limiter, source, now_ns) {
-        Ok(()) => true,
-        Error(_) => false,
+// The latest a refused address can expect a token: its own bucket refills one per interval, the
+// shared bucket one per aggregate interval, and a full source table frees a slot once some other
+// address's bucket has refilled completely.
+fn gate_refusal(gate: RateGate, refusal: netcode.admission.Refusal) -> Limited {
+    let retry_ms = match refusal {
+        AggregateLimit => gate.aggregate_interval_ms,
+        SourceTableFull => gate.policy.burst * gate.policy.interval_ms,
+        _ => gate.policy.interval_ms,
+    }
+    Limited(reason: gate.reason, retry_ms: Some(retry_ms))
+}
+
+// Whether the address has a token, without spending it.
+fn gate_check(gate: RateGate, source: Ip, now_ns: u64) -> Option[Limited] {
+    match netcode.admission.check(gate.sources, source, now_ns) {
+        Ok(()) => None,
+        Error(refusal) => Some(gate_refusal(gate, refusal)),
     }
 }
 
-fn admit_netcode(
-    mut limiter: netcode.admission.Admission,
-    source: Ip,
-    now_ns: u64,
-) -> bool noalloc {
-    match netcode.admission.admit(mut limiter, source, now_ns) {
-        Ok(()) => true,
-        Error(_) => false,
+// Spends one of the address's tokens.
+fn gate_admit(mut gate: RateGate, source: Ip, now_ns: u64) -> Option[Limited] {
+    match netcode.admission.admit(mut gate.sources, source, now_ns) {
+        Ok(()) => None,
+        Error(refusal) => Some(gate_refusal(gate, refusal)),
     }
 }
 
@@ -522,10 +586,11 @@ fn serve_lobby(take job: LobbyJob) waits {
     let mut now_ns = host.mono_ns(clock)
     let Ok(
         take mint_limiter,
-    ) = new_admission(
+    ) = new_gate(
         MINT_RATE,
         MINT_AGGREGATE_BURST,
         MINT_AGGREGATE_INTERVAL_MS,
+        MintBudget,
         random,
         now_ns,
     ) else {
@@ -534,10 +599,11 @@ fn serve_lobby(take job: LobbyJob) waits {
     }
     let Ok(
         take create_limiter,
-    ) = new_admission(
+    ) = new_gate(
         CREATE_RATE,
         CREATE_AGGREGATE_BURST,
         CREATE_AGGREGATE_INTERVAL_MS,
+        CreateBudget,
         random,
         now_ns,
     ) else {
@@ -546,10 +612,11 @@ fn serve_lobby(take job: LobbyJob) waits {
     }
     let Ok(
         take room_mint_limiter,
-    ) = new_admission(
+    ) = new_gate(
         MINT_RATE,
         MINT_AGGREGATE_BURST,
         MINT_AGGREGATE_INTERVAL_MS,
+        MintBudget,
         random,
         now_ns,
     ) else {
@@ -558,10 +625,11 @@ fn serve_lobby(take job: LobbyJob) waits {
     }
     let Ok(
         take room_create_limiter,
-    ) = new_admission(
+    ) = new_gate(
         CREATE_RATE,
         CREATE_AGGREGATE_BURST,
         CREATE_AGGREGATE_INTERVAL_MS,
+        CreateBudget,
         random,
         now_ns,
     ) else {
@@ -570,10 +638,11 @@ fn serve_lobby(take job: LobbyJob) waits {
     }
     let Ok(
         take join_limiter,
-    ) = new_admission(
+    ) = new_gate(
         INVITE_RATE,
         INVITE_AGGREGATE_BURST,
         INVITE_AGGREGATE_INTERVAL_MS,
+        JoinBudget,
         random,
         now_ns,
     ) else {
@@ -582,10 +651,11 @@ fn serve_lobby(take job: LobbyJob) waits {
     }
     let Ok(
         take lookup_limiter,
-    ) = new_admission(
+    ) = new_gate(
         INVITE_RATE,
         INVITE_AGGREGATE_BURST,
         INVITE_AGGREGATE_INTERVAL_MS,
+        InviteBudget,
         random,
         now_ns,
     ) else {
@@ -741,10 +811,16 @@ fn serve_lobby(take job: LobbyJob) waits {
             JoinCode(_) => true,
             _ => false,
         }
-        let admitted = match op {
-            Create(_) => admit_netcode(mut create_sources, source, now_ns),
-            JoinCode(_) => check_netcode(join_sources, source, now_ns),
-            _ => !lookup || check_netcode(lookup_sources, source, now_ns),
+        // A create spends its budget only when it creates a squad, and a code join only when it
+        // misses, so refusals the address can act on cost nothing.
+        let refused = match op {
+            Create(_) => gate_check(create_sources, source, now_ns),
+            JoinCode(_) => gate_check(join_sources, source, now_ns),
+            _ => if lookup {
+                gate_check(lookup_sources, source, now_ns)
+            } else {
+                None
+            },
         }
         let is_create = match op {
             Create(_) => true,
@@ -754,12 +830,12 @@ fn serve_lobby(take job: LobbyJob) waits {
         let issued_ms = host.wall_ms(clock)
         // A mint is authorized, then takes a seat hold from the match, so its ticket can only
         // admit into that seat. A transaction that then fails hands the hold back.
-        let step = if !admitted {
-            Answered(Ok(RateLimited))
+        let step = if let Some(limited) = refused {
+            Answered(Ok(RateLimited(limited)))
         } else if !needs_match {
             Seated(0u64, 0u64)
-        } else if !admit_netcode(mut mint_sources, source, now_ns) {
-            Answered(Ok(RateLimited))
+        } else if let Some(limited) = gate_admit(mut mint_sources, source, now_ns) {
+            Answered(Ok(RateLimited(limited)))
         } else {
             let check = LobbyCheck(
                 tables: store.copy_env(tables),
@@ -792,7 +868,7 @@ fn serve_lobby(take job: LobbyJob) waits {
                     ) {
                         Some(Held(held)) => Seated(held.epoch, held.reservation),
                         Some(SeatsFull) => Answered(Ok(MatchFull)),
-                        Some(SourceHoldsFull) => Answered(Ok(RateLimited)),
+                        Some(SourceHoldsFull) => Answered(Ok(held_limit(PendingJoins))),
                         None => Answered(Error(Storage)),
                     }
                 },
@@ -840,19 +916,21 @@ fn serve_lobby(take job: LobbyJob) waits {
                 outcome
             },
         }
-        if is_create && next_due == None {
+        if is_create {
             if let Ok(Snapshot(..)) = answer {
-                next_due = Some(due_ms)
+                let _ = gate_admit(mut create_sources, source, now_ns)
+                if next_due == None {
+                    next_due = Some(due_ms)
+                }
             }
         }
-        if is_join_code {
-            if let Error(_) = answer {
-                let _ = admit_netcode(mut join_sources, source, now_ns)
-            }
-        }
-        if lookup {
+        if is_join_code || lookup {
             if let Error(NotFound) = answer {
-                let _ = admit_netcode(mut lookup_sources, source, now_ns)
+                if is_join_code {
+                    let _ = gate_admit(mut join_sources, source, now_ns)
+                } else {
+                    let _ = gate_admit(mut lookup_sources, source, now_ns)
+                }
             }
         }
         let _ = channel.try_send(reply, take answer)
@@ -1291,6 +1369,18 @@ fn client_outdated() -> Result[std.http.Outcome, std.http.HandlerError] {
     json_reply(400u16, take json)
 }
 
+fn limit_reason_text(reason: LimitReason) -> String {
+    match reason {
+        CreateBudget => "Create",
+        InviteBudget => "Invite",
+        JoinBudget => "Join",
+        MintBudget => "Mint",
+        ActiveRooms => "ActiveRooms",
+        ActiveSquads => "ActiveSquads",
+        PendingJoins => "PendingJoins",
+    }
+}
+
 fn json_number(mut out: String, key: String, value: u64) {
     std.json.push_quoted(mut out, key)
     string.push(mut out, ":")
@@ -1575,7 +1665,18 @@ fn send_lobby_op(
     match take response {
         Error(error) => return lobby_error(error),
         Ok(Left) => string.push(mut json, "{\"ok\":true}"),
-        Ok(RateLimited) => return json_reply(429u16, "{\"error\":\"RateLimited\"}"),
+        // The error token is the one every client reads; the reason and, for a budget, when it
+        // next refills, tell the caller which remedy is true.
+        Ok(RateLimited(limited)) => {
+            string.push(mut json, "{\"error\":\"RateLimited\",")
+            json_text(mut json, "reason", limit_reason_text(limited.reason))
+            if let Some(retry_ms) = limited.retry_ms {
+                string.push(mut json, ",")
+                json_number(mut json, "retry_ms", retry_ms)
+            }
+            string.push(mut json, "}")
+            return json_reply(429u16, take json)
+        },
         Ok(MatchFull) => return json_reply(409u16, "{\"error\":\"MatchFull\"}"),
         Ok(
             Ticket(take ticket),
