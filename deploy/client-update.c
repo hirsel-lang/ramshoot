@@ -717,7 +717,8 @@ typedef struct {
 } Request;
 
 // One line: "<seq> hello", "<seq> check", "<seq> update <tag>", "<seq> cancel" or
-// "<seq> restart <tag>". The game says hello once, when it opens the channel.
+// "<seq> restart <tag>". The game says hello once, as its first request, after the window system
+// has queued its first image.
 static int read_request(Request *r) {
     char path[PATH_MAX], buf[128];
     if (join(path, sizeof path, u.channel, "request") != 0) {
