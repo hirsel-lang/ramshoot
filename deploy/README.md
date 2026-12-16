@@ -57,7 +57,7 @@ with the `VERSION` file inside the installed bundle to skip a current install.
    gh run watch <run-id> --exit-status
    ```
 
-   Twelve Linux qualify shards run every workspace law fresh in release mode
+   Thirteen Linux qualify shards run every workspace law fresh in release mode
    (`--locked --rerun`, no cached verdicts, the loopback soak required), and the
    Linux and macOS builds run beside them on the same commit and toolchain. The
    run takes as long as its slowest shard, since the builds (measured at 5 to 10
@@ -90,8 +90,8 @@ without reaching GitHub or the registry.
 
 ### Signed compile cache
 
-Qualify rows marked `cache: true` (now `fleet-control` and `server-app`, the
-slowest members whose laws need no foreign grant) share release compile products
+Qualify rows marked `cache: true` (now `fleet-control`, the slowest
+unsharded member whose laws need no foreign grant) share release compile products
 through a Hirsel file depot kept in the Actions cache. `deploy/release-cache.sh`
 runs each stage. Every row restores the newest entry for its row, toolchain,
 lock and builder key. Hirsel then uses only entries signed by the one builder
