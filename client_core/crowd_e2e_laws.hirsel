@@ -97,3 +97,120 @@ fn law_e2e_walking_into_an_enemy_predicts_the_hold() -> Result[(), String] {
                 == 0u64, "A's prediction walked into B: \(snaps) corrections, \(resets) resets",
     )
 }
+
+fn crowd_e2e_pair_tick(
+    mut host: server.MatchCore,
+    now: u64,
+    mut a: SessionCore,
+    a_addr: Addr,
+    a_cmd: netcode.types.InputCmd,
+    mut b: SessionCore,
+    b_addr: Addr,
+    b_cmd: netcode.types.InputCmd,
+) -> Result[(), String] {
+    let mut out_a: Bytes = list.new()
+    let _ = session_core_build_local_input(mut a, now, a_cmd, None, mut out_a)?
+    let _ = server.match_core_ingest_plain(mut host, a_addr, out_a, now)
+    let mut out_b: Bytes = list.new()
+    let _ = session_core_build_local_input(mut b, now, b_cmd, None, mut out_b)?
+    let _ = server.match_core_ingest_plain(mut host, b_addr, out_b, now)
+    let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+    let res = server.match_core_step_tick(mut host, now)
+    require(res.report.bound_zero_ok, "a crowd e2e tick allocated")?
+    for packet in res.packets {
+        if packet.to == a_addr {
+            let _ = session_core_ingest_local_datagram(mut a, packet.data, now)?
+        } else if packet.to == b_addr {
+            let _ = session_core_ingest_local_datagram(mut b, packet.data, now)?
+        }
+    }
+    session_core_render(mut a, now)
+    session_core_render(mut b, now)
+    Ok(())
+}
+
+// Two sprinting soldiers cross paths with overlapping columns at 60 and 120 Hz. Each client
+// carries the other soldier forward from the newest snapshot tick to the tick it predicts, so
+// both predict the contact and separation without a correction or hard reset.
+@test
+fn law_e2e_crossing_moving_soldiers_predict_contact_without_correction() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut cfg = e2e_cfg(73000092u64 + int.widen(hz))
+        cfg.tick_hz = hz
+        let dt_ns: u64 = 1000000000u64 / int.widen(hz)
+        let mut host = server.match_core_open(cfg, 0u64)
+        let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41893u16)
+        let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41894u16)
+        let (ra, rb) = e2e_pair(mut host, a_addr, b_addr, 1893u64)?
+        let a_id: u64 = int.widen(ra.client_id)
+        let b_id: u64 = int.widen(rb.client_id)
+        let half = conquest_map.VOXEL_SIZE_M
+        let ground = conquest_map.GROUND_TOP_Y
+        for x in 240i32 .. conquest_map.MAP_SIZE_X {
+            for z in 94i32 ..= 99i32 {
+                for y in ground .. ground + 5i32 {
+                    require(
+                        !voxel.world_is_solid(host.srv.map.world, x, y, z),
+                        "crossing strip is not open air",
+                    )?
+                }
+            }
+        }
+        let y = float.from_int(ground) * half
+        let z0 = (float.from_int(96i32) + 0.5f32) * half
+        e2e_place(mut host.srv, a_id, 121.0f32, y, z0)
+        e2e_place(mut host.srv, b_id, 126.5f32, y, z0 + 0.52f32)
+        let mut a = new_session_core(admission_from_connect_response(ra), 0u64)?
+        let mut b = new_session_core(admission_from_connect_response(rb), 0u64)?
+        let mut tick = 0u64
+        let idle = e2e_idle_cmd()
+        let settle: u64 = int.widen(hz)
+        for _ in 0u64 .. settle {
+            tick += 1u64
+            crowd_e2e_pair_tick(mut host, tick * dt_ns, mut a, a_addr, idle, mut b, b_addr, idle)?
+        }
+        let mut run_a = e2e_idle_cmd()
+        run_a.move_y = 127i8
+        run_a.buttons = netcode.types.BTN_SPRINT
+        let mut run_b = e2e_idle_cmd()
+        run_b.yaw_q16 = 32768u16
+        run_b.move_y = 127i8
+        run_b.buttons = netcode.types.BTN_SPRINT
+        let snaps_a0 = a.predictor.stats.snaps
+        let resets_a0 = a.predictor.stats.hard_resets
+        let snaps_b0 = b.predictor.stats.snaps
+        let resets_b0 = b.predictor.stats.hard_resets
+        let checks_a0 = a.predictor.stats.checks
+        let push = server.CROWD_PUSH_MPS / float.from_int(hz)
+        let mut contacts = 0u64
+        let steps = int.widen(hz) * 2u64
+        for _ in 0u64 .. steps {
+            tick += 1u64
+            crowd_e2e_pair_tick(mut host, tick * dt_ns, mut a, a_addr, run_a, mut b, b_addr, run_b)?
+            if host.srv.crowd[0].moved[a_id] || host.srv.crowd[0].moved[b_id] {
+                contacts += 1u64
+            }
+            let pa = host.srv.peer_chars[a_id].position
+            let pb = host.srv.peer_chars[b_id].position
+            let dx = pb.x - pa.x
+            let dz = pb.z - pa.z
+            let gap = float.sqrt(dx * dx + dz * dz)
+            require(
+                float.ge(
+                    gap,
+                    2.0f32 * physics.character.CHAR_RADIUS - push - 0.002f32,
+                ), "crossing soldiers overlapped at \(hz) Hz: gap \(gap)",
+            )?
+        }
+        require(contacts > 0u64, "crossing soldiers never met at \(hz) Hz")?
+        require(a.predictor.stats.checks > checks_a0 + int.widen(hz), "prediction was not checked")?
+        require(
+            a.predictor.stats.snaps == snaps_a0
+                && a.predictor.stats.hard_resets == resets_a0
+                && b.predictor.stats.snaps == snaps_b0
+                && b.predictor.stats.hard_resets
+                    == resets_b0, "crossing soldiers corrected at \(hz) Hz: a=(\(a.predictor.stats.snaps - snaps_a0),\(a.predictor.stats.hard_resets - resets_a0)) b=(\(b.predictor.stats.snaps - snaps_b0),\(b.predictor.stats.hard_resets - resets_b0))",
+        )?
+    }
+    Ok(())
+}
