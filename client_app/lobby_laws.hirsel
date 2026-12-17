@@ -2351,13 +2351,174 @@ fn law_audio_device_enumeration_wires_into_bridge_and_settings(
     Ok(())
 }
 
+fn law_send_datagram(
+    mut sock: UdpSocket,
+    to: Addr,
+    data: Bytes,
+    mut meta: List[UdpTx],
+) -> Result[(), String] waits {
+    match server.udp_send_dscp_or_default(
+        mut sock,
+        to,
+        server.SERVER_MAX_DATAGRAM_BYTES,
+        data,
+        0u8,
+        server.DSCP_REALTIME,
+        mut meta,
+    ) {
+        Ok(_) => Ok(()),
+        Error(_) => Error("client udp_send failed"),
+    }
+}
+
+fn law_send_aux(
+    mut session: client_core.ClientSession,
+    kind: client_core.AuxPacket,
+    counter: u64,
+) -> Result[(), String] waits {
+    client_core.session_core_seal_aux(
+        session.core,
+        mut session.sealer,
+        kind,
+        counter,
+        mut session.loadout_tx,
+    )?
+    law_send_datagram(
+        mut session.sock,
+        session.server_addr,
+        session.loadout_tx,
+        mut session.tx_meta,
+    )
+}
+
+// Steps the loopback solo match on a deterministic match-cadence clock while keeping real UDP
+// sockets and AEAD framing: server ticks advance via `server_step_and_send_scheduled_tick` so a
+// slow setup never starves the viewer's downlink budget, and client command/loadout retry timers
+// advance by one tick per step instead of wall time.
+fn law_lobby_step_match(
+    mut game: LawMatch,
+    clk: Clock,
+    mut sim_now_ns: u64,
+) -> Result[(), String] waits {
+    let dt_ns = if let Some(srv) = game.solo {
+        srv.tick_dt_ns
+    } else {
+        1000000000u64 / int.widen(order.max(game.session.core.tick_hz, 1u32))
+    }
+    sim_now_ns += dt_ns
+    let cmd = netcode.types.empty_input_cmd(0u32)
+    let _ = client_core.session_core_build_sealed_input(
+        mut game.session.core,
+        mut game.session.sealer,
+        sim_now_ns,
+        cmd,
+        None,
+    )?
+    law_send_datagram(
+        mut game.session.sock,
+        game.session.server_addr,
+        game.session.core.net.scratch.sealed,
+        mut game.session.tx_meta,
+    )?
+    game.session.core.stats.inputs_sent += 1u64
+    let wait = if let Some(mut srv) = game.solo {
+        let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 5000000u64, 4u64)
+        let _ = server.server_step_fow(mut srv, sim_now_ns / 1000000u64)
+        let report = server.server_step_and_send_scheduled_tick(mut srv)
+        if !report.bound_zero_ok {
+            return Error("solo server tick refused its allocation bound")
+        }
+        if report.snapshots_built == 0u32 {
+            return Error("solo server tick starved its viewer snapshot")
+        }
+        50000000u64
+    } else {
+        0u64
+    }
+    game
+        .session
+        .core
+        .last_snapshot_age_ms = client_core.session_core_snapshot_age_ms(
+        game.session.core,
+        sim_now_ns,
+    )
+    let (
+        poll_wait0,
+        loadout_due,
+    ) = client_core.session_core_poll_loadout_retry(mut game.session.core, sim_now_ns, wait)?
+    let mut poll_wait = poll_wait0
+    if let Some(counter) = loadout_due {
+        law_send_aux(mut game.session, client_core.AuxLoadout, counter)?
+    }
+    for _ in 0u64 .. 9u64 {
+        let (
+            next,
+            due,
+        ) = client_core.session_core_poll_wave_command(
+            mut game.session.core,
+            sim_now_ns,
+            poll_wait,
+        )?
+        poll_wait = next
+        let Some(counter) = due else {
+            break
+        }
+        law_send_aux(mut game.session, client_core.AuxWaveCommand, counter)?
+    }
+    list.clear(mut game.session.rx_buf)
+    list.clear(mut game.session.rx_pkts)
+    let rx = if wait > 0u64 {
+        host.udp_recv(
+            mut game.session.sock,
+            mut game.session.rx_buf,
+            mut game.session.rx_pkts,
+            At(clk, host.mono_ns(clk) + wait),
+        )
+    } else {
+        host.udp_try_recv(mut game.session.sock, mut game.session.rx_buf, mut game.session.rx_pkts)
+    }
+    if let Ok(got) = rx {
+        for pi in 0u64 .. got {
+            let UdpPacket(at: p_at, len: p_len, ..) = game.session.rx_pkts[pi]
+            list.clear(mut game.session.pkt)
+            for bi in 0u64 .. p_len {
+                let _ = list.push_within(mut game.session.pkt, game.session.rx_buf[p_at + bi])
+            }
+            let _ = client_core.ingest_sealed_session_core_view(
+                mut game.session.core,
+                mut game.camera,
+                game.session.opener,
+                game.session.pkt,
+                sim_now_ns,
+            )?
+        }
+    }
+    game
+        .session
+        .core
+        .last_snapshot_age_ms = client_core.session_core_snapshot_age_ms(
+        game.session.core,
+        sim_now_ns,
+    )
+    client_core.session_core_render(mut game.session.core, sim_now_ns)
+    let published = client_core.publish_client_view_core(
+        mut game.session.core,
+        game.camera,
+        mut game.revisions,
+        sim_now_ns,
+    )
+    client_core.adopt_client_view(mut game.shown, take published)
+    Ok(())
+}
+
 fn law_lobby_step(
     mut lobby: DesktopLobby,
     mut game: LawMatch,
     clk: Clock,
+    mut sim_now_ns: u64,
     elapsed_ns: u64,
 ) -> Result[(), String] waits {
-    step_law_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
+    law_lobby_step_match(mut game, clk, mut sim_now_ns)?
     client_hud.lobby_deploy_targets(mut lobby.flow.model, game.shown.view.vm, game.shown.view.iv)
     let (life, seq) = (game.shown.view.vm.life_state, game.shown.view.deploy_seq)
     client_hud.update_deploy_state(
@@ -2390,11 +2551,12 @@ fn law_dead_player_redeploys_on_the_same_session(
     let mut options = law_options()
     options.bots = 0u16
     let mut game = open_law_match(network, clk, rnd, tasks, options)?
+    let mut sim_now_ns = host.mono_ns(clk)
     let connection = game.session.core.conn_id
     let mut flow = new_lobby_flow("respawn-law")
     lobby_flow_deployed(mut flow)
     let mut lobby = new_desktop_lobby(take flow, None)
-    law_lobby_step(mut lobby, mut game, clk, 0u64)?
+    law_lobby_step(mut lobby, mut game, clk, mut sim_now_ns, 0u64)?
     if let Some(mut solo) = game.solo {
         solo.rules.combatants.life_state[
             int.widen(game.session.core.client_id)
@@ -2403,7 +2565,7 @@ fn law_dead_player_redeploys_on_the_same_session(
             int.widen(game.session.core.client_id)
         ] = 180u16
     }
-    law_lobby_step(mut lobby, mut game, clk, 1u64)?
+    law_lobby_step(mut lobby, mut game, clk, mut sim_now_ns, 1u64)?
     let DeploySelect(_) = lobby.flow.screen else {
         return Error("An authoritative death must open Deploy")
     }
@@ -2411,7 +2573,7 @@ fn law_dead_player_redeploys_on_the_same_session(
     if let Some(mut solo) = game.solo {
         solo.rules.combatants.respawn_cooldown_ticks[int.widen(game.session.core.client_id)] = 0u16
     }
-    law_lobby_step(mut lobby, mut game, clk, client_hud.RESPAWN_DELAY_NS + 1u64)?
+    law_lobby_step(mut lobby, mut game, clk, mut sim_now_ns, client_hud.RESPAWN_DELAY_NS + 1u64)?
     assert(lobby.flow.model.deploy_wait == 0u64)
     let spawn = server.LoadoutRequest(
         class_id: game_rules.CLASS_RECON,
@@ -2431,7 +2593,7 @@ fn law_dead_player_redeploys_on_the_same_session(
         game.shown.view.deploy_seq,
         client_hud.RESPAWN_DELAY_NS + 2u64,
     )
-    law_lobby_step(mut lobby, mut game, clk, client_hud.RESPAWN_DELAY_NS + 3u64)?
+    law_lobby_step(mut lobby, mut game, clk, mut sim_now_ns, client_hud.RESPAWN_DELAY_NS + 3u64)?
     let Playing = lobby.flow.screen else {
         return Error("The spawn ACK must return to Playing")
     }
@@ -2488,11 +2650,12 @@ fn law_switch_answer(
     mut lobby: DesktopLobby,
     mut game: LawMatch,
     clk: Clock,
+    mut sim_now_ns: u64,
     now: u64,
     before: u16,
 ) -> Result[game_rules.CommandResult, String] waits {
     for i in 0u64 .. 80u64 {
-        law_lobby_step(mut lobby, mut game, clk, now + i)?
+        law_lobby_step(mut lobby, mut game, clk, mut sim_now_ns, now + i)?
         let seen = game.shown.view.side_switch
         if let Some(answer) = seen.result {
             if !seen.pending && answer.request != before {
@@ -2520,13 +2683,14 @@ fn law_switch_sides_moves_the_session_to_deploy_on_the_other_team(
 ) -> Result[(), String] waits {
     let (w, h) = (1280.0f32, 720.0f32)
     let mut game = open_law_match(network, clk, rnd, tasks, law_options())?
+    let mut sim_now_ns = host.mono_ns(clk)
     let connection = game.session.core.conn_id
     let slot: u64 = int.widen(game.session.core.client_id)
     let mut flow = new_lobby_flow("switch-law")
     lobby_flow_deployed(mut flow)
     let mut lobby = new_desktop_lobby(take flow, None)
     for i in 1u64 ..= 4u64 {
-        law_lobby_step(mut lobby, mut game, clk, i)?
+        law_lobby_step(mut lobby, mut game, clk, mut sim_now_ns, i)?
     }
     require(
         game.shown.view.vm.local_team == game_rules.TEAM_A_U8
@@ -2537,7 +2701,7 @@ fn law_switch_sides_moves_the_session_to_deploy_on_the_other_team(
 
     let asked = law_switch_press(mut lobby, mut game, "Switch to Team B")?
     require(asked == game_rules.TEAM_B_U8, "Pause offers Team B to a Team A player")?
-    let moved = law_switch_answer(mut lobby, mut game, clk, 10u64, 0u16)?
+    let moved = law_switch_answer(mut lobby, mut game, clk, mut sim_now_ns, 10u64, 0u16)?
     require(
         moved.status == game_rules.CommandApplied,
         "Team B has fewer players, so it is Applied",
@@ -2548,7 +2712,7 @@ fn law_switch_sides_moves_the_session_to_deploy_on_the_other_team(
             break
         }
         now += 1u64
-        law_lobby_step(mut lobby, mut game, clk, now)?
+        law_lobby_step(mut lobby, mut game, clk, mut sim_now_ns, now)?
     }
     let DeploySelect(_) = lobby.flow.screen else {
         return Error("an in-play switch must open Deploy")
@@ -2578,7 +2742,7 @@ fn law_switch_sides_moves_the_session_to_deploy_on_the_other_team(
         solo.rules.combatants.respawn_cooldown_ticks[slot] = 0u16
     }
     now = now + client_hud.RESPAWN_DELAY_NS
-    law_lobby_step(mut lobby, mut game, clk, now)?
+    law_lobby_step(mut lobby, mut game, clk, mut sim_now_ns, now)?
     require(lobby.flow.model.deploy_wait == 0u64, "the redeploy wait runs out")?
     let spawn = server.LoadoutRequest(
         class_id: game_rules.CLASS_RECON,
@@ -2604,7 +2768,7 @@ fn law_switch_sides_moves_the_session_to_deploy_on_the_other_team(
             break
         }
         now += 1u64
-        law_lobby_step(mut lobby, mut game, clk, now)?
+        law_lobby_step(mut lobby, mut game, clk, mut sim_now_ns, now)?
     }
     let Playing = lobby.flow.screen else {
         return Error("the spawn on Team B must return to Playing")
@@ -2630,7 +2794,14 @@ fn law_switch_sides_moves_the_session_to_deploy_on_the_other_team(
 
     let back = law_switch_press(mut lobby, mut game, "Switch to Team A")?
     require(back == game_rules.TEAM_A_U8, "Pause offers Team A to a Team B player")?
-    let refused = law_switch_answer(mut lobby, mut game, clk, now + 1u64, moved.request)?
+    let refused = law_switch_answer(
+        mut lobby,
+        mut game,
+        clk,
+        mut sim_now_ns,
+        now + 1u64,
+        moved.request,
+    )?
     require(refused.status == game_rules.CommandLimited, "a switch back at once is Limited")?
     let _ = law_poster_find(
         mut lobby.overlay,
@@ -2645,6 +2816,68 @@ fn law_switch_sides_moves_the_session_to_deploy_on_the_other_team(
             && game.shown.view.vm.local_team == game_rules.TEAM_B_U8
             && game.shown.view.vm.life_state == game_rules.LIFE_ALIVE,
         "the refusal stays on screen and the player stays alive on Team B",
+    )?
+    close_law_match(take game)
+    Ok(())
+}
+
+@test
+fn law_switch_retry_recovers_a_dropped_reply_on_the_simulated_clock(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut options = law_options()
+    options.bots = 0u16
+    let mut game = open_law_match(network, clk, rnd, tasks, options)?
+    let mut sim_now_ns = host.mono_ns(clk)
+    let connection = game.session.core.conn_id
+    let slot: u64 = int.widen(game.session.core.client_id)
+    let op: u64 = int.widen(game_rules.command_op_id(game_rules.SwitchSide) - 1u8)
+    let mut flow = new_lobby_flow("switch-retry-law")
+    lobby_flow_deployed(mut flow)
+    let mut lobby = new_desktop_lobby(take flow, None)
+    law_lobby_step(mut lobby, mut game, clk, mut sim_now_ns, 1u64)?
+    let asked = law_switch_press(mut lobby, mut game, "Switch to Team B")?
+    require(asked == game_rules.TEAM_B_U8, "Pause offers Team B to a Team A player")?
+    law_lobby_step(mut lobby, mut game, clk, mut sim_now_ns, 2u64)?
+    if let Some(mut srv) = game.solo {
+        let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 5000000u64, 4u64)
+        let report = server.server_step_and_send_scheduled_tick(mut srv)
+        require(
+            report.bound_zero_ok && report.snapshots_built > 0u32,
+            "the first reply tick builds a snapshot",
+        )?
+        require(
+            srv.round[0].commands[slot][op].request != 0u16
+                && !srv.round[0].commands[slot][op].reply_due,
+            "the server consumed the first Switch reply into the dropped snapshot",
+        )?
+    }
+    list.clear(mut game.session.rx_buf)
+    list.clear(mut game.session.rx_pkts)
+    let Ok(
+        dropped,
+    ) = host.udp_recv(
+        mut game.session.sock,
+        mut game.session.rx_buf,
+        mut game.session.rx_pkts,
+        At(clk, host.mono_ns(clk) + 50000000u64),
+    ) else {
+        return Error("expected the first reply snapshot datagram on loopback")
+    }
+    require(dropped > 0u64, "dropped the first reply snapshot datagram")?
+    require(
+        game.shown.view.side_switch.pending && option.is_none(game.shown.view.side_switch.result),
+        "the client still awaits the Switch answer after the lost reply",
+    )?
+    let moved = law_switch_answer(mut lobby, mut game, clk, mut sim_now_ns, 10u64, 0u16)?
+    require(
+        moved.status == game_rules.CommandApplied
+            && game.session.core.conn_id == connection
+            && game.shown.view.vm.local_team == game_rules.TEAM_B_U8,
+        "the simulated retry clock resends Switch and receives the cached Applied reply",
     )?
     close_law_match(take game)
     Ok(())
