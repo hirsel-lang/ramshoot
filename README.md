@@ -59,11 +59,13 @@ The server puts each new player on a team. To play on the other side, choose **S
 
 Install the [Hirsel toolchain](https://hirsel.ai/) and run these commands from the repository root on Linux x86-64. The client needs a Wayland session and a Vulkan 1.3 driver.
 
+Packages are read from a local store, `.store` by default. Hirsel cannot yet fetch Git-locked packages itself, so fill the store first the way CI does, with the `hirsel-package-store` action named in `.github/workflows/ci.yml`.
+
 ```sh
 HIRSEL=${HIRSEL:-hirsel}
 mkdir -p target
-"$HIRSEL" build client_app --locked --release --target x86_64-unknown-linux-gnu -o target/ramshoot-client
-"$HIRSEL" build server_app --locked --release --target x86_64-unknown-linux-gnu -o target/ramshoot-server
+"$HIRSEL" build client_app --frozen --package-store .store --release --target x86_64-unknown-linux-gnu -o target/ramshoot-client
+"$HIRSEL" build server_app --frozen --package-store .store --release --target x86_64-unknown-linux-gnu -o target/ramshoot-server
 "$HIRSEL" launcher run target/ramshoot-client -- --solo
 ```
 
@@ -85,18 +87,15 @@ HIRSEL=${HIRSEL:-hirsel}
 Build the landing page and icons into `target/site/srv`, then serve that directory on port 8080:
 
 ```sh
-hirsel run site_build --locked
-hirsel build site_server --locked -o target/site/ramshoot-site
+hirsel run site_build --frozen --package-store .store
+hirsel build site_server --frozen --package-store .store -o target/site/ramshoot-site
 (cd target/site/srv && ../ramshoot-site --http-bind 127.0.0.1:8080)
 ```
 
 Each push to `main` that touches the site deploys it with `.github/workflows/site.yml`; see `deploy/README.md`.
 
-On the Ramshoot build host, set `HIRSEL=/workspace/code/ramshoot-toolchain/CURRENT/hirsel`
-to use the pinned toolchain. Run the tests from the repository root.
+Run the tests of one or more workspace members, or of all of them when none is named:
 
 ```sh
-"$HIRSEL" test --workspace --locked --fixture assets=assets \
-  --grant Foreign=hirsel.ai/gfx@1/gfx/Gfx \
-  --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
+bash deploy/qualify-release.sh game_rules vehicles
 ```

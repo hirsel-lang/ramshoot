@@ -6,6 +6,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 LOOPBACK_SOAK="ramshoot.ai/server@0/server/law_3_254_bot_loopback_udp_soak"
 JOBS=${QUALIFY_JOBS:-${HIRSEL_JOBS:-$(nproc 2>/dev/null || echo 2)}}
 TEST_TIMEOUT=${QUALIFY_TEST_TIMEOUT:-360}
+PACKAGE_STORE=${PACKAGE_STORE:-.store}
 
 if [[ ! "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
     printf 'QUALIFY_JOBS/HIRSEL_JOBS must be a positive integer, got %q\n' "$JOBS" >&2
@@ -16,11 +17,21 @@ if [[ ! "$TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 
+# Every capability a member's tests declare, approved for all members: Hirsel ignores a grant
+# the member does not declare. A Net grant must equal one member's declared rules in order.
+loopback='127.0.0.1/32 0-65535'
 COMMON_ARGS=(
-    --fixture assets=assets
+    --all --frozen --package-store "$PACKAGE_STORE"
+    --grant Clock --grant Random --grant Tasks --grant Telemetry
+    --grant Stdout --grant Stderr --grant Fs
+    --grant "Net=Listen $loopback;Connect $loopback"
+    --grant "Net=UdpBind $loopback;UdpSend $loopback"
+    --grant "Net=Listen $loopback;Connect $loopback;UdpBind $loopback;UdpSend $loopback"
+    --grant "Net=UdpBind $loopback;UdpSend $loopback;Resolve 127.0.0.1;Listen $loopback;Connect $loopback"
     --grant Foreign=hirsel.ai/gfx@1/gfx/Gfx
     --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
     --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus
+    --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus
 )
 
 workspace_members() {
@@ -34,7 +45,7 @@ workspace_members() {
             }
             if ($0 ~ /\]/) exit
         }
-    ' hirsel.hcfg
+    ' hirsel.hdata
 }
 
 verify_workflow_matrix() {
@@ -59,7 +70,7 @@ verify_workflow_matrix() {
     fi
 
     # Verify every shard family (member:idx/total) covers 1..total without duplicates
-    # or mixing whole-member and sharded specs, and that the member set equals hirsel.hcfg.
+    # or mixing whole-member and sharded specs, and that the member set equals hirsel.hdata.
     awk -v expected="$expected_members" '
         BEGIN {
             n_exp = split(expected, exp_arr, "\n")
@@ -178,47 +189,6 @@ fi
 
 HIRSEL=$(command -v -- "${HIRSEL:-hirsel}")
 
-# Builds each spec's member laws in release mode without running them, for the signed
-# compile cache writer (deploy/release-cache.sh).
-if [[ "${1:-}" == "--link-only" ]]; then
-    shift
-    for spec in "$@"; do
-        if ! report=$("$HIRSEL" test "${spec%%:*}" "${COMMON_ARGS[@]}" --release --locked --link-only --json) ||
-           ! jq -e '.v == 2 and .exit == 0 and .outcome.kind == "Linked"' >/dev/null <<< "$report"; then
-            printf '%s\n%s link-only build failed\n' "$report" "$spec" >&2
-            exit 1
-        fi
-    done
-    exit 0
-fi
-
-# Parallel shards can draw HTTP 429 from the package registry while --list fetches the
-# closure, before any law runs. Only that refusal earns one more listing, after the
-# registry's retry delay when it gives one of at most LIST_RETRY_MAX_DELAY seconds, or a
-# short jittered pause when it gives none. Prints the delay; fails for anything else.
-LIST_RETRY_MAX_DELAY=60
-registry_rate_limit_delay() {
-    jq -ser --argjson max "$LIST_RETRY_MAX_DELAY" --argjson jitter $((RANDOM % 11)) '
-        "^fetching https://pkg\\.hirsel\\.ai/c/[0-9a-f]{64}\\.zst: HTTP 429$" as $refusal |
-        select(length == 1) | .[0] |
-        select(
-            .v == 2 and .command == "test" and .exit == 2 and .exit_class == "invalid" and
-            .outcome == {kind: "Invalid", effect: "none"} and .result == null and
-            .error.code == "invalid_input" and .error.exit_class == "invalid" and
-            (.error.message | test($refusal)) and
-            (.diagnostics | length == 1) and
-            .diagnostics[0].severity == "error" and .diagnostics[0].kind == "input" and
-            .diagnostics[0].code == "invalid_input" and
-            .diagnostics[0].message == .error.message
-        ) |
-        .error.retry |
-        if .kind == "none" then 10 + $jitter
-        elif .kind == "after" and (.after_seconds | type == "number" and . >= 0 and . <= $max and floor == .)
-        then .after_seconds
-        else empty end
-    ' 2>/dev/null
-}
-
 run_member_laws() {
     local spec=$1
     local member=$spec shard_idx="" shard_total=""
@@ -234,16 +204,12 @@ run_member_laws() {
         fi
     fi
 
-    local list_json list_status=0 delay
-    list_json=$("$HIRSEL" test "$member" "${COMMON_ARGS[@]}" --locked --list --json) || list_status=$?
-    if (( list_status != 0 )) && delay=$(registry_rate_limit_delay <<< "$list_json"); then
-        printf '%s\n' "$list_json" >&2
-        printf '%s listing was rate limited by the package registry; listing once more in %ds\n' \
-            "$spec" "$delay" >&2
-        sleep "$delay"
-        list_status=0
-        list_json=$("$HIRSEL" test "$member" "${COMMON_ARGS[@]}" --locked --list --json) || list_status=$?
-    fi
+    local member_args=("${COMMON_ARGS[@]}")
+    # Hirsel refuses a fixture the member does not declare.
+    [[ "$member" != client_audio ]] || member_args+=(--fixture assets=assets)
+
+    local list_json list_status=0
+    list_json=$("$HIRSEL" test "$member" "${member_args[@]}" --list --json) || list_status=$?
     if (( list_status != 0 )); then
         printf '%s\n' "$list_json" >&2
         printf '%s qualification failed while listing tests\n' "$spec" >&2
@@ -303,8 +269,8 @@ run_member_laws() {
         "$(date -u +%H:%M:%S)" "$spec" "${#selected_defs[@]}" "$JOBS" "$TEST_TIMEOUT"
 
     local report result=0
-    report=$("$HIRSEL" test "$member" "${COMMON_ARGS[@]}" "${exact_args[@]}" \
-        --release --locked --rerun --fail-fast -j "$JOBS" --test-timeout "$TEST_TIMEOUT" --json) || result=$?
+    report=$("$HIRSEL" test "$member" "${member_args[@]}" "${exact_args[@]}" \
+        --release --rerun --fail-fast -j "$JOBS" --test-timeout "$TEST_TIMEOUT" --json) || result=$?
     elapsed=$(( SECONDS - start_ts ))
 
     local summary_line
@@ -319,7 +285,7 @@ run_member_laws() {
             select(
                 .passed == true and
                 (.tests | length) >= ($expected | length) and
-                .summary == {passed: (.tests | length), failed: 0, timed_out: 0, cached: 0, not_run: 0} and
+                .summary == {passed: (.tests | length), failed: 0, timed_out: 0, incomplete: 0, cached: 0, not_run: 0} and
                 all(.tests[]; .passed == true and .source == "executed")
             ) |
             ([.tests[].definition] | unique) as $ran |

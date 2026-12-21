@@ -8,7 +8,7 @@ Before changing the digests, build this program from the previous pin and the
 candidate with their selected Hirsel toolchains and locked dependencies.
 
 ```sh
-"$HIRSEL" build determinism --locked --release -o target/determinism
+"$HIRSEL" build determinism --frozen --package-store .store --release -o target/determinism
 target/determinism --decoded > target/canonical.txt
 ```
 
@@ -19,5 +19,5 @@ Record the expected deltas with the re-pin. If the rows match but a digest
 changes, inspect the wire bytes or unprinted state fields until the difference
 is explained.
 
-Re-run the canonical law with fresh Cranelift and LLVM verdicts after updating
+Re-run the canonical law with a fresh verdict (`--rerun`) after updating
 the pins. Keep the allocation and datagram bounds.

@@ -246,9 +246,8 @@ for macos in true false; do
     fi
 done
 
-# --- 4. listing after a registry rate limit ------------------------------------------
-# A shard that drew HTTP 429 from the package registry while listing (nothing executed)
-# lists once more after a bounded pause. Nothing else is retried, and laws run once.
+# --- 4. law run -----------------------------------------------------------------------
+# Any failure fails qualification after one run, and a law --fail-fast left unstarted is named.
 qbin="$work/qbin"
 mkdir -p "$qbin"
 cat > "$qbin/hirsel" <<'SH'
@@ -261,21 +260,13 @@ n=$(grep -cx "$kind" "$STUB_CALLS")
 cat "$STUB_REPLIES/$kind.$n"
 exit "$(cat "$STUB_REPLIES/$kind.$n.rc")"
 SH
-cat > "$qbin/sleep" <<'SH'
-#!/usr/bin/env bash
-printf 'sleep %s\n' "$*" >> "$STUB_CALLS"
-SH
-chmod +x "$qbin/hirsel" "$qbin/sleep"
+chmod +x "$qbin/hirsel"
 
-# The refusal run 49623076048 printed for client_core.
-rate_limited='{"v":2,"command":"test","contract":"execute","exit":2,"exit_class":"invalid","outcome":{"kind":"Invalid","effect":"none"},"result":null,"diagnostics":[{"severity":"error","kind":"input","code":"invalid_input","message":"fetching https://pkg.hirsel.ai/c/77037e65b0bf095eeb855b3bfd626804955f98942ec193c8ba220acd574753b3.zst: HTTP 429","field":"arguments"}],"error":{"code":"invalid_input","exit_class":"invalid","message":"fetching https://pkg.hirsel.ai/c/77037e65b0bf095eeb855b3bfd626804955f98942ec193c8ba220acd574753b3.zst: HTTP 429","retry":{"kind":"none"},"field":"arguments"},"next":[]}'
 listed='{"v":2,"exit":0,"outcome":{"kind":"Listed"},"result":{"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a"}]}}'
-passed='{"v":2,"exit":0,"outcome":{"kind":"Passed"},"result":{"passed":true,"summary":{"passed":1,"failed":0,"timed_out":0,"cached":0,"not_run":0},"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a","passed":true,"source":"executed"}]}}'
-# The --fail-fast report shape 19b2b163 prints when the first law fails and the second never starts.
-fail_fast='{"v":2,"exit":1,"outcome":{"kind":"Refused"},"result":{"passed":false,"summary":{"passed":0,"failed":1,"timed_out":0,"cached":0,"not_run":1},"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a","passed":false,"source":"executed"},{"definition":"ramshoot.ai/client_core@0/client_core/law_b","engine":"vm","passed":false,"not_run":true,"source":null}]}}'
-law_failed='{"v":2,"exit":1,"outcome":{"kind":"Failed"},"result":{"passed":false,"summary":{"passed":0,"failed":1,"timed_out":0,"cached":0,"not_run":0},"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a","passed":false,"source":"executed"}]}}'
-with_message() { jq -c --arg m "$2" '.error.message = $m | .diagnostics[0].message = $m' <<< "$1"; }
-rate_message=$(jq -r .error.message <<< "$rate_limited")
+passed='{"v":2,"exit":0,"outcome":{"kind":"Passed"},"result":{"passed":true,"summary":{"passed":1,"failed":0,"timed_out":0,"incomplete":0,"cached":0,"not_run":0},"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a","passed":true,"source":"executed"}]}}'
+# The --fail-fast report shape hirsel test prints when the first law fails and the second never starts.
+fail_fast='{"v":2,"exit":1,"outcome":{"kind":"Refused"},"result":{"passed":false,"summary":{"passed":0,"failed":1,"timed_out":0,"incomplete":0,"cached":0,"not_run":1},"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a","passed":false,"source":"executed"},{"definition":"ramshoot.ai/client_core@0/client_core/law_b","passed":false,"engine":"direct","not_run":true}]}}'
+law_failed='{"v":2,"exit":1,"outcome":{"kind":"Failed"},"result":{"passed":false,"summary":{"passed":0,"failed":1,"timed_out":0,"incomplete":0,"cached":0,"not_run":0},"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a","passed":false,"source":"executed"}]}}'
 
 # qualify <case> <reply rc> ...: replies in order, list replies before run replies.
 qualify() {
@@ -297,57 +288,17 @@ qualify() {
 }
 calls() { paste -sd' ' "$work/q-$1/calls"; }
 
-if qualify retried list "$rate_limited" 2 list "$listed" 0 run "$passed" 0 &&
-   [[ $(calls retried) =~ ^list\ sleep\ (1[0-9]|20)\ list\ run$ ]]; then
-    pass 'a registry 429 while listing is listed once more after a short pause'
-else
-    fail 'a registry 429 while listing is listed once more after a short pause'; cat "$work/q-retried/out" >&2
-fi
-if ! qualify exhausted list "$rate_limited" 2 list "$rate_limited" 2 &&
-   [[ $(calls exhausted) =~ ^list\ sleep\ [0-9]+\ list$ ]]; then
-    pass 'a second registry 429 fails qualification without running laws'
-else
-    fail 'a second registry 429 fails qualification without running laws'
-fi
-asked=$(jq -c '.error.retry = {kind: "after", after_seconds: 45}' <<< "$rate_limited")
-if qualify asked list "$asked" 2 list "$listed" 0 run "$passed" 0 &&
-   [[ $(calls asked) == 'list sleep 45 list run' ]]; then
-    pass 'a registry retry delay up to 60 s is honored'
-else
-    fail 'a registry retry delay up to 60 s is honored'
-fi
-not_retried=(
-    "too-long:$(jq -c '.error.retry = {kind: "after", after_seconds: 3600}' <<< "$rate_limited")"
-    "other-host:$(with_message "$rate_limited" "${rate_message/pkg.hirsel.ai/pkg.example.invalid}")"
-    "other-path:$(with_message "$rate_limited" "${rate_message/\/c\//\/i\/}")"
-    "other-status:$(with_message "$rate_limited" "${rate_message/HTTP 429/HTTP 503}")"
-    "forbidden:$(with_message "$rate_limited" "${rate_message/HTTP 429/HTTP 403}")"
-    "suffix:$(with_message "$rate_limited" "$rate_message (after 3 attempts)")"
-    "effect:$(jq -c '.outcome.effect = "partial"' <<< "$rate_limited")"
-    "second-diagnostic:$(jq -c '.diagnostics += .diagnostics' <<< "$rate_limited")"
-    "two-reports:$rate_limited$rate_limited"
-    'not-json:Killed'
-)
-for variant in "${not_retried[@]}"; do
-    label=${variant%%:*}
-    if ! qualify "$label" list "${variant#*:}" 2 list "$listed" 0 run "$passed" 0 &&
-       [[ $(calls "$label") == list ]]; then
-        pass "listing is not retried: $label"
-    else
-        fail "listing is not retried: $label"
-    fi
-done
 if ! qualify law-failed list "$listed" 0 run "$law_failed" 1 && [[ $(calls law-failed) == 'list run' ]]; then
     pass 'a failing law fails qualification after one run'
 else
     fail 'a failing law fails qualification after one run'
 fi
 law_flags=" $(cat "$work/q-law-failed/calls.argv") "
-if [[ $law_flags == *' --release '* && $law_flags == *' --locked '* &&
+if [[ $law_flags == *' --release '* && $law_flags == *' --frozen '* &&
       $law_flags == *' --rerun '* && $law_flags == *' --fail-fast '* ]]; then
-    pass 'laws run released, locked, rerun and fail-fast'
+    pass 'laws run released, frozen, rerun and fail-fast'
 else
-    fail 'laws run released, locked, rerun and fail-fast'; printf '%s\n' "$law_flags" >&2
+    fail 'laws run released, frozen, rerun and fail-fast'; printf '%s\n' "$law_flags" >&2
 fi
 if ! qualify fail-fast list "$listed" 0 run "$fail_fast" 1 && [[ $(calls fail-fast) == 'list run' ]] &&
    grep -qx 'NOT RUN ramshoot.ai/client_core@0/client_core/law_b: --fail-fast after an earlier failure' \
@@ -356,135 +307,6 @@ if ! qualify fail-fast list "$listed" 0 run "$fail_fast" 1 && [[ $(calls fail-fa
 else
     fail 'a law left unstarted by --fail-fast is named and fails qualification after one run'
     cat "$work/q-fail-fast/out" >&2
-fi
-
-# --- 5. signed compile cache ---------------------------------------------------------
-# Only main's writer signs, the key never reaches argv or outlives the step, a key that is
-# not the named builder writes nothing, readers trust that builder alone, and a restored
-# depot that is not a bounded export of it is discarded before Hirsel reads it.
-cbin="$work/cbin"
-mkdir -p "$cbin"
-cat > "$cbin/hirsel" <<'SH'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$STUB_ARGV"
-cfg="$XDG_CONFIG_HOME/hirsel/config.hcfg"
-id=$(printf 'b%.0s' {1..64})
-case "$1 $2" in
-    "cache info")
-        grep -qF "trusted: [\"$STUB_PUB\"]" "$cfg" || id=$(printf 'c%.0s' {1..64})
-        signer=null
-        if key=$(sed -n 's/.*signing_key: Some("\(.*\)").*/\1/p' "$cfg") && [[ -n $key ]]; then
-            [[ $(cat "$key") == good-key ]] && signer="\"$id\"" || signer="\"$(printf 'd%.0s' {1..64})\""
-        fi
-        printf '{"v":2,"exit":0,"result":{"export_key":"hirsel-hpack-53-c0-k1","restore_prefix":"hirsel-hpack-53-c0-","signer":%s,"trusted_builders":["%s"]}}\n' "$signer" "$id" ;;
-    "cache export")
-        [[ $STUB_EXPORT == empty ]] && exit 0
-        mkdir -p "$3/m/p" "$3/m/c/$id"
-        printf pack > "$3/m/p/$(printf 'e%.0s' {1..64})"
-        printf cat > "$3/m/c/$id/$(printf 'f%.0s' {1..64})" ;;
-    "test "*) printf '{"v":2,"exit":0,"outcome":{"kind":"Linked"}}\n' ;;
-    *) exit 97 ;;
-esac
-SH
-chmod +x "$cbin/hirsel"
-pub=$(printf 'a%.0s' {1..64})
-builder=$(printf 'b%.0s' {1..64})
-good_b64=$(printf good-key | base64)
-# cache <case> <command> [VAR=value...]: runs release-cache.sh like its workflow step.
-cache() {
-    local name=$1 cmd=$2 dir="$work/c-$1"
-    shift 2
-    mkdir -p "$dir/tmp"
-    : > "$dir/argv"
-    touch "$dir/out" "$dir/summary"
-    (cd "$root" && env HIRSEL="$cbin/hirsel" STUB_ARGV="$dir/argv" STUB_PUB="$pub" STUB_EXPORT=full \
-        RAMSHOOT_CACHE_ROOT="$dir/root" RUNNER_TEMP="$dir/tmp" GITHUB_OUTPUT="$dir/out" \
-        GITHUB_STEP_SUMMARY="$dir/summary" RUNNER_OS=Linux RUNNER_ARCH=X64 GITHUB_RUN_ID=7 \
-        GITHUB_RUN_ATTEMPT=1 GITHUB_REPOSITORY=hirsel-lang/ramshoot GITHUB_EVENT_NAME=workflow_dispatch \
-        GITHUB_REF=refs/heads/main CACHE_ROW=fleet-control CACHE_PUBLIC_KEY="$pub" CACHE_TRUSTED="$builder" \
-        CACHE_EXPORT_KEY=hirsel-hpack-53-c0-k1 QUALIFY_SPECS=fleet_control CACHE_MATCHED_KEY=restored \
-        "$@" bash deploy/release-cache.sh "$cmd") > "$dir/log" 2>&1
-}
-out() { sed -n "s/^$2=//p" "$work/c-$1/out" | tail -1; }
-
-if cache reader configure && [[ $(out reader enabled) == true ]] &&
-   grep -qF "trusted: [\"$pub\"]," "$work/c-reader/root/reader/hirsel/config.hcfg" &&
-   grep -qxF '        signing_key: None,' "$work/c-reader/root/reader/hirsel/config.hcfg" &&
-   grep -qxF '        trusted_testers: [],' "$work/c-reader/root/reader/hirsel/config.hcfg" &&
-   grep -qxF '        trusted_checkers: [],' "$work/c-reader/root/reader/hirsel/config.hcfg"; then
-    pass 'readers trust only the named builder and hold no signing key'
-else
-    fail 'readers trust only the named builder and hold no signing key'; cat "$work/c-reader/log" >&2
-fi
-if cache injected configure CACHE_PUBLIC_KEY="$pub\"], trusted_testers: [\"$pub" &&
-   [[ $(out injected enabled) == false && ! -e $work/c-injected/root/reader ]]; then
-    pass 'a malformed public key turns the cache off'
-else
-    fail 'a malformed public key turns the cache off'
-fi
-for ref in refs/heads/feature refs/pull/1/merge; do
-    if ! cache "ref-${ref//\//-}" sign CACHE_SIGNING_KEY_B64="$good_b64" GITHUB_REF="$ref" &&
-       [[ ! -s $work/c-ref-${ref//\//-}/argv ]]; then
-        pass "$ref cannot sign the compile cache"
-    else
-        fail "$ref cannot sign the compile cache"
-    fi
-done
-if cache signed sign CACHE_SIGNING_KEY_B64="$good_b64" && [[ $(out signed saved) == true ]] &&
-   grep -q -- '--link-only' "$work/c-signed/argv" &&
-   ! grep -qF -e "$good_b64" -e good-key "$work/c-signed/argv" &&
-   [[ -z $(ls -A "$work/c-signed/tmp") ]]; then
-    pass 'main signs a link-only build without the key in argv or on disk afterwards'
-else
-    fail 'main signs a link-only build without the key in argv or on disk afterwards'; cat "$work/c-signed/log" >&2
-fi
-if cache impostor sign CACHE_SIGNING_KEY_B64="$(printf other-key | base64)" &&
-   [[ $(out impostor saved) == false ]] && ! grep -q -- '--link-only' "$work/c-impostor/argv" &&
-   [[ -z $(ls -A "$work/c-impostor/tmp") ]]; then
-    pass 'a key that is not the named builder writes nothing'
-else
-    fail 'a key that is not the named builder writes nothing'
-fi
-if cache unbounded sign CACHE_SIGNING_KEY_B64="$good_b64" STUB_EXPORT=empty &&
-   [[ $(out unbounded saved) == false ]]; then
-    pass 'an export the byte bound left empty is not saved'
-else
-    fail 'an export the byte bound left empty is not saved'
-fi
-
-# restored <case> [VAR=value...] < setup: a sound export, altered by the setup commands.
-restored() {
-    local name=$1 depot="$work/c-$1/root/depot"
-    shift
-    mkdir -p "$depot/m/p" "$depot/m/c/$builder"
-    printf pack > "$depot/m/p/$(printf 'e%.0s' {1..64})"
-    printf cat > "$depot/m/c/$builder/$(printf 'f%.0s' {1..64})"
-    (cd "$depot" && bash -e)
-    cache "$name" check "$@"
-}
-if restored sound <<< ':' && [[ -n $(ls -A "$work/c-sound/root/depot") ]]; then
-    pass 'a sound restored depot is kept'
-else
-    fail 'a sound restored depot is kept'
-fi
-discarded=(
-    "stray:printf x > m/p/notes"
-    "untrusted:mkdir m/c/$(printf 'c%.0s' {1..64}) && printf cat > m/c/$(printf 'c%.0s' {1..64})/$(printf 'f%.0s' {1..64})"
-    "symlink:ln -s /etc/passwd m/p/$(printf '0%.0s' {1..64})"
-    "packless:rm m/p/*"
-)
-for variant in "${discarded[@]}"; do
-    label=${variant%%:*}
-    if restored "$label" <<< "${variant#*:}" && [[ -z $(ls -A "$work/c-$label/root/depot") ]]; then
-        pass "a restored depot is discarded: $label"
-    else
-        fail "a restored depot is discarded: $label"
-    fi
-done
-if restored oversized RAMSHOOT_CACHE_MAX_BYTES=4 <<< ':' && [[ -z $(ls -A "$work/c-oversized/root/depot") ]]; then
-    pass 'a restored depot is discarded: oversized'
-else
-    fail 'a restored depot is discarded: oversized'
 fi
 
 if (( failures )); then

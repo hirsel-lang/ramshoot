@@ -1,4 +1,5 @@
 """Run the release build of the 254-socket law and enforce the tick budget."""
+import os
 import argparse
 from pathlib import Path
 import re
@@ -60,7 +61,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ramshoot-soak-") as directory:
         subprocess.run(
             [
-                args.hirsel.resolve(), "test", "server", "--release", "--locked", "--rerun",
+                args.hirsel.resolve(), "test", "server", "--all", "--release", "--frozen", "--rerun",
+                "--package-store", os.environ.get("PACKAGE_STORE", ".store"),
+                "--grant", "Clock", "--grant", "Random", "--grant", "Tasks", "--grant", "Stdout",
+                "--grant", "Net=UdpBind 127.0.0.1/32 0-65535;UdpSend 127.0.0.1/32 0-65535",
                 "--exact", DEFINITION, "--test-outputs", directory, "-j", "2",
                 "--test-timeout", "300",
             ],

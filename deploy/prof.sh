@@ -3,6 +3,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 hirsel=${HIRSEL:-hirsel}
+store=${PACKAGE_STORE:-.store}
 mode=profile
 if [[ ${1:-} == --soak ]]; then
     mode=soak
@@ -27,9 +28,9 @@ args=(--bind 127.0.0.1:0 --bots 253 --tick-hz 120 --shards 8 --seed 14145 --max-
 } > "$out/context.txt"
 
 if [[ $mode == soak ]]; then
-    "$hirsel" run server_app --locked --release -- "${args[@]}" 2>&1 | tee "$out/run.log"
+    "$hirsel" run server_app --frozen --package-store "$store" --release -- "${args[@]}" 2>&1 | tee "$out/run.log"
 else
-    "$hirsel" prof run server_app --locked --release --set host.prof.stack_bytes=65408 \
+    "$hirsel" prof run server_app --package-store "$store" --release --set host.prof.stack_bytes=65408 \
         --out "$out/server.hprof" -- "${args[@]}" 2>&1 | tee "$out/run.log"
     "$hirsel" prof summary "$out/server.hprof" --json > "$out/summary.json"
     "$hirsel" prof top "$out/server.hprof" --by inclusive > "$out/inclusive.txt"

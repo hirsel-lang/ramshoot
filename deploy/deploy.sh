@@ -2,7 +2,8 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-HIRSEL=${HIRSEL:-/workspace/code/ramshoot-toolchain/CURRENT/hirsel}
+HIRSEL=${HIRSEL:-hirsel}
+PACKAGE_STORE=${PACKAGE_STORE:-.store}
 app=hirsel-ramshoot
 org=personal
 domain=ramshoot.hirsel.ai
@@ -11,7 +12,7 @@ mkdir -p target/fly
 if [[ -n ${RAMSHOOT_SERVER_BINARY:-} ]]; then
     install -m755 -- "$RAMSHOOT_SERVER_BINARY" target/fly/ramshoot-server
 else
-    "$HIRSEL" build server_app --locked --release --target x86_64-unknown-linux-gnu -o target/fly/ramshoot-server
+    "$HIRSEL" build server_app --frozen --package-store "$PACKAGE_STORE" --release --target x86_64-unknown-linux-gnu -o target/fly/ramshoot-server
 fi
 
 apps=$(fly apps list --org "$org" --json)

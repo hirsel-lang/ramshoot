@@ -38,13 +38,13 @@
 
 ## 2. Package boundaries and dependency graph
 
-The workspace has 13 members. `server_app` runs the live `server` loop. The isolated `sim`
+The workspace has 16 members. `server_app` runs the live `server` loop. The isolated `sim`
 kernel has no I/O and feeds `bench_254` and the pinned determinism gate. `client_audio` uses
 the native archives supplied by `hirsel.ai/miniaudio@1` and `hirsel.ai/opus_native@1`.
 
 ```
 ramshoot/
-├── hirsel.hcfg       # Workspace manifest
+├── hirsel.hdata      # Workspace manifest
 ├── hirsel.lock       # Resolved dependency graph and package pins
 ├── BENCH-254.md      # Headless benchmark and live UDP soak measurements
 ├── sim/             # Isolated benchmark and determinism kernel
@@ -60,10 +60,12 @@ ramshoot/
 ├── client_audio/    # Playback, Opus VoIP, voxel acoustics
 ├── client_hud/      # ui_im match HUD, minimap, scoreboard
 ├── client_render/   # HGFX commands, chunk page pool, scene instances
-└── client_app/      # Native client, input, and headless GPU laws
+├── client_app/      # Native client, input, and headless GPU laws
+├── site_build/      # Assembles the landing page, icons and install.sh
+└── site_server/     # Serves the landing page
 ```
 
-`client_app` is the 14th member and integrates the pinned `gfx`, `miniaudio`, and
+`client_app` integrates the pinned `gfx`, `miniaudio`, and
 `opus_native` packages with the Linux client.
 
 | Member | Direct dependencies |

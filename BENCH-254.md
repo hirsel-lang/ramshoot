@@ -16,16 +16,14 @@ hirsel prof diff /tmp/ramshoot-before/server.hprof /tmp/ramshoot-after/server.hp
 The manual run drives 253 AI players for 2,400 ticks at 120 Hz with eight shards,
 fog of war and a fixed map seed. It binds an ephemeral loopback port. The script
 checks the 20 one-second status windows for the full population, continuous ticks
-and actual terrain edits. Profile mode also rejects degraded captures. On
-`19b2b163`, the maximum 65,408-byte stack sample can still truncate deep stacks.
+and actual terrain edits. Profile mode also rejects degraded captures. The
+maximum 65,408-byte stack sample can still truncate deep stacks.
 Keep the workload result separate from the CPU verdict. The separate release
 loopback law still checks real UDP clients and their datagrams.
 
 Read `workload.txt` for total overruns and worst lateness against scheduled ticks.
 Each p99 in `run.log` covers only that second. Use the phase maxima there to
-locate stalls and `inclusive.txt` for CPU costs. This recipe omits task tracing.
-On Hirsel `19b2b163`, enabling `--tasks` triggered a runtime panic in
-`hirsel-rt-kernel/src/prof.rs:188` during this workload.
+locate stalls and `inclusive.txt` for CPU costs.
 `summary.json` records sample quality and `context.txt` records the build,
 machine and CPU affinity. Set `SHIELD` to the actual isolation setup when using
 shielded CPUs. This label does not enforce isolation. Treat shared-host runs as
@@ -153,5 +151,5 @@ python3 "$timing" run --also 4-7,12,20-23,28 -- \
   python3 server/check_live_soak.py --hirsel "$HIRSEL"
 ```
 
-The check runs the exact `law_3_254_bot_loopback_udp_soak` selector with `--release --locked
+The check runs the exact `law_3_254_bot_loopback_udp_soak` selector with `--release --frozen
 --rerun` and reads the executed law's counters and timings.

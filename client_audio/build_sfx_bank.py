@@ -621,7 +621,7 @@ def bank() -> None:
     lines.append("    bank")
     lines.append("}")
     OUT.write_text("\n".join(lines) + "\n")
-    hirsel = os.environ.get("HIRSEL", "/workspace/code/ramshoot-toolchain/CURRENT/hirsel")
+    hirsel = os.environ.get("HIRSEL", "hirsel")
     subprocess.run([hirsel, "fmt", str(OUT)], check=True)
     print(f"{OUT.relative_to(ROOT)}: {len(table)} clips, {offset} frames, zlib {len(packed)} bytes")
 
