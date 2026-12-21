@@ -61,11 +61,13 @@ Install the [Hirsel toolchain](https://hirsel.ai/) and run these commands from t
 
 Packages are read from a local store, `.store` by default. Hirsel cannot yet fetch Git-locked packages itself, so fill the store first the way CI does, with the `hirsel-package-store` action named in `.github/workflows/ci.yml`.
 
+`--locked` holds the build to `hirsel.lock` and, on a machine whose toolchain has a remote cache set up, lets release builds reuse its signed binaries. `--frozen` keeps the build offline, so it never reads that cache; CI and release qualification use it.
+
 ```sh
 HIRSEL=${HIRSEL:-hirsel}
 mkdir -p target
-"$HIRSEL" build client_app --frozen --package-store .store --release --target x86_64-unknown-linux-gnu -o target/ramshoot-client
-"$HIRSEL" build server_app --frozen --package-store .store --release --target x86_64-unknown-linux-gnu -o target/ramshoot-server
+"$HIRSEL" build client_app --locked --package-store .store --release --target x86_64-unknown-linux-gnu -o target/ramshoot-client
+"$HIRSEL" build server_app --locked --package-store .store --release --target x86_64-unknown-linux-gnu -o target/ramshoot-server
 "$HIRSEL" launcher run target/ramshoot-client -- --solo
 ```
 
@@ -87,8 +89,8 @@ HIRSEL=${HIRSEL:-hirsel}
 Build the landing page and icons into `target/site/srv`, then serve that directory on port 8080:
 
 ```sh
-hirsel run site_build --frozen --package-store .store
-hirsel build site_server --frozen --package-store .store -o target/site/ramshoot-site
+hirsel run site_build --locked --package-store .store
+hirsel build site_server --locked --package-store .store -o target/site/ramshoot-site
 (cd target/site/srv && ../ramshoot-site --http-bind 127.0.0.1:8080)
 ```
 
