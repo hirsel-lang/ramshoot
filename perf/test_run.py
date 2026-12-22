@@ -38,20 +38,21 @@ class Compare(unittest.TestCase):
         self.assertEqual(run.percentile([1] * 2280 + [100] * 120, 95), 1)
 
     def test_a_slower_tail_fails_when_the_median_does_not(self):
-        _, slower = run.compare_timing(timed(100, 200), timed(100, 300))
+        _, slower, _ = run.compare_timing(timed(100, 200), timed(100, 300))
         self.assertEqual(len(slower), 1)
         self.assertIn("p99", slower[0])
 
     def test_a_slower_clock_is_neither_a_regression_nor_a_pass(self):
-        same_work = run.compare_timing(timed(100, 200), timed(120, 240, clock_mhz=4200))[1]
-        self.assertEqual(len(same_work), 1)
-        self.assertIn("not compared: server ran at 4200 MHz", same_work[0])
+        _, failures, unjudged = run.compare_timing(timed(100, 200), timed(120, 240, clock_mhz=4200))
+        self.assertEqual(failures, [])
+        self.assertEqual(len(unjudged), 1)
+        self.assertIn("server ran at 4200 MHz", unjudged[0])
         more_work = run.compare_timing(timed(100, 200), timed(120, 240, clock_mhz=4200, cycles=1.1e6))[1]
         self.assertTrue(any("server cycles" in failure for failure in more_work))
 
     def test_refuses_timings_from_another_placement_or_a_shared_machine(self):
         for other in ({"cpus": "16"}, {"other_cpus": 9.0}):
-            with self.assertRaisesRegex(run.Failure, "timing not compared"):
+            with self.assertRaises(run.Inconclusive):
                 run.compare_timing(timed(100, 200), timed(100, 200, **other))
 
     def test_a_disturbed_round_is_repeated_and_never_passed_off_as_clean(self):

@@ -8,9 +8,10 @@ repository root on Linux:
 perf/run.py check --hirsel "$HIRSEL" --out /tmp/ramshoot-perf
 ```
 
-It exits nonzero and prints a `FAIL` line for a simulation that differs from the reference, naming
+It exits 1 and prints a `FAIL` line for a simulation that differs from the reference, naming
 the first tick and the part of the state, and for a timing slower than the run given to
-`--against`. The output directory keeps every tick's timing, every tick's digests and `run.json`.
+`--against`. When nothing failed but the timings could not be judged, it exits 2 and says
+`INCONCLUSIVE` and why. That counts neither for a build nor against it. The output directory keeps every tick's timing, every tick's digests and `run.json`.
 
 ## What runs
 
@@ -57,29 +58,33 @@ perf/run.py check --hirsel "$HIRSEL" --out /tmp/ramshoot-reference --record
 cp /tmp/ramshoot-reference/run/*.digests perf/reference/
 ```
 
-## Timing on an isolated machine
+## Timing two builds
 
-Timings compare only between runs from the same machine, CPUs, kernel and frequency settings.
-`run.py` also records how many CPUs other processes kept busy during every timed run, from the
-kernel's cgroup accounting, so work that starts and ends inside a run counts. A round with more
-than 0.25 is repeated, up to six times in one run. If one still shared the machine, the whole run's
-timing is invalid and is never compared. The load average cannot show this: it lags, and it includes
-the workload itself. Build a bundle here, copy it, and run it there; it needs Python 3 and nothing
-else from this repository:
+Compare builds by running them in turn. `--beside` alternates two bundles round by round and
+changes which goes first, so whatever else the machine does reaches both. Build the bundles here
+and copy them to the machine; they need Python 3 and nothing else from this repository:
 
 ```sh
-perf/run.py bundle /tmp/bundle --hirsel "$HIRSEL"
-# On the machine, holding its lease:
-./bundle/run.py run --bundle bundle --out run --cpus 0-15 --rounds 3 --sudo-perf --against bundle/reference/baseline.json
+perf/run.py bundle /tmp/new --hirsel "$HIRSEL"
+# On the machine, with a bundle of the older build in old:
+./new/run.py run --bundle new --beside old --out run --cpus 0-15 --rounds 5 --sudo-perf
 ```
 
-To judge a new compiler, bundle the same commit with both compilers and run the two bundles in one
-lease, the second with `--against` the first run. A newer compiler can carry newer versions of the
-QUIC packages, and the build then refuses a stale `hirsel.lock`. Refresh it with that compiler's
-`hirsel lock .` in a separate clone and bundle there, so the two sources differ in the lock alone.
+`--against` compares with a saved run instead. It accepts only a run from the same machine, CPUs,
+kernel and frequency settings.
 
-`--sudo-perf` counts DRAM bytes, which Linux reports for the whole machine, so nothing else
-may run. The memory counts subtract a run of zero ticks, which only opens the match.
+`run.py` records how many CPUs other processes kept busy during every timed run, from the kernel's
+cgroup accounting, so work that starts and ends inside a run counts. A round with more than 0.25 is
+repeated, up to six times for each build in one run. If one still shared the machine, the timing is
+inconclusive. The load average cannot show this: it lags, and it includes the workload itself.
+
+To judge a new compiler, bundle the same commit with both compilers. A newer compiler can carry
+newer versions of the QUIC packages, and the build then refuses a stale `hirsel.lock`. Refresh it
+with that compiler's `hirsel lock .` in a separate clone and bundle there, so the two sources differ
+in the lock alone.
+
+`--sudo-perf` counts DRAM bytes, which Linux reports for the whole machine, so other work adds to
+them. The memory counts subtract a run of zero ticks, which only opens the match.
 
 `check` also profiles each simulation with `hirsel prof` after the timed rounds and reports the
 functions with the most self time. Self time needs only the sampled instruction, so a capture with
@@ -89,7 +94,7 @@ capture fails, or loses or cannot resolve more than 1% of its samples, the repor
 
 ### What fails
 
-`--against` compares the median round of each percentile, and the cycles the program spent on a
+A comparison uses the median round of each percentile, and the cycles the program spent on a
 tick. The limits come from the spread between runs of one build on the machine below:
 
 | Measure | Fails above | Largest change between two runs of one build |
@@ -103,9 +108,9 @@ worst tick, deadline misses and DRAM bytes repeat too poorly to have a limit. Th
 only.
 
 Cycles are the steadier measure because the CPU does not always run at the same speed. The same
-build has taken 12% to 18% longer in one lease than in another while its cycles agreed within
-0.3%. A comparison whose clocks differ by more than 3% therefore fails as `timing not compared`
-instead of reporting a regression or a pass. Cycles alone would miss a build that waits more or
+build has taken 12% to 18% longer in one run than in another while its cycles agreed within
+0.3%. Wall times whose clocks differ by more than 3% are therefore inconclusive, not a regression
+or a pass. Cycles alone would miss a build that waits more or
 spreads its work badly over the shards, so both are judged.
 
 With a deliberate slowdown of a million cycles a tick, the comparison failed `server-64` on
@@ -144,7 +149,7 @@ machine with these settings. The unpaced ones describe the code.
 ### Against the previous compiler
 
 Hirsel `6ec2ccd992` built source `6fed9de`, which differs from the baseline's in the server only by
-the lock file. Both ran in the same lease. The newer compiler reads and passes `Shared` values
+the lock file. Both ran in the same session. The newer compiler reads and passes `Shared` values
 without copying them and keeps floats in vector registers.
 
 | Workload | p50 (ms) | p99 (ms) | Cycles (M/tick) |
