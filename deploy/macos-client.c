@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
     }
     arguments[out] = NULL;
 
-    // Hirsel resolves the game's Dir(".") grant at launch, where assets/music.rsopus lives.
+    // Hirsel resolves the game's Dir(".") grant at launch, where assets/ lives.
     if (chdir(resources) != 0) {
         perror("ramshoot-client: open bundle Resources directory");
         free(arguments);

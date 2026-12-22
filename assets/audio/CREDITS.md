@@ -5,7 +5,8 @@ Every file here is mono PCM16, 48 kHz except the movement foley (`step_*`, `land
 trims from the first transient, high-passes at 30 Hz, cuts the 2–6 kHz presence band and the air
 above 6 kHz, and fades out the last quarter. A movement foley file holds several takes back to back,
 each layered from the listed recordings and levelled to the same loudness. The source sha256
-values are pinned in that script. `build_sfx_bank.py bank` then embeds the files into
+values are pinned in that script. `build_sfx_bank.py bank` then packs the files into
+`assets/sfx.pcm`, which ships with the game, and writes its clip table,
 `client_audio/sfx_bank.hirsel`. Every source is CC0 1.0 Universal
 (https://creativecommons.org/publicdomain/zero/1.0/), so none of these files needs attribution.
 The credits below are a courtesy.
