@@ -46,6 +46,8 @@ CYCLES_LIMIT = 1.02
 CLOCK_TOLERANCE = 0.03
 # A timed program shares the machine with less than this many busy CPUs' worth of other work.
 OTHER_CPUS_LIMIT = 0.25
+# How many measurements that shared the machine one run may repeat, so a busy one still ends.
+REPEATS = 6
 SAME_MACHINE = ("host", "cpu", "cpus", "kernel", "governor", "turbo")
 DRAM = "uncore_imc_free_running/data_read/,uncore_imc_free_running/data_write/"
 PROCESS = "task-clock,instructions,cycles,cache-misses,page-faults,context-switches"
@@ -201,6 +203,18 @@ def execute(command, cpus, stdout):
     return usage.ru_maxrss, max(0.0, others), elapsed
 
 
+def undisturbed(what, measure, spare):
+    """`measure` returns a result, the CPU seconds other processes used and how long it ran. The
+    first result that did not share the machine, or the last one, and its other busy CPUs. Only
+    the other processes decide a repeat, never the timing. `spare` holds the run's repeats left."""
+    while True:
+        result, others, elapsed = measure()
+        busy = others / elapsed
+        if busy <= OTHER_CPUS_LIMIT or next(spare, None) is None:
+            return result, busy
+        print(f"{what} ran beside {busy:.2f} busy CPUs: repeating it", file=sys.stderr)
+
+
 def program(bundle, simulation, ticks=None):
     name, args, full = SIMULATIONS[simulation]
     count = full if ticks is None else ticks
@@ -236,7 +250,7 @@ def count_events(prefix, command, cpus, out):
     return counts, others, elapsed
 
 
-def count_per_tick(bundle, out, cpus, prefix):
+def count_per_tick(bundle, out, cpus, prefix, spare):
     """DRAM bytes, instructions, cycles and more for one tick, without the cost of opening the
     match, and the clock the program ran at. Or why there are none."""
     scratch = out / "counters"
@@ -246,13 +260,17 @@ def count_per_tick(bundle, out, cpus, prefix):
         try:
             empty, _ = program(bundle, simulation, ticks=0)
             whole, ticks = program(bundle, simulation)
-            setup, *beside_setup = count_events(prefix, empty, cpus, scratch)
-            total, *beside_total = count_events(prefix, whole, cpus, scratch)
-            # Judged over both runs: the empty one can last 50 ms, where a single login elsewhere
-            # looks like a third of a CPU.
-            others, elapsed = map(sum, zip(beside_setup, beside_total))
-            if others / elapsed > OTHER_CPUS_LIMIT:
-                raise Failure(f"other processes kept {others / elapsed:.2f} CPUs busy while events were counted")
+
+            def count_both():
+                setup, *beside_setup = count_events(prefix, empty, cpus, scratch)
+                total, *beside_total = count_events(prefix, whole, cpus, scratch)
+                # Judged over both runs: the empty one can last 50 ms, where a single login
+                # elsewhere looks like a third of a CPU.
+                return (setup, total), *map(sum, zip(beside_setup, beside_total))
+
+            (setup, total), busy = undisturbed(f"{simulation} counters", count_both, spare)
+            if busy > OTHER_CPUS_LIMIT:
+                raise Failure(f"other processes kept {busy:.2f} CPUs busy while events were counted")
         except (Failure, OSError) as error:
             return {"unavailable": str(error)}
         per_tick = {name: (total[name] - setup[name]) / ticks for name in total}
@@ -347,17 +365,20 @@ def run_bundle(bundle, out, rounds, cpus, prefix, record):
     for name, digest in result["build"]["programs"].items():
         if sha256(bundle / "bin" / name) != digest:
             raise Failure(f"{name} is not the program the bundle's identity names")
+    spare = iter(range(REPEATS))
     for index in range(rounds):
         for workload, (simulation, mode) in WORKLOADS.items():
             command, ticks = program(bundle, simulation)
             raw = out / f"{workload}.{index + 1}.txt"
-            rss, others, elapsed = execute([*command, *mode], cpus, raw)
+            rss, busy = undisturbed(
+                f"{workload} round {index + 1}", lambda: execute([*command, *mode], cpus, raw), spare
+            )
             rows, digests, totals = parse_output(raw.read_text(), ticks)
             measured = result["workloads"][workload]
-            measured["rounds"].append(summarize(rows, totals, rss, round(others / elapsed, 3)))
+            measured["rounds"].append(summarize(rows, totals, rss, round(busy, 3)))
             measured.setdefault("final", []).append(digests[ticks])
             measured["totals"] = {key: value for key, value in totals.items() if key != "ran_ns"}
-    result["counters"] = count_per_tick(bundle, out, cpus, prefix)
+    result["counters"] = count_per_tick(bundle, out, cpus, prefix, spare)
     result["load1_at_end"] = os.getloadavg()[0]
     failures = []
     for simulation in SIMULATIONS:

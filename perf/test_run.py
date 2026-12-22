@@ -54,6 +54,13 @@ class Compare(unittest.TestCase):
             with self.assertRaisesRegex(run.Failure, "timing not compared"):
                 run.compare_timing(timed(100, 200), timed(100, 200, **other))
 
+    def test_a_disturbed_round_is_repeated_and_never_passed_off_as_clean(self):
+        attempts = iter([("disturbed", 5.0, 10.0), ("clean", 0.1, 10.0)])
+        spare = iter(range(1))
+        self.assertEqual(run.undisturbed("round", lambda: next(attempts), spare), ("clean", 0.01))
+        _, busy = run.undisturbed("round", lambda: ("disturbed", 5.0, 10.0), spare)
+        self.assertGreater(busy, run.OTHER_CPUS_LIMIT)
+
 
 if __name__ == "__main__":
     unittest.main()

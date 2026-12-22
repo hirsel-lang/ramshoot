@@ -61,8 +61,9 @@ cp /tmp/ramshoot-reference/run/*.digests perf/reference/
 
 Timings compare only between runs from the same machine, CPUs, kernel and frequency settings.
 `run.py` also records how many CPUs other processes kept busy during every timed run, from the
-kernel's cgroup accounting, so work that starts and ends inside a run counts. More than 0.25 in any
-round makes the whole run's timing invalid, and it is never compared. The load average cannot show
+kernel's cgroup accounting, so work that starts and ends inside a run counts. A round with more
+than 0.25 is repeated, up to six times in one run. If one still shared the machine, the whole run's timing
+is invalid and is never compared. The load average cannot show
 this: it lags, and it includes the workload itself. Build a bundle here, copy it, and run it
 there; it needs Python 3 and nothing else from this repository:
 
