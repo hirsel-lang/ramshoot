@@ -59,8 +59,11 @@ cp /tmp/ramshoot-reference/run/*.digests perf/reference/
 
 ## Timing on an isolated machine
 
-Timings compare only between runs from the same machine, CPUs, kernel and frequency settings that
-both started below load 1. `run.py` refuses anything else. Build a bundle here, copy it, and run it
+Timings compare only between runs from the same machine, CPUs, kernel and frequency settings.
+`run.py` also records how many CPUs other processes kept busy during every timed run, from the
+kernel's cgroup accounting, so work that starts and ends inside a run counts. More than 0.25 in any
+round makes the whole run's timing invalid, and it is never compared. The load average cannot show
+this: it lags, and it includes the workload itself. Build a bundle here, copy it, and run it
 there; it needs Python 3 and nothing else from this repository:
 
 ```sh
@@ -70,7 +73,11 @@ perf/run.py bundle /tmp/bundle --hirsel "$HIRSEL"
 ```
 
 To judge a new compiler, bundle the same commit with both compilers and run the two bundles in one
-lease. `--sudo-perf` counts DRAM bytes, which Linux reports for the whole machine, so nothing else
+lease, the second with `--against` the first run. A newer compiler can carry newer versions of the
+QUIC packages, and the build then refuses a stale `hirsel.lock`. Refresh it with that compiler's
+`hirsel lock .` in a separate clone and bundle there, so the two sources differ in the lock alone.
+
+`--sudo-perf` counts DRAM bytes, which Linux reports for the whole machine, so nothing else
 may run. The memory counts subtract a run of zero ticks, which only opens the match.
 
 `check` also asks `hirsel prof` for CPU cost centres after the timed rounds. When a capture fails or

@@ -9,9 +9,9 @@ def digests(ticks):
     return {tick: {"rules": tick, "terrain": 7} for tick in range(1, ticks + 1)}
 
 
-def timed(p50, p99, **machine):
-    where = {"host": "box", "cpu": "c", "cpus": "0", "kernel": "k", "governor": "g", "turbo": "on", "load1_at_start": 0.1}
-    rounds = [{"p50_ns": p50, "p99_ns": p99}]
+def timed(p50, p99, other_cpus=0.0, **machine):
+    where = {"host": "box", "cpu": "c", "cpus": "0", "kernel": "k", "governor": "g", "turbo": "on"}
+    rounds = [{"p50_ns": p50, "p99_ns": p99, "other_cpus": other_cpus}]
     return {"machine": {**where, **machine}, "workloads": {"server": {"rounds": rounds}}}
 
 
@@ -38,8 +38,8 @@ class Compare(unittest.TestCase):
         self.assertEqual(len(slower), 1)
         self.assertIn("p99", slower[0])
 
-    def test_refuses_timings_from_another_placement_or_a_loaded_machine(self):
-        for other in ({"cpus": "16"}, {"load1_at_start": 9.0}):
+    def test_refuses_timings_from_another_placement_or_a_shared_machine(self):
+        for other in ({"cpus": "16"}, {"other_cpus": 9.0}):
             with self.assertRaisesRegex(run.Failure, "timing not compared"):
                 run.compare_timing(timed(100, 200), timed(100, 200, **other))
 

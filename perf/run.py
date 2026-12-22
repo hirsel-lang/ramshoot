@@ -18,6 +18,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -40,6 +41,8 @@ WORKLOADS = {
 # A slower median round fails above these ratios. BENCH-254.md gives the run-to-run spread they
 # are set from.
 LIMITS = {"p50_ns": 1.05, "p99_ns": 1.10}
+# A timed program shares the machine with less than this many busy CPUs' worth of other work.
+OTHER_CPUS_LIMIT = 0.25
 SAME_MACHINE = ("host", "cpu", "cpus", "kernel", "governor", "turbo")
 DRAM = "uncore_imc_free_running/data_read/,uncore_imc_free_running/data_write/"
 PROCESS = "instructions,cycles,cache-misses,page-faults,context-switches"
@@ -110,7 +113,7 @@ def compare_digests(name, reference, candidate):
             raise Failure(f"simulation {name}: first differs at tick {tick} in {', '.join(differing)}")
 
 
-def summarize(rows, totals, rss_kib):
+def summarize(rows, totals, rss_kib, others):
     wall = [row["wall_ns"] for row in rows]
     summary = {
         "ticks": len(rows),
@@ -122,6 +125,7 @@ def summarize(rows, totals, rss_kib):
         "ticks_over_budget": sum(value > BUDGET_NS for value in wall),
         "ticks_per_second": round(len(rows) * 1e9 / totals.get("ran_ns", sum(wall)), 2),
         "peak_rss_kib": rss_kib,
+        "other_cpus": others,
         "phase_mean_ns": {
             name: round(statistics.fmean(row[name] for row in rows))
             for name in rows[0]
@@ -169,15 +173,29 @@ def machine(cpus):
     }
 
 
+def cgroup_cpu_seconds():
+    """CPU time of every process on the machine, including those that have exited."""
+    found = [read(path) for path in Path("/sys/fs/cgroup").glob("*/cpu.stat")]
+    if not found:
+        raise Failure("no cgroup v2 CPU accounting: other processes' CPU use is unknown")
+    return sum(int(text.split()[1]) for text in found if text.startswith("usage_usec")) / 1e6
+
+
 def execute(command, cpus, stdout):
-    """Runs one program on `cpus` with its rows in a file, and returns its peak RSS."""
-    with open(stdout, "wb") as rows:
-        child = subprocess.Popen(command, stdout=rows, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
+    """Runs one program on `cpus` with its rows in a file. Returns its peak RSS and how many CPUs
+    other processes kept busy meanwhile."""
+    with open(stdout, "wb") as rows, tempfile.TemporaryFile("w+") as errors:
+        before, began = cgroup_cpu_seconds(), time.monotonic()
+        child = subprocess.Popen(command, stdout=rows, stderr=errors, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
         _, status, usage = os.wait4(child.pid, 0)
         child.returncode = os.waitstatus_to_exitcode(status)
+        others = cgroup_cpu_seconds() - before - usage.ru_utime - usage.ru_stime
+        elapsed = time.monotonic() - began
+        errors.seek(0)
+        said = [line.strip() for line in errors if line.strip()][:4] or read(stdout).splitlines()[-1:]
     if child.returncode != 0:
-        raise Failure(f"{' '.join(map(str, command))} exited {child.returncode}: {read(stdout)[-300:]}")
-    return usage.ru_maxrss
+        raise Failure(f"{Path(command[0]).name} exited {child.returncode}: {' | '.join(said)}")
+    return usage.ru_maxrss, round(max(0.0, others / elapsed), 3)
 
 
 def program(bundle, simulation, ticks=None):
@@ -193,7 +211,9 @@ def count_events(prefix, command, cpus, out):
         *prefix, "perf", "stat", "-a", "-x,", "-o", str(machine_wide), "-e", DRAM, "--",
         "perf", "stat", "-x,", "-o", str(own), "-e", PROCESS, "--", *command,
     ]
-    execute(nested, cpus, out / "counted.txt")
+    _, others = execute(nested, cpus, out / "counted.txt")
+    if others > OTHER_CPUS_LIMIT:
+        raise Failure(f"other processes kept {others:.2f} CPUs busy while memory traffic was counted")
     counts = {}
     for path in (machine_wide, own):
         for line in path.read_text().splitlines():
@@ -201,13 +221,16 @@ def count_events(prefix, command, cpus, out):
             if len(fields) < 3:
                 continue
             value, unit, event = fields[:3]
+            # A hybrid CPU counts one event per core type, and a type the program never ran on is
+            # "not counted".
             try:
-                amount = float(value)
+                amount = 0.0 if value == "<not counted>" else float(value)
             except ValueError:
                 raise Failure(f"perf did not count {event}: {value}") from None
-            # A hybrid CPU counts one event per core type.
             name = event.strip("/").split("/")[1] if "/" in event else event
             counts[name] = counts.get(name, 0.0) + amount * (2**20 if unit == "MiB" else 1)
+    if not counts.get("instructions") or not counts.get("data_read"):
+        raise Failure("perf counted no instructions or no DRAM reads")
     return counts
 
 
@@ -223,7 +246,7 @@ def memory_traffic(bundle, out, cpus, prefix):
             setup = count_events(prefix, empty, cpus, scratch)
             total = count_events(prefix, whole, cpus, scratch)
         except (Failure, OSError) as error:
-            return {"unavailable": str(error).replace("\n", " ")[-400:]}
+            return {"unavailable": str(error)}
         traffic[simulation] = {name: round((total[name] - setup[name]) / ticks) for name in total}
     return traffic
 
@@ -296,10 +319,10 @@ def run_bundle(bundle, out, rounds, cpus, prefix, record):
         for workload, (simulation, mode) in WORKLOADS.items():
             command, ticks = program(bundle, simulation)
             raw = out / f"{workload}.{index + 1}.txt"
-            rss = execute([*command, *mode], cpus, raw)
+            rss, others = execute([*command, *mode], cpus, raw)
             rows, digests, totals = parse_output(raw.read_text(), ticks)
             measured = result["workloads"][workload]
-            measured["rounds"].append(summarize(rows, totals, rss))
+            measured["rounds"].append(summarize(rows, totals, rss, others))
             measured.setdefault("final", []).append(digests[ticks])
             measured["totals"] = {key: value for key, value in totals.items() if key != "ran_ns"}
     result["memory_traffic"] = memory_traffic(bundle, out, cpus, prefix)
@@ -341,6 +364,16 @@ def load_run(path):
     return json.loads((path / "run.json" if path.is_dir() else path).read_text())
 
 
+def interference(result):
+    """The timed rounds that shared the machine with too much other work."""
+    return [
+        f"{workload} round {number} ran beside {row['other_cpus']:.2f} busy CPUs"
+        for workload, measured in result["workloads"].items()
+        for number, row in enumerate(measured["rounds"], 1)
+        if row["other_cpus"] > OTHER_CPUS_LIMIT
+    ]
+
+
 def compare_timing(baseline, candidate):
     """Lines describing the comparison, and the workloads that became slower."""
     for field in SAME_MACHINE:
@@ -349,8 +382,8 @@ def compare_timing(baseline, candidate):
                 f"timing not compared: {field} is {candidate['machine'][field]}, the baseline's is {baseline['machine'][field]}"
             )
     for side, run in (("baseline", baseline), ("candidate", candidate)):
-        if run["machine"]["load1_at_start"] >= 1:
-            raise Failure(f"timing not compared: the {side} started at load {run['machine']['load1_at_start']:.2f}")
+        if disturbed := interference(run):
+            raise Failure(f"timing not compared: the {side} is invalid: {'; '.join(disturbed)}")
     lines, slower = [], []
     for workload, measured in candidate["workloads"].items():
         for metric, limit in LIMITS.items():
@@ -371,7 +404,7 @@ def report(result):
     print(f"compiler {build['compiler_revision']} ({build['compiler']})")
     print(f"machine {host['host']} {host['cpu']} cpus {host['cpus']} kernel {host['kernel']}"
           f" governor {host['governor']} turbo {host['turbo']} load1 {host['load1_at_start']:.2f}")
-    print(f"\n{'workload':20} round  {'p50':>8} {'p95':>8} {'p99':>8} {'worst':>8} ms  >8.33ms  misses  late ms  ticks/s  RSS MiB")
+    print(f"\n{'workload':20} round  {'p50':>8} {'p95':>8} {'p99':>8} {'worst':>8} ms  >8.33ms  misses  late ms  ticks/s  RSS MiB  other CPUs")
     for workload, measured in result["workloads"].items():
         for number, row in enumerate(measured["rounds"], 1):
             paced = workload.endswith("-paced")
@@ -379,7 +412,7 @@ def report(result):
             late = f"{row.get('worst_lateness_ns', 0) / 1e6:.2f}" if paced else "-"
             times = " ".join(f"{row[name] / 1e6:8.3f}" for name in ("p50_ns", "p95_ns", "p99_ns", "worst_ns"))
             print(f"{workload:20} {number:5}  {times}     {row['ticks_over_budget']:7} {misses:>7} {late:>8}"
-                  f" {row['ticks_per_second']:8.1f} {row['peak_rss_kib'] / 1024:8.1f}")
+                  f" {row['ticks_per_second']:8.1f} {row['peak_rss_kib'] / 1024:8.1f} {row['other_cpus']:11.2f}")
     print("\nmean phase time in the last round, ms")
     for workload, measured in result["workloads"].items():
         phases = measured["rounds"][-1]["phase_mean_ns"]
@@ -400,6 +433,8 @@ def report(result):
 
 def conclude(result, against):
     failures = list(result["simulation_failures"])
+    if disturbed := interference(result):
+        print(f"timing INVALID: other work ran beside {len(disturbed)} timed rounds: {disturbed[0]}")
     if not result["simulation_judged"]:
         print("digests recorded, not judged")
     elif not failures:

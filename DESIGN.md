@@ -277,7 +277,7 @@ and 30,480 snapshots, with a maximum datagram of 1,200 B.
 
 | Budget | Target | Enforcement / Verification |
 |---|---|---|
-| **Server tick wall time** | `≤ 8.33 ms` at 120 Hz and `≤ 16.67 ms` at 60 Hz | `bench_254` and the live UDP soak |
+| **Server tick wall time** | `≤ 8.33 ms` at 120 Hz and `≤ 16.67 ms` at 60 Hz | `perf/run.py` and the live UDP soak, on request; no CI job times the server |
 | **Hot-Tick Heap Allocations** | **`0 B`** per tick (sim + DDA + carve + Soft Step + packet pack) | Enforced by Hirsel `bound bytes 0 { ... }` |
 | **Max UDP datagram** | `≤ 1,200 B` (derived worst-case payload of 1,168 B) | `server` and `client_core` laws check `SERVER_MAX_DATAGRAM_BYTES` |
 | **Client Downlink Cap** | **`576 kbit/s` (`72,000 B/s`)** steady (`2,400 B` burst) | Token bucket + `P3` duel set + priority accumulator |
@@ -294,8 +294,8 @@ and 30,480 snapshots, with a maximum datagram of 1,200 B.
 
 ### Wave 1 — Core and verification
 
-`sim`, `bench_254`, and `determinism` provide the isolated 254-bot scenario, the 60/120 Hz
-topology comparison, and the pinned hash gate. `fleet_control` provides the Directory and
+`sim`, `bench_254`, and `determinism` provide the isolated 254-bot scenario, its timing, and the
+pinned hash gate. `perf` times the live server. `fleet_control` provides the Directory and
 Squad Places and signed join tickets.
 
 ### Wave 2 — Live match and client libraries
