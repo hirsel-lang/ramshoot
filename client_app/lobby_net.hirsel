@@ -100,86 +100,19 @@ type LobbyNetWorker: send {
     pings: Sender[LobbyPingJob],
 }
 
-type LobbyJson = Map[String, String]
-
-fn lobby_json_object(
-    source: String,
-    mut cursor: std.json.Cursor,
-) -> Result[LobbyJson, std.json.Error] {
-    std.json.record_of(
-        source,
-        mut cursor,
-        map.new(),
-        fn(
-            name: String,
-            data: String,
-            mut field: std.json.Cursor,
-            mut fields: LobbyJson,
-        ) -> Result[(), std.json.Error] {
-            if option.is_some(map.get(fields, name)) {
-                return Error(Syntax(0u64))
-            }
-            let raw = std.json.read_raw(data, mut field)?
-            let _ = map.insert(mut fields, string.from(name), string.from(raw))
-            Ok(())
-        },
-    )
-}
-
-fn lobby_json_string(
-    source: String,
-    mut cursor: std.json.Cursor,
-) -> Result[String, std.json.Error] {
-    let mut out = string.new()
-    std.json.read_string(mut out, source, mut cursor)?
-    Ok(take out)
-}
-
-fn lobby_object(source: String) -> Result[LobbyJson, String] {
-    match std.json.decode(source, lobby_json_object) {
-        Ok(take value) => Ok(take value),
-        Error(_) => Error("Malformed lobby JSON object"),
+fn lobby_read[T: codec](data: String) -> Result[T, String] {
+    let read: Option[T] = fleet_control.read_lobby_json(data)
+    match take read {
+        Some(take reply) => Ok(take reply),
+        None => Error("The lobby sent an answer this client cannot read."),
     }
 }
 
-fn lobby_field[T](
-    fields: LobbyJson,
-    name: String,
-    read: fn(String, mut std.json.Cursor) -> Result[T, std.json.Error],
-) -> Result[T, String] {
-    let Some(raw) = map.get(fields, name) else {
-        return Error("Missing lobby response field")
-    }
-    match std.json.decode(raw, read) {
-        Ok(take value) => Ok(take value),
-        Error(_) => Error("Invalid lobby response field"),
-    }
+fn lobby_body[T: codec](request: T) -> Bytes {
+    string.into_bytes(fleet_control.lobby_json(request))
 }
 
-fn lobby_array(
-    source: String,
-    mut cursor: std.json.Cursor,
-) -> Result[List[LobbyJson], std.json.Error] {
-    let mut values: List[LobbyJson] = list.new()
-    std.json.list_of(mut values, source, mut cursor, lobby_json_object)?
-    Ok(take values)
-}
-
-fn lobby_number(fields: LobbyJson, name: String) -> Result[u64, String] {
-    lobby_field(fields, name, std.json.read_u64)
-}
-
-fn lobby_text(fields: LobbyJson, name: String) -> Result[String, String] {
-    lobby_field(fields, name, lobby_json_string)
-}
-
-fn lobby_bool(fields: LobbyJson, name: String) -> Result[bool, String] {
-    lobby_field(fields, name, std.json.read_bool)
-}
-
-fn lobby_address(fields: LobbyJson) -> Result[Addr, String] {
-    let display = lobby_text(fields, "udp_endpoint")?
-    let ipv4 = lobby_text(fields, "udp_ipv4")?
+fn lobby_address(display: String, ipv4: String) -> Result[Addr, String] {
     let endpoint = parse_endpoint(display)?
     let parsed = if ipv4 == "" {
         std.net.parse_ip(endpoint.name)
@@ -192,93 +125,36 @@ fn lobby_address(fields: LobbyJson) -> Result[Addr, String] {
     Ok(Addr(ip: ip, port: endpoint.port))
 }
 
-fn lobby_loadout(fields: LobbyJson) -> Result[(u8, u8), String] {
-    let class = lobby_number(fields, "class_id")?
-    let weapon = lobby_number(fields, "weapon_id")?
-    if class > 255u64
-        || weapon > 255u64
-        || !server.valid_primary_loadout(
-            int.narrow(class),
-            int.narrow(weapon),
-            game_rules.OPTIC_STOCK,
-        ) {
+fn lobby_check_loadout(class_id: u8, weapon_id: u8) -> Result[(), String] {
+    if !server.valid_primary_loadout(class_id, weapon_id, game_rules.OPTIC_STOCK) {
         return Error("Invalid lobby loadout")
     }
-    Ok((int.narrow(class), int.narrow(weapon)))
+    Ok(())
 }
 
-fn lobby_decode_ticket(
-    fields: LobbyJson,
+fn lobby_open_ticket(
+    reply: fleet_control.TicketReply,
     take owner: fleet_control.GrantRecipient,
     now: u64,
 ) -> Result[LobbyTicket, String] {
-    let mac_hex = lobby_text(fields, "mac_hex")?
-    let mut raw: Bytes = list.with_capacity(32u64)
-    if string.byte_len(mac_hex) != 64u64 || !std.hex.decode(mut raw, string.as_bytes(mac_hex)) {
-        return Error("Invalid join ticket MAC")
-    }
-    let mut mac: Inline[u8, 32] = [0u8; 32]
-    for i in 0u64 .. 32u64 {
-        mac[i] = raw[i]
-    }
-    if lobby_number(fields, "revision")? != int.widen(fleet_control.GRANT_REVISION)
-        || lobby_number(fields, "carrier")? != int.widen(fleet_control.GRANT_NATIVE) {
-        return Error("Unsupported traffic grant")
-    }
-    let mut binding: Bytes = list.with_capacity(32u64)
-    let value = lobby_text(fields, "instance_hex")?
-    if string.byte_len(value) != 64u64 || !std.hex.decode(mut binding, string.as_bytes(value)) {
-        return Error("Invalid grant instance")
-    }
-    let mut instance: Inline[u8, 32] = [0u8; 32]
-    for i in 0u64 .. 32u64 {
-        instance[i] = binding[i]
-    }
-    let hex = lobby_text(fields, "grant_hex")?
-    let mut sealed: Bytes = list.with_capacity(80u64)
-    if string.byte_len(hex) != 160u64 || !std.hex.decode(mut sealed, string.as_bytes(hex)) {
-        return Error("Invalid traffic envelope")
-    }
-    let Ok(epoch) = (int.parse(lobby_text(fields, "epoch")?) : Result[u64, ParseError]) else {
-        return Error("Invalid match epoch")
-    }
-    let Ok(
-        reservation,
-    ) = (int.parse(lobby_text(fields, "reservation")?) : Result[u64, ParseError]) else {
-        return Error("Invalid reservation")
-    }
-    let issued = lobby_number(fields, "issued_ms")?
-    let expires = lobby_number(fields, "expires_ms")?
-    let team = lobby_number(fields, "team")?
-    if now < issued || now >= expires || reservation == 0u64 || team > 2u64 {
+    let (take ticket, take sealed) = fleet_control.read_ticket(reply)?
+    if now < ticket.issued_ms
+        || now >= ticket.expires_ms
+        || ticket.context.reservation == 0u64
+        || reply.team > 2u8 {
         return Error("Invalid join ticket lifetime or team")
     }
-    let (class, weapon) = lobby_loadout(fields)?
-    let ticket = fleet_control.JoinTicket(
-        match_id: lobby_number(fields, "match_id")?,
-        squad_id: lobby_number(fields, "squad_id")?,
-        player_id: lobby_text(fields, "player_id")?,
-        name: lobby_text(fields, "name")?,
-        issued_ms: issued,
-        expires_ms: expires,
-        context: fleet_control.GrantContext(
-            epoch: epoch,
-            reservation: reservation,
-            instance: instance,
-            carrier: fleet_control.GRANT_NATIVE,
-        ),
-        mac: mac,
-    )
+    lobby_check_loadout(reply.class_id, reply.weapon_id)?
     let mut recipient = take owner
     let traffic = fleet_control.consume_grant(mut recipient, ticket, sealed, now)?
     Ok(LobbyTicket(
         ticket: take ticket,
         traffic: take traffic,
-        address: lobby_address(fields)?,
-        team: int.narrow(team),
-        class_id: class,
-        weapon_id: weapon,
-        tick_hz: lobby_number(fields, "tick_hz")?,
+        address: lobby_address(reply.udp_endpoint, reply.udp_ipv4)?,
+        team: reply.team,
+        class_id: reply.class_id,
+        weapon_id: reply.weapon_id,
+        tick_hz: int.widen(reply.tick_hz),
     ))
 }
 
@@ -289,127 +165,90 @@ fn lobby_code(raw: String) -> Result[String, String] {
     }
 }
 
-fn lobby_decode_squad(fields: LobbyJson) -> Result[client_hud.LobbySquad, String] {
-    let id = lobby_number(fields, "squad_id")?
-    let records = lobby_field(fields, "members", lobby_array)?
-    if list.len(records) > 8u64 {
+fn lobby_squad(reply: fleet_control.SquadReply) -> Result[client_hud.LobbySquad, String] {
+    if list.len(reply.members) > 8u64 {
         return Error("Invalid squad roster size")
     }
-    let mut members: List[client_hud.LobbyMember] = list.with_capacity(list.len(records))
-    for member in records {
-        let (class, weapon) = lobby_loadout(member)?
+    let mut members: List[client_hud.LobbyMember] = list.with_capacity(list.len(reply.members))
+    for member in reply.members {
+        lobby_check_loadout(member.class_id, member.weapon_id)?
         list.push(
             mut members,
             client_hud.LobbyMember(
-                player_id: lobby_text(member, "player_id")?,
-                name: lobby_text(member, "name")?,
-                class_id: class,
-                weapon_id: weapon,
-                ready: lobby_bool(member, "ready")?,
+                player_id: clone(member.player_id),
+                name: clone(member.name),
+                class_id: member.class_id,
+                weapon_id: member.weapon_id,
+                ready: member.ready,
             ),
         )
     }
-    let order = if let Some(raw) = map.get(fields, "deploy_order") {
-        if raw == "null" {
-            None
-        } else {
-            let item = lobby_object(raw)?
-            if lobby_number(item, "squad_id")? != id {
+    let order = match reply.deploy_order {
+        Some(item) => {
+            if item.squad_id != reply.squad_id {
                 return Error("Deploy order belongs to a different squad")
             }
             Some(client_hud.LobbyDeployOrder(
-                match_id: lobby_number(item, "match_id")?,
-                epoch: lobby_number(item, "epoch")?,
-                address: lobby_address(item)?,
-                tick_hz: lobby_number(item, "tick_hz")?,
+                match_id: item.match_id,
+                epoch: int.widen(item.epoch),
+                address: lobby_address(item.udp_endpoint, item.udp_ipv4)?,
+                tick_hz: int.widen(item.tick_hz),
             ))
-        }
-    } else {
-        None
+        },
+        None => None,
     }
     Ok(client_hud.LobbySquad(
-        squad_id: id,
-        invite_code: lobby_code(lobby_text(fields, "invite_code")?)?,
-        leader_id: lobby_text(fields, "leader_id")?,
+        squad_id: reply.squad_id,
+        invite_code: lobby_code(reply.invite_code)?,
+        leader_id: clone(reply.leader_id),
         members: take members,
         order: order,
     ))
 }
 
-fn lobby_code_text(row: LobbyJson) -> Result[String, String] {
-    match fleet_control.normalize_room_code(lobby_text(row, "room")?) {
+fn lobby_room_code(raw: String) -> Result[String, String] {
+    match fleet_control.normalize_room_code(raw) {
         Some(take code) => Ok(take code),
         None => Error("Invalid room code"),
     }
 }
 
-fn lobby_optional_count(row: LobbyJson, name: String) -> Result[Option[u64], String] {
-    if option.is_none(map.get(row, name)) {
-        Ok(None)
-    } else {
-        Ok(Some(lobby_number(row, name)?))
-    }
-}
-
-fn lobby_friendly_fire(row: LobbyJson) -> Result[game_rules.FriendlyFire, String] {
-    match fleet_control.friendly_fire_from_name(lobby_text(row, "friendly_fire")?) {
-        Some(rule) => Ok(rule),
-        None => Error("Unknown friendly-fire rule"),
-    }
-}
-
-fn lobby_listing_spec(row: LobbyJson) -> Result[game_rules.MatchSpec, String] {
-    if option.is_none(map.get(row, "map_id")) {
-        return Ok(game_rules.default_match_spec(0u64))
-    }
-    let map_id = lobby_number(row, "map_id")?
-    let version = lobby_number(row, "generator_version")?
-    let mode = lobby_number(row, "mode_id")?
-    let atmosphere = lobby_number(row, "atmosphere_id")?
-    if (map_id | version | mode | atmosphere) > 255u64 {
-        return Error("Invalid match identity")
-    }
-    let Some(
-        spec,
-    ) = game_rules.unpack_match_identity(
-        [int.narrow(map_id), int.narrow(version), int.narrow(mode), int.narrow(atmosphere)],
-        lobby_number(row, "seed")?,
-    ) else {
-        return Error("Unsupported match identity")
-    }
-    Ok(spec)
-}
-
 fn lobby_decode_servers(source: String) -> Result[List[client_hud.LobbyServer], String] {
-    let fields = lobby_object(source)?
-    let rows = lobby_field(fields, "servers", lobby_array)?
-    if list.len(rows) > 64u64 {
+    let reply: fleet_control.ServersReply = lobby_read(source)?
+    if list.len(reply.servers) > 64u64 {
         return Error("Server list exceeds 64 entries")
     }
-    let mut servers: List[client_hud.LobbyServer] = list.with_capacity(list.len(rows))
-    for row in rows {
+    let mut servers: List[client_hud.LobbyServer] = list.with_capacity(list.len(reply.servers))
+    for row in reply.servers {
+        let Some(
+            spec,
+        ) = game_rules.unpack_match_identity(
+            [row.map_id, row.generator_version, row.mode_id, row.atmosphere_id],
+            row.seed,
+        ) else {
+            return Error("Unsupported match identity")
+        }
         list.push(
             mut servers,
             client_hud.LobbyServer(
-                match_id: lobby_number(row, "match_id")?,
-                name: lobby_text(row, "name")?,
-                zone: lobby_text(row, "region")?,
-                map_name: lobby_text(row, "map")?,
-                spec: lobby_listing_spec(row)?,
-                address: lobby_address(row)?,
-                players: lobby_number(row, "players")?,
-                humans: lobby_optional_count(row, "humans")?,
-                bots: lobby_optional_count(row, "bots")?,
-                max_players: lobby_number(row, "max_players")?,
-                tick_hz: lobby_number(row, "tick_hz")?,
-                sleeping: lobby_text(row, "status")? == "sleeping",
-                accepting: lobby_bool(row, "accepting")?,
-                friendly_fire: lobby_friendly_fire(row)?,
+                match_id: row.match_id,
+                name: clone(row.name),
+                zone: clone(row.region),
+                map_name: clone(row.map),
+                spec: spec,
+                address: lobby_address(row.udp_endpoint, row.udp_ipv4)?,
+                players: int.widen(row.players),
+                humans: int.widen(row.humans),
+                bots: int.widen(row.bots),
+                max_players: int.widen(row.max_players),
+                tick_hz: int.widen(row.tick_hz),
+                sleeping: row.status == "sleeping",
+                accepting: row.accepting,
+                friendly_fire: row.friendly_fire,
                 rtt_ms: None,
-                room: if option.is_none(map.get(row, "room")) {
-                    ""
-                } else {
-                    lobby_code_text(row)?
+                room: match row.room {
+                    Some(code) => lobby_room_code(code)?,
+                    None => "",
                 },
             ),
         )
@@ -605,16 +444,17 @@ fn lobby_created(take fault: LobbyFault, what: String) -> LobbyFault {
 
 /// Names a refused lobby request from the server's `error` and the revision it asks for.
 fn lobby_refusal(status: u16, body: String) -> LobbyFault {
-    let (name, revision, reason, retry_ms) = match lobby_object(body) {
-        Ok(
-            take fields,
+    let read: Option[fleet_control.RefusalReply] = fleet_control.read_lobby_json(body)
+    let (name, revision, reason, retry_ms): (String, u64, String, u64) = match take read {
+        Some(
+            take why,
         ) => (
-            result.unwrap_or(lobby_text(fields, "error"), ""),
-            result.unwrap_or(lobby_number(fields, "revision"), 0u64),
-            result.unwrap_or(lobby_text(fields, "reason"), ""),
-            result.unwrap_or(lobby_number(fields, "retry_ms"), 0u64),
+            clone(why.error),
+            option.unwrap_or(why.revision, 0u64),
+            option.unwrap_or(clone(why.reason), ""),
+            option.unwrap_or(why.retry_ms, 0u64),
         ),
-        Error(_) => ("", 0u64, "", 0u64),
+        None => ("", 0u64, "", 0u64),
     }
     if name == "RateLimited" {
         return lobby_limit(reason, retry_ms)
@@ -708,20 +548,6 @@ fn lobby_request(
     Ok(take response)
 }
 
-fn lobby_json_pair(mut out: Bytes, key: String, value: String) {
-    std.json.append_quoted(mut out, key)
-    list.push(mut out, b':')
-    std.json.append_quoted(mut out, value)
-}
-
-fn lobby_json_number(mut out: Bytes, key: String, value: u64) {
-    let mut number = string.new()
-    string.push(mut number, "\(value)")
-    std.json.append_quoted(mut out, key)
-    list.push(mut out, b':')
-    list.append(mut out, string.as_bytes(number))
-}
-
 fn lobby_squad_path(code: String, suffix: String) -> Result[String, String] {
     let mut path = string.from("/api/v1/squads/")
     string.push(mut path, lobby_code(code)?)
@@ -729,79 +555,15 @@ fn lobby_squad_path(code: String, suffix: String) -> Result[String, String] {
     Ok(take path)
 }
 
-fn lobby_member_body(
-    player: LobbyPlayer,
-    extra_key: String,
-    extra_value: String,
-    create: bool,
-) -> Bytes {
-    let mut body: Bytes = list.with_capacity(128u64)
-    list.push(mut body, b'{')
-    lobby_json_pair(
-        mut body,
-        if create {
-            "leader_id"
-        } else {
-            "player_id"
-        },
-        player.player_id,
-    )
-    list.push(mut body, b',')
-    lobby_json_pair(mut body, "name", player.name)
-    list.push(mut body, b',')
-    lobby_json_number(mut body, "class_id", int.widen(player.class_id))
-    list.push(mut body, b',')
-    lobby_json_number(mut body, "weapon_id", int.widen(player.weapon_id))
-    list.push(mut body, b',')
-    lobby_json_pair(mut body, extra_key, extra_value)
-    list.push(mut body, b'}')
-    take body
+// Every grant request carries the recipient its grant is sealed for.
+fn lobby_recipient_hex(seed: Bytes) -> Option[String] {
+    Some(fleet_control.lobby_hex(seed))
 }
 
-// `name` is sent only on a squadless ticket: a squad member's ticket carries the squad's name.
-fn lobby_credential_body(
-    player: String,
-    name: String,
-    key: String,
-    creds: Option[LobbyCredentials],
+/// What a wake reads of the match status.
+type LobbyWakeStatus: codec {
     match_id: u64,
-    squad_id: u64,
-    class: u8,
-    seed: Bytes,
-) -> Bytes {
-    let mut body: Bytes = list.with_capacity(160u64)
-    list.push(mut body, b'{')
-    lobby_json_pair(mut body, key, player)
-    if name != "" {
-        list.push(mut body, b',')
-        lobby_json_pair(mut body, "name", name)
-    }
-    if let Some(identity) = creds {
-        list.push(mut body, b',')
-        lobby_json_pair(mut body, "member_token", identity.member_token)
-    }
-    if match_id != 0u64 {
-        list.push(mut body, b',')
-        lobby_json_number(mut body, "match_id", match_id)
-        list.push(mut body, b',')
-        lobby_json_number(mut body, "class_id", int.widen(class))
-    }
-    if list.len(seed) != 0u64 {
-        let mut hex = string.new()
-        string.push(mut hex, "\(seed:x)")
-        list.push(mut body, b',')
-        lobby_json_pair(mut body, "recipient_hex", hex)
-        list.push(mut body, b',')
-        lobby_json_number(mut body, "carrier", int.widen(fleet_control.GRANT_NATIVE))
-        list.push(mut body, b',')
-        lobby_json_number(mut body, "revision", int.widen(fleet_control.GRANT_REVISION))
-    }
-    if squad_id != 0u64 {
-        list.push(mut body, b',')
-        lobby_json_number(mut body, "squad_id", squad_id)
-    }
-    list.push(mut body, b'}')
-    take body
+    accepting: bool,
 }
 
 fn lobby_emit(worker: LobbyNetWorker, id: u64, take event: LobbyNetEvent) -> bool {
@@ -832,9 +594,10 @@ fn lobby_wake(
             [],
             order.min(deadline, now + 2000000000u64),
         ) {
-            if let Ok(take fields) = lobby_object(status) {
-                if let Ok(true) = lobby_bool(fields, "accepting") {
-                    return Ok(ServerAwake(lobby_number(fields, "match_id") ?=> lobby_fault))
+            let read: Option[LobbyWakeStatus] = fleet_control.read_lobby_json(status)
+            if let Some(awake) = read {
+                if awake.accepting {
+                    return Ok(ServerAwake(awake.match_id))
                 }
             }
         }
@@ -846,9 +609,10 @@ fn lobby_wake(
 /// Whether a roster answer says the lobby has no such squad: its own `NotFound`, never a bare 404
 /// from something in front of the lobby.
 fn lobby_squad_gone(body: String) -> bool {
-    match lobby_object(body) {
-        Ok(fields) => result.unwrap_or(lobby_text(fields, "error"), "") == "NotFound",
-        Error(_) => false,
+    let read: Option[fleet_control.RefusalReply] = fleet_control.read_lobby_json(body)
+    match read {
+        Some(why) => why.error == "NotFound",
+        None => false,
     }
 }
 
@@ -900,16 +664,15 @@ fn lobby_execute(
                 creds.player_id,
             )
                 ?=> lobby_fault
-            let body = lobby_credential_body(
-                creds.player_id,
-                "",
-                "leader_id",
-                Some(clone(creds)),
-                match_id,
-                0u64,
-                0u8,
-                seed,
-            )
+            let body = lobby_body(fleet_control.SquadDeployRequest(
+                leader_id: clone(creds.player_id),
+                member_token: Some(clone(creds.member_token)),
+                match_id: match_id,
+                team: 0u8,
+                recipient_hex: lobby_recipient_hex(seed),
+                carrier: Some(fleet_control.GRANT_NATIVE),
+                revision: int.widen(fleet_control.GRANT_REVISION),
+            ))
             let path = lobby_squad_path(code, "/deploy") ?=> lobby_fault
             let data = lobby_request(client, worker, path, take body)?
             let (
@@ -927,16 +690,10 @@ fn lobby_execute(
             Ok(SquadLaunched(take squad, take entry))
         },
         LeaveSquad(code, creds) => {
-            let body = lobby_credential_body(
-                creds.player_id,
-                "",
-                "player_id",
-                Some(clone(creds)),
-                0u64,
-                0u64,
-                0u8,
-                [],
-            )
+            let body = lobby_body(fleet_control.SquadLeaveRequest(
+                player_id: clone(creds.player_id),
+                member_token: Some(clone(creds.member_token)),
+            ))
             let path = lobby_squad_path(code, "/leave") ?=> lobby_fault
             let _ = lobby_request(client, worker, path, take body)?
             Ok(SquadLeft)
@@ -957,20 +714,25 @@ fn lobby_execute(
                 player.player_id,
             )
                 ?=> lobby_fault
-            let body = lobby_credential_body(
-                player.player_id,
-                if squad_id == 0u64 {
-                    player.name
+            let body = lobby_body(fleet_control.TicketRequest(
+                player_id: clone(player.player_id),
+                name: if squad_id == 0u64 {
+                    Some(clone(player.name))
                 } else {
-                    ""
+                    None
                 },
-                "player_id",
-                clone(creds),
-                match_id,
-                squad_id,
-                player.class_id,
-                seed,
-            )
+                member_token: match creds {
+                    Some(identity) => Some(clone(identity.member_token)),
+                    None => None,
+                },
+                match_id: match_id,
+                squad_id: squad_id,
+                team: 0u8,
+                class_id: player.class_id,
+                recipient_hex: lobby_recipient_hex(seed),
+                carrier: Some(fleet_control.GRANT_NATIVE),
+                revision: int.widen(fleet_control.GRANT_REVISION),
+            ))
             let data = lobby_request(client, worker, "/api/v1/tickets", take body)?
             let entry = lobby_decode_minted(data, take owner, host.wall_ms(worker.clock))
                 ?=> lobby_refused_grant
@@ -987,71 +749,46 @@ fn lobby_execute(
 }
 
 fn lobby_create_body(settings: fleet_control.RoomSettings) -> Bytes {
-    let mut body: Bytes = list.with_capacity(128u64)
-    list.push(mut body, b'{')
-    lobby_json_pair(mut body, "title", settings.title)
-    list.push(mut body, b',')
-    std.json.append_quoted(mut body, "listed")
-    list.push(mut body, b':')
-    list.append(
-        mut body,
-        string.as_bytes(
-            if settings.listed {
-                "true"
-            } else {
-                "false"
-            },
-        ),
-    )
-    list.push(mut body, b',')
-    lobby_json_number(mut body, "max_players", int.widen(settings.max_players))
-    list.push(mut body, b',')
-    lobby_json_number(mut body, "map_id", int.widen(settings.spec.map_id))
-    list.push(mut body, b',')
-    lobby_json_number(mut body, "generator_version", int.widen(settings.spec.generator_version))
-    list.push(mut body, b',')
-    lobby_json_number(mut body, "mode_id", int.widen(settings.spec.mode))
-    list.push(mut body, b',')
-    lobby_json_number(mut body, "atmosphere_id", int.widen(settings.spec.atmosphere))
-    list.push(mut body, b',')
-    lobby_json_number(mut body, "bots", int.widen(settings.bots))
-    list.push(mut body, b',')
-    lobby_json_pair(
-        mut body,
-        "friendly_fire",
-        fleet_control.friendly_fire_name(settings.friendly_fire),
-    )
-    list.push(mut body, b',')
-    lobby_json_number(mut body, "revision", int.widen(fleet_control.GRANT_REVISION))
-    list.push(mut body, b'}')
-    take body
+    lobby_body(fleet_control.RoomCreateRequest(
+        title: clone(settings.title),
+        listed: settings.listed,
+        max_players: settings.max_players,
+        map_id: settings.spec.map_id,
+        generator_version: settings.spec.generator_version,
+        mode_id: settings.spec.mode,
+        atmosphere_id: settings.spec.atmosphere,
+        bots: settings.bots,
+        friendly_fire: settings.friendly_fire,
+        revision: int.widen(fleet_control.GRANT_REVISION),
+    ))
 }
 
 // A room join names its match once the room has one; only that bound join carries a recipient.
 fn lobby_room_body(player: LobbyPlayer, code: String, match_id: u64, seed: Bytes) -> Bytes {
-    let mut body: Bytes = list.with_capacity(256u64)
-    list.push(mut body, b'{')
-    lobby_json_pair(mut body, "room", code)
-    list.push(mut body, b',')
-    lobby_json_pair(mut body, "player_id", player.player_id)
-    list.push(mut body, b',')
-    lobby_json_pair(mut body, "name", player.name)
-    list.push(mut body, b',')
-    lobby_json_number(mut body, "class_id", int.widen(player.class_id))
-    list.push(mut body, b',')
-    lobby_json_number(mut body, "revision", int.widen(fleet_control.GRANT_REVISION))
-    if match_id != 0u64 {
-        let mut hex = string.new()
-        string.push(mut hex, "\(seed:x)")
-        list.push(mut body, b',')
-        lobby_json_number(mut body, "match_id", match_id)
-        list.push(mut body, b',')
-        lobby_json_pair(mut body, "recipient_hex", hex)
-        list.push(mut body, b',')
-        lobby_json_number(mut body, "carrier", int.widen(fleet_control.GRANT_NATIVE))
-    }
-    list.push(mut body, b'}')
-    take body
+    let bound = match_id != 0u64
+    lobby_body(fleet_control.RoomJoinRequest(
+        room: Some(clone(code)),
+        match_id: if bound {
+            Some(match_id)
+        } else {
+            None
+        },
+        player_id: clone(player.player_id),
+        name: clone(player.name),
+        team: 0u8,
+        class_id: player.class_id,
+        recipient_hex: if bound {
+            lobby_recipient_hex(seed)
+        } else {
+            None
+        },
+        carrier: if bound {
+            Some(fleet_control.GRANT_NATIVE)
+        } else {
+            None
+        },
+        revision: int.widen(fleet_control.GRANT_REVISION),
+    ))
 }
 
 /// Opens a room first when `create` is set, then joins by code until the room has started and
@@ -1082,8 +819,8 @@ fn lobby_room_join(
         if status != 202u16 {
             return Error(lobby_created(lobby_refusal(status, reply), "custom servers"))
         }
-        let fields = lobby_object(reply) ?=> lobby_fault
-        room = lobby_code_text(fields) ?=> lobby_fault
+        let opened: fleet_control.RoomWaitReply = lobby_read(reply) ?=> lobby_fault
+        room = lobby_room_code(opened.room) ?=> lobby_fault
     }
     let _ = lobby_emit(worker, id, RoomStarting(clone(room)))
     let deadline = host.mono_ns(worker.clock) + 30000000000u64
@@ -1123,15 +860,12 @@ fn lobby_room_join(
         if status != 200u16 && status != 202u16 {
             return Error(lobby_refusal(status, reply))
         }
-        let fields = lobby_object(reply) ?=> lobby_fault
         if status == 200u16 {
             let Some(take recipient) = take owner else {
                 return Error(lobby_fault("The lobby seated a room join that named no match."))
             }
-            let Some(ticket) = map.get(fields, "ticket") else {
-                return Error(lobby_fault("The room seat has no ticket."))
-            }
-            let entry = lobby_decode_minted(ticket, take recipient, host.wall_ms(worker.clock))
+            let seat: fleet_control.RoomSeatReply = lobby_read(reply) ?=> lobby_fault
+            let entry = lobby_open_ticket(seat.ticket, take recipient, host.wall_ms(worker.clock))
                 ?=> lobby_refused_grant
             if entry.ticket.match_id != bound || entry.ticket.player_id != player.player_id {
                 return Error(lobby_refused_grant(
@@ -1140,15 +874,12 @@ fn lobby_room_join(
             }
             return Ok(RoomJoined(take room, take entry))
         }
-        let state = lobby_text(fields, "state") ?=> lobby_fault
-        if state == "bind" {
-            bound = lobby_number(fields, "match_id") ?=> lobby_fault
+        let waiting: fleet_control.RoomWaitReply = lobby_read(reply) ?=> lobby_fault
+        if waiting.state == fleet_control.Bind {
+            bound = waiting.match_id
             continue
         }
-        let wait = match lobby_number(fields, "retry_ms") {
-            Ok(ms) => order.min(order.max(ms, 100u64), 1000u64),
-            Error(_) => 500u64,
-        }
+        let wait = order.clamp(option.unwrap_or(waiting.retry_ms, 500u64), 100u64, 1000u64)
         host.sleep_until(worker.clock, order.min(deadline, now + wait * 1000000u64))
     }
     Error(lobby_unreachable("The room did not start within 30 seconds."))
@@ -1163,7 +894,8 @@ fn lobby_squad_fault(take message: String) -> LobbyFault {
 }
 
 fn lobby_decode_roster(data: String) -> Result[client_hud.LobbySquad, String] {
-    lobby_decode_squad(lobby_object(data)?)
+    let reply: fleet_control.SquadReply = lobby_read(data)?
+    lobby_squad(reply)
 }
 
 fn lobby_decode_minted(
@@ -1171,7 +903,8 @@ fn lobby_decode_minted(
     take owner: fleet_control.GrantRecipient,
     now: u64,
 ) -> Result[LobbyTicket, String] {
-    lobby_decode_ticket(lobby_object(data)?, take owner, now)
+    let reply: fleet_control.TicketReply = lobby_read(data)?
+    lobby_open_ticket(reply, take owner, now)
 }
 
 fn lobby_decode_launch(
@@ -1179,25 +912,26 @@ fn lobby_decode_launch(
     take owner: fleet_control.GrantRecipient,
     now: u64,
 ) -> Result[(client_hud.LobbySquad, LobbyTicket), String] {
-    let fields = lobby_object(data)?
-    let Some(ticket) = map.get(fields, "ticket") else {
+    let reply: fleet_control.SquadReply = lobby_read(data)?
+    let Some(ticket) = reply.ticket else {
         return Error("The squad deploy answer has no leader ticket.")
     }
-    let squad = lobby_decode_squad(fields)?
-    let entry = lobby_decode_ticket(lobby_object(ticket)?, take owner, now)?
+    let squad = lobby_squad(reply)?
+    let entry = lobby_open_ticket(ticket, take owner, now)?
     Ok((take squad, take entry))
 }
 
 fn lobby_decode_enrolment(data: String, player_id: String) -> Result[LobbyNetEvent, String] {
-    let fields = lobby_object(data)?
-    let token = lobby_text(fields, "member_token")?
-    let mut raw: Bytes = list.with_capacity(16u64)
-    if string.byte_len(token) != 32u64 || !std.hex.decode(mut raw, string.as_bytes(token)) {
+    let reply: fleet_control.SquadReply = lobby_read(data)?
+    let Some(token) = reply.member_token else {
+        return Error("The squad answer has no member token.")
+    }
+    if option.is_none(fleet_control.read_lobby_hex(token, 16u64)) {
         return Error("Invalid squad member token")
     }
     Ok(SquadUpdated(
-        lobby_decode_squad(fields)?,
-        Some(LobbyCredentials(player_id: clone(player_id), member_token: take token)),
+        lobby_squad(reply)?,
+        Some(LobbyCredentials(player_id: clone(player_id), member_token: clone(token))),
     ))
 }
 
@@ -1213,16 +947,23 @@ fn lobby_enroll(
     } else {
         "/api/v1/squads/join"
     }
-    let body = lobby_member_body(
-        player,
-        if create {
-            "zone"
-        } else {
-            "invite_code"
-        },
-        argument,
-        create,
-    )
+    let body = if create {
+        lobby_body(fleet_control.SquadCreateRequest(
+            leader_id: clone(player.player_id),
+            name: clone(player.name),
+            class_id: player.class_id,
+            weapon_id: player.weapon_id,
+            zone: clone(argument),
+        ))
+    } else {
+        lobby_body(fleet_control.SquadJoinRequest(
+            player_id: clone(player.player_id),
+            name: clone(player.name),
+            class_id: player.class_id,
+            weapon_id: player.weapon_id,
+            invite_code: clone(argument),
+        ))
+    }
     let data = match lobby_request(client, worker, path, take body) {
         Ok(take text) => take text,
         Error(take fault) => {
@@ -1463,7 +1204,7 @@ pub type LobbyHostAction =
     // The first-launch prompt: keep this name, or offer another.
     | ChooseName(client_core.PlayerName)
     | SuggestName
-    // Puts the server or squad code, or its browser invite link, on the system clipboard.
+    // Puts a server or squad code, or the invite text that carries it, on the system clipboard.
     | CopyText(String)
     // Reads the clipboard into the code field being edited.
     | PasteClipboard
