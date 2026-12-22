@@ -49,7 +49,7 @@ ramshoot/
 ├── BENCH-254.md      # Performance workload, its baseline and the live UDP soak
 ├── sim/             # Isolated benchmark and determinism kernel
 ├── bench_254/       # 254-bot benchmark at 60 and 120 Hz
-├── perf/            # Performance workload: driver, runner, reference digests and baseline
+├── perf/            # Server performance workload: driver, runner and reference digests
 ├── determinism/     # Pinned state, packet, and combined SHA-256 hashes
 ├── fleet_control/   # Directory and Squad Places, join tickets
 ├── game_rules/      # Conquest scoring, match phases, weapons, combat

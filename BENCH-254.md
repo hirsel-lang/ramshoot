@@ -9,9 +9,10 @@ perf/run.py check --hirsel "$HIRSEL" --out /tmp/ramshoot-perf
 ```
 
 It exits 1 and prints a `FAIL` line for a simulation that differs from the reference, naming
-the first tick and the part of the state, and for a timing slower than the run given to
-`--against`. When nothing failed but the timings could not be judged, it exits 2 and says
-`INCONCLUSIVE` and why. That counts neither for a build nor against it. The output directory keeps every tick's timing, every tick's digests and `run.json`.
+the first tick and the part of the state, and for a timing slower than the build it is compared
+with. When nothing failed but the timings could not be judged, it exits 2 and says `INCONCLUSIVE`
+and why. That counts neither for a build nor against it. The output directory keeps every tick's
+timing, every tick's digests and `run.json`.
 
 ## What runs
 
@@ -30,7 +31,7 @@ The live server is timed twice, and the two are never combined:
   cost of a tick with nothing waiting.
 
 Percentiles are nearest-rank over every tick of a run, including the first. A run's p99 is never an
-average of shorter windows. Comparisons use the median round of each percentile.
+average of shorter windows.
 
 Bots receive no snapshots, so the live server workload covers movement, bots, combat, vehicles and
 terrain but not fog of war, snapshot encoding or UDP sends. `bench-254` covers encoding, and the
@@ -61,22 +62,28 @@ cp /tmp/ramshoot-reference/run/*.digests perf/reference/
 ## Timing two builds
 
 Compare builds by running them in turn. `--beside` alternates two bundles round by round and
-changes which goes first, so whatever else the machine does reaches both. Build the bundles here
-and copy them to the machine; they need Python 3 and nothing else from this repository:
+changes which goes first, so other work and a drifting clock reach both. The machine need not be
+quiet. Build the bundles here and copy them to the machine; they need Python 3 and nothing else
+from this repository:
 
 ```sh
 perf/run.py bundle /tmp/new --hirsel "$HIRSEL"
 # On the machine, with a bundle of the older build in old:
-./new/run.py run --bundle new --beside old --out run --cpus 0-15 --rounds 5 --sudo-perf
+./new/run.py run --bundle new --beside old --out run --cpus 0-15 --sudo-perf
 ```
 
-`--against` compares with a saved run instead. It accepts only a run from the same machine, CPUs,
-kernel and frequency settings.
+Each round gives one ratio, new over old, for every measure. A measure fails when all the pairs are
+above its limit and passes when none is. Pairs on both sides of the limit are inconclusive, and so
+are fewer than five. Two equal builds still agree on which is slower in five pairs out of five 1
+time in 16, so repeat a failure that rests on one measure alone. The report prints each build's
+clock, because a build that leaves the CPU idle for longer can run its paced ticks at a lower one.
 
-`run.py` records how many CPUs other processes kept busy during every timed run, from the kernel's
-cgroup accounting, so work that starts and ends inside a run counts. A round with more than 0.25 is
-repeated, up to six times for each build in one run. If one still shared the machine, the timing is
-inconclusive. The load average cannot show this: it lags, and it includes the workload itself.
+`--against` compares with a finished run instead, by the median round. It accepts only a run from
+the same machine, CPUs, kernel and frequency settings, and it needs a quiet machine. `run.py` takes
+the CPUs other processes kept busy during every round from the kernel's cgroup accounting, so work
+that starts and ends inside a round counts. The load average cannot show this: it lags, and it
+includes the workload itself. A run of one bundle repeats a round with more than 0.25 busy CPUs, up
+to six times in all. If one still shared the machine, the timing is inconclusive.
 
 To judge a new compiler, bundle the same commit with both compilers. A newer compiler can carry
 newer versions of the QUIC packages, and the build then refuses a stale `hirsel.lock`. Refresh it
@@ -94,8 +101,8 @@ capture fails, or loses or cannot resolve more than 1% of its samples, the repor
 
 ### What fails
 
-A comparison uses the median round of each percentile, and the cycles the program spent on a
-tick. The limits come from the spread between runs of one build on the machine below:
+Both comparisons judge each workload's p50 and p99, and the cycles the program spent on a tick. The
+limits come from the spread between quiet runs of one build on the machine below:
 
 | Measure | Fails above | Largest change between two runs of one build |
 |---|---:|---:|
@@ -103,15 +110,14 @@ tick. The limits come from the spread between runs of one build on the machine b
 | p50 | 1.05x | 3.2% |
 | p99 | 1.10x | 2.9% |
 
-Single rounds move more, up to 4.7% at p50, so run at least the default three. The
-worst tick, deadline misses and DRAM bytes repeat too poorly to have a limit. They are reported
-only.
+Single rounds move more, up to 4.7% at p50, so run at least the default three. The worst tick,
+deadline misses and DRAM bytes repeat too poorly to have a limit. They are reported only.
 
 Cycles are the steadier measure because the CPU does not always run at the same speed. The same
 build has taken 12% to 18% longer in one run than in another while its cycles agreed within
-0.3%. Wall times whose clocks differ by more than 3% are therefore inconclusive, not a regression
-or a pass. Cycles alone would miss a build that waits more or
-spreads its work badly over the shards, so both are judged.
+0.3%. With `--against`, wall times whose clocks differ by more than 3% are therefore inconclusive,
+not a regression or a pass. Cycles alone would miss a build that waits more or spreads its work
+badly over the shards, so both are judged.
 
 With a deliberate slowdown of a million cycles a tick, the comparison failed `server-64` on
 cycles (1.024x), paced p50 (1.063x) and unpaced p50 (1.104x). `server-253` does three times the
@@ -120,7 +126,7 @@ Smaller regressions than these need a profile or more rounds.
 
 ## Baseline
 
-Recorded 22 December 2026 in `perf/reference/baseline.json`: source `a4e78e4`, Hirsel `e16677f281`
+Recorded 22 December 2026 on a quiet machine: source `a4e78e4`, Hirsel `e16677f281`
 `--release`, on `bazelbox-04`, an i9-13900 on CPUs 0-15 (its performance cores), Linux
 7.0.0-22, `powersave` governor, turbo on. Each figure is the median of three rounds, except that
 the worst tick is the worst of all three. No paced round missed a deadline.
@@ -187,6 +193,7 @@ machine:
 
 Most of the remaining `move_bytes` time comes from the `physics` package's collision and character
 steps.
+
 
 ## Loopback soak with real clients
 

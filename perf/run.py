@@ -49,6 +49,8 @@ CLOCK_TOLERANCE = 0.03
 OTHER_CPUS_LIMIT = 0.25
 # How many measurements that shared the machine one run may repeat, so a busy one still ends.
 REPEATS = 6
+# Two equal builds agree on which is slower in five pairs out of five 1 time in 16.
+PAIRS = 5
 SAME_MACHINE = ("host", "cpu", "cpus", "kernel", "governor", "turbo")
 DRAM = "uncore_imc_free_running/data_read/,uncore_imc_free_running/data_write/"
 PROCESS = "task-clock,instructions,cycles,cache-misses,page-faults,context-switches"
@@ -255,26 +257,20 @@ def count_events(prefix, command, cpus, out):
     return counts, others, elapsed
 
 
-def count_per_tick(bundle, simulation, out, cpus, prefix, spare):
+def count_per_tick(bundle, simulation, out, cpus, prefix):
     """DRAM bytes, instructions, cycles and more for one tick, without the cost of opening the
-    match, and the clock the program ran at."""
+    match, and the clock the program ran at. Then the CPU seconds other processes used and how long
+    both runs took: judged alone, the empty one can last 50 ms, where a single login elsewhere looks
+    like a third of a CPU."""
     empty, _ = program(bundle, simulation, ticks=0)
     whole, ticks = program(bundle, simulation)
-
-    def count_both():
-        setup, *beside_setup = count_events(prefix, empty, cpus, out)
-        total, *beside_total = count_events(prefix, whole, cpus, out)
-        # Judged over both runs: the empty one can last 50 ms, where a single login
-        # elsewhere looks like a third of a CPU.
-        return (setup, total), *map(sum, zip(beside_setup, beside_total))
-
-    (setup, total), busy = undisturbed(f"{simulation} counters", count_both, spare)
-    if busy > OTHER_CPUS_LIMIT:
-        raise Failure(f"other processes kept {busy:.2f} CPUs busy while events were counted")
+    setup, *beside_setup = count_events(prefix, empty, cpus, out)
+    total, *beside_total = count_events(prefix, whole, cpus, out)
     per_tick = {name: (total[name] - setup[name]) / ticks for name in total}
     # perf reports task-clock in milliseconds.
     clock_mhz = per_tick["cycles"] / (per_tick.pop("task-clock") * 1e3)
-    return {**{name: round(value) for name, value in per_tick.items()}, "clock_mhz": round(clock_mhz)}
+    counted = {**{name: round(value) for name, value in per_tick.items()}, "clock_mhz": round(clock_mhz)}
+    return counted, *map(sum, zip(beside_setup, beside_total))
 
 
 def query(hirsel, what, profile, *options):
@@ -353,7 +349,8 @@ def build_bundle(out, hirsel, store):
 
 def run_bundles(sides, rounds, cpus, prefix, record):
     """Runs one bundle, or two alternating, and returns a result for each `(bundle, out)`. Whatever
-    changes on the machine during the run then reaches both."""
+    changes on the machine during the run then reaches both, so only a run of one bundle repeats a
+    round that shared the machine."""
     results = []
     for bundle, out in sides:
         out.mkdir(parents=True)
@@ -362,13 +359,13 @@ def run_bundles(sides, rounds, cpus, prefix, record):
             "machine": machine(cpus),
             "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "workloads": {name: {"simulation": sim, "rounds": []} for name, (sim, _) in WORKLOADS.items()},
-            "counters": {},
+            "counters": {name: {"rounds": []} for name in SIMULATIONS},
         }
         for name, digest in result["build"]["programs"].items():
             if sha256(bundle / "bin" / name) != digest:
                 raise Failure(f"{name} is not the program the bundle's identity names")
         results.append(result)
-    spare = iter(range(REPEATS * len(sides)))
+    spare = iter(range(REPEATS if len(sides) == 1 else 0))
     # The side that goes first changes every time.
     turns = [list(zip(sides, results)), list(zip(sides, results))[::-1]]
     for index in range(rounds):
@@ -384,16 +381,22 @@ def run_bundles(sides, rounds, cpus, prefix, record):
                 measured["rounds"].append(summarize(rows, totals, rss, round(busy, 3)))
                 measured.setdefault("final", []).append(digests[ticks])
                 measured["totals"] = {key: value for key, value in totals.items() if key != "ran_ns"}
-    for simulation in SIMULATIONS:
-        for (bundle, out), result in turns[0]:
-            if "unavailable" in result["counters"]:
-                continue
-            scratch = out / "counters"
-            scratch.mkdir(exist_ok=True)
-            try:
-                result["counters"][simulation] = count_per_tick(bundle, simulation, scratch, cpus, prefix, spare)
-            except (Failure, OSError) as error:
-                result["counters"] = {"unavailable": str(error)}
+        for simulation in SIMULATIONS:
+            for (bundle, out), result in turns[index % 2]:
+                if "unavailable" in result["counters"]:
+                    continue
+                scratch = out / "counters"
+                scratch.mkdir(exist_ok=True)
+                try:
+                    counted, busy = undisturbed(
+                        f"{simulation} counters round {index + 1}",
+                        lambda: count_per_tick(bundle, simulation, scratch, cpus, prefix),
+                        spare,
+                    )
+                except (Failure, OSError) as error:
+                    result["counters"] = {"unavailable": str(error)}
+                    continue
+                result["counters"][simulation]["rounds"].append({**counted, "other_cpus": round(busy, 3)})
     for (bundle, out), result in turns[0]:
         result["load1_at_end"] = os.getloadavg()[0]
         result["simulation_judged"] = not record
@@ -439,17 +442,47 @@ def load_run(path):
 
 
 def interference(result):
-    """The timed rounds that shared the machine with too much other work."""
+    """The rounds that shared the machine with too much other work."""
+    measured = {**result["workloads"]}
+    if "unavailable" not in result["counters"]:
+        measured |= {f"{name} counters": counted for name, counted in result["counters"].items()}
     return [
-        f"{workload} round {number} ran beside {row['other_cpus']:.2f} busy CPUs"
-        for workload, measured in result["workloads"].items()
-        for number, row in enumerate(measured["rounds"], 1)
+        f"{name} round {number} ran beside {row['other_cpus']:.2f} busy CPUs"
+        for name, rounds in measured.items()
+        for number, row in enumerate(rounds["rounds"], 1)
         if row["other_cpus"] > OTHER_CPUS_LIMIT
     ]
 
 
+def measures(baseline, candidate, simulation):
+    """The judged measures of one simulation: name, each side's rounds, unit, scale and limit."""
+    before, after = (
+        [row["cycles"] for row in run["counters"][simulation]["rounds"]] for run in (baseline, candidate)
+    )
+    yield f"{simulation} cycles", before, after, "million a tick", CYCLES_LIMIT
+    for workload, measured in candidate["workloads"].items():
+        if measured["simulation"] != simulation:
+            continue
+        for metric, limit in LIMITS.items():
+            before, after = (
+                [row[metric] for row in run["workloads"][workload]["rounds"]] for run in (baseline, candidate)
+            )
+            yield f"{workload} {metric[:-3]}", before, after, "ms", limit
+
+
+def clock(run, simulation):
+    return statistics.median(row["clock_mhz"] for row in run["counters"][simulation]["rounds"])
+
+
+def require_counters(baseline, candidate):
+    for side, run in (("baseline", baseline), ("candidate", candidate)):
+        if "unavailable" in run["counters"]:
+            raise Inconclusive(f"the {side} has no clock or cycles: {run['counters']['unavailable']}")
+
+
 def compare_timing(baseline, candidate):
-    """Lines describing the comparison, its failures, and what it could not judge."""
+    """Judges the median rounds of two separate runs. Lines describing the comparison, its
+    failures, and what it could not judge."""
     for field in SAME_MACHINE:
         if baseline["machine"][field] != candidate["machine"][field]:
             raise Inconclusive(
@@ -458,34 +491,46 @@ def compare_timing(baseline, candidate):
     for side, run in (("baseline", baseline), ("candidate", candidate)):
         if disturbed := interference(run):
             raise Inconclusive(f"the {side} is invalid: {'; '.join(disturbed)}")
-        if "unavailable" in run["counters"]:
-            raise Inconclusive(f"the {side} has no clock or cycles: {run['counters']['unavailable']}")
+    require_counters(baseline, candidate)
     lines, failures, unjudged = [], [], []
-
-    def judge(name, before, after, unit, limit):
-        text = f"{name} {before:.3f} -> {after:.3f} {unit} ({after / before:.3f}x, limit {limit:.2f}x)"
-        lines.append(text)
-        if after / before > limit:
-            failures.append(f"timing {text}")
-
-    for simulation, counted in candidate["counters"].items():
-        known = baseline["counters"][simulation]
-        judge(f"{simulation} cycles", known["cycles"] / 1e6, counted["cycles"] / 1e6, "million a tick", CYCLES_LIMIT)
-        if abs(counted["clock_mhz"] / known["clock_mhz"] - 1) > CLOCK_TOLERANCE:
-            unjudged.append(
-                f"{simulation} ran at {counted['clock_mhz']} MHz, the baseline at"
-                f" {known['clock_mhz']}; run both with --beside"
-            )
-            continue
-        for workload, measured in candidate["workloads"].items():
-            if measured["simulation"] != simulation:
+    for simulation in candidate["counters"]:
+        was, now = clock(baseline, simulation), clock(candidate, simulation)
+        comparable = abs(now / was - 1) <= CLOCK_TOLERANCE
+        if not comparable:
+            unjudged.append(f"{simulation} ran at {now} MHz, the baseline at {was}; run both with --beside")
+        for name, before, after, unit, limit in measures(baseline, candidate, simulation):
+            if unit == "ms" and not comparable:
                 continue
-            for metric, limit in LIMITS.items():
-                before, after = (
-                    statistics.median(row[metric] for row in run["workloads"][workload]["rounds"]) / 1e6
-                    for run in (baseline, candidate)
-                )
-                judge(f"{workload} {metric[:-3]}", before, after, "ms", limit)
+            before, after = statistics.median(before) / 1e6, statistics.median(after) / 1e6
+            text = f"{name} {before:.3f} -> {after:.3f} {unit} ({after / before:.3f}x, limit {limit:.2f}x)"
+            lines.append(text)
+            if after / before > limit:
+                failures.append(f"timing {text}")
+    return lines, failures, unjudged
+
+
+def compare_pairs(baseline, candidate):
+    """Judges two builds that ran in turn, one ratio for each pair of rounds. Other work and a
+    drifting clock reach both sides and scatter the ratios, so a measure is judged only when every
+    pair falls on the same side of its limit."""
+    require_counters(baseline, candidate)
+    lines, failures, unjudged = [], [], []
+    for simulation in candidate["counters"]:
+        lines.append(f"{simulation} clock {clock(baseline, simulation)} -> {clock(candidate, simulation)} MHz")
+        for name, before, after, unit, limit in measures(baseline, candidate, simulation):
+            ratios = sorted(new / old for old, new in zip(before, after, strict=True))
+            text = (
+                f"{name} {statistics.median(before) / 1e6:.3f} -> {statistics.median(after) / 1e6:.3f} {unit}"
+                f" ({statistics.median(ratios):.3f}x, {len(ratios)} pairs from {ratios[0]:.3f}x to"
+                f" {ratios[-1]:.3f}x, limit {limit:.2f}x)"
+            )
+            lines.append(text)
+            if len(ratios) < PAIRS:
+                unjudged.append(f"{name} has {len(ratios)} pairs and needs {PAIRS}")
+            elif ratios[0] > limit:
+                failures.append(f"timing {text}")
+            elif ratios[-1] > limit:
+                unjudged.append(f"{name} pairs fall on both sides of the limit: {ratios[0]:.3f}x to {ratios[-1]:.3f}x")
     return lines, failures, unjudged
 
 
@@ -517,7 +562,8 @@ def report(result):
         print(f"\n{title}")
         for simulation, value in found.items():
             if key == "counters":
-                print(f"{simulation:20} " + " ".join(f"{name}={amount:,}" for name, amount in value.items()))
+                for number, row in enumerate(value["rounds"], 1):
+                    print(f"{simulation:20} {number:5}  " + " ".join(f"{name}={amount:,}" for name, amount in row.items()))
                 continue
             print(f"{simulation}, {value['samples']} samples, profiler warnings: {', '.join(value['warnings']) or 'none'}")
             for function, share in value["self_time"].items():
@@ -525,19 +571,19 @@ def report(result):
     print()
 
 
-def conclude(result, baseline):
+def conclude(result, baseline, judge=compare_timing):
     """0 when everything asked for was judged and passed, 1 for a failure, and 2 when nothing failed
     but the timings are inconclusive."""
     failures, unjudged = list(result["simulation_failures"]), []
     if disturbed := interference(result):
-        print(f"timing DISTURBED: other work ran beside {len(disturbed)} timed rounds: {disturbed[0]}")
+        print(f"other work ran beside {len(disturbed)} rounds, the first: {disturbed[0]}")
     if not result["simulation_judged"]:
         print("digests recorded, not judged")
     elif not failures:
         print("simulation matches the reference on every tick")
     if baseline:
         try:
-            lines, judged, unjudged = compare_timing(baseline, result)
+            lines, judged, unjudged = judge(baseline, result)
             print("\n".join(lines))
             failures += judged
         except Inconclusive as reason:
@@ -569,7 +615,7 @@ def main():
     for command in (check, run):
         command.add_argument("--out", type=Path, required=True)
         command.add_argument("--against", type=Path, help="a finished run to compare timings with")
-        command.add_argument("--rounds", type=int, default=3)
+        command.add_argument("--rounds", type=int, help=f"default 3, or {PAIRS} with --beside")
         command.add_argument("--cpus", type=parse_cpus, default=os.sched_getaffinity(0))
         command.add_argument("--sudo-perf", action="store_true", help="count events through sudo -n perf")
         command.add_argument("--record", action="store_true", help="write digests without judging them")
@@ -584,20 +630,22 @@ def main():
         return conclude(candidate, load_run(args.baseline))
     prefix = ["sudo", "-n"] if args.sudo_perf else []
     baseline = load_run(args.against) if args.against else None
+    if args.command == "run" and args.beside:
+        if args.against:
+            parser.error("--beside and --against both name a baseline")
+        sides = [(args.bundle.resolve(), args.out), (args.beside.resolve(), args.out / "beside")]
+        result, beside = run_bundles(sides, args.rounds or PAIRS, args.cpus, prefix, args.record)
+        print("the build beside it")
+        report(beside)
+        report(result)
+        return conclude(result, beside, compare_pairs)
+    rounds = args.rounds or 3
     if args.command == "run":
-        sides = [(args.bundle.resolve(), args.out)]
-        if args.beside:
-            if args.against:
-                parser.error("--beside and --against both name a baseline")
-            sides.append((args.beside.resolve(), args.out / "beside"))
-        result, *beside = run_bundles(sides, args.rounds, args.cpus, prefix, args.record)
-        for baseline in beside:
-            print("the build beside it")
-            report(baseline)
+        [result] = run_bundles([(args.bundle.resolve(), args.out)], rounds, args.cpus, prefix, args.record)
     else:
         built = args.out / "bundle"
         build_bundle(built, args.hirsel, args.package_store)
-        [result] = run_bundles([(built.resolve(), args.out / "run")], args.rounds, args.cpus, prefix, args.record)
+        [result] = run_bundles([(built.resolve(), args.out / "run")], rounds, args.cpus, prefix, args.record)
         result["attribution"] = attribution(args.hirsel, args.package_store, args.out)
         save(args.out / "run", result)
     report(result)

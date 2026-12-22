@@ -12,11 +12,22 @@ def digests(ticks):
 def timed(p50, p99, other_cpus=0.0, cycles=1e6, clock_mhz=5000, **machine):
     where = {"host": "box", "cpu": "c", "cpus": "0", "kernel": "k", "governor": "g", "turbo": "on"}
     rounds = [{"p50_ns": p50, "p99_ns": p99, "other_cpus": other_cpus}]
+    counters = [{"cycles": cycles, "clock_mhz": clock_mhz, "other_cpus": 0.0}]
     return {
         "machine": {**where, **machine},
-        "counters": {"server": {"cycles": cycles, "clock_mhz": clock_mhz}},
+        "counters": {"server": {"rounds": counters}},
         "workloads": {"server-paced": {"simulation": "server", "rounds": rounds}},
     }
+
+
+def in_turn(p99s):
+    """A run with one round for each p99, on a machine doing much other work."""
+    result = timed(100, 0)
+    result["counters"]["server"]["rounds"] *= len(p99s)
+    result["workloads"]["server-paced"]["rounds"] = [
+        {"p50_ns": 100, "p99_ns": p99, "other_cpus": 9.0} for p99 in p99s
+    ]
+    return result
 
 
 class Compare(unittest.TestCase):
@@ -54,6 +65,21 @@ class Compare(unittest.TestCase):
         for other in ({"cpus": "16"}, {"other_cpus": 9.0}):
             with self.assertRaises(run.Inconclusive):
                 run.compare_timing(timed(100, 200), timed(100, 200, **other))
+
+    def test_builds_run_in_turn_are_judged_pair_by_pair(self):
+        # The machine slows five-fold during the run, and both builds with it.
+        drifting = [200, 400, 600, 800, 1000]
+        slower = [value * 1.2 for value in drifting]
+        _, failures, unjudged = run.compare_pairs(in_turn(drifting), in_turn(drifting))
+        self.assertEqual((failures, unjudged), ([], []))
+        _, failures, unjudged = run.compare_pairs(in_turn(drifting), in_turn(slower))
+        self.assertEqual((len(failures), unjudged), (1, []))
+        self.assertIn("p99", failures[0])
+        # One pair that disagrees, or too few pairs, decides nothing either way.
+        for before, after in ((drifting, [*slower[:4], 1000]), (drifting[:4], slower[:4])):
+            _, failures, unjudged = run.compare_pairs(in_turn(before), in_turn(after))
+            self.assertEqual(failures, [])
+            self.assertTrue(any("p99" in reason for reason in unjudged))
 
     def test_a_disturbed_round_is_repeated_and_never_passed_off_as_clean(self):
         attempts = iter([("disturbed", 5.0, 10.0), ("clean", 0.1, 10.0)])
