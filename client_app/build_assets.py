@@ -5,13 +5,21 @@ from base64 import b64encode
 from hashlib import sha256
 import os
 from pathlib import Path
+import re
 import shutil
 from subprocess import STDOUT, check_call, check_output
 import sys
 import tempfile
 import zlib
 
-PIN = "6dec968ac3f5a88085b175f9456b3f42f01f6be6"
+PIN = "4630cf1b294ed1f5bca3467e4666e37d83ec48a3"
+
+# These compile for Metal but draw wrongly or slowly there. The Metal compiler rejects the rest.
+METAL_HAZARDS = {
+    "RWTexture2D": "emits a texture fence; use WTexture2D",
+    "SV_InstanceID": "subtracts the base instance; use SV_VulkanInstanceID",
+    "discard": "turns off hidden surface removal; use alpha to coverage",
+}
 
 UPSTREAM_STAGES = {
     "voxel_cull": "cs_voxel_cull",
@@ -460,6 +468,13 @@ def resolve_slangc(explicit: str | None) -> str:
     raise SystemExit("error: slangc not found (pass --slangc or set SLANGC)")
 
 
+def check_metal_hazards(source: Path) -> None:
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", "", source.read_text(), flags=re.DOTALL)
+    for word, reason in METAL_HAZARDS.items():
+        if re.search(rf"\b{word}\b", code):
+            raise SystemExit(f"error: {source}: {word} {reason}")
+
+
 def main() -> None:
     parser = ArgumentParser(description="Compile Ramshoot Slang shaders and embed Industrial Works assets.")
     parser.add_argument("gfx_checkout", type=Path)
@@ -470,7 +485,6 @@ def main() -> None:
     slangc = resolve_slangc(args.slangc)
     slang_ver = check_output([slangc, "-v"], stderr=STDOUT, text=True).strip()
     shader_dir = Path(__file__).with_name("shaders")
-    gfx_shader_dir = args.gfx_checkout / "shaders"
 
     blobs: dict[str, bytes] = {}
     entries: dict[str, str] = {}
@@ -493,9 +507,8 @@ def main() -> None:
         common = check_output(["git", "-C", str(args.gfx_checkout), "show", f"{PIN}:shaders/common.slang"])
         (tmp_path / "common.slang").write_bytes(common)
         digests.append(f"//   upstream common.slang: sha256:{sha256(common).hexdigest()}")
-        # Copy slang sources into tmp_path so check_metal_rules.py checks both .slang and out/*.metal.
         for sf in sorted(shader_dir.glob("*.slang")):
-            shutil.copy2(sf, tmp_path / sf.name)
+            check_metal_hazards(sf)
             digests.append(f"//   source {sf.name}: sha256:{sha256(sf.read_bytes()).hexdigest()}")
 
         for stage, (src_name, stage_kind, entry) in GAME_STAGES.items():
@@ -536,10 +549,6 @@ def main() -> None:
             blobs[f"shader_{stage}"] = spv
             entries[f"shader_{stage}"] = entry
             digests.append(f"//   game {stage} ({entry}): sha256:{sha256(spv).hexdigest()}")
-
-        checker = gfx_shader_dir / "check_metal_rules.py"
-        if checker.is_file():
-            check_call([sys.executable, str(checker), str(tmp_path)])
 
         metallib = args.metal_library.read_bytes() if args.metal_library else None
         if metallib is None and sys.platform == "darwin":
