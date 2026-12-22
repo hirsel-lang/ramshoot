@@ -62,10 +62,10 @@ cp /tmp/ramshoot-reference/run/*.digests perf/reference/
 Timings compare only between runs from the same machine, CPUs, kernel and frequency settings.
 `run.py` also records how many CPUs other processes kept busy during every timed run, from the
 kernel's cgroup accounting, so work that starts and ends inside a run counts. A round with more
-than 0.25 is repeated, up to six times in one run. If one still shared the machine, the whole run's timing
-is invalid and is never compared. The load average cannot show
-this: it lags, and it includes the workload itself. Build a bundle here, copy it, and run it
-there; it needs Python 3 and nothing else from this repository:
+than 0.25 is repeated, up to six times in one run. If one still shared the machine, the whole run's
+timing is invalid and is never compared. The load average cannot show this: it lags, and it includes
+the workload itself. Build a bundle here, copy it, and run it there; it needs Python 3 and nothing
+else from this repository:
 
 ```sh
 perf/run.py bundle /tmp/bundle --hirsel "$HIRSEL"
@@ -115,34 +115,51 @@ Smaller regressions than these need a profile or more rounds.
 
 ## Baseline
 
-Recorded 22 December 2026 in `perf/reference/baseline.json`: source `6fed9de`, Hirsel `6ec2ccd992`
-`--release`, on `bazelbox-03`, an i9-13900 on CPUs 0-15 (its performance cores), Linux
-7.0.0-22, `powersave` governor, turbo on. Other processes used 0.01 CPUs in every round. Each
-figure is the median of three rounds. The misses and worst lateness are the worst round's.
+Recorded 22 December 2026 in `perf/reference/baseline.json`: source `a4e78e4`, Hirsel `e16677f281`
+`--release`, on `bazelbox-04`, an i9-13900 on CPUs 0-15 (its performance cores), Linux
+7.0.0-22, `powersave` governor, turbo on. Each figure is the median of three rounds, except that
+the worst tick is the worst of all three. No paced round missed a deadline.
 
-| Workload | p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Misses | Lateness (ms) | Ticks/s |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `server-64` paced | 4.553 | 6.940 | 7.596 | 8.899 | 4 | 0.69 | 120.0 |
-| `server-64` unpaced | 2.604 | 3.132 | 3.342 | 5.719 | | | 383.9 |
-| `server-253` paced | 6.459 | 7.439 | 7.724 | 10.042 | 8 | 4.90 | 120.0 |
-| `server-253` unpaced | 6.625 | 7.455 | 7.801 | 8.258 | | | 150.2 |
-| `bench-254` unpaced | 9.951 | 10.756 | 11.101 | 12.489 | | | 100.1 |
+| Workload | p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Ticks/s |
+|---|---:|---:|---:|---:|---:|
+| `server-64` paced | 4.079 | 5.839 | 6.310 | 7.098 | 120.0 |
+| `server-64` unpaced | 1.571 | 2.035 | 2.186 | 2.392 | 642.6 |
+| `server-253` paced | 4.540 | 6.155 | 6.841 | 7.869 | 120.0 |
+| `server-253` unpaced | 4.201 | 4.822 | 5.076 | 6.480 | 236.0 |
+| `bench-254` unpaced | 7.522 | 7.925 | 8.297 | 11.991 | 134.8 |
 
 | Simulation | DRAM read (B/tick) | DRAM written (B/tick) | Instructions (M/tick) | Cycles (M/tick) | Clock (MHz) | Peak RSS (MiB) |
 |---|---:|---:|---:|---:|---:|---:|
-| `server-64` | 79,674 | 14,877 | 88.4 | 41.1 | 4,731 | 212 |
-| `server-253` | 344,562 | 76,502 | 276.4 | 122.6 | 4,685 | 212 |
-| `bench-254` | 1,328,266 | 519,762 | 588.4 | 261.2 | 4,367 | 145 |
+| `server-64` | 34,284 | 7,685 | 61.4 | 23.8 | 5,246 | 177 |
+| `server-253` | 121,967 | 28,670 | 212.2 | 87.2 | 5,155 | 177 |
+| `bench-254` | 1,100,865 | 467,962 | 527.2 | 224.9 | 4,681 | 130 |
 
-`bench-254` misses the 8.33 ms budget on nearly every tick. The live server fits it with 253
-bots, except for 3 to 5 ticks in 2,400, and has little room left.
+The live server fits the 8.33 ms budget with 253 bots. `bench-254` fits it at p99 with nothing to
+spare, and passed it on 1 to 31 of its 600 ticks a round.
 
-Paced ticks of the small match are slower than unpaced ones. The threads sleep between ticks, and
-under `powersave` the clock drops with them. The paced figures describe a server on this machine
-with these settings. The unpaced ones describe the code.
+Paced ticks are slower than unpaced ones, most of all in the small match. The threads sleep between
+ticks, and under `powersave` the clock drops with them. The paced figures describe a server on this
+machine with these settings. The unpaced ones describe the code.
 
-The LLVM build of the reference source, on the same machine and CPUs, ran the same simulations in
-19% to 26% of the cycles:
+### Against the previous compiler
+
+Hirsel `6ec2ccd992` built source `6fed9de`, which differs from the baseline's in the server only by
+the lock file. Both ran in the same lease. The newer compiler reads and passes `Shared` values
+without copying them and keeps floats in vector registers.
+
+| Workload | p50 (ms) | p99 (ms) | Cycles (M/tick) |
+|---|---:|---:|---:|
+| `server-64` paced | 4.213 to 4.079 | 7.037 to 6.310 | |
+| `server-64` unpaced | 2.239 to 1.571 | 2.805 to 2.186 | 41.3 to 23.8 |
+| `server-253` paced | 5.562 to 4.540 | 6.504 to 6.841 | |
+| `server-253` unpaced | 5.882 to 4.201 | 6.665 to 5.076 | 122.8 to 87.2 |
+| `bench-254` unpaced | 8.861 to 7.522 | 9.596 to 8.297 | 261.4 to 224.9 |
+
+### Against LLVM
+
+The LLVM build of the reference source ran the same simulations in 31% to 33% of the baseline's
+cycles. It ran on `bazelbox-03`, the same model of machine, where Hirsel `6ec2ccd992` took the same
+cycles as on `bazelbox-04` to within 0.4%. The clocks differed, so compare the cycles and not the times:
 
 | Workload | p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Ticks/s | Cycles (M/tick) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -152,14 +169,19 @@ The LLVM build of the reference source, on the same machine and CPUs, ran the sa
 | `server-253` unpaced | 1.913 | 2.178 | 2.295 | 2.658 | 519 | 28.6 |
 | `bench-254` unpaced | 2.567 | 2.733 | 2.794 | 2.891 | 390 | 68.8 |
 
+### Where the time goes
+
 The functions with the most self time in the baseline build, from `hirsel prof` on another
 machine:
 
 | Simulation | Self time |
 |---|---|
-| `server-64` | `move_bytes` 27.2%, `collide_shape_with_voxels` 6.1%, `add_voxel_contacts` 3.9%, `gather_capsule_contacts` 3.8% |
-| `server-253` | `move_bytes` 16.7%, `collide_shape_with_voxels` 8.1%, `add_voxel_contacts` 5.4%, `gather_capsule_contacts` 5.3% |
-| `bench-254` | `schedule_viewer_tick` 8.9%, `collide_shape_with_voxels` 6.6%, `sift_down_by_index` 4.8%, `add_voxel_contacts` 4.0% |
+| `server-64` | `move_bytes` 10.6%, `collide_shape_with_voxels` 9.0%, `gather_capsule_contacts` 6.4%, `vehicles.step_bullet` 5.6%, `add_voxel_contacts` 5.5% |
+| `server-253` | `collide_shape_with_voxels` 11.1%, `move_bytes` 9.1%, `gather_capsule_contacts` 8.1%, `add_voxel_contacts` 7.1%, `finish_voxel_contacts` 5.0% |
+| `bench-254` | `schedule_viewer_tick` 9.9%, `collide_shape_with_voxels` 5.6%, `sift_down_by_index` 5.2% |
+
+Most of the remaining `move_bytes` time comes from the `physics` package's collision and character
+steps.
 
 ## Loopback soak with real clients
 
