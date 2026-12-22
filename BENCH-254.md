@@ -1,117 +1,166 @@
-# Live combat profiling
+# Server performance
 
-Run the release server locally from the repository root on Linux. Start with
-`deploy/prof.sh --soak /tmp/ramshoot-combat` to check the workload without
-profiling. For CPU comparisons, use a host with perf access.
-Choose a fresh output directory for each capture. Set `HIRSEL` to the pinned binary
-if it is outside `PATH`. The script needs Bash, awk and jq.
+`perf/run.py` builds the release programs, runs the workload, checks the simulation against a
+recorded reference, reports the timings and compares them with an earlier run. Run it from the
+repository root on Linux:
 
-```bash
-deploy/prof.sh /tmp/ramshoot-before
-# Repeat on the change with the same toolchain, host and CPU placement.
-deploy/prof.sh /tmp/ramshoot-after
-hirsel prof diff /tmp/ramshoot-before/server.hprof /tmp/ramshoot-after/server.hprof
+```sh
+perf/run.py check --hirsel "$HIRSEL" --out /tmp/ramshoot-perf
 ```
 
-The manual run drives 253 AI players for 2,400 ticks at 120 Hz with eight shards,
-fog of war and a fixed map seed. It binds an ephemeral loopback port. The script
-checks the 20 one-second status windows for the full population, continuous ticks
-and actual terrain edits. Profile mode also rejects degraded captures. The
-maximum 65,408-byte stack sample can still truncate deep stacks.
-Keep the workload result separate from the CPU verdict. The separate release
-loopback law still checks real UDP clients and their datagrams.
+It exits nonzero and prints a `FAIL` line for a simulation that differs from the reference, naming
+the first tick and the part of the state, and for a timing slower than the run given to
+`--against`. The output directory keeps every tick's timing, every tick's digests and `run.json`.
 
-Read `workload.txt` for total overruns and worst lateness against scheduled ticks.
-Each p99 in `run.log` covers only that second. Use the phase maxima there to
-locate stalls and `inclusive.txt` for CPU costs.
-`summary.json` records sample quality and `context.txt` records the build,
-machine and CPU affinity. Set `SHIELD` to the actual isolation setup when using
-shielded CPUs. This label does not enforce isolation. Treat shared-host runs as
-diagnostics and keep wall-clock comparisons off CI.
+## What runs
 
-## Historical simulation benchmark
+| Workload | Program | Ticks |
+|---|---|---:|
+| `server-64` | The live match server, 64 bots, 8 shards, 120 Hz, seed 14145 | 2,400 |
+| `server-253` | The same with 253 bots, its most | 2,400 |
+| `bench-254` | `bench_254`: 254 bots on the older `sim` kernel and a snapshot for each, 8 shards | 600 |
 
-The measurements below describe the older simulation kernel and its separate
-loopback workload. They do not establish current combat performance.
+The live server is timed twice, and the two are never combined:
 
-Measured on 2026-12-02 on Linux x86-64, AMD Ryzen 9 5950X, with Hirsel `d3704d2902216f7b729720c39765a98a5bbaa1f1` and LLVM `--release`.
-The workspace pins `bitpack@0d14540a`, `math3d@33879685`, `voxel@a513615f`,
-`physics@8be3e234`, `netcode@0913b1d6` (including `netcode_io`), `ui_im@b91d2b92`,
-`miniaudio@144647bc`, and `opus_native@ced4ebbf`. Full revisions are in `hirsel.lock`.
+- **Paced** runs the loop `server_app` runs, on the real 120 Hz schedule. It reports deadline
+  misses (a tick that ends after the next one is due) and the worst lateness. A server that cannot
+  keep up starts each tick late, so its lateness grows for the rest of the run.
+- **Unpaced** runs the same ticks back to back on a virtual clock. It reports throughput and the
+  cost of a tick with nothing waiting.
 
-The timing run used nine shielded physical cores (CPUs `16-23,28`) and a 2 GiB memory cap.
-The benchmark process peaked at 60,528 KiB RSS. The toolchain was built on Kiln RE with
-`./.buck2/bin/buck2 build --target-platforms //tools/buck2:release //:hirsel-toolchain --show-full-output`.
+Percentiles are nearest-rank over every tick of a run, including the first. A run's p99 is never an
+average of shorter windows. Comparisons use the median round of each percentile.
 
----
+Bots receive no snapshots, so the live server workload covers movement, bots, combat, vehicles and
+terrain but not fog of war, snapshot encoding or UDP sends. `bench-254` covers encoding, and the
+[soak](#loopback-soak-with-real-clients) covers real clients.
 
-## 1. Workload Description
+## The simulation check
 
-Every simulated tick executes the full deterministic server workload strictly inside Hirsel `bound bytes 0 { ... }` (zero heap allocations permitted):
-- **254 active bots** running deterministic steering/aim AI as `hirsel.ai/physics` kinematic swept-capsule characters (`physics.character`, stepped via `physics.step_world_with_voxels` in 1-unit mode and partitioned in parallel via `physics.step_character_shard` / `merge_character_shard` / `step_world_after_characters` in sharded mode) against 32 pre-materialized `hirsel.ai/voxel` `32³` chunks (`4 × 2 × 4` chunks = `128 × 64 × 128` voxels at native `WorldConfig.voxel_size_m = 0.5` = `64 m × 32 m × 64 m` arena).
-- **16 Box3D dynamic crates** (`physics.create_body`, Soft Step solver) colliding with the voxel arena and the characters.
-- **Fixed-step ballistics** (`physics.World.projectiles` + `ProjectileHit` records): stepped inside `physics.step_world_with_voxels` / `step_world_after_characters`, with enemy hitbox tests (`ray_vs_capsule` / `ray_vs_obb`) against the tick's `PoseRing` frame through an XZ player broadphase.
-- **64-tick `PoseRing` hitbox recording** (single caller-sized 254-player `new_pose_ring(254)`) backing `rewind_ballistic_query` lag compensation via `physics.voxel_collide.with_static_world`.
-- **Deterministic 12-byte voxel carves** (`voxel.VoxelCarveCmd`) via `voxel.apply_carve_cmd` on explosive `HitVoxel` events and periodic structural blasts, with `A3` air-visibility refresh.
-- **254 client snapshot packets per tick** scheduled and wire-encoded through upstream **`hirsel.ai/netcode`** (`NetServer`, `ViewerSlice`, `PriorityScheduler`, `ServerBaselines`, `netcode.wire` bitpacking) strictly under the `≤ 1,200 B` UDP MTU ceiling.
+A bots-only match depends on its seed alone: repeats, 1, 2, 4 and 8 shards, and paced and unpaced
+runs give the same state after every tick. A separate, untimed run digests the state after each
+tick, in sections (`rules`, `soldiers`, `weapons`, `squads`, `bots`, `vehicles`, `projectiles`,
+`terrain` and `replicated`; `state` and `packets` for `bench-254`). Timed runs digest only their
+last tick, after the timing ends, and must land on the same state.
 
-Three threading topologies are measured identically at **60 Hz (300 ticks)** and **120 Hz (600 ticks)**:
-1. **`1-unit`**: Simulation + all 254 client snapshot encodings sequentially in one unit.
-2. **`4-shard`**: Lead unit fans out zero-copy `Shared[CharTickFrame]` and `Shared[SnapshotFrame]` (plus `Latest[SnapshotFrame]`) to **4 persistent worker units** (63–64 characters & viewers each), parallelizing both character physics (`step_character_shard`) and `ViewerSlice` snapshot encoding.
-3. **`8-shard`**: Same character-physics + `ViewerSlice` encoder fan-out across **8 persistent worker units** (31–32 characters & viewers each).
+The reference in `perf/reference/` was recorded from commit `186ad3e`, the last source the LLVM
+compiler `19b2b163` built, with only this driver and digest added. The current source and compiler
+must reproduce it exactly. That shows the port and the compiler change left these matches alone. It
+does not show that the old build was right, and it says nothing about what these matches never
+reach: human input, connections and rewind, fog of war, the live server's snapshots and voice.
 
----
+A change that is meant to alter gameplay needs a new reference. Record it from a compiler already
+known to be right, and commit it with the change:
 
-## 2. Measured Tick Latencies (`ms`)
+```sh
+perf/run.py check --hirsel "$HIRSEL" --out /tmp/ramshoot-reference --record
+cp /tmp/ramshoot-reference/run/*.digests perf/reference/
+```
 
-### 60 Hz Match (`16.67 ms` tick budget)
+## Timing on an isolated machine
 
-| Topology | Sim p50 | Sim p95 | Sim p99 | Sim max | **Total p50** | **Total p95** | **Total p99** | **Total max** | `bound bytes 0` Refusals |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1-unit** | 5.304 | 5.885 | 6.009 | 6.133 | **24.752** | **25.501** | **25.724** | **26.069** | **0** |
-| **4-shard** | 1.845 | 2.233 | 2.415 | 2.454 | **6.933** | **7.380** | **7.595** | **7.756** | **0** |
-| **8-shard** | 1.211 | 1.582 | 1.695 | 1.718 | **3.864** | **4.221** | **4.414** | **5.962** | **0** |
+Timings compare only between runs from the same machine, CPUs, kernel and frequency settings.
+`run.py` also records how many CPUs other processes kept busy during every timed run, from the
+kernel's cgroup accounting, so work that starts and ends inside a run counts. More than 0.25 in any
+round makes the whole run's timing invalid, and it is never compared. The load average cannot show
+this: it lags, and it includes the workload itself. Build a bundle here, copy it, and run it
+there; it needs Python 3 and nothing else from this repository:
 
-- Activity (300 ticks): `13,270` shots, `1,455` hits, `180` carves. Packet checksum across all three topologies: **`ee3978713aa7b214`** (bit-identical).
+```sh
+perf/run.py bundle /tmp/bundle --hirsel "$HIRSEL"
+# On the machine, holding its lease:
+./bundle/run.py run --bundle bundle --out run --cpus 0-15 --rounds 3 --sudo-perf --against bundle/reference/baseline.json
+```
 
-### 120 Hz Match (`8.33 ms` tick budget)
+To judge a new compiler, bundle the same commit with both compilers and run the two bundles in one
+lease, the second with `--against` the first run. A newer compiler can carry newer versions of the
+QUIC packages, and the build then refuses a stale `hirsel.lock`. Refresh it with that compiler's
+`hirsel lock .` in a separate clone and bundle there, so the two sources differ in the lock alone.
 
-| Topology | Sim p50 | Sim p95 | Sim p99 | Sim max | **Total p50** | **Total p95** | **Total p99** | **Total max** | `bound bytes 0` Refusals |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1-unit** | 5.140 | 5.550 | 5.956 | 6.238 | **24.391** | **25.157** | **25.962** | **26.364** | **0** |
-| **4-shard** | 2.014 | 2.301 | 2.438 | 2.681 | **7.027** | **7.453** | **7.600** | **7.860** | **0** |
-| **8-shard** | 1.355 | 1.654 | 1.762 | 1.803 | **3.994** | **4.367** | **4.519** | **6.149** | **0** |
+`--sudo-perf` counts DRAM bytes, which Linux reports for the whole machine, so nothing else
+may run. The memory counts subtract a run of zero ticks, which only opens the match.
 
-- Activity (600 ticks): `26,480` shots, `2,802` hits, `364` carves. Packet checksum across all three topologies: **`cf1b2d5ce30a00e0`** (bit-identical).
+`check` also profiles each simulation with `hirsel prof` after the timed rounds and reports the
+functions with the most self time. Self time needs only the sampled instruction, so a capture with
+truncated caller stacks still gives it, and the report prints the profiler's warnings. When a
+capture fails, or loses or cannot resolve more than 1% of its samples, the report says
+`UNAVAILABLE` and why.
 
-### 120 Hz tick budget passed with 4 and 8 shards
+### What fails
 
-The release benchmark exited successfully. The eight-shard run measured 4.519 ms p99 and 6.149 ms max against the 8.33 ms budget. The four-shard run measured 7.600 ms p99 and 7.860 ms max. Physics reads `voxel.World` directly for both runs. The packet checksums and activity counters match across all three topologies.
+`--against` compares the median round of each percentile, and the cycles the program spent on a
+tick. The limits come from the spread between runs of one build on the machine below:
 
----
+| Measure | Fails above | Largest change between two runs of one build |
+|---|---:|---:|
+| Cycles a tick | 1.02x | 0.3% |
+| p50 | 1.05x | 3.2% |
+| p99 | 1.10x | 2.9% |
 
-## 3. `P3` Duel-Set & Packet Byte Budget Measurements
+Single rounds move more, up to 4.7% at p50, so run at least the default three. The
+worst tick, deadline misses and DRAM bytes repeat too poorly to have a limit. They are reported
+only.
 
-| Metric | 60 Hz Measured | 120 Hz Measured | Spec Budget | Status |
-|---|---:|---:|---:|---|
-| **UDP Wire Packet Size (min / avg / max)** | `1,180 / 1,198 / 1,200 B` | `1,180 / 1,198 / 1,200 B` | `≤ 1,200 B` | **PASS** |
-| **Entities Packed / Packet** | **78** | **80** | `≥ 45` target | **PASS** |
-| **`P3` Duel-Set Enemies / Tick** | **16 / 16** | **16 / 16** | `16` every tick | **PASS** |
-| **Worst-Case Entity Age** | **24 ticks** | **25 ticks** | `≤ 30 ticks` | **PASS** |
-| **Hot-Loop Allocations (`bound bytes 0`)** | **`0` refusals** | **`0` refusals** | `0 B` | **PASS** |
-| **120 Hz Sharded Total p99** | — | **`4.519 ms` (8-shard)** | `< 8.33 ms` | **PASS** |
+Cycles are the steadier measure because the CPU does not always run at the same speed. The same
+build has taken 12% to 18% longer in one lease than in another while its cycles agreed within
+0.3%. A comparison whose clocks differ by more than 3% therefore fails as `timing not compared`
+instead of reporting a regression or a pass. Cycles alone would miss a build that waits more or
+spreads its work badly over the shards, so both are judged.
 
----
+With a deliberate slowdown of a million cycles a tick, the comparison failed `server-64` on
+cycles (1.024x), paced p50 (1.063x) and unpaced p50 (1.104x). `server-253` does three times the
+work, and the same slowdown moved its cycles 1.0% and its p50 3.5% to 4.7%, inside the limits.
+Smaller regressions than these need a profile or more rounds.
 
-## 4. Cross-Target Determinism Gate (`determinism`)
+## Baseline
 
-- Seed `0x52414d53484f4f54`, `120` ticks @ `60 Hz` (254 physics characters + 16 Box3D crates on native `0.5 m` 32-chunk arena, 5,562 shots, 485 hits, 81 carves, 1,447 voxels carved, 16-viewer `hirsel.ai/netcode` packet stream, `max_wire_bytes = 1,200 B`, `alloc_failures = 0`):
-- `state_sha256    = 5531c58b18fbf2c9e0c902d6ca1e6d3e0f47bc506d157e0c45ae56158eeaac72`
-- `packet_sha256   = f22dde5e000d5e72b0776768bcfdc84db3e0609ab3ffb18edbc900dc0239abc1`
-- `combined_sha256 = 2d377feb43fd823ada76206b36ef2ac1c2c2c95f7e749db7c78c2bd27c79f814`
-- Verified byte-identical between dev (`hirsel test`) and LLVM `--release` builds and pinned in `determinism/determinism_laws.hirsel`. `state_sha256` covers `physics.hash_world_sha256` (bodies + characters) alongside player, projectile and chunk state.
+Recorded 22 December 2026 in `perf/reference/baseline.json`: source `6fed9de`, Hirsel `6ec2ccd992`
+`--release`, on `bazelbox-03`, an i9-13900 on CPUs 0-15 (its performance cores), Linux
+7.0.0-22, `powersave` governor, turbo on. Other processes used 0.01 CPUs in every round. Each
+figure is the median of three rounds. The misses and worst lateness are the worst round's.
 
-## 5. Dedicated-socket loopback soak
+| Workload | p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Misses | Lateness (ms) | Ticks/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `server-64` paced | 4.553 | 6.940 | 7.596 | 8.899 | 4 | 0.69 | 120.0 |
+| `server-64` unpaced | 2.604 | 3.132 | 3.342 | 5.719 | | | 383.9 |
+| `server-253` paced | 6.459 | 7.439 | 7.724 | 10.042 | 8 | 4.90 | 120.0 |
+| `server-253` unpaced | 6.625 | 7.455 | 7.801 | 8.258 | | | 150.2 |
+| `bench-254` unpaced | 9.951 | 10.756 | 11.101 | 12.489 | | | 100.1 |
+
+| Simulation | DRAM read (B/tick) | DRAM written (B/tick) | Instructions (M/tick) | Cycles (M/tick) | Clock (MHz) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `server-64` | 79,674 | 14,877 | 88.4 | 41.1 | 4,731 | 212 |
+| `server-253` | 344,562 | 76,502 | 276.4 | 122.6 | 4,685 | 212 |
+| `bench-254` | 1,328,266 | 519,762 | 588.4 | 261.2 | 4,367 | 145 |
+
+`bench-254` misses the 8.33 ms budget on nearly every tick. The live server fits it with 253
+bots, except for 3 to 5 ticks in 2,400, and has little room left.
+
+Paced ticks of the small match are slower than unpaced ones. The threads sleep between ticks, and
+under `powersave` the clock drops with them. The paced figures describe a server on this machine
+with these settings. The unpaced ones describe the code.
+
+The LLVM build of the reference source, on the same machine and CPUs, ran the same simulations in
+19% to 26% of the cycles:
+
+| Workload | p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Ticks/s | Cycles (M/tick) |
+|---|---:|---:|---:|---:|---:|---:|
+| `server-64` paced | 3.147 | 3.862 | 4.242 | 4.644 | 120.0 | 7.7 |
+| `server-64` unpaced | 0.649 | 0.783 | 0.837 | 1.043 | 1,537 | 7.7 |
+| `server-253` paced | 5.133 | 6.984 | 7.798 | 8.937 | 120.0 | 28.6 |
+| `server-253` unpaced | 1.913 | 2.178 | 2.295 | 2.658 | 519 | 28.6 |
+| `bench-254` unpaced | 2.567 | 2.733 | 2.794 | 2.891 | 390 | 68.8 |
+
+The functions with the most self time in the baseline build, from `hirsel prof` on another
+machine:
+
+| Simulation | Self time |
+|---|---|
+| `server-64` | `move_bytes` 27.2%, `collide_shape_with_voxels` 6.1%, `add_voxel_contacts` 3.9%, `gather_capsule_contacts` 3.8% |
+| `server-253` | `move_bytes` 16.7%, `collide_shape_with_voxels` 8.1%, `add_voxel_contacts` 5.4%, `gather_capsule_contacts` 5.3% |
+| `bench-254` | `schedule_viewer_tick` 8.9%, `collide_shape_with_voxels` 6.6%, `sift_down_by_index` 4.8%, `add_voxel_contacts` 4.0% |
+
+## Loopback soak with real clients
 
 The release law ran 120 ticks at 120 Hz with 254 authenticated UDP client sockets and eight
 persistent server shards. All 30,480 inputs arrived and all 30,480 snapshots decoded on their

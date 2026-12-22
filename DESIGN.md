@@ -38,7 +38,7 @@
 
 ## 2. Package boundaries and dependency graph
 
-The workspace has 16 members. `server_app` runs the live `server` loop. The isolated `sim`
+The workspace has 17 members. `server_app` runs the live `server` loop. The isolated `sim`
 kernel has no I/O and feeds `bench_254` and the pinned determinism gate. `client_audio` uses
 the native archives supplied by `hirsel.ai/miniaudio@1` and `hirsel.ai/opus_native@1`.
 
@@ -46,9 +46,10 @@ the native archives supplied by `hirsel.ai/miniaudio@1` and `hirsel.ai/opus_nati
 ramshoot/
 ├── hirsel.hdata      # Workspace manifest
 ├── hirsel.lock       # Resolved dependency graph and package pins
-├── BENCH-254.md      # Headless benchmark and live UDP soak measurements
+├── BENCH-254.md      # Performance workload, its baseline and the live UDP soak
 ├── sim/             # Isolated benchmark and determinism kernel
 ├── bench_254/       # 254-bot benchmark at 60 and 120 Hz
+├── perf/            # Performance workload: driver, runner, reference digests and baseline
 ├── determinism/     # Pinned state, packet, and combined SHA-256 hashes
 ├── fleet_control/   # Directory and Squad Places, join tickets
 ├── game_rules/      # Conquest scoring, match phases, weapons, combat
@@ -264,19 +265,22 @@ scores nothing and costs no ticket.
 ## 4. Performance, memory, and wire budgets
 
 The 120 Hz tick budget is 8.33 ms. The live soak covers authenticated input ingestion through
-the final UDP send. Both rows use release measurements from [BENCH-254.md](BENCH-254.md).
+the final UDP send. The rows are release measurements from [BENCH-254.md](BENCH-254.md), which gives
+each one's machine and compiler. The soak predates the current compiler and has not been rerun.
 
 | Workload | Ticks | p50 | p99 | Max |
 |---|---:|---:|---:|---:|
-| `bench_254`, 254 bots, 8 shards | 600 | 3.99 ms | 4.52 ms | 6.15 ms |
+| Live server at 120 Hz, 64 bots, 8 shards | 2,400 | 4.55 ms | 7.60 ms | 8.90 ms |
+| Live server at 120 Hz, 253 bots, 8 shards | 2,400 | 6.46 ms | 7.72 ms | 10.04 ms |
+| `bench_254`, 254 bots, 8 shards | 600 | 9.95 ms | 11.10 ms | 12.49 ms |
 | Live loopback soak, 254 authenticated UDP sockets, 8 shards | 120 | 5.62 ms | 6.24 ms | 6.53 ms |
 
-Both runs recorded zero `bound bytes 0` refusals. The live soak delivered all 30,480 inputs
-and 30,480 snapshots, with a maximum datagram of 1,200 B.
+`bench_254` misses the budget with the current compiler. The live soak recorded zero `bound bytes 0`
+refusals and delivered all 30,480 inputs and 30,480 snapshots, with a maximum datagram of 1,200 B.
 
 | Budget | Target | Enforcement / Verification |
 |---|---|---|
-| **Server tick wall time** | `≤ 8.33 ms` at 120 Hz and `≤ 16.67 ms` at 60 Hz | `bench_254` and the live UDP soak |
+| **Server tick wall time** | `≤ 8.33 ms` at 120 Hz and `≤ 16.67 ms` at 60 Hz | `perf/run.py` and the live UDP soak, on request; no CI job times the server |
 | **Hot-Tick Heap Allocations** | **`0 B`** per tick (sim + DDA + carve + Soft Step + packet pack) | Enforced by Hirsel `bound bytes 0 { ... }` |
 | **Max UDP datagram** | `≤ 1,200 B` (derived worst-case payload of 1,168 B) | `server` and `client_core` laws check `SERVER_MAX_DATAGRAM_BYTES` |
 | **Client Downlink Cap** | **`576 kbit/s` (`72,000 B/s`)** steady (`2,400 B` burst) | Token bucket + `P3` duel set + priority accumulator |
@@ -293,8 +297,8 @@ and 30,480 snapshots, with a maximum datagram of 1,200 B.
 
 ### Wave 1 — Core and verification
 
-`sim`, `bench_254`, and `determinism` provide the isolated 254-bot scenario, the 60/120 Hz
-topology comparison, and the pinned hash gate. `fleet_control` provides the Directory and
+`sim`, `bench_254`, and `determinism` provide the isolated 254-bot scenario, its timing, and the
+pinned hash gate. `perf` times the live server. `fleet_control` provides the Directory and
 Squad Places and signed join tickets.
 
 ### Wave 2 — Live match and client libraries

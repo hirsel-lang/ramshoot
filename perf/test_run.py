@@ -1,0 +1,59 @@
+"""The comparison's own failure cases: each one, missed, would let a bad build pass."""
+import copy
+import unittest
+
+import run
+
+
+def digests(ticks):
+    return {tick: {"rules": tick, "terrain": 7} for tick in range(1, ticks + 1)}
+
+
+def timed(p50, p99, other_cpus=0.0, cycles=1e6, clock_mhz=5000, **machine):
+    where = {"host": "box", "cpu": "c", "cpus": "0", "kernel": "k", "governor": "g", "turbo": "on"}
+    rounds = [{"p50_ns": p50, "p99_ns": p99, "other_cpus": other_cpus}]
+    return {
+        "machine": {**where, **machine},
+        "counters": {"server": {"cycles": cycles, "clock_mhz": clock_mhz}},
+        "workloads": {"server-paced": {"simulation": "server", "rounds": rounds}},
+    }
+
+
+class Compare(unittest.TestCase):
+    def test_names_the_first_tick_and_section_that_differ(self):
+        wrong = copy.deepcopy(digests(9))
+        wrong[8]["rules"] = wrong[4]["terrain"] = 0
+        with self.assertRaisesRegex(run.Failure, r"tick 4 in terrain$"):
+            run.compare_digests("s", digests(9), wrong)
+
+    def test_a_run_that_stops_early_is_not_a_match(self):
+        with self.assertRaisesRegex(run.Failure, "no tick 9"):
+            run.compare_digests("s", digests(9), digests(8))
+        with self.assertRaisesRegex(run.Failure, "incomplete run"):
+            run.parse_output("columns tick wall_ns\ntick 1 5\ndone ticks=2\n", 2)
+
+    def test_one_slow_second_reaches_the_run_percentile(self):
+        # 19 seconds of 1 ms ticks and one of 100 ms: the mean of per-second p99s is 5.95 ms.
+        self.assertEqual(run.percentile([1] * 2280 + [100] * 120, 99), 100)
+        self.assertEqual(run.percentile([1] * 2280 + [100] * 120, 95), 1)
+
+    def test_a_slower_tail_fails_when_the_median_does_not(self):
+        _, slower = run.compare_timing(timed(100, 200), timed(100, 300))
+        self.assertEqual(len(slower), 1)
+        self.assertIn("p99", slower[0])
+
+    def test_a_slower_clock_is_neither_a_regression_nor_a_pass(self):
+        same_work = run.compare_timing(timed(100, 200), timed(120, 240, clock_mhz=4200))[1]
+        self.assertEqual(len(same_work), 1)
+        self.assertIn("not compared: server ran at 4200 MHz", same_work[0])
+        more_work = run.compare_timing(timed(100, 200), timed(120, 240, clock_mhz=4200, cycles=1.1e6))[1]
+        self.assertTrue(any("server cycles" in failure for failure in more_work))
+
+    def test_refuses_timings_from_another_placement_or_a_shared_machine(self):
+        for other in ({"cpus": "16"}, {"other_cpus": 9.0}):
+            with self.assertRaisesRegex(run.Failure, "timing not compared"):
+                run.compare_timing(timed(100, 200), timed(100, 200, **other))
+
+
+if __name__ == "__main__":
+    unittest.main()

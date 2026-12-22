@@ -1,0 +1,239 @@
+// Drives the live match server with bots alone and prints one row per tick for perf/run.py. The
+// host clock runs the loop server_app runs; the virtual clock runs the same ticks back to back.
+type Options {
+    bots: u16,
+    shards: u64,
+    tick_hz: u32,
+    ticks: u64,
+    seed: u64,
+    paced: bool,
+    digest: bool,
+}
+
+type Sample: key + send {
+    started_ns: u64,
+    wall_ns: u64,
+    late_ns: u64,
+    movement_ns: u64,
+    movement_worker_ns: u64,
+    gameplay_ns: u64,
+    snapshots_ns: u64,
+    udp_ns: u64,
+}
+
+fn number(argv: Args, i: u64, most: u64) -> Option[u64] {
+    let raw = args.get(argv, i)?
+    let Ok(value) = (int.parse(raw) : Result[u64, ParseError]) else {
+        return None
+    }
+    if value > most {
+        return None
+    }
+    Some(value)
+}
+
+fn parse_options(argv: Args) -> Option[Options] {
+    let mut opts = Options(
+        bots: 253u16,
+        shards: 8u64,
+        tick_hz: 120u32,
+        ticks: 2400u64,
+        seed: 14145u64,
+        paced: false,
+        digest: false,
+    )
+    let mut i = 0u64
+    while i < args.len(argv) {
+        let flag = args.get(argv, i)?
+        i += 1u64
+        match flag {
+            "--paced" => {
+                opts.paced = true
+                continue
+            },
+            "--digest" => {
+                opts.digest = true
+                continue
+            },
+            _ => {},
+        }
+        match flag {
+            "--bots" => {
+                opts.bots = int.narrow(number(argv, i, 253u64)?)
+            },
+            "--shards" => {
+                opts.shards = number(argv, i, 8u64)?
+            },
+            "--tick-hz" => {
+                opts.tick_hz = int.narrow(number(argv, i, 120u64)?)
+            },
+            "--ticks" => {
+                opts.ticks = number(argv, i, 1000000u64)?
+            },
+            "--seed" => {
+                opts.seed = number(argv, i, 0xffffffffffffffffu64)?
+            },
+            _ => return None,
+        }
+        i += 1u64
+    }
+    Some(opts)
+}
+
+// Fixed cookies: they name a client's connection and the next round's ballot, and a bench that
+// drew them at random could not repeat its state.
+fn open_match(
+    network: Net,
+    clk: Clock,
+    tasks: Tasks,
+    opts: Options,
+) -> Result[Box[server.MatchServer], NetError] waits {
+    let mut key: Bytes = list.with_capacity(32u64)
+    list.fill(mut key, 32u64, 7u8)
+    let config = server.MatchServerConfig(
+        match_id: 1u64,
+        spec: game_rules.default_match_spec(opts.seed),
+        zone: "perf",
+        tick_hz: opts.tick_hz,
+        shards: opts.shards,
+        bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+        cookie_k0: 1u64,
+        cookie_k1: 2u64,
+        ticket_key: take key,
+        enable_fow: true,
+        max_slots_per_source: server.DEFAULT_MAX_SLOTS_PER_SOURCE,
+        friendly_fire: game_rules.FriendlyOff,
+    )
+    let mut srv = server.new_match_server(network, clk, tasks, config)?
+    server.fill_bots(mut srv, opts.bots)?
+    let all: u16 = int.narrow(server.SERVER_MAX_PLAYERS)
+    server.enable_seats(mut srv, server.SeatPolicy(humans: all, fill: all))?
+    Ok(take srv)
+}
+
+fn append_digest(mut rows: String, srv: server.MatchServer, mut scratch: Bytes) {
+    let digest = server.match_digest(srv, mut scratch)
+    string.push(mut rows, "digest \(srv.server_tick)")
+    for i in 0u64 .. server.MATCH_DIGEST_SECTIONS {
+        string.push(mut rows, " \(digest[i])")
+    }
+    string.push(mut rows, "\n")
+}
+
+fn step(
+    mut srv: server.MatchServer,
+    seats: Receiver[server.SeatRequest],
+    clk: Clock,
+    opts: Options,
+    start: u64,
+    tick: u64,
+) -> (server.HotTickReport, Sample) waits {
+    let hz: u64 = int.widen(opts.tick_hz)
+    let (report, began, due) = if opts.paced {
+        let (
+            report,
+            began,
+        ) = server.host_tick(mut srv, seats, clk, server.tick_deadline(start, tick, hz))
+        (report, began, server.tick_deadline(start, tick + 1u64, hz))
+    } else {
+        let at = srv.match_start_ns + tick * srv.tick_dt_ns
+        let began = host.mono_ns(clk)
+        (server.server_step_tick(mut srv, at, Some(clk)), began, 0xffffffffffffffffu64)
+    }
+    let ended = host.mono_ns(clk)
+    let sample = Sample(
+        started_ns: began - start,
+        wall_ns: ended - began,
+        late_ns: int.saturating_sub(ended, due),
+        movement_ns: report.movement_ns,
+        movement_worker_ns: report.movement_worker_ns,
+        gameplay_ns: report.gameplay_ns,
+        snapshots_ns: report.snapshots_ns,
+        udp_ns: report.udp_ns,
+    )
+    (report, sample)
+}
+
+fn run(mut srv: server.MatchServer, clk: Clock, out: Stdout, opts: Options) -> bool waits {
+    let (
+        _seat_calls,
+        take seats,
+    ): (Sender[server.SeatRequest], Receiver[server.SeatRequest]) = channel.new(1u64)
+    let mut scratch: Bytes = list.with_capacity(4194304u64)
+    let mut digests = string.with_capacity(4096u64)
+    let mut samples: List[Sample] = list.with_capacity(opts.ticks)
+    let start = host.mono_ns(clk)
+    for tick in 1u64 ..= opts.ticks {
+        let (report, sample) = step(mut srv, seats, clk, opts, start, tick)
+        if !report.bound_zero_ok {
+            let _ = stdout.write(out, "refused \(tick)\n")
+            return false
+        }
+        list.push(mut samples, sample)
+        if opts.digest {
+            append_digest(mut digests, srv, mut scratch)
+        }
+    }
+    let ran_ns = host.mono_ns(clk) - start
+    if !opts.digest {
+        append_digest(mut digests, srv, mut scratch)
+    }
+    let mut head = string.from("sections")
+    for i in 0u64 .. server.MATCH_DIGEST_SECTIONS {
+        string.push(mut head, " ")
+        string.push(mut head, server.match_digest_section(i))
+    }
+    string.push(
+        mut head,
+        "\ncolumns tick started_ns wall_ns late_ns movement_ns movement_worker_ns gameplay_ns snapshots_ns udp_ns\n",
+    )
+    let _ = stdout.write(out, head)
+    let mut rows = string.with_capacity(262144u64)
+    for i in 0u64 .. list.len(samples) {
+        let s = samples[i]
+        string.push(mut rows, "tick \(i + 1u64) \(s.started_ns) \(s.wall_ns) \(s.late_ns)")
+        string.push(mut rows, " \(s.movement_ns) \(s.movement_worker_ns) \(s.gameplay_ns)")
+        string.push(mut rows, " \(s.snapshots_ns) \(s.udp_ns)\n")
+        if string.byte_len(rows) > 262000u64 {
+            let _ = stdout.write(out, rows)
+            string.clear(mut rows)
+        }
+    }
+    let _ = stdout.write(out, rows)
+    let _ = stdout.write(out, digests)
+    let status = server.match_status(srv)
+    let mut tail = string.from("done ticks=\(status.tick) bots=\(status.bots)")
+    string.push(mut tail, " carves=\(status.carves) tickets_a=\(status.tickets_a)")
+    string.push(mut tail, " tickets_b=\(status.tickets_b) ran_ns=\(ran_ns)\n")
+    let _ = stdout.write(out, tail)
+    true
+}
+
+pub fn main(
+    argv: Args,
+    network: Net,
+    clk: Clock,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let Some(opts) = parse_options(argv) else {
+        let _ = stdout.write(
+            out,
+            "usage: [--bots N] [--shards N] [--tick-hz N] [--ticks N] [--seed N] [--paced] [--digest]\n",
+        )
+        return Error(Exit(status: 2u8))
+    }
+    let Ok(take srv) = open_match(network, clk, tasks, opts) else {
+        let _ = stdout.write(out, "could not open the match\n")
+        return Error(Exit(status: 1u8))
+    }
+    let mut srv = take srv
+    let ok = run(mut srv, clk, out, opts)
+    server.close_match_server(take srv)
+    if ok {
+        Ok(())
+    } else {
+        Error(Exit(status: 1u8))
+    }
+}
