@@ -272,7 +272,7 @@ def build_bundle(out, hirsel, store):
     version = subprocess.run([hirsel, "--version"], capture_output=True, text=True, check=True).stdout.split("\n")
     identity = {
         "source": git("rev-parse", "HEAD"),
-        "source_modified": bool(git("status", "--porcelain", "--untracked-files=no")),
+        "source_modified": bool(git("status", "--porcelain", "--", "*.hirsel", "*.hdata", "hirsel.lock")),
         "compiler_revision": read(kit.parent / "revision"),
         "compiler": next((line.split()[1] for line in version if line.startswith("compiler ")), "unknown"),
         "build": commands,
@@ -326,6 +326,7 @@ def run_bundle(bundle, out, rounds, cpus, prefix, record):
             compare_digests(simulation, read_digests(bundle / "reference" / f"{simulation}.digests"), digests)
         except Failure as failure:
             failures.append(str(failure))
+    result["simulation_judged"] = not record
     result["simulation_failures"] = failures
     save(out, result)
     return result
@@ -399,7 +400,9 @@ def report(result):
 
 def conclude(result, against):
     failures = list(result["simulation_failures"])
-    if not failures:
+    if not result["simulation_judged"]:
+        print("digests recorded, not judged")
+    elif not failures:
         print("simulation matches the reference on every tick")
     if against:
         try:

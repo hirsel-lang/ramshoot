@@ -38,7 +38,7 @@
 
 ## 2. Package boundaries and dependency graph
 
-The workspace has 16 members. `server_app` runs the live `server` loop. The isolated `sim`
+The workspace has 17 members. `server_app` runs the live `server` loop. The isolated `sim`
 kernel has no I/O and feeds `bench_254` and the pinned determinism gate. `client_audio` uses
 the native archives supplied by `hirsel.ai/miniaudio@1` and `hirsel.ai/opus_native@1`.
 
@@ -46,9 +46,10 @@ the native archives supplied by `hirsel.ai/miniaudio@1` and `hirsel.ai/opus_nati
 ramshoot/
 ├── hirsel.hdata      # Workspace manifest
 ├── hirsel.lock       # Resolved dependency graph and package pins
-├── BENCH-254.md      # Headless benchmark and live UDP soak measurements
+├── BENCH-254.md      # Performance workload, its baseline and the live UDP soak
 ├── sim/             # Isolated benchmark and determinism kernel
 ├── bench_254/       # 254-bot benchmark at 60 and 120 Hz
+├── perf/            # Performance workload: driver, runner, reference digests and baseline
 ├── determinism/     # Pinned state, packet, and combined SHA-256 hashes
 ├── fleet_control/   # Directory and Squad Places, join tickets
 ├── game_rules/      # Conquest scoring, match phases, weapons, combat
