@@ -20,7 +20,7 @@
 | **Rendering** | **Forward shading + 4× MSAA + Metal memoryless attachments (`A5`)**, reverse-Z, compute frustum/Hi-Z cull + 8-byte `Quad8` vertex pulling in a 4 KiB page pool, **plain `nextDrawable` + in-engine empty-queue pacer + late-latched view buffer (`A6`)**, build-time **Slang (`slangc`)** shaders (`.spv` + `.metallib`). | TAA / temporal upscaling, deferred G-buffer, Mesh/Task shaders, `CAMetalDisplayLink`, Radiance Cascades, Frame Warp, runtime shader compilation. |
 | **Netcode** | Pure Hirsel over `host.udp_*` + `packet.Sealer`/`Opener`, hard `≤ 1,200 B` UDP MTU, `576 kbit/s` (`72 KB/s`) steady downlink cap/client, **Fable `P3` 16-enemy per-tick duel set** + priority accumulator + per-entity schedule-derived interpolation delay, **`A7` `(symbol, model)` `bitpack`**, **`P1` 30 Hz enemy-only bit-lane Fog-of-War**, per-(viewer, entity) acked baselines, `180 ms` anti-lag-switch hitbox rewind cap. | Whole-frame delta fallback (`oldframe = NULL`), static-priority unreliable discard, adaptive cross-packet entropy coders, dictionary packet compression, sub-tick movement. |
 | **Physics** | **Kinematic swept-capsule infantry** against the voxel pyramid + hierarchical integer/deterministic DDA ballistics + **`A4` Soft Step deterministic rigid-body solver** (4 substeps, position-delta formulation) in pure Hirsel for vehicles and detached building islands. | XPBD, AVBD, external C++/Rust physics engines (Jolt/Rapier/Box2D via FFI — would destroy server replay). |
-| **Audio & VoIP** | Client-side **`A8` reverb probe rays** + exact `L0`/AND-mip acoustic occlusion + `P6` listener-centered geodesic diffraction; server forwards encrypted Opus packets unopened (preserving pure-Hirsel server replay) with **`P8` Opus DRED + LACE @ 12 kb/s** and 6-talker cap. | Baked acoustics, OR-mip audio occlusion, server-side voice mixing, NoLACE. |
+| **Audio & VoIP** | Client-side **`A8` reverb probe rays** + exact `L0`/AND-mip acoustic occlusion + `P6` listener-centered geodesic diffraction; server forwards encrypted Opus packets unopened (preserving pure-Hirsel server replay) with Opus LACE @ 32 kb/s and a 6-talker cap. | Baked acoustics, OR-mip audio occlusion, server-side voice mixing, NoLACE. |
 | **Control Plane** | **Flat Hirsel Fleet:** singleton **`Directory`** Place (server browser + HMAC-SHA256 signed join tickets) + packed **`Squad`** Places (`store@1` durable squad state + `runner@1` live queries + `Room` ephemeral voice/lobby presence) + dedicated **`Match`** Places/hosts running the pure-Hirsel 254-player sim & UDP loop. | External matchmaker microservices, REST polling, heavyweight lobby clusters. |
 
 ### 1.1 Visual Direction — Industrial Works (Locked)
@@ -181,9 +181,11 @@ scoreboard, and in-match overlays.
 
 `client_audio` uses the `miniaudio@1` SPSC playback ring on PipeWire and CoreAudio.
 It mixes 48 kHz stereo SFX with HRTF, exact `L0`/AND-mip occlusion, and `A8` listener reverb.
-`opus_native@1` encodes 20 ms mono VoIP frames at a configured 32 kb/s and provides DRED and
-LACE. The client mixes squad voice as dry radio and spatializes proximity voice. The `P8`
-12 kb/s target remains part of the audio design.
+`opus_dnn@1` encodes 20 ms mono VoIP frames at a configured 32 kb/s and decodes them with LACE.
+The squad and nearby channels have separate encoders, so squad speech leaves no trace in what
+bystanders hear. The client mixes squad voice as dry radio and spatializes nearby voice out to 35 m.
+A lost packet is concealed without the neural models, which cannot hold a 20 ms block
+([BENCH-254.md](BENCH-254.md)). The dead cannot talk.
 
 ### 3.7 Supply packs
 
