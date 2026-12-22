@@ -46,10 +46,11 @@ the native archives supplied by `hirsel.ai/miniaudio@1` and `hirsel.ai/opus_nati
 ramshoot/
 ├── hirsel.hdata      # Workspace manifest
 ├── hirsel.lock       # Resolved dependency graph and package pins
-├── BENCH-254.md      # Performance workload, its baseline and the live UDP soak
+├── BENCH-254.md      # Server and voice performance workloads, their results and the live UDP soak
 ├── sim/             # Isolated benchmark and determinism kernel
 ├── bench_254/       # 254-bot benchmark at 60 and 120 Hz
 ├── perf/            # Server performance workload: driver, runner and reference digests
+├── voice_perf/      # Voice performance workload: every 20 ms block of six talkers
 ├── determinism/     # Pinned state, packet, and combined SHA-256 hashes
 ├── fleet_control/   # Directory and Squad Places, join tickets
 ├── game_rules/      # Conquest scoring, match phases, weapons, combat
@@ -298,7 +299,7 @@ refusals and delivered all 30,480 inputs and 30,480 snapshots, with a maximum da
 ### Wave 1 — Core and verification
 
 `sim`, `bench_254`, and `determinism` provide the isolated 254-bot scenario, its timing, and the
-pinned hash gate. `perf` times the live server. `fleet_control` provides the Directory and
+pinned hash gate. `perf` times the live server and `voice_perf` a client's voice blocks. `fleet_control` provides the Directory and
 Squad Places and signed join tickets.
 
 ### Wave 2 — Live match and client libraries

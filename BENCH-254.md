@@ -195,6 +195,31 @@ Most of the remaining `move_bytes` time comes from the `physics` package's colli
 steps.
 
 
+## Voice
+
+`voice_perf` times the voice work a client does for each 20 ms audio block: one microphone encode,
+and six talkers decoded and mixed. It loses two packets in every ten.
+
+```sh
+voice_perf/run.py --hirsel "$HIRSEL" --out /tmp/ramshoot-voice
+```
+
+| Mode | A lost packet is |
+|---|---|
+| `talk` | never lost |
+| `conceal` | concealed by the game's own playout |
+| `neural-plc` | rebuilt by Opus's neural concealment |
+| `dred` | rebuilt from the recovery data in a later packet |
+
+It exits 1 when any block takes 20 ms, a paced block ends after its deadline, or two runs of one
+mode produce different sound. The test speech is made before each block's timing starts, so a
+profile of the whole program includes work that no timing does.
+
+All six talkers lose the same packets, which is the worst case. `neural-plc` and `dred` do not hold
+the limit yet: on a Ryzen 9 5950X shared with other work, Hirsel `7bc19403b4` took up to 28 ms for a
+`neural-plc` block and 22 ms for a `dred` block. `conceal` took at most 3.3 ms. The game therefore
+conceals without the neural models.
+
 ## Loopback soak with real clients
 
 The release law ran 120 ticks at 120 Hz with 254 authenticated UDP client sockets and eight
