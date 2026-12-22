@@ -251,6 +251,29 @@ def memory_traffic(bundle, out, cpus, prefix):
     return traffic
 
 
+def query(hirsel, what, profile, *options):
+    ran = subprocess.run([hirsel, "prof", what, str(profile), *options], capture_output=True, text=True)
+    if ran.returncode != 0:
+        raise Failure(f"hirsel prof {what} exited {ran.returncode}: {' | '.join(ran.stderr.split(chr(10))[-4:])}")
+    return json.loads(ran.stdout)
+
+
+def self_time(hirsel, profile):
+    """Each function's share of the CPU cycles. Only the sampled instruction decides it, so lost or
+    unresolved samples spoil it and truncated caller stacks do not."""
+    top = query(hirsel, "top", profile, "--limit", "1024")
+    quality, rows = top["quality"], top["result"]["rows"]
+    lost, unresolved = quality["lost_fraction"], quality["unresolved_fraction"]
+    if not quality["samples_total"] or lost > 0.01 or unresolved > 0.01:
+        raise Failure(f"{quality['samples_total']} samples, {lost:.1%} lost and {unresolved:.1%} unresolved")
+    total = sum(int(row["self_total"]) for row in rows)
+    return {
+        "samples": quality["samples_total"],
+        "warnings": quality["warnings"],
+        "self_time": {row["function"]: round(int(row["self_total"]) / total, 4) for row in rows[:15]},
+    }
+
+
 def attribution(hirsel, store, out):
     """CPU cost centres from `hirsel prof`, or why there are none."""
     costs = {}
@@ -261,15 +284,13 @@ def attribution(hirsel, store, out):
             "--", *args, "--ticks", str(ticks),
         ]
         ran = subprocess.run(command, cwd=HERE.parent, capture_output=True, text=True)
-        if ran.returncode != 0:
-            reason = [line for line in ran.stderr.splitlines() if line.strip()][-3:]
-            return {"unavailable": f"hirsel prof run exited {ran.returncode}: {' | '.join(reason)}"}
-        summary = subprocess.run([hirsel, "prof", "summary", str(profile), "--json"], capture_output=True, text=True)
-        verdict = json.loads(summary.stdout)["result"]["quality"]["verdict"] if summary.returncode == 0 else "unreadable"
-        if verdict != "healthy":
-            return {"unavailable": f"hirsel prof judged the {simulation} capture {verdict}"}
-        top = subprocess.run([hirsel, "prof", "top", str(profile)], capture_output=True, text=True, check=True)
-        costs[simulation] = top.stdout.splitlines()[:25]
+        try:
+            if ran.returncode != 0:
+                said = [line for line in ran.stderr.splitlines() if line.strip()][-3:]
+                raise Failure(f"hirsel prof run exited {ran.returncode}: {' | '.join(said)}")
+            costs[simulation] = self_time(hirsel, profile)
+        except Failure as failure:
+            return {"unavailable": f"{simulation}: {failure}"}
     return costs
 
 
@@ -417,17 +438,19 @@ def report(result):
     for workload, measured in result["workloads"].items():
         phases = measured["rounds"][-1]["phase_mean_ns"]
         print(f"{workload:20} " + " ".join(f"{name[:-3]}={value / 1e6:.3f}" for name, value in phases.items()))
-    for title, key in (("memory traffic per tick", "memory_traffic"), ("CPU attribution", "attribution")):
+    for title, key in (("memory traffic per tick", "memory_traffic"), ("CPU self time", "attribution")):
         found = result.get(key, {"unavailable": "a bundle has no source for hirsel prof to build"})
         if "unavailable" in found:
             print(f"\n{title}: UNAVAILABLE: {found['unavailable']}")
             continue
         print(f"\n{title}")
         for simulation, value in found.items():
-            if isinstance(value, dict):
+            if key == "memory_traffic":
                 print(f"{simulation:20} " + " ".join(f"{name}={amount:,}" for name, amount in value.items()))
-            else:
-                print("\n".join([simulation, *value]))
+                continue
+            print(f"{simulation}, {value['samples']} samples, profiler warnings: {', '.join(value['warnings']) or 'none'}")
+            for function, share in value["self_time"].items():
+                print(f"  {share:6.1%}  {function}")
     print()
 
 

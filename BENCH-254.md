@@ -80,8 +80,11 @@ QUIC packages, and the build then refuses a stale `hirsel.lock`. Refresh it with
 `--sudo-perf` counts DRAM bytes, which Linux reports for the whole machine, so nothing else
 may run. The memory counts subtract a run of zero ticks, which only opens the match.
 
-`check` also asks `hirsel prof` for CPU cost centres after the timed rounds. When a capture fails or
-is not healthy the report says `UNAVAILABLE` and why.
+`check` also profiles each simulation with `hirsel prof` after the timed rounds and reports the
+functions with the most self time. Self time needs only the sampled instruction, so a capture with
+truncated caller stacks still gives it, and the report prints the profiler's warnings. When a
+capture fails, or loses or cannot resolve more than 1% of its samples, the report says
+`UNAVAILABLE` and why.
 
 ## Loopback soak with real clients
 
