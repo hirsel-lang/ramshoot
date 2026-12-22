@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Ramshoot's performance workload: build it, run it, check it, report it, compare it.
+
+  perf/run.py check --out DIR [--against RUN]   everything, from the repository
+  perf/run.py bundle DIR                        build a directory that runs on another machine
+  perf/run.py run --bundle DIR --out DIR        run and check a bundle
+  perf/run.py compare BASELINE CANDIDATE        compare two finished runs
+
+Read BENCH-254.md before trusting a number.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+BUDGET_NS = 1_000_000_000 / 120
+SEED = 14145
+PROGRAMS = {"server_ticks": "perf", "bench_254": "bench_254"}
+# Each simulation is digested once and timed in each of its modes.
+SIMULATIONS = {
+    "server-64": ("server_ticks", ["--bots", "64", "--shards", "8", "--seed", str(SEED)], 2400),
+    "server-253": ("server_ticks", ["--bots", "253", "--shards", "8", "--seed", str(SEED)], 2400),
+    "bench-254": ("bench_254", ["--shards", "8"], 600),
+}
+WORKLOADS = {
+    "server-64-paced": ("server-64", ["--paced"]),
+    "server-64-unpaced": ("server-64", []),
+    "server-253-paced": ("server-253", ["--paced"]),
+    "server-253-unpaced": ("server-253", []),
+    "bench-254-unpaced": ("bench-254", []),
+}
+# A slower median round fails above these ratios. BENCH-254.md gives the run-to-run spread they
+# are set from.
+LIMITS = {"p50_ns": 1.05, "p99_ns": 1.10}
+SAME_MACHINE = ("host", "cpu", "cpus", "kernel", "governor", "turbo")
+DRAM = "uncore_imc_free_running/data_read/,uncore_imc_free_running/data_write/"
+PROCESS = "instructions,cycles,cache-misses,page-faults,context-switches"
+
+
+class Failure(Exception):
+    """The workload ran and its result is not acceptable."""
+
+
+def percentile(values, percent):
+    """Nearest rank over the whole run's per-tick samples."""
+    ordered = sorted(values)
+    return ordered[max(0, -(-percent * len(ordered) // 100) - 1)]
+
+
+def parse_output(text, ticks):
+    """One program's stdout as (tick rows, digest rows by tick, totals)."""
+    sections, columns, rows, digests, done = None, None, [], {}, None
+    for line in text.splitlines():
+        kind, *fields = line.split()
+        if kind == "sections":
+            sections = fields
+        elif kind == "columns":
+            columns = fields
+        elif kind == "tick":
+            rows.append(dict(zip(columns, map(int, fields), strict=True)))
+        elif kind == "digest":
+            words = [None if word == "-" else int(word) >> 32 for word in fields[1:]]
+            digests[int(fields[0])] = dict(zip(sections, words, strict=True))
+        elif kind == "done":
+            done = dict(field.split("=") for field in fields)
+        else:
+            raise Failure(f"unexpected output: {line}")
+    if done is None or [row["tick"] for row in rows] != list(range(1, ticks + 1)):
+        raise Failure(f"incomplete run: {len(rows)} of {ticks} ticks")
+    return rows, digests, {key: int(value) for key, value in done.items()}
+
+
+def write_digests(path, digests):
+    sections = list(next(iter(digests.values())))
+    lines = [" ".join(["tick", *sections])]
+    for tick, words in sorted(digests.items()):
+        lines.append(" ".join([str(tick), *(f"{words[name]:08x}" for name in sections)]))
+    path.write_text("\n".join(lines) + "\n")
+
+
+def read_digests(path):
+    header, *lines = path.read_text().splitlines()
+    sections = header.split()[1:]
+    digests = {}
+    for line in lines:
+        tick, *words = line.split()
+        digests[int(tick)] = dict(zip(sections, (int(word, 16) for word in words), strict=True))
+    return digests
+
+
+def compare_digests(name, reference, candidate):
+    """Raises naming the first tick, and its sections, where the two simulations differ."""
+    for tick in sorted(reference.keys() | candidate.keys()):
+        if tick not in reference or tick not in candidate:
+            side = "the reference" if tick not in reference else "this run"
+            raise Failure(f"simulation {name}: {side} has no tick {tick}")
+        want, got = reference[tick], candidate[tick]
+        if want.keys() != got.keys():
+            raise Failure(f"simulation {name}: the digests cover different state; record a new reference")
+        differing = [section for section in want if want[section] != got[section]]
+        if differing:
+            raise Failure(f"simulation {name}: first differs at tick {tick} in {', '.join(differing)}")
+
+
+def summarize(rows, totals, rss_kib):
+    wall = [row["wall_ns"] for row in rows]
+    summary = {
+        "ticks": len(rows),
+        "p50_ns": percentile(wall, 50),
+        "p95_ns": percentile(wall, 95),
+        "p99_ns": percentile(wall, 99),
+        "worst_ns": max(wall),
+        "worst_tick": 1 + wall.index(max(wall)),
+        "ticks_over_budget": sum(value > BUDGET_NS for value in wall),
+        "ticks_per_second": round(len(rows) * 1e9 / totals.get("ran_ns", sum(wall)), 2),
+        "peak_rss_kib": rss_kib,
+        "phase_mean_ns": {
+            name: round(statistics.fmean(row[name] for row in rows))
+            for name in rows[0]
+            if name.endswith("_ns") and name not in ("started_ns", "wall_ns", "late_ns")
+        },
+    }
+    if any(row.get("late_ns") for row in rows):
+        summary["deadline_misses"] = sum(row["late_ns"] > 0 for row in rows)
+        summary["worst_lateness_ns"] = max(row["late_ns"] for row in rows)
+    return summary
+
+
+def read(path, default="unknown"):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+
+def cpu_list(cpus):
+    return ",".join(map(str, sorted(cpus)))
+
+
+def parse_cpus(text):
+    cpus = set()
+    for part in text.split(","):
+        first, _, last = part.partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def machine(cpus):
+    model = next(
+        (line.split(":")[1].strip() for line in read("/proc/cpuinfo").splitlines() if line.startswith("model name")),
+        platform.processor(),
+    )
+    return {
+        "host": platform.node(),
+        "cpu": model,
+        "cpus": cpu_list(cpus),
+        "kernel": platform.release(),
+        "governor": read(f"/sys/devices/system/cpu/cpu{min(cpus)}/cpufreq/scaling_governor"),
+        "turbo": {"0": "on", "1": "off"}.get(read("/sys/devices/system/cpu/intel_pstate/no_turbo"), "unknown"),
+        "load1_at_start": os.getloadavg()[0],
+    }
+
+
+def execute(command, cpus, stdout):
+    """Runs one program on `cpus` with its rows in a file, and returns its peak RSS."""
+    with open(stdout, "wb") as rows:
+        child = subprocess.Popen(command, stdout=rows, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
+        _, status, usage = os.wait4(child.pid, 0)
+        child.returncode = os.waitstatus_to_exitcode(status)
+    if child.returncode != 0:
+        raise Failure(f"{' '.join(map(str, command))} exited {child.returncode}: {read(stdout)[-300:]}")
+    return usage.ru_maxrss
+
+
+def program(bundle, simulation, ticks=None):
+    name, args, full = SIMULATIONS[simulation]
+    count = full if ticks is None else ticks
+    return [str(bundle / "bin" / name), *args, "--ticks", str(count)], count
+
+
+def count_events(prefix, command, cpus, out):
+    """Machine-wide DRAM bytes and this program's own counters for one run."""
+    machine_wide, own = out / "dram.csv", out / "process.csv"
+    nested = [
+        *prefix, "perf", "stat", "-a", "-x,", "-o", str(machine_wide), "-e", DRAM, "--",
+        "perf", "stat", "-x,", "-o", str(own), "-e", PROCESS, "--", *command,
+    ]
+    execute(nested, cpus, out / "counted.txt")
+    counts = {}
+    for path in (machine_wide, own):
+        for line in path.read_text().splitlines():
+            fields = line.split(",")
+            if len(fields) < 3:
+                continue
+            value, unit, event = fields[:3]
+            try:
+                amount = float(value)
+            except ValueError:
+                raise Failure(f"perf did not count {event}: {value}") from None
+            # A hybrid CPU counts one event per core type.
+            name = event.strip("/").split("/")[1] if "/" in event else event
+            counts[name] = counts.get(name, 0.0) + amount * (2**20 if unit == "MiB" else 1)
+    return counts
+
+
+def memory_traffic(bundle, out, cpus, prefix):
+    """Per-tick counters with the cost of opening the match subtracted, or why there are none."""
+    scratch = out / "counters"
+    scratch.mkdir()
+    traffic = {}
+    for simulation in SIMULATIONS:
+        try:
+            empty, _ = program(bundle, simulation, ticks=0)
+            whole, ticks = program(bundle, simulation)
+            setup = count_events(prefix, empty, cpus, scratch)
+            total = count_events(prefix, whole, cpus, scratch)
+        except (Failure, OSError) as error:
+            return {"unavailable": str(error).replace("\n", " ")[-400:]}
+        traffic[simulation] = {name: round((total[name] - setup[name]) / ticks) for name in total}
+    return traffic
+
+
+def attribution(hirsel, store, out):
+    """CPU cost centres from `hirsel prof`, or why there are none."""
+    costs = {}
+    for simulation, (name, args, ticks) in SIMULATIONS.items():
+        profile = out / f"{simulation}.hprof"
+        command = [
+            hirsel, "prof", "run", PROGRAMS[name], "--package-store", store, "--release", "--out", str(profile),
+            "--", *args, "--ticks", str(ticks),
+        ]
+        ran = subprocess.run(command, cwd=HERE.parent, capture_output=True, text=True)
+        if ran.returncode != 0:
+            reason = [line for line in ran.stderr.splitlines() if line.strip()][-3:]
+            return {"unavailable": f"hirsel prof run exited {ran.returncode}: {' | '.join(reason)}"}
+        summary = subprocess.run([hirsel, "prof", "summary", str(profile), "--json"], capture_output=True, text=True)
+        verdict = json.loads(summary.stdout)["result"]["quality"]["verdict"] if summary.returncode == 0 else "unreadable"
+        if verdict != "healthy":
+            return {"unavailable": f"hirsel prof judged the {simulation} capture {verdict}"}
+        top = subprocess.run([hirsel, "prof", "top", str(profile)], capture_output=True, text=True, check=True)
+        costs[simulation] = top.stdout.splitlines()[:25]
+    return costs
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def git(*args):
+    return subprocess.run(["git", *args], cwd=HERE.parent, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def build_bundle(out, hirsel, store):
+    out.mkdir(parents=True)
+    (out / "bin").mkdir()
+    commands = {}
+    for name, member in PROGRAMS.items():
+        built = ["build", member, "--release", "--locked", "--package-store", store]
+        subprocess.run([hirsel, *built, "-o", str(out / "bin" / name)], cwd=HERE.parent, check=True)
+        commands[name] = " ".join(["hirsel", *built])
+    shutil.copy(HERE / "run.py", out)
+    shutil.copytree(HERE / "reference", out / "reference")
+    kit = Path(shutil.which(hirsel) or hirsel).resolve()
+    version = subprocess.run([hirsel, "--version"], capture_output=True, text=True, check=True).stdout.split("\n")
+    identity = {
+        "source": git("rev-parse", "HEAD"),
+        "source_modified": bool(git("status", "--porcelain", "--untracked-files=no")),
+        "compiler_revision": read(kit.parent / "revision"),
+        "compiler": next((line.split()[1] for line in version if line.startswith("compiler ")), "unknown"),
+        "build": commands,
+        "programs": {name: sha256(out / "bin" / name) for name in PROGRAMS},
+    }
+    (out / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
+
+
+def run_bundle(bundle, out, rounds, cpus, prefix, record):
+    out.mkdir(parents=True)
+    result = {
+        "build": json.loads((bundle / "identity.json").read_text()),
+        "machine": machine(cpus),
+        "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "workloads": {name: {"simulation": sim, "rounds": []} for name, (sim, _) in WORKLOADS.items()},
+    }
+    for name, digest in result["build"]["programs"].items():
+        if sha256(bundle / "bin" / name) != digest:
+            raise Failure(f"{name} is not the program the bundle's identity names")
+    for index in range(rounds):
+        for workload, (simulation, mode) in WORKLOADS.items():
+            command, ticks = program(bundle, simulation)
+            raw = out / f"{workload}.{index + 1}.txt"
+            rss = execute([*command, *mode], cpus, raw)
+            rows, digests, totals = parse_output(raw.read_text(), ticks)
+            measured = result["workloads"][workload]
+            measured["rounds"].append(summarize(rows, totals, rss))
+            measured.setdefault("final", []).append(digests[ticks])
+            measured["totals"] = {key: value for key, value in totals.items() if key != "ran_ns"}
+    result["memory_traffic"] = memory_traffic(bundle, out, cpus, prefix)
+    result["load1_at_end"] = os.getloadavg()[0]
+    failures = []
+    for simulation in SIMULATIONS:
+        command, ticks = program(bundle, simulation)
+        raw = out / f"{simulation}.digests.raw"
+        execute([*command, "--digest"], cpus, raw)
+        _, digests, _ = parse_output(raw.read_text(), ticks)
+        raw.unlink()
+        write_digests(out / f"{simulation}.digests", digests)
+        for workload, measured in result["workloads"].items():
+            if measured["simulation"] != simulation:
+                continue
+            # A timed run digests only its last tick, outside the timed ticks.
+            for number, final in enumerate(measured.pop("final"), 1):
+                known = {name: word for name, word in final.items() if word is not None}
+                if any(digests[ticks][name] != word for name, word in known.items()):
+                    failures.append(f"simulation {workload}: timed round {number} ended in another state than the digested run")
+        if record:
+            continue
+        try:
+            compare_digests(simulation, read_digests(bundle / "reference" / f"{simulation}.digests"), digests)
+        except Failure as failure:
+            failures.append(str(failure))
+    result["simulation_failures"] = failures
+    save(out, result)
+    return result
+
+
+def save(out, result):
+    (out / "run.json").write_text(json.dumps(result, indent=2) + "\n")
+
+
+def load_run(path):
+    path = Path(path)
+    return json.loads((path / "run.json" if path.is_dir() else path).read_text())
+
+
+def compare_timing(baseline, candidate):
+    """Lines describing the comparison, and the workloads that became slower."""
+    for field in SAME_MACHINE:
+        if baseline["machine"][field] != candidate["machine"][field]:
+            raise Failure(
+                f"timing not compared: {field} is {candidate['machine'][field]}, the baseline's is {baseline['machine'][field]}"
+            )
+    for side, run in (("baseline", baseline), ("candidate", candidate)):
+        if run["machine"]["load1_at_start"] >= 1:
+            raise Failure(f"timing not compared: the {side} started at load {run['machine']['load1_at_start']:.2f}")
+    lines, slower = [], []
+    for workload, measured in candidate["workloads"].items():
+        for metric, limit in LIMITS.items():
+            before = statistics.median(row[metric] for row in baseline["workloads"][workload]["rounds"])
+            after = statistics.median(row[metric] for row in measured["rounds"])
+            ratio = after / before
+            text = f"{workload} {metric[:-3]} {before / 1e6:.3f} -> {after / 1e6:.3f} ms ({ratio:.3f}x, limit {limit:.2f}x)"
+            lines.append(text)
+            if ratio > limit:
+                slower.append(f"timing {text}")
+    return lines, slower
+
+
+def report(result):
+    build, host = result["build"], result["machine"]
+    modified = " with uncommitted changes" if build["source_modified"] else ""
+    print(f"source {build['source']}{modified}")
+    print(f"compiler {build['compiler_revision']} ({build['compiler']})")
+    print(f"machine {host['host']} {host['cpu']} cpus {host['cpus']} kernel {host['kernel']}"
+          f" governor {host['governor']} turbo {host['turbo']} load1 {host['load1_at_start']:.2f}")
+    print(f"\n{'workload':20} round  {'p50':>8} {'p95':>8} {'p99':>8} {'worst':>8} ms  >8.33ms  misses  late ms  ticks/s  RSS MiB")
+    for workload, measured in result["workloads"].items():
+        for number, row in enumerate(measured["rounds"], 1):
+            paced = workload.endswith("-paced")
+            misses = str(row.get("deadline_misses", 0)) if paced else "-"
+            late = f"{row.get('worst_lateness_ns', 0) / 1e6:.2f}" if paced else "-"
+            times = " ".join(f"{row[name] / 1e6:8.3f}" for name in ("p50_ns", "p95_ns", "p99_ns", "worst_ns"))
+            print(f"{workload:20} {number:5}  {times}     {row['ticks_over_budget']:7} {misses:>7} {late:>8}"
+                  f" {row['ticks_per_second']:8.1f} {row['peak_rss_kib'] / 1024:8.1f}")
+    print("\nmean phase time in the last round, ms")
+    for workload, measured in result["workloads"].items():
+        phases = measured["rounds"][-1]["phase_mean_ns"]
+        print(f"{workload:20} " + " ".join(f"{name[:-3]}={value / 1e6:.3f}" for name, value in phases.items()))
+    for title, key in (("memory traffic per tick", "memory_traffic"), ("CPU attribution", "attribution")):
+        found = result.get(key, {"unavailable": "a bundle has no source for hirsel prof to build"})
+        if "unavailable" in found:
+            print(f"\n{title}: UNAVAILABLE: {found['unavailable']}")
+            continue
+        print(f"\n{title}")
+        for simulation, value in found.items():
+            if isinstance(value, dict):
+                print(f"{simulation:20} " + " ".join(f"{name}={amount:,}" for name, amount in value.items()))
+            else:
+                print("\n".join([simulation, *value]))
+    print()
+
+
+def conclude(result, against):
+    failures = list(result["simulation_failures"])
+    if not failures:
+        print("simulation matches the reference on every tick")
+    if against:
+        try:
+            lines, slower = compare_timing(load_run(against), result)
+            print("\n".join(lines))
+            failures += slower
+        except Failure as failure:
+            failures.append(str(failure))
+    else:
+        print("no baseline run given: timing reported, not judged")
+    for failure in failures:
+        print(f"FAIL {failure}")
+    return 1 if failures else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser("check")
+    bundle = commands.add_parser("bundle")
+    bundle.add_argument("directory", type=Path)
+    run = commands.add_parser("run")
+    run.add_argument("--bundle", type=Path, required=True)
+    compare = commands.add_parser("compare")
+    compare.add_argument("baseline", type=Path)
+    compare.add_argument("candidate", type=Path)
+    for command in (check, bundle):
+        command.add_argument("--hirsel", default=os.environ.get("HIRSEL", "hirsel"))
+        command.add_argument("--package-store", default=".store")
+    for command in (check, run):
+        command.add_argument("--out", type=Path, required=True)
+        command.add_argument("--against", type=Path, help="a finished run to compare timings with")
+        command.add_argument("--rounds", type=int, default=3)
+        command.add_argument("--cpus", type=parse_cpus, default=os.sched_getaffinity(0))
+        command.add_argument("--sudo-perf", action="store_true", help="count events through sudo -n perf")
+        command.add_argument("--record", action="store_true", help="write digests without judging them")
+    args = parser.parse_args()
+
+    if args.command == "bundle":
+        build_bundle(args.directory, args.hirsel, args.package_store)
+        return 0
+    if args.command == "compare":
+        candidate = load_run(args.candidate)
+        report(candidate)
+        return conclude(candidate, args.baseline)
+    prefix = ["sudo", "-n"] if args.sudo_perf else []
+    if args.command == "run":
+        result = run_bundle(args.bundle.resolve(), args.out, args.rounds, args.cpus, prefix, args.record)
+    else:
+        built = args.out / "bundle"
+        build_bundle(built, args.hirsel, args.package_store)
+        result = run_bundle(built.resolve(), args.out / "run", args.rounds, args.cpus, prefix, args.record)
+        result["attribution"] = attribution(args.hirsel, args.package_store, args.out)
+        save(args.out / "run", result)
+    report(result)
+    return conclude(result, args.against)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Failure as failure:
+        sys.exit(f"FAIL {failure}")

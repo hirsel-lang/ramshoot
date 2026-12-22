@@ -1,0 +1,48 @@
+"""The comparison's own failure cases: each one, missed, would let a bad build pass."""
+import copy
+import unittest
+
+import run
+
+
+def digests(ticks):
+    return {tick: {"rules": tick, "terrain": 7} for tick in range(1, ticks + 1)}
+
+
+def timed(p50, p99, **machine):
+    where = {"host": "box", "cpu": "c", "cpus": "0", "kernel": "k", "governor": "g", "turbo": "on", "load1_at_start": 0.1}
+    rounds = [{"p50_ns": p50, "p99_ns": p99}]
+    return {"machine": {**where, **machine}, "workloads": {"server": {"rounds": rounds}}}
+
+
+class Compare(unittest.TestCase):
+    def test_names_the_first_tick_and_section_that_differ(self):
+        wrong = copy.deepcopy(digests(9))
+        wrong[8]["rules"] = wrong[4]["terrain"] = 0
+        with self.assertRaisesRegex(run.Failure, r"tick 4 in terrain$"):
+            run.compare_digests("s", digests(9), wrong)
+
+    def test_a_run_that_stops_early_is_not_a_match(self):
+        with self.assertRaisesRegex(run.Failure, "no tick 9"):
+            run.compare_digests("s", digests(9), digests(8))
+        with self.assertRaisesRegex(run.Failure, "incomplete run"):
+            run.parse_output("columns tick wall_ns\ntick 1 5\ndone ticks=2\n", 2)
+
+    def test_one_slow_second_reaches_the_run_percentile(self):
+        # 19 seconds of 1 ms ticks and one of 100 ms: the mean of per-second p99s is 5.95 ms.
+        self.assertEqual(run.percentile([1] * 2280 + [100] * 120, 99), 100)
+        self.assertEqual(run.percentile([1] * 2280 + [100] * 120, 95), 1)
+
+    def test_a_slower_tail_fails_when_the_median_does_not(self):
+        _, slower = run.compare_timing(timed(100, 200), timed(100, 300))
+        self.assertEqual(len(slower), 1)
+        self.assertIn("p99", slower[0])
+
+    def test_refuses_timings_from_another_placement_or_a_loaded_machine(self):
+        for other in ({"cpus": "16"}, {"load1_at_start": 9.0}):
+            with self.assertRaisesRegex(run.Failure, "timing not compared"):
+                run.compare_timing(timed(100, 200), timed(100, 200, **other))
+
+
+if __name__ == "__main__":
+    unittest.main()

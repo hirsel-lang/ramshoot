@@ -1,27 +1,18 @@
-// Ramshoot — Headless 254-Bot Match Server Benchmark over `hirsel.ai/physics` + `hirsel.ai/netcode`.
-// Measures real wall-clock p50 / p95 / p99 / max tick times (ms) at 60 Hz & 120 Hz,
-// compares 1-unit simulation+encoding vs sharded character-physics + snapshot-encoder units
-// (`physics.step_character_shard` / `merge_character_shard` / `step_world_after_characters` +
-// `netcode.types.ViewerSlice` + `Latest[T]` + `Shared[T]` + `task.spawn_unit` + `conn.new`),
-// enforces zero allocations under `bound bytes 0`, and verifies P3 16-enemy duel-set + priority
-// scheduler packet fills strictly <= 1,200 B.
+// The 254-player match on the older simulation kernel: 254 steering bots, crates, ballistics and
+// carves, then one snapshot packet per player. It runs in one Unit or across shard Units that step
+// characters and encode packets, back to back, with every hot phase under `bound bytes 0`. Prints
+// one row per tick for perf/run.py.
 const BENCH_SEED: u64 = 0x52414d53484f4f54u64
 
 pub type BenchSummary: cross {
     tick_hz: u32,
     ticks: u32,
     shards: u32,
-    sim_p50_us: u64,
-    sim_p95_us: u64,
-    sim_p99_us: u64,
-    sim_max_us: u64,
-    total_p50_us: u64,
-    total_p95_us: u64,
-    total_p99_us: u64,
-    total_max_us: u64,
+    // Per tick, in tick order.
+    sim_ns: List[u64],
+    total_ns: List[u64],
     pkt_min_bytes: u32,
     pkt_avg_bytes: u32,
-    pkt_p99_bytes: u32,
     pkt_max_bytes: u32,
     avg_duel_ents: u32,
     avg_total_ents: u32,
@@ -32,7 +23,14 @@ pub type BenchSummary: cross {
     total_carves: u64,
     packets_built: u64,
     ordered_packets: Bytes,
-    state_digest: Option[Inline[u8, 32]],
+    // The state and the packets built, after each tick of a captured run and after the last tick of
+    // any other.
+    digests: List[TickDigest],
+}
+
+pub type TickDigest: cross + key {
+    state: Inline[u8, 32],
+    packets: Option[Inline[u8, 32]],
 }
 
 type CharShardReply: cross {
@@ -69,16 +67,11 @@ type ShardWorkerArg: cross {
     ready_tx: Client[Client[ShardReq]],
 }
 
-fn percentile_u64(sorted: List[u64], pct_num: u64, pct_den: u64) -> u64 {
-    let n = list.len(sorted)
-    if n == 0u64 {
-        return 0u64
-    }
-    let idx = ((n - 1u64) * pct_num) / pct_den
-    sorted[idx]
-}
-
 const PACKET_FRAME_BYTES: u64 = sim.MTU_BYTES + 2u64
+
+fn tick_digest(m: sim.MatchState, packets: Option[Inline[u8, 32]]) -> TickDigest {
+    TickDigest(state: sim.state_hash(m), packets: packets)
+}
 
 fn capture_packet(mut packets: Bytes, plain: Bytes) {
     let n = list.len(plain)
@@ -253,7 +246,6 @@ fn run_single_unit_bench(clock: Clock, tick_hz: u32, ticks: u32, capture: bool) 
     let ticks_u64: u64 = int.widen(ticks)
     let mut sim_samples: List[u64] = list.with_capacity(ticks_u64)
     let mut tot_samples: List[u64] = list.with_capacity(ticks_u64)
-    let mut pkt_sizes: List[u64] = list.with_capacity(ticks_u64 * sim.MAX_PLAYERS)
     let mut pkt_min: u32 = 999999u32
     let mut pkt_max: u32 = 0u32
     let mut sum_bytes: u64 = 0u64
@@ -262,12 +254,14 @@ fn run_single_unit_bench(clock: Clock, tick_hz: u32, ticks: u32, capture: bool) 
     let mut max_age: u32 = 0u32
     let mut alloc_fail: u32 = 0u32
     let mut packets_built = 0u64
+    let mut digests: List[TickDigest] = list.with_capacity(ticks_u64 + 1u64)
     let mut ordered_packets: Bytes = if capture {
         list.with_capacity(ticks_u64 * sim.MAX_PLAYERS * PACKET_FRAME_BYTES)
     } else {
         list.new()
     }
     for _t in 0u32 .. ticks {
+        let tick_start = list.len(ordered_packets)
         let t0 = host.mono_ns(clock)
         let sres = bound bytes 0 {
             sim.step_tick(mut m, true)
@@ -295,7 +289,6 @@ fn run_single_unit_bench(clock: Clock, tick_hz: u32, ticks: u32, capture: bool) 
                 if stats.max_age_ticks > max_age {
                     max_age = stats.max_age_ticks
                 }
-                list.push(mut pkt_sizes, int.widen(stats.wire_bytes))
                 if list.len(m.net.scratch.plain) > 0u64
                     && stats.wire_bytes
                         > (
@@ -316,26 +309,24 @@ fn run_single_unit_bench(clock: Clock, tick_hz: u32, ticks: u32, capture: bool) 
         }
         list.push(mut sim_samples, int.saturating_sub(t1, t0))
         list.push(mut tot_samples, int.saturating_sub(t2, t0))
+        if capture {
+            let end = list.len(ordered_packets)
+            let built = list.slice(ordered_packets, tick_start, end)
+            list.push(mut digests, tick_digest(m, Some(std.sha256.hash(built))))
+        }
     }
-    list.sort_ordered(mut sim_samples)
-    list.sort_ordered(mut tot_samples)
-    list.sort_ordered(mut pkt_sizes)
-    let total_pkts = ticks_u64 * sim.MAX_PLAYERS
+    if !capture {
+        list.push(mut digests, tick_digest(m, None))
+    }
+    let total_pkts = order.max(ticks_u64, 1u64) * sim.MAX_PLAYERS
     BenchSummary(
         tick_hz: tick_hz,
         ticks: ticks,
         shards: 1u32,
-        sim_p50_us: percentile_u64(sim_samples, 50u64, 100u64) / 1000u64,
-        sim_p95_us: percentile_u64(sim_samples, 95u64, 100u64) / 1000u64,
-        sim_p99_us: percentile_u64(sim_samples, 99u64, 100u64) / 1000u64,
-        sim_max_us: percentile_u64(sim_samples, 100u64, 100u64) / 1000u64,
-        total_p50_us: percentile_u64(tot_samples, 50u64, 100u64) / 1000u64,
-        total_p95_us: percentile_u64(tot_samples, 95u64, 100u64) / 1000u64,
-        total_p99_us: percentile_u64(tot_samples, 99u64, 100u64) / 1000u64,
-        total_max_us: percentile_u64(tot_samples, 100u64, 100u64) / 1000u64,
+        sim_ns: take sim_samples,
+        total_ns: take tot_samples,
         pkt_min_bytes: pkt_min,
         pkt_avg_bytes: int.narrow(sum_bytes / total_pkts),
-        pkt_p99_bytes: int.narrow(percentile_u64(pkt_sizes, 99u64, 100u64)),
         pkt_max_bytes: pkt_max,
         avg_duel_ents: int.narrow(sum_duel / total_pkts),
         avg_total_ents: int.narrow(sum_total / total_pkts),
@@ -346,11 +337,7 @@ fn run_single_unit_bench(clock: Clock, tick_hz: u32, ticks: u32, capture: bool) 
         total_carves: m.total_carves,
         packets_built: packets_built,
         ordered_packets: take ordered_packets,
-        state_digest: if capture {
-            Some(sim.state_hash(m))
-        } else {
-            None
-        },
+        digests: take digests,
     )
 }
 
@@ -446,12 +433,14 @@ fn run_sharded_units_bench(
     let mut max_age: u32 = 0u32
     let mut alloc_fail: u32 = 0u32
     let mut packets_built = 0u64
+    let mut digests: List[TickDigest] = list.with_capacity(ticks_u64 + 1u64)
     let mut ordered_packets: Bytes = if capture {
         list.with_capacity(ticks_u64 * sim.MAX_PLAYERS * PACKET_FRAME_BYTES)
     } else {
         list.new()
     }
     for _t in 0u32 .. ticks {
+        let tick_start = list.len(ordered_packets)
         let t0 = host.mono_ns(clock)
         // Phase 1a: Bot AI, respawns, projectile spawns (zero-alloc).
         let prep_res = bound bytes 0 {
@@ -553,6 +542,11 @@ fn run_sharded_units_bench(
         }
         list.push(mut sim_samples, int.saturating_sub(t1, t0))
         list.push(mut tot_samples, int.saturating_sub(t2, t0))
+        if capture {
+            let end = list.len(ordered_packets)
+            let built = list.slice(ordered_packets, tick_start, end)
+            list.push(mut digests, tick_digest(m, Some(std.sha256.hash(built))))
+        }
     }
     // Clean shutdown of worker units.
     drop(take shard_clients)
@@ -563,24 +557,18 @@ fn run_sharded_units_bench(
     while let Some(take h) = list.pop(mut workers) {
         assert(result.unwrap(task.join(take h)) == 2u32 * ticks)
     }
-    list.sort_ordered(mut sim_samples)
-    list.sort_ordered(mut tot_samples)
-    let total_pkts = ticks_u64 * sim.MAX_PLAYERS
+    if !capture {
+        list.push(mut digests, tick_digest(m, None))
+    }
+    let total_pkts = order.max(ticks_u64, 1u64) * sim.MAX_PLAYERS
     BenchSummary(
         tick_hz: tick_hz,
         ticks: ticks,
         shards: int.narrow(shards_u64),
-        sim_p50_us: percentile_u64(sim_samples, 50u64, 100u64) / 1000u64,
-        sim_p95_us: percentile_u64(sim_samples, 95u64, 100u64) / 1000u64,
-        sim_p99_us: percentile_u64(sim_samples, 99u64, 100u64) / 1000u64,
-        sim_max_us: percentile_u64(sim_samples, 100u64, 100u64) / 1000u64,
-        total_p50_us: percentile_u64(tot_samples, 50u64, 100u64) / 1000u64,
-        total_p95_us: percentile_u64(tot_samples, 95u64, 100u64) / 1000u64,
-        total_p99_us: percentile_u64(tot_samples, 99u64, 100u64) / 1000u64,
-        total_max_us: percentile_u64(tot_samples, 100u64, 100u64) / 1000u64,
+        sim_ns: take sim_samples,
+        total_ns: take tot_samples,
         pkt_min_bytes: pkt_min,
         pkt_avg_bytes: int.narrow(sum_bytes / total_pkts),
-        pkt_p99_bytes: pkt_max,
         pkt_max_bytes: pkt_max,
         avg_duel_ents: int.narrow(sum_duel / total_pkts),
         avg_total_ents: int.narrow(sum_total / total_pkts),
@@ -591,94 +579,103 @@ fn run_sharded_units_bench(
         total_carves: m.total_carves,
         packets_built: packets_built,
         ordered_packets: take ordered_packets,
-        state_digest: if capture {
-            Some(sim.state_hash(m))
-        } else {
-            None
-        },
+        digests: take digests,
     )
 }
 
-fn push_us_as_ms(mut out: String, us: u64) {
-    let whole = us / 1000u64
-    let frac = us % 1000u64
-    string.push(mut out, "\(whole)")
-    string.push(mut out, ".")
-    if frac < 100u64 {
-        string.push(mut out, "0")
-    }
-    if frac < 10u64 {
-        string.push(mut out, "0")
-    }
-    string.push(mut out, "\(frac)")
+type Options {
+    tick_hz: u32,
+    ticks: u32,
+    shards: u32,
+    digest: bool,
 }
 
-fn format_summary(label: String, s: BenchSummary) -> String {
-    let mut line = string.from(label)
-    string.push(mut line, " | hz=")
-    string.push(mut line, "\(s.tick_hz)")
-    string.push(mut line, " ticks=")
-    string.push(mut line, "\(s.ticks)")
-    string.push(mut line, " shards=")
-    string.push(mut line, "\(s.shards)")
-    string.push(mut line, " | simulation(ms) p50=")
-    push_us_as_ms(mut line, s.sim_p50_us)
-    string.push(mut line, " p95=")
-    push_us_as_ms(mut line, s.sim_p95_us)
-    string.push(mut line, " p99=")
-    push_us_as_ms(mut line, s.sim_p99_us)
-    string.push(mut line, " max=")
-    push_us_as_ms(mut line, s.sim_max_us)
-    string.push(mut line, " | simulation+plaintext(ms) p50=")
-    push_us_as_ms(mut line, s.total_p50_us)
-    string.push(mut line, " p95=")
-    push_us_as_ms(mut line, s.total_p95_us)
-    string.push(mut line, " p99=")
-    push_us_as_ms(mut line, s.total_p99_us)
-    string.push(mut line, " max=")
-    push_us_as_ms(mut line, s.total_max_us)
-    string.push(mut line, " | pkt(B) min=")
-    string.push(mut line, "\(s.pkt_min_bytes)")
-    string.push(mut line, " avg=")
-    string.push(mut line, "\(s.pkt_avg_bytes)")
-    string.push(mut line, " max=")
-    string.push(mut line, "\(s.pkt_max_bytes)")
-    string.push(mut line, " duel=")
-    string.push(mut line, "\(s.avg_duel_ents)")
-    string.push(mut line, " ents=")
-    string.push(mut line, "\(s.avg_total_ents)")
-    string.push(mut line, " max_age=")
-    string.push(mut line, "\(s.max_entity_age)")
-    string.push(mut line, " | alloc_fail=")
-    string.push(mut line, "\(s.alloc_failures)")
-    string.push(mut line, " | shots=")
-    string.push(mut line, "\(s.total_shots)")
-    string.push(mut line, " hits=")
-    string.push(mut line, "\(s.total_hits)")
-    string.push(mut line, " carves=")
-    string.push(mut line, "\(s.total_carves)")
-    string.push(mut line, " | packets=")
-    string.push(mut line, "\(s.packets_built)")
-    string.push(mut line, "\n")
-    take line
+fn parse_options(argv: Args) -> Option[Options] {
+    let mut opts = Options(tick_hz: 120u32, ticks: 600u32, shards: 8u32, digest: false)
+    let mut i = 0u64
+    while i < args.len(argv) {
+        let flag = args.get(argv, i)?
+        i += 1u64
+        if flag == "--digest" {
+            opts.digest = true
+            continue
+        }
+        let raw = args.get(argv, i)?
+        let Ok(value) = (int.parse(raw) : Result[u32, ParseError]) else {
+            return None
+        }
+        i += 1u64
+        match flag {
+            "--tick-hz" => {
+                opts.tick_hz = value
+            },
+            "--ticks" => {
+                opts.ticks = value
+            },
+            "--shards" => {
+                opts.shards = value
+            },
+            _ => return None,
+        }
+    }
+    if (opts.tick_hz != 60u32 && opts.tick_hz != 120u32)
+        || opts.shards == 0u32
+        || opts.shards > 8u32 {
+        return None
+    }
+    Some(opts)
 }
 
-pub fn main(clock: Clock, tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
-    let _ = stdout.write(out, "=== Ramshoot 254-Bot Headless Server Benchmark ===\n")
-    let r60_1 = run_single_unit_bench(clock, 60u32, 300u32, false)
-    let _ = stdout.write(out, format_summary("60Hz  1-unit ", r60_1))
-    let r60_4 = run_sharded_units_bench(clock, tasks, 60u32, 300u32, 4u32, false)
-    let _ = stdout.write(out, format_summary("60Hz  4-shard", r60_4))
-    let r60_8 = run_sharded_units_bench(clock, tasks, 60u32, 300u32, 8u32, false)
-    let _ = stdout.write(out, format_summary("60Hz  8-shard", r60_8))
-    let r120_1 = run_single_unit_bench(clock, 120u32, 600u32, false)
-    let _ = stdout.write(out, format_summary("120Hz 1-unit ", r120_1))
-    let r120_4 = run_sharded_units_bench(clock, tasks, 120u32, 600u32, 4u32, false)
-    let _ = stdout.write(out, format_summary("120Hz 4-shard", r120_4))
-    let r120_8 = run_sharded_units_bench(clock, tasks, 120u32, 600u32, 8u32, false)
-    let _ = stdout.write(out, format_summary("120Hz 8-shard", r120_8))
-    if r120_8.total_p99_us >= 8330u64 {
-        let _ = stdout.write(out, "120Hz 8-shard p99 exceeded the 8.33 ms tick budget\n")
+fn digest_word(digest: Inline[u8, 32]) -> u64 {
+    let mut word = 0u64
+    for i in 0u64 .. 8u64 {
+        word = word << 8u64 | (int.widen(digest[i]) : u64)
+    }
+    word
+}
+
+fn write_run(out: Stdout, s: BenchSummary) waits {
+    let _ = stdout.write(out, "sections state packets\ncolumns tick wall_ns sim_ns\n")
+    let mut rows = string.with_capacity(65536u64)
+    for i in 0u64 .. list.len(s.total_ns) {
+        string.push(mut rows, "tick \(i + 1u64) \(s.total_ns[i]) \(s.sim_ns[i])\n")
+    }
+    let first = (int.widen(s.ticks) : u64) + 1u64 - list.len(s.digests)
+    for i in 0u64 .. list.len(s.digests) {
+        let row = s.digests[i]
+        string.push(mut rows, "digest \(first + i) ")
+        string.push(mut rows, "\(digest_word(row.state))")
+        string.push(mut rows, " ")
+        match row.packets {
+            Some(packets) => string.push(mut rows, "\(digest_word(packets))"),
+            None => string.push(mut rows, "-"),
+        }
+        string.push(mut rows, "\n")
+    }
+    string.push(mut rows, "done ticks=\(s.ticks) shots=\(s.total_shots) hits=\(s.total_hits)")
+    string.push(mut rows, " carves=\(s.total_carves) packets=\(s.packets_built)")
+    string.push(mut rows, " min_bytes=\(s.pkt_min_bytes) avg_bytes=\(s.pkt_avg_bytes)")
+    string.push(mut rows, " max_bytes=\(s.pkt_max_bytes) duel_ents=\(s.avg_duel_ents)")
+    string.push(mut rows, " ents=\(s.avg_total_ents) max_age=\(s.max_entity_age)")
+    string.push(mut rows, " refusals=\(s.alloc_failures)\n")
+    let _ = stdout.write(out, rows)
+}
+
+pub fn main(argv: Args, clock: Clock, tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    let Some(opts) = parse_options(argv) else {
+        let _ = stdout.write(
+            out,
+            "usage: [--tick-hz 60|120] [--ticks N] [--shards 1..8] [--digest]\n",
+        )
+        return Error(Exit(status: 2u8))
+    }
+    let run = if opts.shards == 1u32 {
+        run_single_unit_bench(clock, opts.tick_hz, opts.ticks, opts.digest)
+    } else {
+        run_sharded_units_bench(clock, tasks, opts.tick_hz, opts.ticks, opts.shards, opts.digest)
+    }
+    write_run(out, run)
+    if run.alloc_failures != 0u32 {
         return Error(Exit(status: 1u8))
     }
     Ok(())
