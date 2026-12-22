@@ -9,10 +9,14 @@ def digests(ticks):
     return {tick: {"rules": tick, "terrain": 7} for tick in range(1, ticks + 1)}
 
 
-def timed(p50, p99, other_cpus=0.0, **machine):
+def timed(p50, p99, other_cpus=0.0, cycles=1e6, clock_mhz=5000, **machine):
     where = {"host": "box", "cpu": "c", "cpus": "0", "kernel": "k", "governor": "g", "turbo": "on"}
     rounds = [{"p50_ns": p50, "p99_ns": p99, "other_cpus": other_cpus}]
-    return {"machine": {**where, **machine}, "workloads": {"server": {"rounds": rounds}}}
+    return {
+        "machine": {**where, **machine},
+        "counters": {"server": {"cycles": cycles, "clock_mhz": clock_mhz}},
+        "workloads": {"server-paced": {"simulation": "server", "rounds": rounds}},
+    }
 
 
 class Compare(unittest.TestCase):
@@ -37,6 +41,13 @@ class Compare(unittest.TestCase):
         _, slower = run.compare_timing(timed(100, 200), timed(100, 300))
         self.assertEqual(len(slower), 1)
         self.assertIn("p99", slower[0])
+
+    def test_a_slower_clock_is_neither_a_regression_nor_a_pass(self):
+        same_work = run.compare_timing(timed(100, 200), timed(120, 240, clock_mhz=4200))[1]
+        self.assertEqual(len(same_work), 1)
+        self.assertIn("not compared: server ran at 4200 MHz", same_work[0])
+        more_work = run.compare_timing(timed(100, 200), timed(120, 240, clock_mhz=4200, cycles=1.1e6))[1]
+        self.assertTrue(any("server cycles" in failure for failure in more_work))
 
     def test_refuses_timings_from_another_placement_or_a_shared_machine(self):
         for other in ({"cpus": "16"}, {"other_cpus": 9.0}):

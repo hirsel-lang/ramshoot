@@ -41,11 +41,14 @@ WORKLOADS = {
 # A slower median round fails above these ratios. BENCH-254.md gives the run-to-run spread they
 # are set from.
 LIMITS = {"p50_ns": 1.05, "p99_ns": 1.10}
+CYCLES_LIMIT = 1.02
+# Wall times compare only between runs whose effective clocks were this close.
+CLOCK_TOLERANCE = 0.03
 # A timed program shares the machine with less than this many busy CPUs' worth of other work.
 OTHER_CPUS_LIMIT = 0.25
 SAME_MACHINE = ("host", "cpu", "cpus", "kernel", "governor", "turbo")
 DRAM = "uncore_imc_free_running/data_read/,uncore_imc_free_running/data_write/"
-PROCESS = "instructions,cycles,cache-misses,page-faults,context-switches"
+PROCESS = "task-clock,instructions,cycles,cache-misses,page-faults,context-switches"
 
 
 class Failure(Exception):
@@ -213,7 +216,7 @@ def count_events(prefix, command, cpus, out):
     ]
     _, others = execute(nested, cpus, out / "counted.txt")
     if others > OTHER_CPUS_LIMIT:
-        raise Failure(f"other processes kept {others:.2f} CPUs busy while memory traffic was counted")
+        raise Failure(f"other processes kept {others:.2f} CPUs busy while events were counted")
     counts = {}
     for path in (machine_wide, own):
         for line in path.read_text().splitlines():
@@ -234,11 +237,12 @@ def count_events(prefix, command, cpus, out):
     return counts
 
 
-def memory_traffic(bundle, out, cpus, prefix):
-    """Per-tick counters with the cost of opening the match subtracted, or why there are none."""
+def count_per_tick(bundle, out, cpus, prefix):
+    """DRAM bytes, instructions, cycles and more for one tick, without the cost of opening the
+    match, and the clock the program ran at. Or why there are none."""
     scratch = out / "counters"
     scratch.mkdir()
-    traffic = {}
+    counted = {}
     for simulation in SIMULATIONS:
         try:
             empty, _ = program(bundle, simulation, ticks=0)
@@ -247,8 +251,11 @@ def memory_traffic(bundle, out, cpus, prefix):
             total = count_events(prefix, whole, cpus, scratch)
         except (Failure, OSError) as error:
             return {"unavailable": str(error)}
-        traffic[simulation] = {name: round((total[name] - setup[name]) / ticks) for name in total}
-    return traffic
+        per_tick = {name: (total[name] - setup[name]) / ticks for name in total}
+        # perf reports task-clock in milliseconds.
+        clock_mhz = per_tick["cycles"] / (per_tick.pop("task-clock") * 1e3)
+        counted[simulation] = {**{name: round(value) for name, value in per_tick.items()}, "clock_mhz": round(clock_mhz)}
+    return counted
 
 
 def query(hirsel, what, profile, *options):
@@ -346,7 +353,7 @@ def run_bundle(bundle, out, rounds, cpus, prefix, record):
             measured["rounds"].append(summarize(rows, totals, rss, others))
             measured.setdefault("final", []).append(digests[ticks])
             measured["totals"] = {key: value for key, value in totals.items() if key != "ran_ns"}
-    result["memory_traffic"] = memory_traffic(bundle, out, cpus, prefix)
+    result["counters"] = count_per_tick(bundle, out, cpus, prefix)
     result["load1_at_end"] = os.getloadavg()[0]
     failures = []
     for simulation in SIMULATIONS:
@@ -396,7 +403,7 @@ def interference(result):
 
 
 def compare_timing(baseline, candidate):
-    """Lines describing the comparison, and the workloads that became slower."""
+    """Lines describing the comparison, and its failures."""
     for field in SAME_MACHINE:
         if baseline["machine"][field] != candidate["machine"][field]:
             raise Failure(
@@ -405,17 +412,35 @@ def compare_timing(baseline, candidate):
     for side, run in (("baseline", baseline), ("candidate", candidate)):
         if disturbed := interference(run):
             raise Failure(f"timing not compared: the {side} is invalid: {'; '.join(disturbed)}")
-    lines, slower = [], []
-    for workload, measured in candidate["workloads"].items():
-        for metric, limit in LIMITS.items():
-            before = statistics.median(row[metric] for row in baseline["workloads"][workload]["rounds"])
-            after = statistics.median(row[metric] for row in measured["rounds"])
-            ratio = after / before
-            text = f"{workload} {metric[:-3]} {before / 1e6:.3f} -> {after / 1e6:.3f} ms ({ratio:.3f}x, limit {limit:.2f}x)"
-            lines.append(text)
-            if ratio > limit:
-                slower.append(f"timing {text}")
-    return lines, slower
+        if "unavailable" in run["counters"]:
+            raise Failure(f"timing not compared: the {side} has no clock or cycles: {run['counters']['unavailable']}")
+    lines, failures = [], []
+
+    def judge(name, before, after, unit, limit):
+        text = f"{name} {before:.3f} -> {after:.3f} {unit} ({after / before:.3f}x, limit {limit:.2f}x)"
+        lines.append(text)
+        if after / before > limit:
+            failures.append(f"timing {text}")
+
+    for simulation, counted in candidate["counters"].items():
+        known = baseline["counters"][simulation]
+        judge(f"{simulation} cycles", known["cycles"] / 1e6, counted["cycles"] / 1e6, "million a tick", CYCLES_LIMIT)
+        if abs(counted["clock_mhz"] / known["clock_mhz"] - 1) > CLOCK_TOLERANCE:
+            failures.append(
+                f"timing not compared: {simulation} ran at {counted['clock_mhz']} MHz, the baseline at"
+                f" {known['clock_mhz']}; run both in one lease"
+            )
+            continue
+        for workload, measured in candidate["workloads"].items():
+            if measured["simulation"] != simulation:
+                continue
+            for metric, limit in LIMITS.items():
+                before, after = (
+                    statistics.median(row[metric] for row in run["workloads"][workload]["rounds"]) / 1e6
+                    for run in (baseline, candidate)
+                )
+                judge(f"{workload} {metric[:-3]}", before, after, "ms", limit)
+    return lines, failures
 
 
 def report(result):
@@ -438,14 +463,14 @@ def report(result):
     for workload, measured in result["workloads"].items():
         phases = measured["rounds"][-1]["phase_mean_ns"]
         print(f"{workload:20} " + " ".join(f"{name[:-3]}={value / 1e6:.3f}" for name, value in phases.items()))
-    for title, key in (("memory traffic per tick", "memory_traffic"), ("CPU self time", "attribution")):
+    for title, key in (("counted per tick, DRAM bytes for the whole machine", "counters"), ("CPU self time", "attribution")):
         found = result.get(key, {"unavailable": "a bundle has no source for hirsel prof to build"})
         if "unavailable" in found:
             print(f"\n{title}: UNAVAILABLE: {found['unavailable']}")
             continue
         print(f"\n{title}")
         for simulation, value in found.items():
-            if key == "memory_traffic":
+            if key == "counters":
                 print(f"{simulation:20} " + " ".join(f"{name}={amount:,}" for name, amount in value.items()))
                 continue
             print(f"{simulation}, {value['samples']} samples, profiler warnings: {', '.join(value['warnings']) or 'none'}")
@@ -464,9 +489,9 @@ def conclude(result, against):
         print("simulation matches the reference on every tick")
     if against:
         try:
-            lines, slower = compare_timing(load_run(against), result)
+            lines, judged = compare_timing(load_run(against), result)
             print("\n".join(lines))
-            failures += slower
+            failures += judged
         except Failure as failure:
             failures.append(str(failure))
     else:
