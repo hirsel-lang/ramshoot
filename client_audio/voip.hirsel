@@ -612,6 +612,70 @@ pub fn voip_receive(mut vp: VoipPipeline, mut hook: client_core.VoipHookState) {
     }
 }
 
+/// What one talker plays for a block: nothing, a frame that has to be made up, or a received one.
+pub type LiveStep = Quiet | Missing | Arrived(client_core.VoipFrame)
+
+/// Takes the talker's next frame off its queue and readies its decoder for it.
+pub fn next_live_frame(mut vp: VoipPipeline, slot: u64) -> LiveStep {
+    if !vp.live[slot].playing {
+        if vp.live[slot].count == 0u64 {
+            vp.live[slot].idle += 1u64
+            if vp.live[slot].idle >= VOICE_STREAM_IDLE_BLOCKS {
+                vp.live[slot].stream = false
+            }
+            return Quiet
+        }
+        vp.live[slot].waited += 1u64
+        if vp.live[slot].count < VOICE_START_FRAMES && vp.live[slot].waited < VOICE_START_BLOCKS {
+            return Quiet
+        }
+        vp.live[slot].playing = true
+        vp.live[slot].dry = 0u64
+        vp.live[slot].next = vp.live[slot].frames[0].seq
+        vp.live[slot].window = 0u64
+        vp.live[slot].surplus = 0u64
+    }
+    track_live_floor(mut vp, slot)
+    if vp.live[slot].count > VOICE_TRIM_FRAMES {
+        shift_live_frames(mut vp, slot)
+        vp.live[slot].next = vp.live[slot].frames[0].seq
+        vp.live_dropped += 1u64
+    }
+    let mut frame: Option[client_core.VoipFrame] = None
+    if vp.live[slot].count > 0u64 {
+        let head = vp.live[slot].frames[0]
+        let missing: u64 = int.widen(int.wrapping_sub(head.seq, vp.live[slot].next))
+        if missing == 0u64 || missing > VOICE_CONCEAL_BLOCKS {
+            frame = Some(head)
+            shift_live_frames(mut vp, slot)
+            vp.live[slot].next = int.wrapping_add(head.seq, 1u16)
+        } else {
+            vp.live[slot].next = int.wrapping_add(vp.live[slot].next, 1u16)
+        }
+        vp.live[slot].dry = 0u64
+    } else if vp.live[slot].dry < VOICE_CONCEAL_BLOCKS {
+        // Late, not yet lost: conceal and keep waiting for the same frame.
+        vp.live[slot].dry += 1u64
+    } else {
+        vp.live[slot].playing = false
+        vp.live[slot].waited = 0u64
+        vp.live[slot].idle = 0u64
+        return Quiet
+    }
+    if let Some(f) = frame {
+        if !vp.live[slot].stream || f.squad != vp.live[slot].squad {
+            let _ = opus_dnn.decoder_reset(mut vp.decoders[slot])
+            vp.live[slot].stream = true
+            vp.live[slot].squad = f.squad
+            vp.spatial_speaker_ids[slot] = game_rules.INVALID_PLAYER_ID
+        }
+    }
+    match frame {
+        Some(f) => Arrived(f),
+        None => Missing,
+    }
+}
+
 /// Receives the hook's frames, then plays one 20 ms block per talker:
 /// - **Proximity talkers** into `spatial_accum` (3D HRTF + exact L0/AND-mip occlusion; receives A8 reverb).
 /// - **Squad talkers** into `radio_accum` (clear 2D radio mix; no occlusion, no room reverb).
@@ -632,59 +696,15 @@ pub fn voip_drain_and_mix(
         if vp.slot_speaker_ids[slot] == game_rules.INVALID_PLAYER_ID {
             continue
         }
-        if !vp.live[slot].playing {
-            if vp.live[slot].count == 0u64 {
-                vp.live[slot].idle += 1u64
-                if vp.live[slot].idle >= VOICE_STREAM_IDLE_BLOCKS {
-                    vp.live[slot].stream = false
-                }
-                continue
-            }
-            vp.live[slot].waited += 1u64
-            if vp.live[slot].count < VOICE_START_FRAMES
-                && vp.live[slot].waited < VOICE_START_BLOCKS {
-                continue
-            }
-            vp.live[slot].playing = true
-            vp.live[slot].dry = 0u64
-            vp.live[slot].next = vp.live[slot].frames[0].seq
-            vp.live[slot].window = 0u64
-            vp.live[slot].surplus = 0u64
-        }
-        track_live_floor(mut vp, slot)
-        if vp.live[slot].count > VOICE_TRIM_FRAMES {
-            shift_live_frames(mut vp, slot)
-            vp.live[slot].next = vp.live[slot].frames[0].seq
-            vp.live_dropped += 1u64
-        }
         let mut frame: Option[client_core.VoipFrame] = None
-        if vp.live[slot].count > 0u64 {
-            let head = vp.live[slot].frames[0]
-            let missing: u64 = int.widen(int.wrapping_sub(head.seq, vp.live[slot].next))
-            if missing == 0u64 || missing > VOICE_CONCEAL_BLOCKS {
-                frame = Some(head)
-                shift_live_frames(mut vp, slot)
-                vp.live[slot].next = int.wrapping_add(head.seq, 1u16)
-            } else {
-                vp.live[slot].next = int.wrapping_add(vp.live[slot].next, 1u16)
-            }
-            vp.live[slot].dry = 0u64
-        } else if vp.live[slot].dry < VOICE_CONCEAL_BLOCKS {
-            // Late, not yet lost: conceal and keep waiting for the same frame.
-            vp.live[slot].dry += 1u64
-        } else {
-            vp.live[slot].playing = false
-            vp.live[slot].waited = 0u64
-            vp.live[slot].idle = 0u64
-            continue
-        }
-        if let Some(f) = frame {
-            if !vp.live[slot].stream || f.squad != vp.live[slot].squad {
-                let _ = opus_dnn.decoder_reset(mut vp.decoders[slot])
-                vp.live[slot].stream = true
-                vp.live[slot].squad = f.squad
-                vp.spatial_speaker_ids[slot] = game_rules.INVALID_PLAYER_ID
-            }
+        match next_live_frame(mut vp, slot) {
+            Quiet => {
+                continue
+            },
+            Missing => {},
+            Arrived(f) => {
+                frame = Some(f)
+            },
         }
         let mut ready = false
         if let Some(f) = frame {
@@ -776,7 +796,8 @@ fn decode_live_frame(
     true
 }
 
-fn play_live_block(
+/// Mixes one block for a talker, decoding `frame` first unless `decoded` says `dec_pcm_scratch` has it.
+pub fn play_live_block(
     mut vp: VoipPipeline,
     mut eng: AudioEngine,
     world: voxel.World,

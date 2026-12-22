@@ -11,12 +11,14 @@ const LOSS_PERIOD: u64 = 10u64
 
 const LOSS_FIRST: u64 = 6u64
 
+const BLOCK_NS: u64 = 20000000u64
+
 const HARMONICS: u64 = 20u64
 
 const TWO_PI: f64 = 6.28318530717958647692
 
 type Sample: key + send {
-    lost: bool,
+    missing: u64,
     encode_ns: u64,
     wall_ns: u64,
     late_ns: u64,
@@ -28,16 +30,25 @@ type Codec {
     hook: client_core.VoipHookState,
     spatial: Bytes,
     radio: Bytes,
-    pcm: Bytes,
     packet: Bytes,
     dred_decoder: opus_dnn.DredDecoder,
     dred: List[opus_dnn.Dred],
+    // How much speech each talker's `dred` holds before the packet it came from, and that packet.
+    dred_samples: List[u64],
+    dred_seq: List[u16],
+    recovered: u64,
     digest: u64,
 }
 
 fn is_lost(block: u64) -> bool noalloc {
     let at = block % LOSS_PERIOD
     at == LOSS_FIRST || at == LOSS_FIRST + 1u64
+}
+
+/// When a packet reaches the player: sent once its 20 ms are recorded, then 10 to 25 ms on the way.
+/// Playout may use a packet only from the first block that starts after this.
+fn arrives_ns(talker: u64, block: u64) -> u64 noalloc {
+    (block + 1u64) * BLOCK_NS + (10u64 + (block * 7u64 + talker * 5u64) % 16u64) * 1000000u64
 }
 
 fn put_f32(mut out: Bytes, i: u64, v: f32) noalloc {
@@ -140,84 +151,79 @@ fn record(opus: Foreign[opus_dnn.Opus], blocks: u64) -> Option[List[client_core.
     Some(take frames)
 }
 
-/// The game's own playout: a lost packet never arrives and the pipeline conceals it.
-fn play_mixed(
-    mut c: Codec,
-    map: conquest_map.GeneratedMap,
-    frames: List[client_core.VoipFrame],
-    blocks: u64,
-    block: u64,
-    lost: bool,
-) -> bool {
-    if !lost {
-        for talker in 0u64 .. TALKERS {
-            let f = frames[talker * blocks + block]
-            if !client_core.voip_ingest_inbound(mut c.hook, f, int.truncate(block + 1u64)) {
-                return false
-            }
-        }
-    }
-    result
-        .is_ok(client_audio.voip_drain_and_mix(
-        mut c.vp,
-        mut c.hook,
-        mut c.eng,
-        map.world,
-        map.mats,
-        mut c.spatial,
-        mut c.radio,
-    ))
-}
-
-/// Recovers each lost packet with the neural decoder alone. Playout cannot force this, because it
-/// chooses between recovery data and concealment from what has arrived.
-fn play_forced(
-    mut c: Codec,
-    frames: List[client_core.VoipFrame],
-    blocks: u64,
-    block: u64,
-    mode: Mode,
-    lost: bool,
-) -> bool {
-    for talker in 0u64 .. TALKERS {
-        let decoded = if !lost {
-            load(mut c.packet, frames[talker * blocks + block])
-            opus_dnn.decode_view_f32(mut c.vp.decoders[talker], Some(view c.packet), mut c.pcm)
-        } else if mode == NeuralPlc {
-            opus_dnn.decode_view_f32(mut c.vp.decoders[talker], None, mut c.pcm)
-        } else {
-            let first = block % LOSS_PERIOD == LOSS_FIRST
-            let offset = if first {
-                2u64
-            } else {
-                1u64
-            }
-                * client_audio.VOIP_FRAME_SAMPLES
-            if first {
-                load(mut c.packet, frames[talker * blocks + block + 2u64])
-                let Ok(
-                    span,
-                ) = opus_dnn.dred_parse(
-                    c.dred_decoder,
-                    mut c.dred[talker],
-                    view c.packet,
-                    3u64 * client_audio.VOIP_FRAME_SAMPLES,
-                ) else {
+/// Recovers each missing frame with a neural decoder, which the game's playout never does. The
+/// queue, the timing and the mix are the game's own. Recovery data counts only if its packet has
+/// arrived: without one the frame is concealed.
+fn play_forced(mut c: Codec, map: conquest_map.GeneratedMap, dred: bool) -> bool {
+    client_audio.voip_receive(mut c.vp, mut c.hook)
+    for slot in 0u64 .. TALKERS {
+        let mut frame: Option[client_core.VoipFrame] = None
+        match client_audio.next_live_frame(mut c.vp, slot) {
+            Quiet => {
+                continue
+            },
+            Missing => {
+                let mut offset = 0u64
+                if dred && c.vp.live[slot].count > 0u64 {
+                    let head = c.vp.live[slot].frames[0]
+                    let ahead: u64 = int.widen(int.wrapping_sub(head.seq, c.vp.live[slot].next))
+                    offset = (ahead + 1u64) * client_audio.VOIP_FRAME_SAMPLES
+                    if c.dred_samples[slot] == 0u64 || c.dred_seq[slot] != head.seq {
+                        load(mut c.packet, head)
+                        let Ok(
+                            span,
+                        ) = opus_dnn.dred_parse(
+                            c.dred_decoder,
+                            mut c.dred[slot],
+                            view c.packet,
+                            3u64 * client_audio.VOIP_FRAME_SAMPLES,
+                        ) else {
+                            return false
+                        }
+                        c.dred_samples[slot] = span.available
+                        c.dred_seq[slot] = head.seq
+                    }
+                }
+                let decoded = if offset > 0u64 && offset <= c.dred_samples[slot] {
+                    c.recovered += 1u64
+                    opus_dnn.decode_dred_f32(
+                        mut c.vp.decoders[slot],
+                        c.dred[slot],
+                        offset,
+                        mut c.vp.dec_pcm_scratch,
+                    )
+                } else {
+                    opus_dnn.decode_view_f32(
+                        mut c.vp.decoders[slot],
+                        None,
+                        mut c.vp.dec_pcm_scratch,
+                    )
+                }
+                let Ok(samples) = decoded else {
                     return false
                 }
-                if span.available < offset {
+                if samples != client_audio.VOIP_FRAME_SAMPLES {
                     return false
                 }
-            }
-            opus_dnn.decode_dred_f32(mut c.vp.decoders[talker], c.dred[talker], offset, mut c.pcm)
+            },
+            Arrived(f) => {
+                frame = Some(f)
+            },
         }
-        let Ok(samples) = decoded else {
+        let played = client_audio.play_live_block(
+            mut c.vp,
+            mut c.eng,
+            map.world,
+            map.mats,
+            slot,
+            frame,
+            option.is_none(frame),
+            mut c.spatial,
+            mut c.radio,
+        )
+        if result.is_err(played) {
             return false
         }
-        if samples != client_audio.VOIP_FRAME_SAMPLES {
-            return false
-        }
-        c.digest = mix_digest(c.digest, c.pcm)
     }
     true
 }
@@ -230,8 +236,7 @@ fn run(
     blocks: u64,
     paced: bool,
 ) -> Result[(), String] waits {
-    // Recovery reads two packets ahead, so two more are recorded than are played.
-    let Some(take frames) = record(opus, blocks + 2u64) else {
+    let Some(take frames) = record(opus, blocks) else {
         return Error("could not record the talkers")
     }
     let Ok(take vp) = client_audio.create_voip_pipeline(opus) else {
@@ -265,10 +270,12 @@ fn run(
         hook: client_core.new_voip_hook_state(100u16),
         spatial: clone(stereo),
         radio: take stereo,
-        pcm: clone(mic),
         packet: list.with_capacity(client_core.VOIP_FRAME_MAX_BYTES),
         dred_decoder: take dred_decoder,
         dred: take dred,
+        dred_samples: [0u64; 6],
+        dred_seq: [0u16; 6],
+        recovered: 0u64,
         digest: 14695981039346656037u64,
     )
     for talker in 0u16 .. 6u16 {
@@ -282,15 +289,34 @@ fn run(
     let mut samples: List[Sample] = list.with_capacity(blocks)
     let mut noise = 99u64
     let mut sent = 0u64
+    let mut arrived: List[u64] = [0u64; 6]
     let start = host.mono_ns(clk)
     for block in 0u64 .. blocks {
         speak(7u64, block, mut noise, mut mic)
         zero(mut c.spatial)
         zero(mut c.radio)
-        let lost = mode != Talk && is_lost(block)
         if paced {
-            host.sleep_until(clk, start + block * 20000000u64)
+            host.sleep_until(clk, start + block * BLOCK_NS)
         }
+        // By the schedule and not the clock, so a paced run and an unpaced one play the same sound.
+        for talker in 0u64 .. TALKERS {
+            while arrived[talker] < blocks
+                && arrives_ns(talker, arrived[talker]) <= block * BLOCK_NS {
+                let at = arrived[talker]
+                arrived[talker] = at + 1u64
+                if mode != Talk && is_lost(at) {
+                    continue
+                }
+                if !client_core.voip_ingest_inbound(
+                    mut c.hook,
+                    frames[talker * blocks + at],
+                    int.truncate(block + 1u64),
+                ) {
+                    return Error("block \(block) refused a packet")
+                }
+            }
+        }
+        let concealed = c.vp.plc_frames
         let began = host.mono_ns(clk)
         let Ok(
             f,
@@ -299,8 +325,19 @@ fn run(
         }
         let encoded = host.mono_ns(clk)
         let played = match mode {
-            Talk | Conceal => play_mixed(mut c, map, frames, blocks + 2u64, block, lost),
-            NeuralPlc | Dred => play_forced(mut c, frames, blocks + 2u64, block, mode, lost),
+            Talk
+                | Conceal => result
+                .is_ok(client_audio.voip_drain_and_mix(
+                mut c.vp,
+                mut c.hook,
+                mut c.eng,
+                map.world,
+                map.mats,
+                mut c.spatial,
+                mut c.radio,
+            )),
+            NeuralPlc => play_forced(mut c, map, false),
+            Dred => play_forced(mut c, map, true),
         }
         let ended = host.mono_ns(clk)
         if !played {
@@ -311,29 +348,26 @@ fn run(
         list.push(
             mut samples,
             Sample(
-                lost: lost,
+                missing: c.vp.plc_frames - concealed,
                 encode_ns: encoded - began,
                 wall_ns: ended - began,
                 late_ns: if paced {
-                    int.saturating_sub(ended, start + (block + 1u64) * 20000000u64)
+                    int.saturating_sub(ended, start + (block + 1u64) * BLOCK_NS)
                 } else {
                     0u64
                 },
             ),
         )
     }
-    let mut rows = string.from("columns block lost encode_ns wall_ns late_ns\n")
+    let mut rows = string.from("columns block missing encode_ns wall_ns late_ns\n")
     for i in 0u64 .. list.len(samples) {
         let s = samples[i]
-        let lost = if s.lost {
-            1u64
-        } else {
-            0u64
-        }
-        string.push(mut rows, "block \(i) \(lost) \(s.encode_ns) \(s.wall_ns) \(s.late_ns)\n")
+        string.push(mut rows, "block \(i) \(s.missing) \(s.encode_ns) \(s.wall_ns) \(s.late_ns)\n")
     }
     string.push(mut rows, "done blocks=\(blocks) sent_bytes=\(sent) decoded=\(c.vp.frames_decoded)")
-    string.push(mut rows, " concealed=\(c.vp.plc_frames) digest=\(c.digest)\n")
+    string.push(
+        mut rows, " missing=\(c.vp.plc_frames) recovered=\(c.recovered) digest=\(c.digest)\n",
+    )
     let _ = stdout.write(out, rows)
     Ok(())
 }

@@ -198,7 +198,8 @@ steps.
 ## Voice
 
 `voice_perf` times the voice work a client does for each 20 ms audio block: one microphone encode,
-and six talkers decoded and mixed. It loses two packets in every ten.
+and six talkers decoded and mixed. Packets arrive 10 to 25 ms after they are sent, and playout uses
+only those that have arrived. Two in every ten never do.
 
 ```sh
 voice_perf/run.py --hirsel "$HIRSEL" --out /tmp/ramshoot-voice
@@ -209,10 +210,13 @@ voice_perf/run.py --hirsel "$HIRSEL" --out /tmp/ramshoot-voice
 | `talk` | never lost |
 | `conceal` | concealed by the game's own playout |
 | `neural-plc` | rebuilt by Opus's neural concealment |
-| `dred` | rebuilt from the recovery data in a later packet |
+| `dred` | rebuilt from the recovery data in a later packet that has arrived, otherwise as `neural-plc` |
 
-It exits 1 when any block takes 20 ms, a paced block ends after its deadline, or two runs of one
-mode produce different sound. The test speech is made before each block's timing starts, so a
+Every mode uses the game's own queue and mix. The `play` columns leave out the encode, so compare
+those between codecs.
+
+It exits 1 when any block takes 20 ms, a paced block ends after its deadline, two runs of one mode
+produce different sound, or a mode did not do the work it is named for. The test speech is made before each block's timing starts, so a
 profile of the whole program includes work that no timing does.
 
 All six talkers lose the same packets, which is the worst case. `neural-plc` and `dred` do not hold
