@@ -69,7 +69,7 @@ there; it needs Python 3 and nothing else from this repository:
 ```sh
 perf/run.py bundle /tmp/bundle --hirsel "$HIRSEL"
 # On the machine, holding its lease:
-./bundle/run.py run --bundle bundle --out run --cpus 0-15 --rounds 5 --sudo-perf --against bundle/reference/baseline.json
+./bundle/run.py run --bundle bundle --out run --cpus 0-15 --rounds 3 --sudo-perf --against bundle/reference/baseline.json
 ```
 
 To judge a new compiler, bundle the same commit with both compilers and run the two bundles in one
@@ -85,6 +85,80 @@ functions with the most self time. Self time needs only the sampled instruction,
 truncated caller stacks still gives it, and the report prints the profiler's warnings. When a
 capture fails, or loses or cannot resolve more than 1% of its samples, the report says
 `UNAVAILABLE` and why.
+
+### What fails
+
+`--against` compares the median round of each percentile, and the cycles the program spent on a
+tick. The limits come from the spread between runs of one build on the machine below:
+
+| Measure | Fails above | Largest change between two runs of one build |
+|---|---:|---:|
+| Cycles a tick | 1.02x | 0.3% |
+| p50 | 1.05x | 3.2% |
+| p99 | 1.10x | 2.9% |
+
+Single rounds move more, up to 4.7% at p50, so run at least the default three. The
+worst tick, deadline misses and DRAM bytes repeat too poorly to have a limit. They are reported
+only.
+
+Cycles are the steadier measure because the CPU does not always run at the same speed. The same
+build has taken 12% to 18% longer in one lease than in another while its cycles agreed within
+0.3%. A comparison whose clocks differ by more than 3% therefore fails as `timing not compared`
+instead of reporting a regression or a pass. Cycles alone would miss a build that waits more or
+spreads its work badly over the shards, so both are judged.
+
+With a deliberate slowdown of a million cycles a tick, the comparison failed `server-64` on
+cycles (1.024x), paced p50 (1.063x) and unpaced p50 (1.104x). `server-253` does three times the
+work, and the same slowdown moved its cycles 1.0% and its p50 3.5% to 4.7%, inside the limits.
+Smaller regressions than these need a profile or more rounds.
+
+## Baseline
+
+Recorded 22 December 2026 in `perf/reference/baseline.json`: source `6fed9de`, Hirsel `6ec2ccd992`
+`--release`, on `bazelbox-03`, an i9-13900 on CPUs 0-15 (its performance cores), Linux
+7.0.0-22, `powersave` governor, turbo on. Other processes used 0.01 CPUs in every round. Each
+figure is the median of three rounds. The misses and worst lateness are the worst round's.
+
+| Workload | p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Misses | Lateness (ms) | Ticks/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `server-64` paced | 4.553 | 6.940 | 7.596 | 8.899 | 4 | 0.69 | 120.0 |
+| `server-64` unpaced | 2.604 | 3.132 | 3.342 | 5.719 | | | 383.9 |
+| `server-253` paced | 6.459 | 7.439 | 7.724 | 10.042 | 8 | 4.90 | 120.0 |
+| `server-253` unpaced | 6.625 | 7.455 | 7.801 | 8.258 | | | 150.2 |
+| `bench-254` unpaced | 9.951 | 10.756 | 11.101 | 12.489 | | | 100.1 |
+
+| Simulation | DRAM read (B/tick) | DRAM written (B/tick) | Instructions (M/tick) | Cycles (M/tick) | Clock (MHz) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `server-64` | 79,674 | 14,877 | 88.4 | 41.1 | 4,731 | 212 |
+| `server-253` | 344,562 | 76,502 | 276.4 | 122.6 | 4,685 | 212 |
+| `bench-254` | 1,328,266 | 519,762 | 588.4 | 261.2 | 4,367 | 145 |
+
+`bench-254` misses the 8.33 ms budget on nearly every tick. The live server fits it with 253
+bots, except for 3 to 5 ticks in 2,400, and has little room left.
+
+Paced ticks of the small match are slower than unpaced ones. The threads sleep between ticks, and
+under `powersave` the clock drops with them. The paced figures describe a server on this machine
+with these settings. The unpaced ones describe the code.
+
+The LLVM build of the reference source, on the same machine and CPUs, ran the same simulations in
+19% to 26% of the cycles:
+
+| Workload | p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Ticks/s | Cycles (M/tick) |
+|---|---:|---:|---:|---:|---:|---:|
+| `server-64` paced | 3.147 | 3.862 | 4.242 | 4.644 | 120.0 | 7.7 |
+| `server-64` unpaced | 0.649 | 0.783 | 0.837 | 1.043 | 1,537 | 7.7 |
+| `server-253` paced | 5.133 | 6.984 | 7.798 | 8.937 | 120.0 | 28.6 |
+| `server-253` unpaced | 1.913 | 2.178 | 2.295 | 2.658 | 519 | 28.6 |
+| `bench-254` unpaced | 2.567 | 2.733 | 2.794 | 2.891 | 390 | 68.8 |
+
+The functions with the most self time in the baseline build, from `hirsel prof` on another
+machine:
+
+| Simulation | Self time |
+|---|---|
+| `server-64` | `move_bytes` 27.2%, `collide_shape_with_voxels` 6.1%, `add_voxel_contacts` 3.9%, `gather_capsule_contacts` 3.8% |
+| `server-253` | `move_bytes` 16.7%, `collide_shape_with_voxels` 8.1%, `add_voxel_contacts` 5.4%, `gather_capsule_contacts` 5.3% |
+| `bench-254` | `schedule_viewer_tick` 8.9%, `collide_shape_with_voxels` 6.6%, `sift_down_by_index` 4.8%, `add_voxel_contacts` 4.0% |
 
 ## Loopback soak with real clients
 

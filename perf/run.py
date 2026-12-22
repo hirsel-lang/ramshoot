@@ -185,8 +185,8 @@ def cgroup_cpu_seconds():
 
 
 def execute(command, cpus, stdout):
-    """Runs one program on `cpus` with its rows in a file. Returns its peak RSS and how many CPUs
-    other processes kept busy meanwhile."""
+    """Runs one program on `cpus` with its rows in a file. Returns its peak RSS, the CPU seconds
+    other processes used meanwhile, and how long it ran."""
     with open(stdout, "wb") as rows, tempfile.TemporaryFile("w+") as errors:
         before, began = cgroup_cpu_seconds(), time.monotonic()
         child = subprocess.Popen(command, stdout=rows, stderr=errors, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
@@ -198,7 +198,7 @@ def execute(command, cpus, stdout):
         said = [line.strip() for line in errors if line.strip()][:4] or read(stdout).splitlines()[-1:]
     if child.returncode != 0:
         raise Failure(f"{Path(command[0]).name} exited {child.returncode}: {' | '.join(said)}")
-    return usage.ru_maxrss, round(max(0.0, others / elapsed), 3)
+    return usage.ru_maxrss, max(0.0, others), elapsed
 
 
 def program(bundle, simulation, ticks=None):
@@ -208,15 +208,14 @@ def program(bundle, simulation, ticks=None):
 
 
 def count_events(prefix, command, cpus, out):
-    """Machine-wide DRAM bytes and this program's own counters for one run."""
+    """Machine-wide DRAM bytes and this program's own counters for one run, then the CPU seconds
+    other processes used and how long it ran."""
     machine_wide, own = out / "dram.csv", out / "process.csv"
     nested = [
         *prefix, "perf", "stat", "-a", "-x,", "-o", str(machine_wide), "-e", DRAM, "--",
         "perf", "stat", "-x,", "-o", str(own), "-e", PROCESS, "--", *command,
     ]
-    _, others = execute(nested, cpus, out / "counted.txt")
-    if others > OTHER_CPUS_LIMIT:
-        raise Failure(f"other processes kept {others:.2f} CPUs busy while events were counted")
+    _, others, elapsed = execute(nested, cpus, out / "counted.txt")
     counts = {}
     for path in (machine_wide, own):
         for line in path.read_text().splitlines():
@@ -234,7 +233,7 @@ def count_events(prefix, command, cpus, out):
             counts[name] = counts.get(name, 0.0) + amount * (2**20 if unit == "MiB" else 1)
     if not counts.get("instructions") or not counts.get("data_read"):
         raise Failure("perf counted no instructions or no DRAM reads")
-    return counts
+    return counts, others, elapsed
 
 
 def count_per_tick(bundle, out, cpus, prefix):
@@ -247,8 +246,13 @@ def count_per_tick(bundle, out, cpus, prefix):
         try:
             empty, _ = program(bundle, simulation, ticks=0)
             whole, ticks = program(bundle, simulation)
-            setup = count_events(prefix, empty, cpus, scratch)
-            total = count_events(prefix, whole, cpus, scratch)
+            setup, *beside_setup = count_events(prefix, empty, cpus, scratch)
+            total, *beside_total = count_events(prefix, whole, cpus, scratch)
+            # Judged over both runs: the empty one can last 50 ms, where a single login elsewhere
+            # looks like a third of a CPU.
+            others, elapsed = map(sum, zip(beside_setup, beside_total))
+            if others / elapsed > OTHER_CPUS_LIMIT:
+                raise Failure(f"other processes kept {others / elapsed:.2f} CPUs busy while events were counted")
         except (Failure, OSError) as error:
             return {"unavailable": str(error)}
         per_tick = {name: (total[name] - setup[name]) / ticks for name in total}
@@ -347,10 +351,10 @@ def run_bundle(bundle, out, rounds, cpus, prefix, record):
         for workload, (simulation, mode) in WORKLOADS.items():
             command, ticks = program(bundle, simulation)
             raw = out / f"{workload}.{index + 1}.txt"
-            rss, others = execute([*command, *mode], cpus, raw)
+            rss, others, elapsed = execute([*command, *mode], cpus, raw)
             rows, digests, totals = parse_output(raw.read_text(), ticks)
             measured = result["workloads"][workload]
-            measured["rounds"].append(summarize(rows, totals, rss, others))
+            measured["rounds"].append(summarize(rows, totals, rss, round(others / elapsed, 3)))
             measured.setdefault("final", []).append(digests[ticks])
             measured["totals"] = {key: value for key, value in totals.items() if key != "ran_ns"}
     result["counters"] = count_per_tick(bundle, out, cpus, prefix)
