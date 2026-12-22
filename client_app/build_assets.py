@@ -12,7 +12,7 @@ import sys
 import tempfile
 import zlib
 
-PIN = "4630cf1b294ed1f5bca3467e4666e37d83ec48a3"
+PIN = "af202b941cb4deb85666179002945ccec34903e0"
 
 # These compile for Metal but draw wrongly or slowly there. The Metal compiler rejects the rest.
 METAL_HAZARDS = {
@@ -590,10 +590,10 @@ def main() -> None:
             f.write(f"fn {name}({params}) -> Bytes {{\n")
             if entry:
                 f.write(f'    if metal {{\n        return b"{entry}"\n    }}\n')
-            f.write(f'    decode_asset(\n        "{b64encode(blob).decode()}")\n')
+            f.write(f'    decode_asset(\n        "{b64encode(blob).decode()}",\n    )\n')
             f.write("}\n\n")
         f.write("fn stencil_atlas_bytes() -> Bytes {\n")
-        f.write(f'    let compressed = decode_asset(\n        "{b64encode(atlas_zlib).decode()}")\n')
+        f.write(f'    let compressed = decode_asset(\n        "{b64encode(atlas_zlib).decode()}",\n    )\n')
         f.write("    let mut decoded: Bytes = list.with_capacity(262144u64)\n")
         f.write("    if let Error(_) = std.flate.decode(mut decoded, Zlib, compressed, 262144u64) {\n")
         f.write('        fail("invalid embedded stencil atlas")\n    }\n')
