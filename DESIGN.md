@@ -68,22 +68,7 @@ ramshoot/
 `client_app` integrates the pinned `gfx`, `miniaudio`, and
 `opus_native` packages with the Linux client.
 
-| Member | Direct dependencies |
-|---|---|
-| `sim` | `std@1`, `math3d@1`, `voxel@1`, `physics@1`, `netcode@1` |
-| `bench_254` | `std@1`, `netcode@1`, `sim` |
-| `determinism` | `std@1`, `voxel@1`, `sim` |
-| `fleet_control` | `std@1`, `store@1`, `runner@1`, `game_rules` |
-| `game_rules` | `std@1` |
-| `conquest_map` | `std@1`, `math3d@1`, `voxel@1`, `game_rules` |
-| `vehicles` | `std@1`, `physics@1`, `math3d@1`, `voxel@1`, `game_rules`, `conquest_map` |
-| `server` | `std@1`, `netcode@1`, `netcode_io@1`, `bitpack@1`, `math3d@1`, `voxel@1`, `physics@1`, `fleet_control`, `game_rules`, `conquest_map`, `vehicles` |
-| `server_app` | `std@1`, `server`, `fleet_control` |
-| `client_core` | `std@1`, `netcode@1`, `netcode_io@1`, `math3d@1`, `voxel@1`, `physics@1`, `fleet_control`, `game_rules`, `conquest_map`, `server` |
-| `client_audio` | `std@1`, `miniaudio@1`, `opus_native@1`, `voxel@1`, `math3d@1`, `game_rules`, `conquest_map`, `client_core` |
-| `client_hud` | `std@1`, `ui_im@1`, `netcode@1`, `math3d@1`, `client_core`, `game_rules`, `conquest_map`, `server` |
-| `client_render` | `std@1`, `voxel@1`, `math3d@1`, `ui_im@1`, `conquest_map`, `game_rules`, `vehicles`, `client_core`, `client_hud` |
-| `client_app` | `std@1`, `gfx@1`, `miniaudio@1`, `opus_native@1`, `ui_im@1`, `math3d@1`, `voxel@1`, `netcode@1`, `client_core`, `client_render`, `client_hud`, `client_audio`, `conquest_map`, `game_rules`, `server`, `fleet_control` |
+Each member's `hirsel.hdata` lists its direct dependencies.
 
 ---
 
