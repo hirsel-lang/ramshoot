@@ -1,20 +1,22 @@
 pub type AudioMode: key + cross = LobbyMusic | DeployMusic | MatchMusic | PausedMusic
 
+/// What the presenter remembers between frames to tell the sound task what is new.
 pub type GameAudio {
-    vehicles: List[VehicleAudioSource],
+    vehicles: Inline[Option[VehicleAudioSource], 8],
     vehicle_previous: Inline[client_core.VehicleRender, 8],
     previous_vehicle_ns: u64,
     reload_progress: f32,
     // The flag the listener stood on last frame and its capture fraction there.
     capture_flag: u8,
     capture_progress: f32,
-    combat_heat: f32,
     repair_ready_ns: u64,
     round_score: RoundScore,
     score_has_spawned: bool,
     score_deploy_pending: bool,
-    stereo: Bytes,
-    radio: Bytes,
+    round: u32,
+    // When the last scene was sent, None to send one at once, and the channels it opened.
+    scene_ns: Option[u64],
+    routes: VoiceRoutes,
 }
 
 pub type AudioListener: codec + cross {
@@ -24,27 +26,21 @@ pub type AudioListener: codec + cross {
     vel_mps: math3d.Vec3,
 }
 
-pub type AudioMusicUpdate: codec + cross {
-    background: Option[MusicState],
-    cue: Option[ScoreCue],
-    cancel: bool,
-}
-
 pub fn new_game_audio() -> GameAudio {
     GameAudio(
-        vehicles: list.with_capacity(8u64),
+        vehicles: [None; 8],
         vehicle_previous: [client_core.empty_vehicle_render(); 8],
         previous_vehicle_ns: 0u64,
         reload_progress: 0.0f32,
         capture_flag: client_core.NO_FLAG,
         capture_progress: 0.0f32,
-        combat_heat: 0.0f32,
         repair_ready_ns: 0u64,
         round_score: new_round_score(),
         score_has_spawned: false,
         score_deploy_pending: false,
-        stereo: alloc_zero_bytes(STEREO_BLOCK_BYTES),
-        radio: alloc_zero_bytes(STEREO_BLOCK_BYTES),
+        round: 0u32,
+        scene_ns: None,
+        routes: closed_voice_routes(),
     )
 }
 
@@ -202,32 +198,6 @@ pub fn route_audio_event(
     }
 }
 
-fn combat_increment(event: client_core.AudioEvent, listener: math3d.Vec3) -> f32 noalloc {
-    match event {
-        EvLocalShot(..) => 0.10f32,
-        EvRemoteShot(
-            _,
-            _,
-            pos,
-            _,
-        ) if float.lt(
-            math3d.vec3.length_squared(math3d.vec3.sub(pos, listener)),
-            3025.0f32,
-        ) => 0.08f32,
-        EvExplosion(
-            _,
-            pos,
-            _,
-        ) if float.lt(
-            math3d.vec3.length_squared(math3d.vec3.sub(pos, listener)),
-            3025.0f32,
-        ) => 0.30f32,
-        EvNearMiss(..) => 0.16f32,
-        EvHitConfirm(..) => 0.16f32,
-        _ => 0.0f32,
-    }
-}
-
 /// Least time between two repair-tool sounds: a held repair is a slow ratchet, not a ping per tick.
 pub const REPAIR_TICK_GAP_NS: u64 = 180000000u64
 
@@ -240,11 +210,9 @@ fn drain_audio_events(
     listener: math3d.Vec3,
     gain: f32,
     queue: scoped fn(SfxEvent) -> (),
-) -> (f32, Option[ScoreCue]) {
-    let mut heat = 0.0f32
+) -> Option[ScoreCue] {
     let mut objective: Option[ScoreCue] = None
     while let Some(event) = client_core.audio_event_pop(mut events) {
-        heat += combat_increment(event, listener)
         match event {
             EvFlagState(false, true, _) => {
                 objective = Some(ScoreLoss)
@@ -264,7 +232,7 @@ fn drain_audio_events(
             queue(cue)
         }
     }
-    (heat, objective)
+    objective
 }
 
 /// How long after its shot a low-ammo click sounds: under the report, not on its crack.
@@ -352,7 +320,6 @@ fn update_reload(
 }
 
 fn update_vehicle_sources(mut state: GameAudio, interp: client_core.InterpView, now: u64) {
-    list.clear(mut state.vehicles)
     let delta_ns = now - order.min(now, state.previous_vehicle_ns)
     let delta: f32 = float.from_int(delta_ns)
     let hz = if delta_ns != 0u64 && delta_ns <= 250000000u64 {
@@ -364,6 +331,7 @@ fn update_vehicle_sources(mut state: GameAudio, interp: client_core.InterpView, 
         let v = interp.vehicles[i]
         let prev = state.vehicle_previous[i]
         state.vehicle_previous[i] = v
+        state.vehicles[i] = None
         if !v.active || v.destroyed || v.occupied_mask == 0u8 {
             continue
         }
@@ -377,7 +345,9 @@ fn update_vehicle_sources(mut state: GameAudio, interp: client_core.InterpView, 
             2u8 => HelicopterEngine,
             _ => JeepEngine,
         }
-        let source = VehicleAudioSource(
+        state.vehicles[
+            i
+        ] = Some(VehicleAudioSource(
             id: int.widen(v.slot),
             kind: cue,
             pos_m: math3d.vec3.new(v.x, v.y, v.z),
@@ -389,8 +359,7 @@ fn update_vehicle_sources(mut state: GameAudio, interp: client_core.InterpView, 
             occupied: true,
             turret_speed_rad_s: angular_speed(v.turret_yaw_rad, prev.turret_yaw_rad, rate),
             rotor_speed_rad_s: angular_speed(v.rotor_angle_rad, prev.rotor_angle_rad, rate),
-        )
-        let _ = list.push_within(mut state.vehicles, source)
+        ))
     }
     state.previous_vehicle_ns = now
 }
@@ -406,9 +375,11 @@ fn reset_round_score(mut state: GameAudio) {
     state.score_deploy_pending = false
 }
 
-pub fn reset_audio_round(mut state: GameAudio, mut engine: AudioEngine) {
+/// Starts a round: its first scene forgets the last one's talkers and musical cue.
+pub fn reset_audio_round(mut state: GameAudio) {
     reset_round_score(mut state)
-    engine_cancel_score(mut engine)
+    state.round = int.wrapping_add(state.round, 1u32)
+    state.scene_ns = None
 }
 
 /// The battlefield loop gains under each screen: engines drop to a murmur, the far battle to a
@@ -437,7 +408,7 @@ fn select_music(
     now: u64,
     seconds_left: u64,
     objective: Option[ScoreCue],
-) -> AudioMusicUpdate {
+) -> Option[ScoreCue] {
     let playing = mode == MatchMusic || mode == PausedMusic
     let spawned = playing
         && (
@@ -453,7 +424,7 @@ fn select_music(
     } else {
         (vm.tickets_a, vm.tickets_b)
     }
-    let cue = round_score_update(
+    round_score_update(
         mut state.round_score,
         now,
         playing,
@@ -463,12 +434,6 @@ fn select_music(
         ours,
         theirs,
     )
-    let background: Option[MusicState] = if state.round_score.finished {
-        Some(MusicPostMatch)
-    } else {
-        music_background(mode)
-    }
-    AudioMusicUpdate(background: background, cue: cue, cancel: false)
 }
 
 fn scale_pcm(mut pcm: Bytes, gain: f32) {
@@ -479,38 +444,43 @@ fn scale_pcm(mut pcm: Bytes, gain: f32) {
     }
 }
 
-pub fn menu_audio_music(mut state: GameAudio, mode: AudioMode) -> AudioMusicUpdate {
-    state.combat_heat = 0.0f32
+/// Least time between two scenes: one sound block is twice this.
+const SCENE_GAP_NS: u64 = 10000000u64
+
+fn scene_due(state: GameAudio, now: u64) -> bool noalloc {
+    match state.scene_ns {
+        Some(last) => now >= last + SCENE_GAP_NS,
+        None => true,
+    }
+}
+
+/// Tells the sound task what a menu sounds like: no battlefield, no talkers, its own music.
+/// `send` answers whether the sound task took the command.
+pub fn observe_menu_audio(
+    mut state: GameAudio,
+    mode: AudioMode,
+    volumes: client_core.MixerVolumes,
+    now: u64,
+    send: scoped fn(AudioCommand) -> bool,
+) {
     reset_round_score(mut state)
-    AudioMusicUpdate(background: music_background(mode), cue: None, cancel: true)
-}
-
-fn apply_score_update(mut score: Soundtrack, update: AudioMusicUpdate) {
-    if update.cancel {
-        music_cancel_score(mut score)
+    if !scene_due(state, now) {
+        return
     }
-    if let Some(cue) = update.cue {
-        music_queue_score(mut score, cue)
-    }
-    music_set_background(mut score, update.background)
-}
-
-pub fn observe_menu_audio(mut state: GameAudio, mut engine: AudioEngine, mode: AudioMode) {
-    // Off the battlefield no snapshot names an engine, so every running one fades out instead
-    // of looping its last block forever.
-    mixer_set_scene(mut engine.dsp, scene_duck(mode))
-    mixer_set_ambience(mut engine.dsp, None)
-    list.clear(mut state.vehicles)
-    let _ = mixer_update_vehicles(
-        mut engine.dsp,
-        state.vehicles,
-        scoped fn(unused: VehicleAudioSource) -> AcousticOcclusion {
-            clear_path()
-        },
+    let scene = AudioScene(
+        listener: None,
+        duck: scene_duck(mode),
+        ambience: None,
+        background: music_background(mode),
+        volumes: volumes,
+        vehicles: [None; 8],
+        routes: closed_voice_routes(),
+        speakers: [None; 6],
+        round: state.round,
     )
-    let update = menu_audio_music(mut state, mode)
-    if let Some(mut bus) = engine.music {
-        apply_score_update(mut bus.program, update)
+    if send(Scene(scene)) {
+        state.scene_ns = Some(now)
+        state.routes = scene.routes
     }
 }
 
@@ -530,34 +500,33 @@ pub fn mix_levels(volumes: client_core.MixerVolumes) -> MixLevels {
     )
 }
 
+/// Tells the sound task what changed since the last frame of a match: the scene, then what happened
+/// in it, then what was said. `send` answers whether the sound task took the command.
 pub fn observe_match_audio(
     mut state: GameAudio,
-    mut engine: AudioEngine,
     map: conquest_map.GeneratedMap,
     client_id: u16,
     vm: client_core.HudViewModel,
+    iv: client_core.InterpView,
     mut events: client_core.AudioEventRing,
+    mut hook: client_core.VoipHookState,
     listener: AudioListener,
     mode: AudioMode,
-    levels: MixLevels,
+    volumes: client_core.MixerVolumes,
     now: u64,
     seconds_left: u64,
-) -> Result[(), String] {
-    mixer_set_levels(mut engine.dsp, levels)
-    mixer_set_scene(mut engine.dsp, scene_duck(mode))
-    mixer_set_ambience(mut engine.dsp, Some(ambience_setting(map.layout.spec)))
-    if let Error(
-        _,
-    ) = engine_update_listener(
-        mut engine,
-        map.world,
-        listener.pos_m,
-        listener_direction(listener),
-        listener.vel_mps,
-    ) {
-        return Error("Could not update the HDR listener")
+    send: scoped fn(AudioCommand) -> bool,
+) {
+    let routes = voice_routes(hook)
+    if scene_due(state, now) || routes != state.routes {
+        update_vehicle_sources(mut state, iv, now)
+        let scene = match_scene(state, map, iv, hook, listener, mode, volumes, routes)
+        if send(Scene(scene)) {
+            state.scene_ns = Some(now)
+            state.routes = routes
+        }
     }
-    let update = observe_match_cues(
+    let score = observe_match_cues(
         mut state,
         map.world,
         client_id,
@@ -568,13 +537,96 @@ pub fn observe_match_audio(
         now,
         seconds_left,
         scoped fn(cue: SfxEvent) {
-            let _ = engine_queue_cue(mut engine, map.world, map.mats, cue)
+            let _ = send(Cue(cue, cue_path(map.world, map.mats, cue, listener.pos_m)))
         },
     )
-    if let Some(mut bus) = engine.music {
-        apply_score_update(mut bus.program, update)
+    if let Some(cue) = score {
+        let _ = send(Score(cue))
     }
-    Ok(())
+    while let Some(frame) = client_core.voip_pop_inbound(mut hook) {
+        if !send(Voice(frame)) {
+            hook.dropped_frames += 1u64
+        }
+    }
+}
+
+fn match_scene(
+    state: GameAudio,
+    map: conquest_map.GeneratedMap,
+    iv: client_core.InterpView,
+    hook: client_core.VoipHookState,
+    listener: AudioListener,
+    mode: AudioMode,
+    volumes: client_core.MixerVolumes,
+    routes: VoiceRoutes,
+) -> AudioScene {
+    let mut vehicles: Inline[Option[HeardVehicle], 8] = [None; 8]
+    for i in 0u64 .. 8u64 {
+        if let Some(source) = state.vehicles[i] {
+            let relative = math3d.vec3.sub(source.pos_m, listener.pos_m)
+            if float.lt(math3d.vec3.length(relative), VEHICLE_AUDIBLE_M) {
+                vehicles[
+                    i
+                ] = Some(HeardVehicle(
+                    source: source,
+                    path: probe_source_occlusion(map.world, map.mats, source.pos_m, listener.pos_m),
+                ))
+            }
+        }
+    }
+    AudioScene(
+        listener: Some(SceneListener(
+            pos_m: listener.pos_m,
+            direction: listener_direction(listener),
+            vel_mps: listener.vel_mps,
+            room: probe_listener_reverb(map.world, listener.pos_m, REVERB_PROBE_MAX_DIST_M),
+        )),
+        duck: scene_duck(mode),
+        ambience: Some(ambience_setting(map.layout.spec)),
+        background: if state.round_score.finished {
+            Some(MusicPostMatch)
+        } else {
+            music_background(mode)
+        },
+        volumes: volumes,
+        vehicles: vehicles,
+        routes: routes,
+        speakers: place_speakers(map, iv, hook, listener.pos_m),
+        round: state.round,
+    )
+}
+
+// Where the current talkers in earshot stand.
+fn place_speakers(
+    map: conquest_map.GeneratedMap,
+    iv: client_core.InterpView,
+    hook: client_core.VoipHookState,
+    listener: math3d.Vec3,
+) -> Inline[Option[SpeakerPlace], 6] {
+    let mut places: Inline[Option[SpeakerPlace], 6] = [None; 6]
+    for slot in 0u64 .. VOIP_MAX_TALKERS {
+        let talker = hook.talkers[slot]
+        if !talker.active {
+            continue
+        }
+        for i in 0u64 .. int.widen(iv.count) {
+            let entity = iv.entities[i]
+            if entity.entity_id == talker.player_id {
+                let pos = math3d.vec3.new(entity.x, entity.y, entity.z)
+                if near_in_range(math3d.vec3.sub(pos, listener)) {
+                    places[
+                        slot
+                    ] = Some(SpeakerPlace(
+                        id: talker.player_id,
+                        pos_m: pos,
+                        path: probe_source_occlusion(map.world, map.mats, pos, listener),
+                    ))
+                }
+                break
+            }
+        }
+    }
+    places
 }
 
 fn observe_match_cues(
@@ -588,17 +640,14 @@ fn observe_match_cues(
     now: u64,
     seconds_left: u64,
     queue: scoped fn(SfxEvent) -> (),
-) -> AudioMusicUpdate {
+) -> Option[ScoreCue] {
     let gain = (
         match mode {
             PausedMusic => 0.5f32,
             _ => 1.0f32
         }
     )
-    let (
-        heat,
-        objective,
-    ) = drain_audio_events(
+    let objective = drain_audio_events(
         mut events,
         mut state.repair_ready_ns,
         now,
@@ -608,87 +657,7 @@ fn observe_match_cues(
         gain,
         queue,
     )
-    state.combat_heat = std.float.clamp(state.combat_heat + heat, 0.0f32, 1.0f32)
     update_reload(mut state, vm, listener, gain, queue)
     update_capture(mut state, vm, listener, gain, queue)
     select_music(mut state, mode, vm, now, seconds_left, objective)
-}
-
-pub fn observe_audio_sources(
-    mut state: GameAudio,
-    mut engine: AudioEngine,
-    mut voice: VoipPipeline,
-    map: conquest_map.GeneratedMap,
-    iv: client_core.InterpView,
-    now: u64,
-) -> Result[(), String] {
-    update_vehicle_sources(mut state, iv, now)
-    if let Error(_) = engine_update_vehicles(mut engine, map.world, map.mats, state.vehicles) {
-        return Error("Could not update vehicle audio")
-    }
-    voip_clear_speaker_positions(mut voice)
-    for i in 0u64 .. int.widen(iv.count) {
-        let entity = iv.entities[i]
-        voip_set_speaker_position(
-            mut voice,
-            entity.entity_id,
-            math3d.vec3.new(entity.x, entity.y, entity.z),
-        )
-    }
-    Ok(())
-}
-
-fn render_audio_block(
-    mut state: GameAudio,
-    mut engine: AudioEngine,
-    master: u8,
-    music: u8,
-    mut output: Bytes,
-) -> Result[(), String] {
-    engine_set_music_volume(mut engine, client_core.volume_fraction(music))
-    let Ok(_) = engine_mix_block(mut engine, state.stereo, state.radio, mut output) else {
-        return Error("Could not mix the HDR audio block")
-    }
-    ramp_master(mut engine.dsp, mut output, master)
-    state.combat_heat *= 0.99667f32
-    Ok(())
-}
-
-pub fn render_menu_audio(
-    mut state: GameAudio,
-    mut engine: AudioEngine,
-    master: u8,
-    music: u8,
-    mut output: Bytes,
-) -> Result[(), String] {
-    clear_pcm_bytes(mut state.stereo)
-    clear_pcm_bytes(mut state.radio)
-    render_audio_block(mut state, mut engine, master, music, mut output)
-}
-
-pub fn render_match_audio(
-    mut state: GameAudio,
-    mut engine: AudioEngine,
-    mut voice: VoipPipeline,
-    mut inbound: client_core.VoipHookState,
-    world: voxel.World,
-    mats: voxel.MaterialTable,
-    master: u8,
-    music: u8,
-    voice_volume: u8,
-    mut output: Bytes,
-) -> Result[(), String] {
-    clear_pcm_bytes(mut state.stereo)
-    clear_pcm_bytes(mut state.radio)
-    let _ = voip_drain_and_mix(
-        mut voice,
-        mut inbound,
-        mut engine,
-        world,
-        mats,
-        mut state.stereo,
-        mut state.radio,
-    )?
-    ramp_voice(mut engine.dsp.voice_gain, mut state.stereo, mut state.radio, voice_volume)
-    render_audio_block(mut state, mut engine, master, music, mut output)
 }

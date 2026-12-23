@@ -25,7 +25,8 @@ type Sample: key + send {
 }
 
 type Codec {
-    vp: client_audio.VoipPipeline,
+    enc: client_audio.VoiceEncoder,
+    vp: client_audio.VoicePlayout,
     eng: client_audio.AudioEngine,
     hook: client_core.VoipHookState,
     spatial: Bytes,
@@ -125,7 +126,7 @@ fn record(opus: Foreign[opus_dnn.Opus], blocks: u64) -> Option[List[client_core.
     let mut pcm: Bytes = list.new()
     list.fill(mut pcm, BLOCK_BYTES, 0u8)
     for talker in 0u64 .. TALKERS {
-        let Ok(take opened) = client_audio.create_voip_pipeline(opus) else {
+        let Ok(take opened) = client_audio.create_voice_encoder(opus) else {
             return None
         }
         let mut tx = take opened
@@ -135,7 +136,7 @@ fn record(opus: Foreign[opus_dnn.Opus], blocks: u64) -> Option[List[client_core.
             let id: u16 = int.narrow(talker)
             let Ok(
                 f,
-            ) = client_audio.voip_encode_frame(
+            ) = client_audio.encode_voice_frame(
                 mut tx,
                 id,
                 int.truncate(block),
@@ -146,7 +147,6 @@ fn record(opus: Foreign[opus_dnn.Opus], blocks: u64) -> Option[List[client_core.
             }
             list.push(mut frames, f)
         }
-        client_audio.destroy_voip_pipeline(take tx)
     }
     Some(take frames)
 }
@@ -154,8 +154,7 @@ fn record(opus: Foreign[opus_dnn.Opus], blocks: u64) -> Option[List[client_core.
 /// Recovers each missing frame with a neural decoder, which the game's playout never does. The
 /// queue, the timing and the mix are the game's own. Recovery data counts only if its packet has
 /// arrived: without one the frame is concealed.
-fn play_forced(mut c: Codec, map: conquest_map.GeneratedMap, dred: bool) -> bool {
-    client_audio.voip_receive(mut c.vp, mut c.hook)
+fn play_forced(mut c: Codec, dred: bool) -> bool {
     for slot in 0u64 .. TALKERS {
         let mut frame: Option[client_core.VoipFrame] = None
         match client_audio.next_live_frame(mut c.vp, slot) {
@@ -212,9 +211,7 @@ fn play_forced(mut c: Codec, map: conquest_map.GeneratedMap, dred: bool) -> bool
         }
         let played = client_audio.play_live_block(
             mut c.vp,
-            mut c.eng,
-            map.world,
-            map.mats,
+            mut c.eng.dsp,
             slot,
             frame,
             option.is_none(frame),
@@ -239,8 +236,11 @@ fn run(
     let Some(take frames) = record(opus, blocks) else {
         return Error("could not record the talkers")
     }
-    let Ok(take vp) = client_audio.create_voip_pipeline(opus) else {
-        return Error("could not open the codec")
+    let Ok(take enc) = client_audio.create_voice_encoder(opus) else {
+        return Error("could not open the encoder")
+    }
+    let Ok(take vp) = client_audio.create_voice_playout(opus) else {
+        return Error("could not open the decoders")
     }
     let mut silence: Bytes = list.new()
     list.fill(mut silence, client_audio.SFX_BANK_BYTES, 0u8)
@@ -265,6 +265,7 @@ fn run(
         list.push(mut dred, take state)
     }
     let mut c = Codec(
+        enc: take enc,
         vp: take vp,
         eng: take eng,
         hook: client_core.new_voip_hook_state(100u16),
@@ -278,14 +279,19 @@ fn run(
         recovered: 0u64,
         digest: 14695981039346656037u64,
     )
-    for talker in 0u16 .. 6u16 {
-        client_audio.voip_set_speaker_position(
-            mut c.vp,
-            talker,
-            math3d.vec3.new(2.0f32, 0.0f32, float.from_int(talker)),
-        )
-    }
     let map = conquest_map.generate_riverfront_map(14159u64)
+    let listener = math3d.vec3.zero()
+    for talker in 0u64 .. TALKERS {
+        let pos = math3d.vec3.new(2.0f32, 0.0f32, float.from_int(talker))
+        c.vp.places[
+            talker
+        ] = Some(client_audio.SpeakerPlace(
+            id: int.narrow(talker),
+            pos_m: pos,
+            path: client_audio.probe_source_occlusion(map.world, map.mats, pos, listener),
+        ))
+    }
+    client_audio.set_voice_routes(mut c.vp, client_audio.voice_routes(c.hook))
     let mut samples: List[Sample] = list.with_capacity(blocks)
     let mut noise = 99u64
     let mut sent = 0u64
@@ -320,24 +326,30 @@ fn run(
         let began = host.mono_ns(clk)
         let Ok(
             f,
-        ) = client_audio.voip_encode_frame(mut c.vp, 100u16, int.truncate(block), true, mic) else {
+        ) = client_audio.encode_voice_frame(
+            mut c.enc,
+            100u16,
+            int.truncate(block),
+            true,
+            mic,
+        ) else {
             return Error("encode failed")
         }
         let encoded = host.mono_ns(clk)
+        while let Some(frame) = client_core.voip_pop_inbound(mut c.hook) {
+            client_audio.receive_voice(mut c.vp, frame)
+        }
         let played = match mode {
             Talk
                 | Conceal => result
-                .is_ok(client_audio.voip_drain_and_mix(
+                .is_ok(client_audio.mix_voices(
                 mut c.vp,
-                mut c.hook,
-                mut c.eng,
-                map.world,
-                map.mats,
+                mut c.eng.dsp,
                 mut c.spatial,
                 mut c.radio,
             )),
-            NeuralPlc => play_forced(mut c, map, false),
-            Dred => play_forced(mut c, map, true),
+            NeuralPlc => play_forced(mut c, false),
+            Dred => play_forced(mut c, true),
         }
         let ended = host.mono_ns(clk)
         if !played {

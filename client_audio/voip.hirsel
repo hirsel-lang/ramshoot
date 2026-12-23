@@ -1,5 +1,5 @@
-// Ramshoot — 6-Talker Opus 1.5.2 VoIP Pipeline wired to `client_core.VoipHookState`,
-// `hirsel.ai/opus_dnn`, `hirsel.ai/miniaudio`, and A8 Voxel Acoustics.
+// Ramshoot — voice capture and encoding on the presenter, and six-talker Opus 1.5.2 playout on the
+// sound task.
 // - 48 kHz mono, 20 ms frames (960 samples) with LACE speech enhancement.
 // - Squad channel: clear 2D radio mix (zero spatial attenuation/occlusion).
 // - Proximity channel: 3D HRTF spatialized with exact L0/AND-mip occlusion + A8 reverb.
@@ -79,10 +79,32 @@ pub fn idle_live_voice() -> LiveVoice noalloc {
     )
 }
 
-/// 6-talker Opus 1.5.2 VoIP encoder/decoder state (LACE=6) integrated with `client_core.VoipHookState`.
-pub type VoipPipeline {
-    squad_encoder: opus_dnn.Encoder,
-    near_encoder: opus_dnn.Encoder,
+/// The listener's voice channels: which are open, and the epoch each one's current audience began.
+pub type VoiceRoutes: key + send + cross {
+    squad: bool,
+    near: bool,
+    squad_epoch: u32,
+    near_epoch: u32,
+}
+
+/// Where a remote speaker stands and the path their voice takes to the listener.
+pub type SpeakerPlace: send + cross {
+    id: u16,
+    pos_m: math3d.Vec3,
+    path: AcousticOcclusion,
+}
+
+/// The microphone's two encoders, one per channel.
+pub type VoiceEncoder {
+    squad: opus_dnn.Encoder,
+    near: opus_dnn.Encoder,
+    scratch: Bytes,
+    frames_encoded: u64,
+    total_encoded_bytes: u64,
+}
+
+/// Six remote talkers' playout queues and decoders (LACE).
+pub type VoicePlayout {
     plc_frames: u64,
     decoders: List[opus_dnn.Decoder],
     slot_speaker_ids: Inline[u16, 6],
@@ -91,20 +113,16 @@ pub type VoipPipeline {
     slot_clock: u64,
     live: Inline[LiveVoice, 6],
     mix_block: u64,
-    heard_squad_epoch: u32,
-    heard_near_epoch: u32,
+    routes: VoiceRoutes,
     live_late: u64,
     live_dropped: u64,
     live_drained: u64,
-    speaker_positions: Inline[Option[math3d.Vec3], 254],
-    enc_scratch: Bytes,
+    places: Inline[Option[SpeakerPlace], 6],
     dec_pcm_scratch: Bytes,
     pkt_scratch: Bytes,
-    frames_encoded: u64,
     frames_decoded: u64,
     squad_frames_mixed: u64,
     proximity_frames_mixed: u64,
-    total_encoded_bytes: u64,
 }
 
 fn voice_encoder(opus_f: Foreign[opus_dnn.Opus]) -> Result[opus_dnn.Encoder, opus_dnn.Error] {
@@ -118,20 +136,30 @@ fn voice_encoder(opus_f: Foreign[opus_dnn.Opus]) -> Result[opus_dnn.Encoder, opu
     Ok(take enc)
 }
 
-pub fn create_voip_pipeline(
+pub fn create_voice_encoder(
     opus_f: Foreign[opus_dnn.Opus],
-) -> Result[VoipPipeline, opus_dnn.Error] {
-    let squad_encoder = voice_encoder(opus_f)?
-    let near_encoder = voice_encoder(opus_f)?
+) -> Result[VoiceEncoder, opus_dnn.Error] {
+    let squad = voice_encoder(opus_f)?
+    let near = voice_encoder(opus_f)?
+    Ok(VoiceEncoder(
+        squad: take squad,
+        near: take near,
+        scratch: alloc_zero_bytes(client_core.VOIP_FRAME_MAX_BYTES),
+        frames_encoded: 0u64,
+        total_encoded_bytes: 0u64,
+    ))
+}
+
+pub fn create_voice_playout(
+    opus_f: Foreign[opus_dnn.Opus],
+) -> Result[VoicePlayout, opus_dnn.Error] {
     let mut decoders: List[opus_dnn.Decoder] = list.with_capacity(VOIP_MAX_TALKERS)
     for _ in 0u64 .. VOIP_MAX_TALKERS {
         let mut dec = opus_dnn.decoder(opus_f, Mono)?
         opus_dnn.set_decoder_complexity(mut dec, VOIP_DECODER_COMPLEXITY)?
         list.push(mut decoders, take dec)
     }
-    Ok(VoipPipeline(
-        squad_encoder: take squad_encoder,
-        near_encoder: take near_encoder,
+    Ok(VoicePlayout(
         plc_frames: 0u64,
         decoders: take decoders,
         slot_speaker_ids: [game_rules.INVALID_PLAYER_ID; 6],
@@ -140,38 +168,32 @@ pub fn create_voip_pipeline(
         slot_clock: 0u64,
         live: [idle_live_voice(); 6],
         mix_block: 0u64,
-        heard_squad_epoch: 0u32,
-        heard_near_epoch: 0u32,
+        routes: closed_voice_routes(),
         live_late: 0u64,
         live_dropped: 0u64,
         live_drained: 0u64,
-        speaker_positions: [None; 254],
-        enc_scratch: alloc_zero_bytes(client_core.VOIP_FRAME_MAX_BYTES),
+        places: [None; 6],
         dec_pcm_scratch: alloc_zero_bytes(VOIP_FRAME_SAMPLES * 4u64),
         pkt_scratch: list.with_capacity(client_core.VOIP_FRAME_MAX_BYTES),
-        frames_encoded: 0u64,
         frames_decoded: 0u64,
         squad_frames_mixed: 0u64,
         proximity_frames_mixed: 0u64,
-        total_encoded_bytes: 0u64,
     ))
 }
 
-pub fn destroy_voip_pipeline(take vp: VoipPipeline) {
-    // The pinned binding owns the native drop handlers for every codec.
-    drop(take vp)
+/// The channels the listener has open.
+pub fn voice_routes(hook: client_core.VoipHookState) -> VoiceRoutes noalloc {
+    VoiceRoutes(
+        squad: hook.squad_channel,
+        near: hook.proximity_channel,
+        squad_epoch: hook.squad_epoch,
+        near_epoch: hook.proximity_epoch,
+    )
 }
 
-pub fn voip_clear_speaker_positions(mut vp: VoipPipeline) noalloc {
-    vp.speaker_positions = [None; 254]
-}
-
-/// Registers or updates a remote speaker's world position (in meters) for proximity 3D audio.
-pub fn voip_set_speaker_position(mut vp: VoipPipeline, speaker_id: u16, pos_m: math3d.Vec3) {
-    let id: u64 = int.widen(speaker_id)
-    if id < game_rules.MAX_PLAYERS {
-        vp.speaker_positions[id] = Some(pos_m)
-    }
+/// No channel open, as in the menus.
+pub fn closed_voice_routes() -> VoiceRoutes noalloc {
+    VoiceRoutes(squad: false, near: false, squad_epoch: 0u32, near_epoch: 0u32)
 }
 
 // Nearby voice is placed only within this squared distance (35 m) of the listener.
@@ -181,7 +203,7 @@ fn near_in_range(relative: math3d.Vec3) -> bool noalloc {
     float.lt(math3d.vec3.length_squared(relative), VOICE_NEAR_RANGE_SQ)
 }
 
-fn resolve_speaker_slot(mut vp: VoipPipeline, speaker_id: u16) -> u64 {
+fn resolve_speaker_slot(mut vp: VoicePlayout, speaker_id: u16) -> u64 {
     vp.slot_clock += 1u64
     let mut free = VOIP_MAX_TALKERS
     let mut quiet = VOIP_MAX_TALKERS
@@ -220,21 +242,21 @@ fn resolve_speaker_slot(mut vp: VoipPipeline, speaker_id: u16) -> u64 {
 /// Mixed voice keeps its talker shown this long (120 ms) after its last placed frame.
 pub const VOICE_HEARD_BLOCKS: u64 = 6u64
 
-/// Playback placed a received frame from this speaker within the last `VOICE_HEARD_BLOCKS` blocks.
-pub fn voip_speaker_heard(vp: VoipPipeline, speaker_id: u16) -> bool noalloc {
+/// Per slot, the speaker a received frame was placed for within the last `VOICE_HEARD_BLOCKS`
+/// blocks, or `INVALID_PLAYER_ID`.
+pub fn voice_heard(vp: VoicePlayout) -> Inline[u16, 6] noalloc {
+    let mut speakers: Inline[u16, 6] = [game_rules.INVALID_PLAYER_ID; 6]
     for slot in 0u64 .. VOIP_MAX_TALKERS {
         let heard = vp.live[slot].heard
-        if vp.slot_speaker_ids[slot] == speaker_id
-            && heard > 0u64
-            && vp.mix_block - heard < VOICE_HEARD_BLOCKS {
-            return true
+        if heard > 0u64 && vp.mix_block - heard < VOICE_HEARD_BLOCKS {
+            speakers[slot] = vp.slot_speaker_ids[slot]
         }
     }
-    false
+    speakers
 }
 
 /// Forgets every remote talker, for a new match.
-pub fn voip_reset_live(mut vp: VoipPipeline) {
+fn reset_live_voices(mut vp: VoicePlayout) {
     for slot in 0u64 .. VOIP_MAX_TALKERS {
         vp.slot_speaker_ids[slot] = game_rules.INVALID_PLAYER_ID
         vp.spatial_speaker_ids[slot] = game_rules.INVALID_PLAYER_ID
@@ -244,17 +266,17 @@ pub fn voip_reset_live(mut vp: VoipPipeline) {
 
 /// Encodes one 20 ms (960-sample) mono f32 PCM frame into a `client_core.VoipFrame`. Each channel
 /// has its own encoder, so nothing said to the squad shapes a nearby packet.
-pub fn voip_encode_frame(
-    mut vp: VoipPipeline,
+pub fn encode_voice_frame(
+    mut enc: VoiceEncoder,
     speaker_id: u16,
     seq: u16,
     squad: bool,
     mono_f32_pcm: Bytes,
 ) -> Result[client_core.VoipFrame, opus_dnn.Error] {
     let written = if squad {
-        opus_dnn.encode_f32(mut vp.squad_encoder, mono_f32_pcm, mut vp.enc_scratch)?
+        opus_dnn.encode_f32(mut enc.squad, mono_f32_pcm, mut enc.scratch)?
     } else {
-        opus_dnn.encode_f32(mut vp.near_encoder, mono_f32_pcm, mut vp.enc_scratch)?
+        opus_dnn.encode_f32(mut enc.near, mono_f32_pcm, mut enc.scratch)?
     }
     let mut payload: Inline[u8, 160] = [0u8; 160]
     let copy_len = if written > client_core.VOIP_FRAME_MAX_BYTES {
@@ -263,10 +285,10 @@ pub fn voip_encode_frame(
         written
     }
     for i in 0u64 .. copy_len {
-        payload[i] = vp.enc_scratch[i]
+        payload[i] = enc.scratch[i]
     }
-    vp.frames_encoded += 1u64
-    vp.total_encoded_bytes += written
+    enc.frames_encoded += 1u64
+    enc.total_encoded_bytes += written
     Ok(client_core.VoipFrame(
         seq: seq,
         speaker_id: speaker_id,
@@ -376,7 +398,7 @@ fn select_capture_route(mut capture: VoiceCapture, route: game_rules.VoiceRoute)
 /// Reads bounded 48 kHz mono capture, applies mic level and gates complete Opus frames.
 pub fn pump_voice_capture(
     mut capture: VoiceCapture,
-    mut vp: VoipPipeline,
+    mut enc: VoiceEncoder,
     settings: client_core.MicSettings,
     ptt: bool,
     squad: bool,
@@ -399,8 +421,8 @@ pub fn pump_voice_capture(
         ptt,
         count,
         scoped fn(pcm: Bytes) -> Result[bool, MicError] {
-            let frame = match voip_encode_frame(
-                mut vp,
+            let frame = match encode_voice_frame(
+                mut enc,
                 game_rules.INVALID_PLAYER_ID,
                 0u16,
                 squad,
@@ -490,7 +512,7 @@ fn collect_voice_frames(
     Ok(sent)
 }
 
-fn purge_live_routes(mut vp: VoipPipeline, slot: u64, squad: bool, near: bool) {
+fn purge_live_routes(mut vp: VoicePlayout, slot: u64, squad: bool, near: bool) {
     let mut kept = 0u64
     for i in 0u64 .. vp.live[slot].count {
         let f = vp.live[slot].frames[i]
@@ -513,7 +535,7 @@ fn purge_live_routes(mut vp: VoipPipeline, slot: u64, squad: bool, near: bool) {
     }
 }
 
-fn shift_live_frames(mut vp: VoipPipeline, slot: u64) {
+fn shift_live_frames(mut vp: VoicePlayout, slot: u64) {
     let count = vp.live[slot].count
     for i in 1u64 .. count {
         vp.live[slot].frames[i - 1u64] = vp.live[slot].frames[i]
@@ -521,7 +543,7 @@ fn shift_live_frames(mut vp: VoipPipeline, slot: u64) {
     vp.live[slot].count = count - 1u64
 }
 
-fn queue_live_frame(mut vp: VoipPipeline, slot: u64, frame: client_core.VoipFrame) {
+fn queue_live_frame(mut vp: VoicePlayout, slot: u64, frame: client_core.VoipFrame) {
     let seq = frame.seq
     let mut next = vp.live[slot].next
     let mut ahead = int.wrapping_sub(seq, next)
@@ -584,39 +606,40 @@ fn queue_live_frame(mut vp: VoipPipeline, slot: u64, frame: client_core.VoipFram
     vp.live[slot].count = count + 1u64
 }
 
-/// Moves every frame the hook received into its talker's playout queue. A muted channel, or one
-/// whose epoch advanced, loses its queued frames and decoder history.
-pub fn voip_receive(mut vp: VoipPipeline, mut hook: client_core.VoipHookState) {
-    let squad = !hook.squad_channel || hook.squad_epoch != vp.heard_squad_epoch
-    let near = !hook.proximity_channel || hook.proximity_epoch != vp.heard_near_epoch
-    vp.heard_squad_epoch = hook.squad_epoch
-    vp.heard_near_epoch = hook.proximity_epoch
+/// Follows the listener's channels. A closed channel, or one whose epoch advanced, loses its queued
+/// frames and decoder history.
+pub fn set_voice_routes(mut vp: VoicePlayout, routes: VoiceRoutes) {
+    let squad = !routes.squad || routes.squad_epoch != vp.routes.squad_epoch
+    let near = !routes.near || routes.near_epoch != vp.routes.near_epoch
+    vp.routes = routes
     if squad || near {
         for slot in 0u64 .. VOIP_MAX_TALKERS {
             purge_live_routes(mut vp, slot, squad, near)
         }
     }
-    while let Some(frame) = client_core.voip_pop_inbound(mut hook) {
-        if (frame.squad && !hook.squad_channel) || (!frame.squad && !hook.proximity_channel) {
-            continue
-        }
-        let pkt_len: u64 = int.widen(frame.len)
-        let speaker: u64 = int.widen(frame.speaker_id)
-        if speaker >= game_rules.MAX_PLAYERS
-            || pkt_len == 0u64
-            || pkt_len > client_core.VOIP_FRAME_MAX_BYTES {
-            continue
-        }
-        let slot = resolve_speaker_slot(mut vp, frame.speaker_id)
-        queue_live_frame(mut vp, slot, frame)
+}
+
+/// Queues one received frame for its talker, unless its channel is closed.
+pub fn receive_voice(mut vp: VoicePlayout, frame: client_core.VoipFrame) {
+    if (frame.squad && !vp.routes.squad) || (!frame.squad && !vp.routes.near) {
+        return
     }
+    let pkt_len: u64 = int.widen(frame.len)
+    let speaker: u64 = int.widen(frame.speaker_id)
+    if speaker >= game_rules.MAX_PLAYERS
+        || pkt_len == 0u64
+        || pkt_len > client_core.VOIP_FRAME_MAX_BYTES {
+        return
+    }
+    let slot = resolve_speaker_slot(mut vp, frame.speaker_id)
+    queue_live_frame(mut vp, slot, frame)
 }
 
 /// What one talker plays for a block: nothing, a frame that has to be made up, or a received one.
 pub type LiveStep = Quiet | Missing | Arrived(client_core.VoipFrame)
 
 /// Takes the talker's next frame off its queue and readies its decoder for it.
-pub fn next_live_frame(mut vp: VoipPipeline, slot: u64) -> LiveStep {
+pub fn next_live_frame(mut vp: VoicePlayout, slot: u64) -> LiveStep {
     if !vp.live[slot].playing {
         if vp.live[slot].count == 0u64 {
             vp.live[slot].idle += 1u64
@@ -676,20 +699,16 @@ pub fn next_live_frame(mut vp: VoipPipeline, slot: u64) -> LiveStep {
     }
 }
 
-/// Receives the hook's frames, then plays one 20 ms block per talker:
+/// Plays one 20 ms block per talker:
 /// - **Proximity talkers** into `spatial_accum` (3D HRTF + exact L0/AND-mip occlusion; receives A8 reverb).
 /// - **Squad talkers** into `radio_accum` (clear 2D radio mix; no occlusion, no room reverb).
 /// A missing or late frame is concealed; returns the number of received frames played.
-pub fn voip_drain_and_mix(
-    mut vp: VoipPipeline,
-    mut hook: client_core.VoipHookState,
-    mut eng: AudioEngine,
-    world: voxel.World,
-    mats: voxel.MaterialTable,
+pub fn mix_voices(
+    mut vp: VoicePlayout,
+    mut dsp: AudioMixer,
     mut spatial_accum: Bytes,
     mut radio_accum: Bytes,
 ) -> Result[u64, String] {
-    voip_receive(mut vp, mut hook)
     vp.mix_block += 1u64
     let mut mixed: u64 = 0u64
     for slot in 0u64 .. VOIP_MAX_TALKERS {
@@ -732,9 +751,7 @@ pub fn voip_drain_and_mix(
         }
         if play_live_block(
             mut vp,
-            mut eng,
-            world,
-            mats,
+            mut dsp,
             slot,
             frame,
             ready,
@@ -747,7 +764,7 @@ pub fn voip_drain_and_mix(
     Ok(mixed)
 }
 
-fn track_live_floor(mut vp: VoipPipeline, slot: u64) noalloc {
+fn track_live_floor(mut vp: VoicePlayout, slot: u64) noalloc {
     let waiting = vp.live[slot].count
     if vp.live[slot].window == 0u64 || waiting < vp.live[slot].floor {
         vp.live[slot].floor = waiting
@@ -770,7 +787,7 @@ fn pcm_rms(mono: Bytes) -> f32 {
 }
 
 fn decode_live_frame(
-    mut vp: VoipPipeline,
+    mut vp: VoicePlayout,
     slot: u64,
     frame: Option[client_core.VoipFrame],
 ) -> bool {
@@ -796,12 +813,21 @@ fn decode_live_frame(
     true
 }
 
+fn speaker_place(vp: VoicePlayout, speaker: u16) -> Option[SpeakerPlace] noalloc {
+    for place in vp.places {
+        if let Some(p) = place {
+            if p.id == speaker {
+                return place
+            }
+        }
+    }
+    None
+}
+
 /// Mixes one block for a talker, decoding `frame` first unless `decoded` says `dec_pcm_scratch` has it.
 pub fn play_live_block(
-    mut vp: VoipPipeline,
-    mut eng: AudioEngine,
-    world: voxel.World,
-    mats: voxel.MaterialTable,
+    mut vp: VoicePlayout,
+    mut dsp: AudioMixer,
     slot: u64,
     frame: Option[client_core.VoipFrame],
     decoded: bool,
@@ -815,20 +841,16 @@ pub fn play_live_block(
     let squad = vp.live[slot].squad
     let voice_id = VOIP_VOICE_BASE + slot
     if vp.spatial_speaker_ids[slot] != speaker {
-        eng.dsp.heads[voice_id] = new_head()
+        dsp.heads[voice_id] = new_head()
         vp.spatial_speaker_ids[slot] = speaker
     }
-    let listener = eng.dsp.listener_pos
     let spatial = mix_decoded_voice(
-        mut eng.dsp.heads[voice_id],
-        eng.dsp.listener_dir,
+        mut dsp.heads[voice_id],
+        dsp.listener_dir,
         vp.dec_pcm_scratch,
         squad,
-        vp.speaker_positions[int.widen(speaker)],
-        listener,
-        scoped fn(pos: math3d.Vec3) -> AcousticOcclusion {
-            probe_source_occlusion(world, mats, pos, listener)
-        },
+        speaker_place(vp, speaker),
+        dsp.listener_pos,
         mut spatial_accum,
         mut radio_accum,
     )?
@@ -881,9 +903,8 @@ fn mix_decoded_voice(
     direction: math3d.Vec3,
     mono: Bytes,
     squad: bool,
-    position: Option[math3d.Vec3],
+    place: Option[SpeakerPlace],
     listener: math3d.Vec3,
-    occlusion: scoped fn(math3d.Vec3) -> AcousticOcclusion,
     mut spatial: Bytes,
     mut radio: Bytes,
 ) -> Result[bool, String] {
@@ -891,10 +912,10 @@ fn mix_decoded_voice(
         for i in 0u64 .. AUDIO_BLOCK_FRAMES {
             add_panned(mut radio, i, 1.4 * float.widen(read_f32_le(mono, i)), 0.0)
         }
-    } else if let Some(pos) = position {
-        let relative = math3d.vec3.sub(pos, listener)
+    } else if let Some(speaker) = place {
+        let relative = math3d.vec3.sub(speaker.pos_m, listener)
         if near_in_range(relative) {
-            let occ = occlusion(pos)
+            let occ = speaker.path
             let distance = std.float.max(1.5, float.widen(math3d.vec3.length(relative)))
             spatial_mix(
                 mut head,

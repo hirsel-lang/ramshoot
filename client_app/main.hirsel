@@ -375,20 +375,9 @@ fn disable_audio(mut audio: Option[AudioBridge]) waits {
     }
 }
 
-fn desktop_music_notice(
-    mut bridge: AudioBridge,
-    root: Dir,
-    create: scoped fn(
-        take client_audio.MusicPack,
-    ) -> Result[client_audio.MusicBus, client_audio.MusicError],
-) -> String waits {
-    match install_bridge_music(mut bridge.engine, root, create) {
-        Ok(()) => "",
-        Error(_) => "MUSIC UNAVAILABLE",
-    }
-}
-
 fn prepare_audio(
+    tasks: Tasks,
+    clock: Clock,
     playback: Foreign[miniaudio.Audio],
     opus: Foreign[opus_dnn.Opus],
     stereo_opus: Foreign[opus_native.Opus],
@@ -399,27 +388,33 @@ fn prepare_audio(
     let Some(take bank) = read_sfx_bank(cwd) else {
         return (None, "MUTED (NO SOUND FILES)")
     }
+    let music = if options.headless {
+        None
+    } else {
+        read_music_pack(cwd)
+    }
+    let unread = !options.headless && option.is_none(music)
     let Ok(
-        take opened,
-    ) = open_audio(playback, opus, take bank, options.null_audio, take choices) else {
+        take bridge,
+    ) = open_audio(
+        tasks,
+        clock,
+        playback,
+        opus,
+        stereo_opus,
+        take bank,
+        take music,
+        options.null_audio,
+        take choices,
+    ) else {
         return (None, "MUTED (NO DEVICE)")
     }
-    let mut bridge = take opened
-    let mut notice = if options.headless {
-        ""
+    let notice = if unread || bridge.music_told {
+        "MUSIC UNAVAILABLE"
+    } else if options.null_audio {
+        "MUTED (NULL OUTPUT)"
     } else {
-        desktop_music_notice(
-            mut bridge,
-            cwd,
-            scoped fn(
-                take pack: client_audio.MusicPack,
-            ) -> Result[client_audio.MusicBus, client_audio.MusicError] {
-                client_audio.create_music_bus(stereo_opus, take pack)
-            },
-        )
-    }
-    if options.null_audio && notice == "" {
-        notice = "MUTED (NULL OUTPUT)"
+        ""
     }
     (Some(take bridge), take notice)
 }
@@ -765,19 +760,21 @@ fn adopt_live_view(
     mut gpu: Gpu,
     take incoming: client_core.ClientView,
 ) -> Result[(), String] {
-    if let Error(_) = (bound bytes 0 {
-        fx_observe_events(
-            mut gpu.fx,
-            mut gpu.scene,
-            incoming.audio,
-            0u64,
-            incoming.iv.server_est_tick,
-            incoming.tick_hz,
-            incoming.vm.stance,
-            incoming.input_tick,
-            client_core.shot_witness(incoming).shot_tick,
-        )
-    }) {
+    if let Error(_) = (
+        bound bytes 0 {
+            fx_observe_events(
+                mut gpu.fx,
+                mut gpu.scene,
+                incoming.audio,
+                0u64,
+                incoming.iv.server_est_tick,
+                incoming.tick_hz,
+                incoming.vm.stance,
+                incoming.input_tick,
+                client_core.shot_witness(incoming).shot_tick,
+            )
+        }
+    ) {
         return Error("visual event journal exceeded its allocation bound")
     }
     client_core.adopt_client_view(mut shown, take incoming)
@@ -1049,9 +1046,7 @@ fn talkers_mixing(
 ) -> Inline[bool, 6] noalloc {
     let mut mixing: Inline[bool, 6] = [false; 6]
     for i in 0u64 .. client_core.VOIP_TALKER_SLOTS {
-        mixing[
-            i
-        ] = talkers[i].active && client_audio.voip_speaker_heard(bridge.voip, talkers[i].player_id)
+        mixing[i] = talkers[i].active && speaker_heard(bridge.output, talkers[i].player_id)
     }
     mixing
 }
@@ -1133,8 +1128,7 @@ fn shown_audio(
     let seq = shown.view.deploy_seq
     match replace(mut score_deploy_seq, Some(seq)) {
         None => {
-            client_audio.reset_audio_round(mut bridge.game, mut bridge.engine)
-            client_audio.voip_reset_live(mut bridge.voip)
+            client_audio.reset_audio_round(mut bridge.game)
         },
         Some(previous) if previous != seq => {
             client_audio.observe_audio_deploy(mut bridge.game)
@@ -1143,7 +1137,8 @@ fn shown_audio(
     }
     let seconds_left = client_audio.round_score_seconds(shown.view.clock_est, shown.view.tick_hz)
     tick_match_audio(
-        mut bridge,
+        mut bridge.game,
+        bridge.output.orders,
         shown.presented.replica.map,
         shown.view.client_id,
         shown.view.own,
@@ -1231,12 +1226,13 @@ fn run_match(
                 false,
                 now,
             )
-            if client_audio.engine_take_music_failure(mut bridge.engine) {
+            let output = poll_bridge_output(mut bridge)
+            if bridge_music_failed(mut bridge) {
                 let _ = stdout.write(out, MUSIC_FAILURE_NOTICE)
                 let _ = stdout.write(out, "\n")
             }
             match result {
-                Ok(_) => start_primed_bridge(mut bridge),
+                Ok(_) => take output,
                 Error(_) => Error("MUTED (PLAYBACK ERROR)"),
             }
         } else {
@@ -2802,12 +2798,13 @@ fn run_desktop_lobby(
                 hud.talkers_heard = [false; 6]
                 tick_menu_audio_bridge(mut bridge, mode, input.game.settings.volumes, now)
             }
-            lobby.flow.model.audio_underruns = bridge.underruns
+            let output = poll_bridge_output(mut bridge)
+            lobby.flow.model.audio_underruns = bridge.output.report.underruns
             if !bridge_output_live(bridge) {
                 // No block renders, so the last heard talkers would otherwise stay lit.
                 hud.talkers_heard = [false; 6]
             }
-            if client_audio.engine_take_music_failure(mut bridge.engine) {
+            if bridge_music_failed(mut bridge) {
                 lobby.flow.model.audio_notice = MUSIC_FAILURE_NOTICE
             } else {
                 settle_mic_notice(mut lobby.flow.model.audio_notice, bridge)
@@ -2817,7 +2814,7 @@ fn run_desktop_lobby(
                 lobby.flow.model.audio_devices = clone_audio_devices(bridge.devices)
             }
             match result {
-                Ok(()) => start_primed_bridge(mut bridge),
+                Ok(()) => take output,
                 Error(_) => Error("MUTED (PLAYBACK ERROR)"),
             }
         } else {
@@ -3231,6 +3228,8 @@ fn start_client(
         take opened,
         take audio_notice,
     ) = prepare_audio(
+        tasks,
+        clk,
         playback,
         opus,
         stereo_opus,

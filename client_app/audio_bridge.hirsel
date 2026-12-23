@@ -1,8 +1,7 @@
 pub type AudioBridge {
-    playback: miniaudio.Device,
-    engine: client_audio.AudioEngine,
+    output: SoundOutput,
     game: client_audio.GameAudio,
-    voip: client_audio.VoipPipeline,
+    voice: client_audio.VoiceEncoder,
     mic: Option[miniaudio.Device],
     capture: client_audio.VoiceCapture,
     devices: client_hud.AudioDeviceInventory,
@@ -17,11 +16,8 @@ pub type AudioBridge {
     talking_until: u64,
     // When the armed capture last delivered samples, or armed.
     voice_heard_at: u64,
-    output: Bytes,
-    block_offset: u64,
-    underruns: u64,
-    started: bool,
-    frames_played: u64,
+    // The player was told the music is gone.
+    music_told: bool,
 }
 
 /// The output and microphone the player chose, and the host ID of each listed device in the order
@@ -260,53 +256,51 @@ fn endpoint_pick_choice(
     }
 }
 
-/// Where a device of `choice` opens. Null audio has no named devices, so it opens its null
-/// device; `mark_chosen` shows a named choice as unavailable there.
-fn device_target(choice: DeviceChoice, null_audio: bool) -> miniaudio.DeviceTarget {
+/// The host ID a device of `choice` opens by, or None for the system's own. Null audio has no named
+/// devices, so it opens its null device; `mark_chosen` shows a named choice as unavailable there.
+fn device_id(choice: DeviceChoice, null_audio: bool) -> Option[String] {
     match choice {
-        NamedDevice(id, _) if !null_audio => Id(clone(id)),
-        _ => SystemDefault,
+        NamedDevice(id, _) if !null_audio => Some(clone(id)),
+        _ => None,
     }
 }
 
-fn open_playback(
-    grant: Foreign[miniaudio.Audio],
-    desk: AudioDesk,
-) -> Result[miniaudio.Device, miniaudio.Error] waits {
-    miniaudio.open_device_on(
-        grant,
-        Playback,
-        device_target(desk.choices.output, desk.null_audio),
-        client_audio.AUDIO_CHANNELS,
-        client_audio.AUDIO_RING_FRAMES,
-        desk.null_audio,
-    )
-}
-
 fn open_audio(
+    tasks: Tasks,
+    clock: Clock,
     grant: Foreign[miniaudio.Audio],
     opus: Foreign[opus_dnn.Opus],
+    stereo_opus: Foreign[opus_native.Opus],
     take bank: client_audio.SfxBank,
+    take music: Option[client_audio.MusicPack],
     null_audio: bool,
     take choices: AudioChoices,
 ) -> Result[AudioBridge, String] waits {
     let mut desk = new_audio_desk(take choices, null_audio)
     let devices = probe_audio_devices(grant, mut desk)
-    let Ok(take engine) = client_audio.create_audio_engine(take bank) else {
+    let Ok(take voice) = client_audio.create_voice_encoder(opus) else {
+        return Error("could not open the Opus encoder")
+    }
+    let Ok(
+        take output,
+    ) = open_sound_output(
+        tasks,
+        clock,
+        grant,
+        opus,
+        stereo_opus,
+        take bank,
+        take music,
+        device_id(desk.choices.output, null_audio),
+        null_audio,
+    ) else {
         return Error("could not open the playback device")
     }
-    let Ok(take playback) = open_playback(grant, desk) else {
-        return Error("could not open the playback device")
-    }
-    let Ok(take voip) = client_audio.create_voip_pipeline(opus) else {
-        miniaudio.close_device(take playback)
-        return Error("could not open Opus decoders")
-    }
+    let music_told = output.report.music_lost
     Ok(AudioBridge(
-        playback: take playback,
-        engine: take engine,
+        output: take output,
         game: client_audio.new_game_audio(),
-        voip: take voip,
+        voice: take voice,
         mic: None,
         capture: client_audio.new_voice_capture(),
         devices: take devices,
@@ -318,11 +312,7 @@ fn open_audio(
         mic_tried_at: 0u64,
         talking_until: 0u64,
         voice_heard_at: 0u64,
-        output: client_audio.alloc_zero_bytes(client_audio.STEREO_BLOCK_BYTES),
-        block_offset: client_audio.AUDIO_BLOCK_FRAMES,
-        underruns: 0u64,
-        started: false,
-        frames_played: 0u64,
+        music_told: music_told,
     ))
 }
 
@@ -333,10 +323,10 @@ pub fn bridge_output_live(bridge: AudioBridge) -> bool noalloc {
     status == EndpointSystem || status == EndpointReady
 }
 
-/// Whether the playback ring takes PCM this tick: a live output that is priming or streaming,
-/// never one the host reports lost.
-fn bridge_output_mixing(bridge: AudioBridge) -> bool {
-    bridge_output_live(bridge) && miniaudio.device_state(bridge.playback) != Lost
+/// Whether the chosen output is playing, or about to.
+fn bridge_output_mixing(bridge: AudioBridge) -> bool noalloc {
+    let state = bridge.output.report.state
+    bridge_output_live(bridge) && (state == Playing || state == Opening)
 }
 
 /// Whether the menu's copy of the devices is behind the bridge's: a status, a listing or its order
@@ -357,25 +347,10 @@ pub fn audio_devices_moved(
         || shown.capture.twins != live.capture.twins
 }
 
-/// Opens the chosen output afresh, after the choice changed or the chosen device came back. The
-/// next `start_primed_bridge` primes and starts it.
-fn reopen_bridge_output(mut bridge: AudioBridge, grant: Foreign[miniaudio.Audio]) waits {
-    if bridge.started {
-        let _ = miniaudio.stop_device(mut bridge.playback)
-        bridge.started = false
-    }
-    match open_playback(grant, bridge.desk) {
-        Ok(take device) => {
-            let old = replace(mut bridge.playback, take device)
-            miniaudio.close_device(take old)
-        },
-        Error(_) => {
-            bridge.devices.playback.status = EndpointUnavailable
-        },
-    }
-    bridge.frames_played = 0u64
-    bridge.block_offset = client_audio.AUDIO_BLOCK_FRAMES
-    bridge.underruns = 0u64
+/// Opens the chosen output afresh, after the choice changed or the chosen device came back.
+fn reopen_bridge_output(mut bridge: AudioBridge) waits {
+    let device = device_id(bridge.desk.choices.output, bridge.null_audio)
+    reopen_sound_output(mut bridge.output, take device)
 }
 
 /// Whether two choices name the same device: both the system default, or one host ID.
@@ -408,7 +383,7 @@ fn reprobe_bridge_devices(
     bridge.devices = probe_audio_devices(grant, mut bridge.desk)
     let now_out = bridge.devices.playback.status
     if reopen_output || (now_out == EndpointReady && was_out != EndpointReady) {
-        reopen_bridge_output(mut bridge, grant)
+        reopen_bridge_output(mut bridge)
     } else if was_out == EndpointLost && now_out == EndpointNotConnected {
         bridge.devices.playback.status = EndpointLost
     }
@@ -471,7 +446,11 @@ fn read_sfx_bank(root: Dir) -> Option[client_audio.SfxBank] waits {
     client_audio.parse_sfx_bank(take pcm)
 }
 
-fn read_desktop_music_pack(assets: Dir) -> Option[client_audio.MusicPack] waits {
+/// The soundtrack under the repository or installed game directory `root`.
+fn read_music_pack(root: Dir) -> Option[client_audio.MusicPack] waits {
+    let Ok(take assets) = host.open_dir(root, "assets") else {
+        return None
+    }
     let mut contents: Bytes = list.new()
     let Ok(
         (),
@@ -489,67 +468,51 @@ fn read_desktop_music_pack(assets: Dir) -> Option[client_audio.MusicPack] waits 
     }
 }
 
-/// Open the asset pack with the repository or installed game directory grant.
-/// The desktop composition root supplies the stereo Opus constructor and its Foreign grant.
-pub fn install_bridge_music(
-    mut engine: client_audio.AudioEngine,
-    root: Dir,
-    create: scoped fn(
-        take client_audio.MusicPack,
-    ) -> Result[client_audio.MusicBus, client_audio.MusicError],
-) -> Result[(), String] waits {
-    let Ok(take assets) = host.open_dir(root, "assets") else {
-        return Error("Could not open the music assets directory")
-    }
-    let Some(take pack) = read_desktop_music_pack(assets) else {
-        return Error("Could not read the stereo Opus music pack")
-    }
-    let Ok(take bus) = create(take pack) else {
-        return Error("Could not initialize the stereo Opus music decoders")
-    }
-    client_audio.engine_install_music(mut engine, take bus)
-    client_audio.engine_set_music_background(mut engine, Some(MusicChillLobby))
-    Ok(())
-}
-
-/// Starts a primed output and watches a streaming one. A chosen output that is missing when it
-/// starts, or is unplugged while it plays, stops and stays chosen: the menu says so and nothing
-/// else plays in its place. Only the system output failing mutes the bridge.
-fn start_primed_bridge(mut bridge: AudioBridge) -> Result[(), String] waits {
-    let named = bridge.devices.playback.status != EndpointSystem
-    if bridge.started {
-        if named && miniaudio.device_state(bridge.playback) == Lost {
-            let _ = miniaudio.stop_device(mut bridge.playback)
-            bridge.started = false
-            bridge.devices.playback.status = EndpointLost
-        }
-        return Ok(())
+/// Takes what the sound task last reported. A chosen output that is missing when it starts, or is
+/// unplugged while it plays, stays chosen: the menu says so and nothing else plays in its place.
+/// Only the mix failing, or the system output failing to start, mutes the bridge.
+fn poll_bridge_output(mut bridge: AudioBridge) -> Result[(), String] {
+    poll_sound_output(mut bridge.output)
+    let state = bridge.output.report.state
+    if state == Broken {
+        return Error("MUTED (PLAYBACK ERROR)")
     }
     if !bridge_output_live(bridge) {
         return Ok(())
     }
-    match miniaudio.start_device(mut bridge.playback) {
-        Ok(()) => {
-            bridge.started = true
-        },
-        Error(Unknown(-6)) if named => {
-            bridge.devices.playback.status = EndpointNotConnected
-        },
-        Error(_) if named => {
+    let named = bridge.devices.playback.status != EndpointSystem
+    match state {
+        Unopened => {
             bridge.devices.playback.status = EndpointUnavailable
         },
-        Error(_) => return Error("MUTED (DEVICE ERROR)"),
+        Missing if named => {
+            bridge.devices.playback.status = EndpointNotConnected
+        },
+        Failed if named => {
+            bridge.devices.playback.status = EndpointUnavailable
+        },
+        Lost if named => {
+            bridge.devices.playback.status = EndpointLost
+        },
+        Missing | Failed => return Error("MUTED (DEVICE ERROR)"),
+        _ => {},
     }
     Ok(())
 }
 
+/// Whether the music failed since this last said so.
+fn bridge_music_failed(mut bridge: AudioBridge) -> bool noalloc {
+    let news = bridge.output.report.music_lost && !bridge.music_told
+    bridge.music_told = bridge.music_told || news
+    news
+}
+
 pub fn close_audio_bridge(take bridge: AudioBridge) waits {
-    let AudioBridge(playback: take playback, voip: take voip, mic: take mic, ..) = take bridge
+    let AudioBridge(output: take output, mic: take mic, ..) = take bridge
     if let Some(take device) = take mic {
         miniaudio.close_device(take device)
     }
-    client_audio.destroy_voip_pipeline(take voip)
-    miniaudio.close_device(take playback)
+    close_sound_output(take output)
 }
 
 const MIC_FAILURE_NOTICE: String = "MIC UNAVAILABLE (CAPTURE ERROR)"
@@ -598,7 +561,10 @@ fn open_bridge_mic(mut bridge: AudioBridge, audio: Foreign[miniaudio.Audio]) wai
     match miniaudio.open_device_on(
         audio,
         Capture,
-        device_target(bridge.desk.choices.input, bridge.null_audio),
+        match device_id(bridge.desk.choices.input, bridge.null_audio) {
+            Some(take id) => Id(take id),
+            None => SystemDefault,
+        },
         1u64,
         client_audio.MIC_RING_FRAMES,
         bridge.null_audio,
@@ -684,7 +650,7 @@ fn ensure_bridge_mic_started(mut bridge: AudioBridge, audio: Foreign[miniaudio.A
 
 fn queue_bridge_voice(
     mut capture: client_audio.VoiceCapture,
-    mut voip: client_audio.VoipPipeline,
+    mut voice: client_audio.VoiceEncoder,
     requests: Sender[SessionRequest],
     settings: client_core.MicSettings,
     ptt: bool,
@@ -694,7 +660,7 @@ fn queue_bridge_voice(
     let work = bound bytes 0 {
         client_audio.pump_voice_capture(
             mut capture,
-            mut voip,
+            mut voice,
             settings,
             ptt,
             squad,
@@ -713,7 +679,7 @@ fn queue_bridge_voice(
 
 fn pump_bridge_voice(
     mut capture: client_audio.VoiceCapture,
-    mut voip: client_audio.VoipPipeline,
+    mut voice: client_audio.VoiceEncoder,
     mut talking_until: u64,
     mut heard_at: u64,
     mut mic_failed: bool,
@@ -740,7 +706,7 @@ fn pump_bridge_voice(
     let settings = input.settings.mic
     let ptt = client_core.input_ptt(input)
     let (armed, samples) = (capture.armed, capture.samples)
-    let queued = queue_bridge_voice(mut capture, mut voip, requests, settings, ptt, squad, read)
+    let queued = queue_bridge_voice(mut capture, mut voice, requests, settings, ptt, squad, read)
     if (capture.armed && !armed) || capture.samples != samples {
         heard_at = now
     }
@@ -799,7 +765,7 @@ fn tick_bridge_voice(
     if let Some(mut device) = bridge.mic {
         pump_bridge_voice(
             mut bridge.capture,
-            mut bridge.voip,
+            mut bridge.voice,
             mut bridge.talking_until,
             mut bridge.voice_heard_at,
             mut bridge.mic_failed,
@@ -820,162 +786,56 @@ fn tick_bridge_voice(
 
 const MUSIC_FAILURE_NOTICE: String = "MUSIC MUTED (SOUNDTRACK DECODE ERROR)"
 
-fn bridge_refill(mut bridge: AudioBridge) -> Result[u64, String] {
-    let Ok(stats) = miniaudio.device_stats(bridge.playback) else {
-        return Error("Could not read playback device status")
-    }
-    bridge.underruns = stats.playback_underruns
-    Ok(client_audio.playback_refill_frames(
-        bridge.frames_played,
-        stats.callback_frames_total,
-        stats.playback_underruns,
-    ))
-}
-
-/// Frames the output wants this tick. An output that is missing or unplugged wants none and drops
-/// its part-written block, so the tick still observes the game but pushes nothing.
-fn bridge_tick_refill(mut bridge: AudioBridge) -> Result[u64, String] {
-    if !bridge_output_mixing(bridge) {
-        bridge.block_offset = client_audio.AUDIO_BLOCK_FRAMES
-        return Ok(0u64)
-    }
-    bridge_refill(mut bridge)
-}
-
-fn bridge_can_mix(bridge: AudioBridge, refill: u64) -> bool noalloc {
-    refill >= client_audio.AUDIO_BLOCK_FRAMES
-        || bridge.block_offset < client_audio.AUDIO_BLOCK_FRAMES
-}
-
-fn write_bridge_block(mut bridge: AudioBridge) -> Result[u64, String] {
-    let pcm = list.slice(bridge.output, bridge.block_offset * 8u64, client_audio.STEREO_BLOCK_BYTES)
-    let Ok(frames) = miniaudio.push_playback(mut bridge.playback, pcm) else {
-        return Error("Could not queue the HDR audio block")
-    }
-    bridge.frames_played += frames
-    bridge.block_offset += frames
-    Ok(frames)
-}
-
-fn pump_bridge_blocks(
-    mut bridge: AudioBridge,
-    refill: u64,
-    render: scoped fn(mut AudioBridge) -> Result[(), String],
-) -> Result[(), String] {
-    let mut remaining = refill
-    while bridge_can_mix(bridge, remaining) {
-        if bridge.block_offset == client_audio.AUDIO_BLOCK_FRAMES {
-            render(mut bridge)?
-            bridge.block_offset = 0u64
-        }
-        let written = write_bridge_block(mut bridge)?
-        if bridge.block_offset < client_audio.AUDIO_BLOCK_FRAMES {
-            break
-        }
-        remaining -= order.min(remaining, written)
-    }
-    Ok(())
-}
-
 pub fn tick_menu_audio_bridge(
     mut bridge: AudioBridge,
     mode: client_audio.AudioMode,
     volumes: client_core.MixerVolumes,
-    _now: u64,
+    now: u64,
 ) -> Result[(), String] {
-    let refill = bridge_tick_refill(mut bridge)?
+    order_menu_audio(mut bridge.game, bridge.output.orders, mode, volumes, now)
+}
+
+fn order_menu_audio(
+    mut game: client_audio.GameAudio,
+    orders: Sender[OutputOrder],
+    mode: client_audio.AudioMode,
+    volumes: client_core.MixerVolumes,
+    now: u64,
+) -> Result[(), String] {
     let work = bound bytes 0 {
-        client_audio.observe_menu_audio(mut bridge.game, mut bridge.engine, mode)
-        pump_bridge_blocks(
-            mut bridge,
-            refill,
-            scoped fn(mut block: AudioBridge) -> Result[(), String] {
-                client_audio.render_menu_audio(
-                    mut block.game,
-                    mut block.engine,
-                    volumes.master,
-                    volumes.music,
-                    mut block.output,
-                )
+        client_audio.observe_menu_audio(
+            mut game,
+            mode,
+            volumes,
+            now,
+            scoped fn(command: client_audio.AudioCommand) -> bool {
+                play_sound(orders, command)
             },
         )
     }
-    match take work {
-        Ok(take result) => take result,
+    match work {
+        Ok(()) => Ok(()),
         Error(_) => Error("Menu audio exceeded its zero-byte budget"),
     }
 }
 
-fn bridge_match_tick(
-    mut bridge: AudioBridge,
-    map: conquest_map.GeneratedMap,
-    client_id: u16,
+fn camera_listener(
     own: client_core.PredictedFrame,
-    vm: client_core.HudViewModel,
-    iv: client_core.InterpView,
-    mut events: client_core.AudioEventRing,
-    mut voip: client_core.VoipHookState,
     cam: client_render.CameraParams,
-    mode: client_audio.AudioMode,
-    volumes: client_core.MixerVolumes,
-    now: u64,
-    seconds_left: u64,
-    refill: u64,
-) -> Result[(), String] {
+) -> client_audio.AudioListener noalloc {
     let vel = own.capsule.velocity
-    let listener = client_audio.AudioListener(
+    client_audio.AudioListener(
         pos_m: cam.pos_m,
         yaw_rad: cam.yaw_rad,
         pitch_rad: cam.pitch_rad,
         vel_mps: math3d.vec3.new(vel.x, vel.y, vel.z),
     )
-    client_audio.observe_match_audio(
-        mut bridge.game,
-        mut bridge.engine,
-        map,
-        client_id,
-        vm,
-        mut events,
-        listener,
-        mode,
-        client_audio.mix_levels(volumes),
-        now,
-        seconds_left,
-    )?
-    client_audio.voip_receive(mut bridge.voip, mut voip)
-    if !bridge_can_mix(bridge, refill) {
-        return Ok(())
-    }
-    client_audio.observe_audio_sources(
-        mut bridge.game,
-        mut bridge.engine,
-        mut bridge.voip,
-        map,
-        iv,
-        now,
-    )?
-    pump_bridge_blocks(
-        mut bridge,
-        refill,
-        scoped fn(mut block: AudioBridge) -> Result[(), String] {
-            client_audio.render_match_audio(
-                mut block.game,
-                mut block.engine,
-                mut block.voip,
-                mut voip,
-                map.world,
-                map.mats,
-                volumes.master,
-                volumes.music,
-                volumes.voice,
-                mut block.output,
-            )
-        },
-    )
 }
 
+/// Tells the sound task what the listener hears now.
 fn tick_match_audio(
-    mut bridge: AudioBridge,
+    mut game: client_audio.GameAudio,
+    orders: Sender[OutputOrder],
     map: conquest_map.GeneratedMap,
     client_id: u16,
     own: client_core.PredictedFrame,
@@ -989,27 +849,27 @@ fn tick_match_audio(
     now: u64,
     seconds_left: u64,
 ) -> Result[(), String] {
-    let refill = bridge_tick_refill(mut bridge)?
     let work = bound bytes 0 {
-        bridge_match_tick(
-            mut bridge,
+        client_audio.observe_match_audio(
+            mut game,
             map,
             client_id,
-            own,
             vm,
             iv,
             mut events,
             mut voip,
-            cam,
+            camera_listener(own, cam),
             mode,
             volumes,
             now,
             seconds_left,
-            refill,
+            scoped fn(command: client_audio.AudioCommand) -> bool {
+                play_sound(orders, command)
+            },
         )
     }
-    match take work {
-        Ok(take result) => take result,
+    match work {
+        Ok(()) => Ok(()),
         Error(_) => Error("Match audio exceeded its zero-byte budget"),
     }
 }

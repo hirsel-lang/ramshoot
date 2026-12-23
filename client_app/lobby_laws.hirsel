@@ -1677,20 +1677,12 @@ fn law_audio_bridge_routes_gunshot_and_blast_without_allocating(
         let Some(take sounds) = read_sfx_bank(root) else {
             return Error("read the shipped sound bank")
         }
-        let mut bridge = open_audio(audio, opus, take sounds, true, system_audio_choices())?
-        // Leave exactly one block free at the refill watermark so output is the event onset.
-        for _ in 0u64 .. 7u64 {
-            bridge.block_offset = 0u64
-            require(
-                write_bridge_block(mut bridge)? == client_audio.AUDIO_BLOCK_FRAMES,
-                "null playback did not accept the priming block",
-            )?
-        }
-        let before = bridge.frames_played
+        let mut ear = open_law_ear(opus, take sounds, 0u64)?
         game.shown.view.audio.slots[game.shown.view.audio.head] = Some(tape[i])
         game.shown.view.audio.count = 1u64
-        tick_match_audio(
-            mut bridge,
+        // The first tick hears one block, so its output is the event onset.
+        law_ear_tick(
+            mut ear,
             game.shown.presented.replica.map,
             game.shown.view.client_id,
             game.shown.view.own,
@@ -1701,19 +1693,18 @@ fn law_audio_bridge_routes_gunshot_and_blast_without_allocating(
             camera,
             MatchMusic,
             volumes,
-            i * 20000000u64,
+            1u64,
             600u64,
         )?
         require(
-            game.shown.view.audio.count == 0u64
-                && bridge.frames_played == before + client_audio.AUDIO_BLOCK_FRAMES,
-            "the native tick must drain the cue and render one block",
+            game.shown.view.audio.count == 0u64 && ear.blocks == 1u64,
+            "the tick must drain the cue and render one block",
         )?
         let mut left: f64 = 0.0
         let mut right: f64 = 0.0
         for frame in 0u64 .. client_audio.AUDIO_BLOCK_FRAMES {
-            let l = float.widen(client_audio.read_f32_le(bridge.output, frame * 2u64))
-            let r = float.widen(client_audio.read_f32_le(bridge.output, frame * 2u64 + 1u64))
+            let l = float.widen(client_audio.read_f32_le(ear.output, frame * 2u64))
+            let r = float.widen(client_audio.read_f32_le(ear.output, frame * 2u64 + 1u64))
             left += l * l
             right += r * r
             assert(float.le(float.abs(l), 0.985f64) && float.le(float.abs(r), 0.985f64))
@@ -1730,11 +1721,10 @@ fn law_audio_bridge_routes_gunshot_and_blast_without_allocating(
                 "the right rifle must favor the right ear",
             )?,
             _ => require(
-                float.lt(bridge.engine.dsp.hdr.music_gain, 1.0),
+                float.lt(ear.player.engine.dsp.hdr.music_gain, 1.0),
                 "the blast must duck the music bus",
             )?,
         }
-        close_audio_bridge(take bridge)
     }
     close_law_match(take game)
     Ok(())
@@ -1977,14 +1967,92 @@ fn law_lobby_wire_decodes_two_tickets_and_measures_udp_rtt(
     law_lobby_deploy_handshake(network, clock, tasks, random, signer)
 }
 
+/// What the null device heard from one run of the sound task's own loop.
+type LawHeard: send {
+    pcm: Bytes,
+    frames: u64,
+    began: u64,
+    stopped: u64,
+    callback_frames: u64,
+    underruns: u64,
+    overruns: u64,
+    period: u64,
+    deepest: u64,
+}
+
+/// The sound task's loop on the null device, kept open afterwards to read what it played.
+fn law_sound_task(
+    audio: Foreign[miniaudio.Audio],
+    opus: Foreign[opus_dnn.Opus],
+    clk: Clock,
+    take orders: Receiver[OutputOrder],
+    take reports: Sender[OutputReport],
+) -> Result[LawHeard, String] waits {
+    let mut player = client_audio.create_audio_player(opus, silent_sfx_bank())?
+    let mut speaker = open_speaker(audio, clk, None, true)
+    let began = host.mono_ns(clk)
+    follow_orders(
+        mut speaker,
+        mut player,
+        silent_report(1u32, Opening, false),
+        audio,
+        clk,
+        true,
+        orders,
+        reports,
+    )
+    let Some(take open) = take speaker else {
+        return Error("the null device closed while it played")
+    }
+    let Speaker(device: mut device, producer: take producer, ..) = take open
+    let Ok(stats) = miniaudio.device_stats(device) else {
+        return Error("could not read the null device")
+    }
+    let stopped = host.mono_ns(clk)
+    let _ = miniaudio.stop_device(mut device)
+    let mut pcm = client_audio.alloc_zero_bytes(DEVICE_RING_FRAMES * 8u64)
+    let Ok(frames) = miniaudio.pull_null_consumed(mut device, mut pcm) else {
+        return Error("could not read PCM consumed by the device callback")
+    }
+    miniaudio.close_device(take device)
+    let mut deepest = 0u64
+    for i in 0u64 .. sound.trace_count(producer) {
+        if let Some(t) = sound.trace(producer, i) {
+            deepest = order.max(deepest, t.block.queue.depth)
+        }
+    }
+    Ok(LawHeard(
+        pcm: take pcm,
+        frames: frames,
+        began: began,
+        stopped: stopped,
+        callback_frames: stats.callback_frames_total,
+        underruns: stats.playback_underruns,
+        overruns: stats.playback_overruns,
+        period: sound.device_clock(producer).period,
+        deepest: deepest,
+    ))
+}
+
+/// bug: the mix waits for the presenter, so a slow frame starves the output.
+/// oracle: the device's own frame counter against the clock, its underrun count, and the PCM its
+///         callback consumed while the presenter was held.
 @test
 fn law_playback_keeps_48k_through_a_100ms_render_stall(
     audio: Foreign[miniaudio.Audio],
     opus: Foreign[opus_dnn.Opus],
+    tasks: Tasks,
     clock: Clock,
     out: Stdout,
 ) -> Result[(), String] waits {
-    let mut bridge = open_audio(audio, opus, silent_sfx_bank(), true, system_audio_choices())?
+    let (
+        take orders,
+        take inbox,
+    ): (Sender[OutputOrder], Receiver[OutputOrder]) = channel.new(OUTPUT_ORDERS)
+    let (
+        take outbox,
+        take reports,
+    ): (Sender[OutputReport], Receiver[OutputReport]) = channel.new(OUTPUT_REPORTS)
     let map = conquest_map.generate_riverfront_map(MAP_SEED)
     let hud = client_core.new_hud_model(
         0u16,
@@ -1994,7 +2062,7 @@ fn law_playback_keeps_48k_through_a_100ms_render_stall(
         map.layout,
     )
     let predictor = client_core.new_movement_predictor(SOLO_HZ, game_rules.CLASS_ASSAULT)
-    let iv = client_core.new_interp_view()
+    let mut game = client_audio.new_game_audio()
     let mut events = client_core.new_audio_event_ring()
     let mut voip = client_core.new_voip_hook_state(0u16)
     let camera = client_render.CameraParams(
@@ -2007,17 +2075,19 @@ fn law_playback_keeps_48k_through_a_100ms_render_stall(
         z_far: 256.0f32,
         cull_widen_rad: 0.20f32,
     )
-    let volumes = client_core.default_mixer_volumes()
-    // The captured-flag chime is the only signal. Prime real playback with the match pump.
+    // The captured-flag chime is the only signal.
+    let mut volumes = client_core.default_mixer_volumes()
+    volumes.ambience = 0u8
     events.slots[0u64] = Some(EvFlagState(true, true, 2u16))
     events.count = 1u64
     tick_match_audio(
-        mut bridge,
+        mut game,
+        orders,
         map,
         0u16,
         predictor.current,
         hud.vm,
-        iv,
+        client_core.new_interp_view(),
         mut events,
         mut voip,
         camera,
@@ -2026,92 +2096,110 @@ fn law_playback_keeps_48k_through_a_100ms_render_stall(
         host.mono_ns(clock),
         600u64,
     )?
-    require(events.count == 0u64, "match pump did not deliver the flag event")?
-    let primed = bridge.frames_played
-    start_primed_bridge(mut bridge)?
-    let Ok(before) = miniaudio.device_stats(bridge.playback) else {
-        return Error("could not read playback before the presenter stall")
+    require(events.count == 0u64, "the match tick did not deliver the flag event")?
+    let take worker = task.spawn(
+        tasks,
+        bytes OUTPUT_TASK_BYTES,
+        audio,
+        opus,
+        clock,
+        take inbox,
+        take outbox,
+        law_sound_task,
+    )
+    let Ok(playing) = channel.receive(reports) else {
+        return Error("the sound task ended before it played")
     }
+    require(playing.state == Playing, "the first scene must start the device")?
     let started = host.mono_ns(clock)
-    // Withhold the presenter and its pump for 100 ms. Only the device callback can advance audio.
+    // Hold the presenter for 100 ms: no scene, no cue, no poll.
     host.sleep_until(clock, started + 100000000u64)
-    let resumed = host.mono_ns(clock)
-    let Ok(during) = miniaudio.device_stats(bridge.playback) else {
-        return Error("could not read playback after the presenter stall")
+    drop(take orders)
+    let Ok(take ended) = task.join(take worker) else {
+        return Error("the sound task failed")
     }
-    let frames = during.callback_frames_total - before.callback_frames_total
-    let expected = (resumed - started) * 48000u64 / 1000000000u64
+    let heard = (take ended)?
+    // The device started between the task's first look at the clock and its first report.
+    let least = (heard.stopped - started) * 48000u64 / 1000000000u64
+    let most = (heard.stopped - heard.began) * 48000u64 / 1000000000u64
     require(
-        frames + 960u64 >= expected && frames <= expected + 960u64,
-        "null device did not consume about 48 kHz while presentation was held",
+        heard.callback_frames + 960u64 >= least
+            && heard.callback_frames
+                <= most
+                    + 960u64, "the device consumed \(heard.callback_frames) frames while presentation was held; 48 kHz is \(least) to \(most)",
     )?
     require(
-        during.playback_underruns == 0u64 && during.playback_overruns == 0u64,
-        "the device ran out of primed audio during the presenter stall",
+        heard.underruns == 0u64 && heard.overruns == 0u64,
+        "the output ran dry while the presenter was held",
     )?
-    tick_match_audio(
-        mut bridge,
-        map,
-        0u16,
-        predictor.current,
-        hud.vm,
-        iv,
-        mut events,
-        mut voip,
-        camera,
-        MatchMusic,
-        volumes,
-        resumed,
-        600u64,
-    )?
-    require(bridge.frames_played > primed, "the resumed match pump did not refill the device")?
-    let Ok(()) = miniaudio.stop_device(mut bridge.playback) else {
-        return Error("could not stop the null playback device")
-    }
-    let mut consumed = client_audio.alloc_zero_bytes(client_audio.AUDIO_RING_FRAMES * 8u64)
-    let Ok(observed) = miniaudio.pull_null_consumed(mut bridge.playback, mut consumed) else {
-        return Error("could not read PCM consumed by the device callback")
-    }
-    close_audio_bridge(take bridge)
-    require(observed >= 3840u64, "the null device captured fewer than four 20 ms blocks")?
-    for block in 0u64 .. 4u64 {
+    let mut onset: Option[u64] = None
+    let mut silent = false
+    for block in 0u64 .. order.min(5u64, heard.frames / 960u64) {
         let start = block * 7680u64
-        let rms = client_audio.stereo_rms(list.slice(consumed, start, start + 7680u64), 960u64)
-        require(float.gt(rms, 0.001), "the flag chime went silent during the presenter stall")?
+        let rms = client_audio.stereo_rms(list.slice(heard.pcm, start, start + 7680u64), 960u64)
+        let loud = float.gt(rms, 0.001)
+        if loud && option.is_none(onset) {
+            onset = Some(block)
+        }
+        silent = silent || (option.is_some(onset) && !loud)
     }
-    let mut line = string.from("NULL_PLAYBACK_STALL callback_frames=")
-    string.push(mut line, "\(frames)")
-    string.push(mut line, " underruns=")
-    string.push(mut line, "\(during.playback_underruns)")
-    string.push(mut line, " captured_frames=")
-    string.push(mut line, "\(observed)")
-    string.push(mut line, "\n")
-    let _ = stdout.write(out, line)
+    require(
+        heard.frames >= 3840u64
+            && !silent
+            && option.unwrap_or(onset, 5u64)
+                <= 1u64, "the flag chime must sound at once and last through the presenter stall: \(heard.frames) frames, onset block \(option.unwrap_or(onset, 99u64)), a gap \(silent), queue \(heard.deepest)",
+    )?
+    let _ = stdout.write(
+        out, "NULL_PLAYBACK_STALL callback_frames=\(heard.callback_frames) underruns=\(heard.underruns) captured_frames=\(heard.frames) period=\(heard.period) deepest_queue=\(heard.deepest)\n",
+    )
     Ok(())
 }
 
+/// bug: a game directory without music mutes every other sound, or says nothing about it.
+/// oracle: the notice the player reads, and the output playing all the same.
 @test
 fn law_missing_music_leaves_audio_bridge_running(
+    tasks: Tasks,
+    clk: Clock,
     audio: Foreign[miniaudio.Audio],
     opus: Foreign[opus_dnn.Opus],
+    stereo: Foreign[opus_native.Opus],
     cwd: Dir,
 ) -> Result[(), String] waits {
-    let mut bridge = open_audio(audio, opus, silent_sfx_bank(), true, system_audio_choices())?
-    let decoder = scoped fn(
-        take _pack: client_audio.MusicPack,
-    ) -> Result[client_audio.MusicBus, client_audio.MusicError] {
-        fail("Missing music must not reach the decoder")
+    install_silent_sfx(cwd)?
+    let mut options = law_options()
+    options.headless = false
+    options.null_audio = true
+    let (
+        take opened,
+        take notice,
+    ) = prepare_audio(tasks, clk, audio, opus, stereo, cwd, options, system_audio_choices())
+    require(notice == "MUSIC UNAVAILABLE", "missing music must be named")?
+    let Some(take running) = take opened else {
+        return Error("missing music must not mute the game")
     }
-    assert(desktop_music_notice(mut bridge, cwd, decoder) == "MUSIC UNAVAILABLE")
-    let Ok(()) = host.mkdir(cwd, "assets") else {
-        return Error("Could not create the fixture's assets directory")
-    }
-    let notice = desktop_music_notice(mut bridge, cwd, decoder)
-    assert(notice == "MUSIC UNAVAILABLE")
+    let mut bridge = take running
     tick_menu_audio_bridge(mut bridge, LobbyMusic, client_core.default_mixer_volumes(), 0u64)?
-    assert(bridge.frames_played >= client_audio.AUDIO_SAMPLE_RATE / 10u64)
+    law_await_output(mut bridge, clk, Playing)?
+    require(!bridge_music_failed(mut bridge), "music missing at the start is not a later failure")?
     close_audio_bridge(take bridge)
     Ok(())
+}
+
+/// The soundtrack straight from the assets directory a law is granted.
+fn read_law_soundtrack(assets: Dir) -> Option[client_audio.MusicPack] waits {
+    let mut contents: Bytes = list.new()
+    let Ok(
+        (),
+    ) = std.file.read_bounded(
+        assets,
+        mut contents,
+        client_audio.MUSIC_PACK_NAME,
+        client_audio.MUSIC_PACK_MAX_BYTES,
+    ) else {
+        return None
+    }
+    result.ok(client_audio.parse_music_pack(take contents))
 }
 
 /// bug: a Music level set on the settings page never reaches the music bus (a second copy of the
@@ -2119,20 +2207,19 @@ fn law_missing_music_leaves_audio_bridge_running(
 /// oracle: the bus gain is the level as a fraction of full scale, 25 % -> 0.25.
 @test
 fn law_settings_music_level_sets_the_music_bus_gain(
-    audio: Foreign[miniaudio.Audio],
     opus: Foreign[opus_dnn.Opus],
     stereo: Foreign[opus_native.Opus],
     assets: Dir,
 ) -> Result[(), String] waits {
-    let mut bridge = open_audio(audio, opus, silent_sfx_bank(), true, system_audio_choices())?
-    let pack = match read_desktop_music_pack(assets) {
+    let mut ear = open_law_ear(opus, silent_sfx_bank(), 0u64)?
+    let pack = match read_law_soundtrack(assets) {
         Some(take decoded) => take decoded,
         None => return Error("read the law soundtrack"),
     }
     let Ok(take music) = client_audio.create_music_bus(stereo, take pack) else {
         return Error("open the law soundtrack")
     }
-    client_audio.engine_install_music(mut bridge.engine, take music)
+    client_audio.engine_install_music(mut ear.player.engine, take music)
     let mut model = law_poster_model(false)?
     let mut ui = client_hud.new_lobby_overlay()
     let mut screen: client_hud.LobbyScreen = Lobby(Servers)
@@ -2157,12 +2244,12 @@ fn law_settings_music_level_sets_the_music_bus_gain(
         return Error("A Music click must deliver a settings edit")
     }
     require(client_core.edit_settings(mut model.desktop_settings, edit), "Music edit refused")?
-    tick_menu_audio_bridge(mut bridge, LobbyMusic, model.desktop_settings.volumes, 0u64)?
-    let Some(gain) = client_audio.engine_music_volume(bridge.engine) else {
+    order_menu_audio(mut ear.game, ear.orders, LobbyMusic, model.desktop_settings.volumes, 0u64)?
+    law_ear_hear(mut ear, 1u64)?
+    let Some(gain) = client_audio.engine_music_volume(ear.player.engine) else {
         return Error("the soundtrack left the engine")
     }
     require(float.eq(gain, 0.25f32), "the music bus gain must follow the Music level")?
-    close_audio_bridge(take bridge)
     Ok(())
 }
 
@@ -2176,8 +2263,11 @@ fn law_settings_music_level_sets_the_music_bus_gain(
 ///         rows as a player presses them.
 @test
 fn law_audio_device_enumeration_wires_into_bridge_and_settings(
+    tasks: Tasks,
+    clk: Clock,
     audio: Foreign[miniaudio.Audio],
     opus: Foreign[opus_dnn.Opus],
+    stereo: Foreign[opus_native.Opus],
 ) -> Result[(), String] waits {
     let Ok(avail) = miniaudio.backend_availability(audio) else {
         return Error("miniaudio.backend_availability must succeed in headless environments")
@@ -2250,20 +2340,23 @@ fn law_audio_device_enumeration_wires_into_bridge_and_settings(
         "null audio cannot open a chosen device",
     )?
 
-    // A chosen output that cannot open plays nothing: no default device starts in its place.
+    // A chosen output that is not there stays chosen and silent: nothing reads it as playing.
     let mut bridge = open_audio(
+        tasks,
+        clk,
         audio,
         opus,
+        stereo,
         silent_sfx_bank(),
+        None,
         true,
         AudioChoices(output: NamedDevice("usb-gone", "Old DAC"), input: SystemDevice),
     )?
-    require(!bridge_output_live(bridge), "an unavailable chosen output must not be live")?
     tick_menu_audio_bridge(mut bridge, LobbyMusic, client_core.default_mixer_volumes(), 0u64)?
-    start_primed_bridge(mut bridge)?
+    law_await_output(mut bridge, clk, Playing)?
     require(
-        !bridge.started && bridge.frames_played == 0u64,
-        "an unavailable chosen output must not start or take PCM",
+        !bridge_output_live(bridge) && !bridge_output_mixing(bridge),
+        "an unavailable chosen output must not be live",
     )?
     close_audio_bridge(take bridge)
 

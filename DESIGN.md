@@ -179,8 +179,15 @@ with `hirsel.ai/gfx`.
 remote scene, and maintains the HUD model. `client_hud` uses `ui_im@1` to build the minimap,
 scoreboard, and in-match overlays.
 
-`client_audio` uses the `miniaudio@1` SPSC playback ring on PipeWire and CoreAudio.
-It mixes 48 kHz stereo SFX with HRTF, exact `L0`/AND-mip occlusion, and `A8` listener reverb.
+The game's sound runs in its own task (`client_app/audio_output.hirsel`), which alone owns the mix,
+the voice and music decoders, and the `miniaudio@1` output on PipeWire or CoreAudio. Each frame the
+presenter sends it a scene, cues, and received voice over a bounded queue; a late frame leaves the
+last scene playing instead of starving the output. The `sound` producer paces the device queue: it
+starts at four device periods, grows by one after an underrun and shrinks again while playback stays
+clean.
+
+`client_audio` mixes 48 kHz stereo SFX with HRTF, exact `L0`/AND-mip occlusion, and `A8` listener
+reverb. The presenter probes the world, so the sound task never reads the map.
 `opus_dnn@1` encodes 20 ms mono VoIP frames at a configured 32 kb/s and decodes them with LACE.
 The squad and nearby channels have separate encoders, so squad speech leaves no trace in what
 bystanders hear. The client mixes squad voice as dry radio and spatializes nearby voice out to 35 m.

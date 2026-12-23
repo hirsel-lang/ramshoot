@@ -1,0 +1,132 @@
+/// Where the listener is and the room around them.
+pub type SceneListener: send + cross {
+    pos_m: math3d.Vec3,
+    direction: math3d.Vec3,
+    vel_mps: math3d.Vec3,
+    room: ReverbEnvironment,
+}
+
+/// Everything lasting the listener hears. Each one replaces the last, so losing one costs only its
+/// age.
+pub type AudioScene: send + cross {
+    // None in the menus: the battlefield falls silent where the listener last stood.
+    listener: Option[SceneListener],
+    duck: SceneDuck,
+    ambience: Option[AmbienceSetting],
+    background: Option[MusicState],
+    volumes: client_core.MixerVolumes,
+    vehicles: Inline[Option[HeardVehicle], 8],
+    routes: VoiceRoutes,
+    speakers: Inline[Option[SpeakerPlace], 6],
+    // A new round forgets the last one's talkers and musical cue.
+    round: u32,
+}
+
+/// What the presenter tells the sound task. Order matters: a cue is placed by the scene before it.
+pub type AudioCommand: send + cross =
+    Scene(AudioScene)
+    | Cue(SfxEvent, AcousticOcclusion)
+    | Score(ScoreCue)
+    | Voice(client_core.VoipFrame)
+
+/// The whole game mix, owned by the sound task: no world, no clock, no device.
+pub type AudioPlayer {
+    engine: AudioEngine,
+    voice: VoicePlayout,
+    round: u32,
+    volumes: client_core.MixerVolumes,
+    stereo: Bytes,
+    radio: Bytes,
+}
+
+pub fn create_audio_player(
+    opus: Foreign[opus_dnn.Opus],
+    take bank: SfxBank,
+) -> Result[AudioPlayer, String] {
+    let Ok(take engine) = create_audio_engine(take bank) else {
+        return Error("Could not create the audio engine")
+    }
+    let Ok(take voice) = create_voice_playout(opus) else {
+        return Error("Could not create the voice decoders")
+    }
+    Ok(AudioPlayer(
+        engine: take engine,
+        voice: take voice,
+        round: 0u32,
+        volumes: client_core.default_mixer_volumes(),
+        stereo: alloc_zero_bytes(STEREO_BLOCK_BYTES),
+        radio: alloc_zero_bytes(STEREO_BLOCK_BYTES),
+    ))
+}
+
+pub fn player_apply(mut player: AudioPlayer, command: AudioCommand) -> Result[(), String] {
+    match command {
+        Scene(scene) => apply_scene(mut player, scene),
+        // A cue the full mixer turns away is counted there.
+        Cue(event, path) => {
+            let _ = mixer_queue_cue(mut player.engine.dsp, event, path)
+            Ok(())
+        },
+        Score(cue) => {
+            if let Some(mut bus) = player.engine.music {
+                music_queue_score(mut bus.program, cue)
+            }
+            Ok(())
+        },
+        Voice(frame) => {
+            receive_voice(mut player.voice, frame)
+            Ok(())
+        },
+    }
+}
+
+fn apply_scene(mut player: AudioPlayer, scene: AudioScene) -> Result[(), String] {
+    let new_round = scene.round != player.round
+    player.round = scene.round
+    player.volumes = scene.volumes
+    if new_round {
+        reset_live_voices(mut player.voice)
+    }
+    set_voice_routes(mut player.voice, scene.routes)
+    player.voice.places = scene.speakers
+    mixer_set_levels(mut player.engine.dsp, mix_levels(scene.volumes))
+    mixer_set_scene(mut player.engine.dsp, scene.duck)
+    mixer_set_ambience(mut player.engine.dsp, scene.ambience)
+    if let Some(l) = scene.listener {
+        if let Error(
+            _,
+        ) = mixer_update_listener(mut player.engine.dsp, l.pos_m, l.direction, l.vel_mps, l.room) {
+            return Error("Could not update the HDR listener")
+        }
+    }
+    if let Error(_) = mixer_update_vehicles(mut player.engine.dsp, scene.vehicles) {
+        return Error("Could not update vehicle audio")
+    }
+    if let Some(mut bus) = player.engine.music {
+        if new_round || option.is_none(scene.listener) {
+            music_cancel_score(mut bus.program)
+        }
+        music_set_background(mut bus.program, scene.background)
+    }
+    Ok(())
+}
+
+/// Renders the next 20 ms into `output`.
+pub fn player_render(mut player: AudioPlayer, mut output: Bytes) -> Result[(), String] {
+    clear_pcm_bytes(mut player.stereo)
+    clear_pcm_bytes(mut player.radio)
+    let _ = mix_voices(
+        mut player.voice,
+        mut player.engine.dsp,
+        mut player.stereo,
+        mut player.radio,
+    )?
+    let volumes = player.volumes
+    ramp_voice(mut player.engine.dsp.voice_gain, mut player.stereo, mut player.radio, volumes.voice)
+    engine_set_music_volume(mut player.engine, client_core.volume_fraction(volumes.music))
+    if let Error(_) = engine_mix_block(mut player.engine, player.stereo, player.radio, mut output) {
+        return Error("Could not mix the HDR audio block")
+    }
+    ramp_master(mut player.engine.dsp, mut output, volumes.master)
+    Ok(())
+}

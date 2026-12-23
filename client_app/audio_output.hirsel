@@ -1,0 +1,559 @@
+//! The sound task: it alone owns the game's mix, the voice and music decoders and the output
+//! device, so a slow frame never starves the output. The presenter orders it over one channel and
+//! reads back what changed over another.
+/// What the presenter tells the sound task, in order. Dropping the sender closes the output.
+pub type OutputOrder: send =
+    Play(client_audio.AudioCommand)
+    // The device by host ID, or None for the system's own choice.
+    | Open(device: Option[String], generation: u32)
+
+pub type OutputState: key + send + cross =
+// Open, and waiting for its first scene.
+    Opening
+    | Playing
+    // The host could not open the device, no longer has it, or could not start it.
+    | Unopened
+    | Missing
+    | Failed
+    // Unplugged while it played.
+    | Lost
+    // The mix itself failed. The task has ended.
+    | Broken
+
+pub type OutputReport: key + send + cross {
+    // Which `Open` this describes, so a report from before a device change is not taken for one
+    // about the new device.
+    generation: u32,
+    state: OutputState,
+    // Every speaker mixed in the last 120 ms, or `INVALID_PLAYER_ID`.
+    heard: Inline[u16, 6],
+    underruns: u64,
+    music_lost: bool,
+}
+
+/// Everything the sound task starts from.
+pub type OutputJob: send {
+    bank: client_audio.SfxBank,
+    // None plays no music and is not a failure.
+    music: Option[client_audio.MusicPack],
+    // As in `Open`.
+    device: Option[String],
+    null_audio: bool,
+    orders: Receiver[OutputOrder],
+    reports: Sender[OutputReport],
+}
+
+/// A few seconds of cues and voice, so an ordinary stall of the task loses none.
+const OUTPUT_ORDERS: u64 = 256u64
+
+const OUTPUT_REPORTS: u64 = 8u64
+
+const OUTPUT_TASK_BYTES: u64 = 67108864u64
+
+/// The most the task sleeps between looks at the device.
+const OUTPUT_POLL_NS: u64 = 2000000u64
+
+const DEVICE_RING_FRAMES: u64 = 8192u64
+
+/// The period assumed until the device's own is seen.
+const DEVICE_PERIOD_FRAMES: u64 = 480u64
+
+const DEVICE_STATS_BYTES: u64 = 40u64
+
+/// The most quanta one service queues: a full ring.
+const REFILL_QUANTA: u64 = DEVICE_RING_FRAMES / 240u64
+
+/// One open device and the producer that keeps its queue as short as it plays cleanly.
+type Speaker {
+    device: miniaudio.Device,
+    producer: sound.Producer,
+    // The mix, one block played and one ahead: a quantum may straddle them.
+    windows: List[sound.Ready],
+    stats: Bytes,
+    pcm: Bytes,
+    period_seen: u64,
+    period_repeats: u64,
+    started: bool,
+}
+
+fn silent_report(generation: u32, state: OutputState, music_lost: bool) -> OutputReport noalloc {
+    OutputReport(
+        generation: generation,
+        state: state,
+        heard: [game_rules.INVALID_PLAYER_ID; 6],
+        underruns: 0u64,
+        music_lost: music_lost,
+    )
+}
+
+fn mix_format() -> sound.Format noalloc {
+    sound.Format(rate: miniaudio.SAMPLE_RATE, channels: client_audio.AUDIO_CHANNELS)
+}
+
+fn mix_window(first: u64) -> sound.Ready {
+    sound.Ready(
+        slot: 0u64,
+        span: sound.Frames(epoch: 1u64, first: first, count: client_audio.AUDIO_BLOCK_FRAMES),
+        format: mix_format(),
+        offset: 0u64,
+        pcm: client_audio.alloc_zero_bytes(client_audio.STEREO_BLOCK_BYTES),
+    )
+}
+
+/// One stream input carrying the finished mix, started at the frame after the silent windows.
+fn mix_producer(now: u64) -> Result[sound.Producer, sound.Error] {
+    let first = 2u64 * client_audio.AUDIO_BLOCK_FRAMES
+    let plan = sound.prepare(
+        sound.Publication(epoch: 1u64, first: first, generation: 1u64),
+        sound.create_mixer(1u64)?,
+        [sound.Input(format: mix_format(), source: Stream, spatial: false)],
+        8u64,
+        2u64,
+    )?
+    let mut producer = sound.producer(
+        take plan,
+        sound.DeviceClock(
+            epoch: 1u64,
+            route: 1u64,
+            rate: miniaudio.SAMPLE_RATE,
+            period: DEVICE_PERIOD_FRAMES,
+            frames: 0u64,
+            underruns: 0u64,
+            observed_ns: now,
+        ),
+        sound.policy(DEVICE_RING_FRAMES),
+    )?
+    sound.enqueue(mut producer, sound.Event(epoch: 1u64, frame: first, slot: 0u64, action: Start))?
+    Ok(take producer)
+}
+
+fn open_speaker(
+    audio: Foreign[miniaudio.Audio],
+    clock: Clock,
+    take chosen: Option[String],
+    null_audio: bool,
+) -> Option[Speaker] waits {
+    let Ok(take producer) = mix_producer(host.mono_ns(clock)) else {
+        return None
+    }
+    let Ok(take device) = miniaudio.open_device_on(
+        audio,
+        Playback,
+        match take chosen {
+            Some(take id) => Id(take id),
+            None => SystemDefault,
+        },
+        client_audio.AUDIO_CHANNELS,
+        sound.capacity(producer),
+        null_audio,
+    ) else {
+        return None
+    }
+    Some(Speaker(
+        device: take device,
+        producer: take producer,
+        windows: [mix_window(0u64), mix_window(client_audio.AUDIO_BLOCK_FRAMES)],
+        stats: client_audio.alloc_zero_bytes(DEVICE_STATS_BYTES),
+        pcm: client_audio.alloc_zero_bytes(sound.QUANTUM * 8u64),
+        period_seen: 0u64,
+        period_repeats: 0u64,
+        started: false,
+    ))
+}
+
+fn opened_state(speaker: Option[Speaker]) -> OutputState noalloc {
+    if option.is_some(speaker) {
+        Opening
+    } else {
+        Unopened
+    }
+}
+
+fn close_speaker(mut speaker: Option[Speaker]) waits {
+    if let Some(take open) = replace(mut speaker, None) {
+        let Speaker(device: mut device, started: started, ..) = take open
+        if started {
+            let _ = miniaudio.stop_device(mut device)
+        }
+        miniaudio.close_device(take device)
+    }
+}
+
+/// Tells the producer how far the device has played, and what its period looks like.
+fn watch_device(mut s: Speaker, clock: Clock) -> Result[(), OutputState] {
+    if miniaudio.device_state(s.device) == miniaudio.Lost {
+        return Error(Lost)
+    }
+    let Ok(stats) = miniaudio.device_stats_into(s.device, mut s.stats) else {
+        return Error(Broken)
+    }
+    let mut tick = sound.device_clock(s.producer)
+    let played = stats.callback_frames_total - tick.frames
+    if played > 0u64 {
+        if played != s.period_seen {
+            s.period_seen = played
+            s.period_repeats = 0u64
+        }
+        s.period_repeats += 1u64
+        // One look may cover several callbacks, so a longer step counts only once it repeats.
+        if played < tick.period || s.period_repeats >= 3u64 {
+            tick.period = played
+        }
+    }
+    tick.frames = stats.callback_frames_total
+    tick.underruns = stats.playback_underruns
+    tick.observed_ns = host.mono_ns(clock)
+    match sound.observe(mut s.producer, tick) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(Broken),
+    }
+}
+
+/// Mixes the next block once the producer is about to read past the last one, so a cue waits for
+/// at most the block already begun.
+fn mix_ahead(mut s: Speaker, mut player: client_audio.AudioPlayer) -> Result[(), OutputState] {
+    let next = s.windows[1].span
+    let end = next.first + next.count
+    if sound.queue(s.producer).next_frame + sound.QUANTUM <= end {
+        return Ok(())
+    }
+    list.swap(mut s.windows, 0u64, 1u64)
+    s.windows[1].span.first = end
+    match client_audio.player_render(mut player, mut s.windows[1].pcm) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(Broken),
+    }
+}
+
+/// Queues up to `quanta` quanta, stopping once the queue holds what the producer aims for.
+fn refill_speaker(
+    mut s: Speaker,
+    mut player: client_audio.AudioPlayer,
+    clock: Clock,
+    quanta: u64,
+) -> Result[(), OutputState] {
+    for _ in 0u64 .. quanta {
+        let q = sound.queue(s.producer)
+        let owed = sound.device_clock(s.producer).underruns > q.discarded
+        if q.depth >= q.target && !owed {
+            break
+        }
+        let begun = host.mono_ns(clock)
+        mix_ahead(mut s, mut player)?
+        let block = match sound.produce(mut s.producer, s.windows, mut s.pcm) {
+            Ok(Some(block)) => block,
+            Ok(None) => break,
+            Error(_) => return Error(Broken),
+        }
+        let mixed = host.mono_ns(clock)
+        if block.discard {
+            // The frames an underrun skipped: shift the mix along instead of losing them.
+            for i in 0u64 .. 2u64 {
+                s.windows[i].span.first += block.count
+            }
+        } else {
+            let pcm = list.slice(s.pcm, 0u64, block.output_frames * 8u64)
+            match miniaudio.push_playback(mut s.device, pcm) {
+                Ok(n) if n == block.output_frames => {},
+                _ => return Error(Broken),
+            }
+        }
+        sound.record(mut s.producer, block, mixed - begun, host.mono_ns(clock) - mixed)
+    }
+    Ok(())
+}
+
+/// Fills the queue, then starts the device on it.
+fn start_speaker(
+    mut s: Speaker,
+    mut player: client_audio.AudioPlayer,
+    clock: Clock,
+) -> Result[(), OutputState] waits {
+    let primed = bound bytes 0 {
+        refill_speaker(mut s, mut player, clock, REFILL_QUANTA)
+    }
+    match primed {
+        Ok(filled) => filled?,
+        Error(_) => return Error(Broken),
+    }
+    match miniaudio.start_device(mut s.device) {
+        Ok(()) => {
+            s.started = true
+            Ok(())
+        },
+        Error(Unknown(-6)) => Error(Missing),
+        Error(_) => Error(Failed),
+    }
+}
+
+fn service_speaker(
+    mut s: Speaker,
+    mut player: client_audio.AudioPlayer,
+    clock: Clock,
+) -> Result[(), OutputState] {
+    let work = bound bytes 0 {
+        match watch_device(mut s, clock) {
+            Ok(()) => refill_speaker(mut s, mut player, clock, REFILL_QUANTA),
+            Error(state) => Error(state),
+        }
+    }
+    match work {
+        Ok(done) => done,
+        Error(_) => Error(Broken),
+    }
+}
+
+/// When the device needs looking at again.
+fn service_due(s: Speaker) -> u64 noalloc {
+    let c = sound.device_clock(s.producer)
+    c.observed_ns + order.min(OUTPUT_POLL_NS, c.period * 1000000000u64 / c.rate / 4u64)
+}
+
+fn next_order(
+    orders: Receiver[OutputOrder],
+    speaker: Option[Speaker],
+    clock: Clock,
+) -> Result[Option[OutputOrder], ()] waits {
+    if let Some(s) = speaker {
+        if s.started {
+            return match channel.receive_until(orders, At(clock, service_due(s))) {
+                Ok(take order) => Ok(Some(take order)),
+                Error(Empty) => Ok(None),
+                Error(Closed) => Error(()),
+            }
+        }
+    }
+    match channel.receive(orders) {
+        Ok(take order) => Ok(Some(take order)),
+        Error(_) => Error(()),
+    }
+}
+
+/// Runs the sound output until its orders close or its mix fails.
+fn run_sound_output(
+    audio: Foreign[miniaudio.Audio],
+    opus: Foreign[opus_dnn.Opus],
+    stereo_opus: Foreign[opus_native.Opus],
+    clock: Clock,
+    take job: OutputJob,
+) waits {
+    let OutputJob(
+        bank: take bank,
+        music: take music,
+        device: take device,
+        null_audio: null_audio,
+        orders: take orders,
+        reports: take reports,
+    ) = take job
+    let mut now = silent_report(1u32, Broken, false)
+    let Ok(take made) = client_audio.create_audio_player(opus, take bank) else {
+        let _ = channel.try_send(reports, now)
+        return
+    }
+    let mut player = take made
+    if let Some(take pack) = take music {
+        match client_audio.create_music_bus(stereo_opus, take pack) {
+            Ok(take bus) => client_audio.engine_install_music(mut player.engine, take bus),
+            Error(_) => {
+                now.music_lost = true
+            },
+        }
+    }
+    let mut speaker = open_speaker(audio, clock, take device, null_audio)
+    now.state = opened_state(speaker)
+    if result.is_ok(channel.try_send(reports, now)) {
+        follow_orders(mut speaker, mut player, now, audio, clock, null_audio, orders, reports)
+    }
+    close_speaker(mut speaker)
+}
+
+/// Plays what the presenter orders on `speaker` until the orders close or the mix fails.
+fn follow_orders(
+    mut speaker: Option[Speaker],
+    mut player: client_audio.AudioPlayer,
+    first: OutputReport,
+    audio: Foreign[miniaudio.Audio],
+    clock: Clock,
+    null_audio: bool,
+    orders: Receiver[OutputOrder],
+    reports: Sender[OutputReport],
+) waits {
+    let mut now = first
+    let mut told = first
+    let mut scene_seen = false
+    while let Ok(take order) = next_order(orders, speaker, clock) {
+        match take order {
+            Some(Play(command)) => {
+                let scene = match command {
+                    Scene(_) => true,
+                    _ => false,
+                }
+                // With nothing to play on, a cue or a voice heard now must not sound later.
+                if scene || option.is_some(speaker) {
+                    if result.is_err(client_audio.player_apply(mut player, command)) {
+                        now.state = Broken
+                    }
+                }
+                scene_seen = scene_seen || scene
+            },
+            Some(Open(device: take next, generation: generation)) => {
+                close_speaker(mut speaker)
+                speaker = open_speaker(audio, clock, take next, null_audio)
+                now = silent_report(generation, opened_state(speaker), now.music_lost)
+            },
+            None => {},
+        }
+        // A frame's scene and cues arrive together; mix once they have all been applied.
+        if channel.depth(orders) > 0u64 {
+            continue
+        }
+        if let Some(mut s) = speaker {
+            let work = if !s.started {
+                if scene_seen {
+                    start_speaker(mut s, mut player, clock)
+                } else {
+                    Ok(())
+                }
+            } else if host.mono_ns(clock) >= service_due(s) {
+                service_speaker(mut s, mut player, clock)
+            } else {
+                Ok(())
+            }
+            match work {
+                Ok(()) => {
+                    if s.started && now.state == Opening {
+                        now.state = Playing
+                    }
+                    now.heard = client_audio.voice_heard(player.voice)
+                    now.underruns = sound.device_clock(s.producer).underruns
+                },
+                Error(state) => {
+                    now.state = state
+                },
+            }
+        }
+        now.music_lost = now.music_lost || player.engine.music_decode_failed
+        if now.state != Opening && now.state != Playing {
+            now.heard = [game_rules.INVALID_PLAYER_ID; 6]
+            close_speaker(mut speaker)
+        }
+        if now != told && result.is_ok(channel.try_send(reports, now)) {
+            told = now
+        }
+        if now.state == Broken {
+            return
+        }
+    }
+}
+
+/// The presenter's end of the sound task.
+pub type SoundOutput {
+    orders: Sender[OutputOrder],
+    reports: Receiver[OutputReport],
+    worker: Task[()],
+    // The last report about the device open now.
+    report: OutputReport,
+}
+
+/// Starts the sound task and waits until its device is open. An error means it is not, and the
+/// task is gone.
+fn open_sound_output(
+    tasks: Tasks,
+    clock: Clock,
+    audio: Foreign[miniaudio.Audio],
+    opus: Foreign[opus_dnn.Opus],
+    stereo_opus: Foreign[opus_native.Opus],
+    take bank: client_audio.SfxBank,
+    take music: Option[client_audio.MusicPack],
+    take device: Option[String],
+    null_audio: bool,
+) -> Result[SoundOutput, OutputState] waits {
+    let (
+        take orders,
+        take order_inbox,
+    ): (Sender[OutputOrder], Receiver[OutputOrder]) = channel.new(OUTPUT_ORDERS)
+    let (
+        take report_outbox,
+        take reports,
+    ): (Sender[OutputReport], Receiver[OutputReport]) = channel.new(OUTPUT_REPORTS)
+    let take worker = task.spawn(
+        tasks,
+        bytes OUTPUT_TASK_BYTES,
+        audio,
+        opus,
+        stereo_opus,
+        clock,
+        OutputJob(
+            bank: take bank,
+            music: take music,
+            device: take device,
+            null_audio: null_audio,
+            orders: take order_inbox,
+            reports: take report_outbox,
+        ),
+        run_sound_output,
+    )
+    let report = match channel.receive(reports) {
+        Ok(report) => report,
+        Error(_) => silent_report(1u32, Broken, false),
+    }
+    let output = SoundOutput(
+        orders: take orders,
+        reports: take reports,
+        worker: take worker,
+        report: report,
+    )
+    if report.state != Opening {
+        close_sound_output(take output)
+        return Error(report.state)
+    }
+    Ok(take output)
+}
+
+fn close_sound_output(take output: SoundOutput) waits {
+    let SoundOutput(orders: take orders, worker: take worker, ..) = take output
+    drop(take orders)
+    let _ = task.join(take worker)
+}
+
+/// Whether the task took the order. A full queue means it has fallen seconds behind.
+fn play_sound(orders: Sender[OutputOrder], command: client_audio.AudioCommand) -> bool {
+    result.is_ok(channel.try_send(orders, Play(command)))
+}
+
+/// Moves the mix to a device opened afresh.
+fn reopen_sound_output(mut output: SoundOutput, take device: Option[String]) waits {
+    let generation = output.report.generation + 1u32
+    output.report = silent_report(generation, Opening, output.report.music_lost)
+    // A closed queue shows as a broken output at the next poll.
+    let _ = channel.send(output.orders, Open(device: take device, generation: generation))
+}
+
+/// Takes the sound task's newest report about the device open now.
+fn poll_sound_output(mut output: SoundOutput) noalloc {
+    loop {
+        match channel.try_receive(output.reports) {
+            Ok(report) => {
+                if report.generation == output.report.generation {
+                    output.report = report
+                }
+            },
+            Error(Empty) => return,
+            Error(Closed) => {
+                output.report.state = Broken
+                output.report.heard = [game_rules.INVALID_PLAYER_ID; 6]
+                return
+            },
+        }
+    }
+}
+
+/// Whether the sound task mixed this speaker's voice in the last 120 ms.
+fn speaker_heard(output: SoundOutput, speaker: u16) -> bool noalloc {
+    for i in 0u64 .. 6u64 {
+        if output.report.heard[i] == speaker {
+            return speaker != game_rules.INVALID_PLAYER_ID
+        }
+    }
+    false
+}
