@@ -194,6 +194,74 @@ machine:
 Most of the remaining `move_bytes` time comes from the `physics` package's collision and character
 steps.
 
+## Snapshot ranking on 26 December 2026
+
+On Ramshoot `bd5f447`, Hirsel `62bf3efcb4` (`--release`) ran `bench-254` in **242.20 million
+instructions per tick** on one shard, down 17.9% from the 294.85 million measured on 25 December
+with the same workload. The two measurements were taken on the same host a day apart.
+CPU 0 retired 72,698,523,396 user instructions over 300 ticks and 39,289,366 over zero ticks.
+Subtracting startup gave 67.99 million user cycles per tick and 3.56 instructions per cycle.
+
+On eight shards, all 600 ticks matched both columns in `perf/reference/bench-254.digests`.
+The run built 152,400 packets with zero allocation refusals. Three separate runs without
+`--digest` gave the following timings on `bazelbox-03` (i9-13900, CPUs 0–15, Linux 7.0.0-22,
+`powersave`, turbo on). The table gives the median of three rounds and the worst tick across
+all three. Other processes used 1.00–1.01 CPUs after the six retries, above the 0.25 limit.
+The wall times are observations only.
+
+| p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Ticks/s |
+|---:|---:|---:|---:|---:|
+| 5.162 | 5.905 | 6.262 | 7.388 | 190.75 |
+
+The eight-shard profile attributed **21.6% of sampled cycles** to `netcode`'s `sort_ranked`
+and its callees (13.67 of 63.27 billion). That includes 10.2% in the comparison callback
+and 1.5% in the swap callback. Of 1,414 samples, none were lost or unresolved and 48 had
+incomplete stacks. Use the inclusive `sort_ranked` row to follow this cost across compiler
+versions. The earlier 26.6% summed self time in `sift_down_by_index` and the two callbacks.
+This build labels both heap helpers `{helper#70}`, a name it also uses for physics routines.
+
+For each viewer, [netcode's priority scheduler](https://github.com/hirsel-lang/netcode/blob/932da8f3f649810c15f6274d87941b89932d2c66/priority.hirsel#L646-L675)
+sorts the entire aged or accumulator list even when it needs only a prefix. A 1,200-byte
+datagram allows at most 190 scheduled candidates across all tiers. The next experiment in
+`netcode` is to compare a partial sort against the full sort for every prefix length, preserving the
+aged, duel and accumulator order and breaking equal scores by ascending entity ID. The encoder
+can skip a record that overflows and still fit a later one, so the average number packed is
+unsafe as a cutoff.
+
+To reproduce from the repository root, use a scratch checkout. This kit updates only the
+workspace's unrelated `s3` lock entry from 2.0.6 to 2.0.7. Subtract the zero-tick counters
+from the 300-tick counters and divide by 300. Time the eight-shard run separately from the
+digest check and profile.
+
+```sh
+"$HIRSEL" build bench_254 --release -o bench.rel
+for n in 0 300; do
+  taskset -c 0 perf stat -e instructions:u,cycles:u -- ./bench.rel --shards 1 --ticks "$n" >/dev/null
+done
+PYTHONPATH=perf python3 -B - <<'PY'
+from pathlib import Path
+import run
+cmd = ["./bench.rel", "--shards", "8", "--ticks", "600"]
+cpus = run.parse_cpus("0-15")
+spare = iter(range(run.REPEATS))
+ref = run.read_digests(Path("perf/reference/bench-254.digests"))
+for i in range(3):
+    log = Path(f"wall-{i}.log")
+    peak, busy = run.undisturbed("bench-254", lambda: run.execute(cmd, cpus, log), spare)
+    rows, last, totals = run.parse_output(log.read_text(), 600)
+    assert last[600]["state"] == ref[600]["state"]
+    print(run.summarize(rows, totals, peak, busy))
+run.execute([*cmd, "--digest"], cpus, Path("digest.log"))
+_, got, totals = run.parse_output(Path("digest.log").read_text(), 600)
+run.compare_digests("bench-254", ref, got)
+assert totals["packets"] == 152400 and totals["refusals"] == 0
+print(totals)
+PY
+taskset -c 0-15 "$HIRSEL" prof run bench_254 --release --tasks --out bench.hprof -- --shards 8 --ticks 600
+"$HIRSEL" prof top bench.hprof --limit 1024
+"$HIRSEL" prof callees bench.hprof hirsel.ai/netcode@2/priority/sort_ranked --depth 4
+"$HIRSEL" prof callers bench.hprof '{helper#70}' --depth 1
+```
 
 ## Voice
 
