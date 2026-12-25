@@ -77,7 +77,7 @@ with the `VERSION` file inside the installed bundle to skip a current install.
    tag that points elsewhere, writes `SHA256SUMS.txt` over both tarballs and the
    disk image, and creates the release as latest.
 
-`bash deploy/test-release-helpers.sh` checks the qualify matrix guard, the
-publish gate, the fail-fast job matrix with and without macOS, the law run's
-release flags and unstarted-law report, against stub `gh`, `git` and `hirsel`
-commands, without reaching GitHub.
+`bash deploy/test-release-helpers.sh` uses the installed Hirsel CLI to read
+workspace members with `hirsel config export` and verify the qualify matrix.
+It checks the fail-fast matrix with and without macOS and uses stubs for
+publishing and law execution. It needs no package store or GitHub access.

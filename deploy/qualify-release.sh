@@ -43,7 +43,10 @@ workspace_members() {
         select(type == "array" and length > 0 and length == (unique | length) and
                all(.[]; type == "string" and length > 0 and (test("[:\\r\\n]") | not))) |
         .[]
-    '
+    ' || {
+        printf 'Cannot discover a nonempty workspace of distinct member directories in hirsel.hdata\n' >&2
+        return 1
+    }
 }
 
 member_tests() {
@@ -55,25 +58,10 @@ member_tests() {
     "$HIRSEL" test "${args[@]}" "$@"
 }
 
-# Both workflows verify the matrix before setup-hirsel-direct installs Hirsel.
-preinstall_members() {
-    awk '
-        /members:[[:space:]]*\[/ { in_members = 1 }
-        in_members {
-            line = $0
-            while (match(line, /"[^"]+"/)) {
-                print substr(line, RSTART + 1, RLENGTH - 2)
-                line = substr(line, RSTART + RLENGTH)
-            }
-            if ($0 ~ /\]/) exit
-        }
-    ' hirsel.hdata
-}
-
 verify_workflow_matrix() {
     local workflow=${1:-.github/workflows/build-client-artifact.yml}
     local expected_members actual_specs
-    expected_members=$(preinstall_members | LC_ALL=C sort)
+    expected_members=$(workspace_members) || return 1
     actual_specs=$(awk '
         /^[[:space:]]*specs:[[:space:]]*"/ {
             line = $0
@@ -206,12 +194,12 @@ if [[ "${1:-}" == "--list-shards" ]]; then
     exit
 fi
 
+HIRSEL=$(command -v -- "${HIRSEL:-hirsel}")
+
 if [[ "${1:-}" == "--verify-workflow" ]]; then
     verify_workflow_matrix "${2:-.github/workflows/build-client-artifact.yml}"
     exit 0
 fi
-
-HIRSEL=$(command -v -- "${HIRSEL:-hirsel}")
 
 run_member_laws() {
     local spec=$1
@@ -334,10 +322,7 @@ run_member_laws() {
 
 specs=("$@")
 if (( ${#specs[@]} == 0 )); then
-    members=$(workspace_members) || {
-        printf 'Cannot discover a nonempty workspace of distinct member directories in hirsel.hdata\n' >&2
-        exit 1
-    }
+    members=$(workspace_members)
     mapfile -t specs <<< "$members"
 fi
 

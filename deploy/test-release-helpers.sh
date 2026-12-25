@@ -19,12 +19,10 @@ failures=0
 pass() { printf 'ok   %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1" >&2; failures=$((failures + 1)); }
 
-# Run separately with a populated package store. CI checks the other helpers before setup.
+# Only the live test listings require a populated package store.
 if [[ ${1:-} == --workspace ]]; then
     HIRSEL=${HIRSEL:-hirsel}
     source "$root/deploy/qualify-release.sh"
-    members=$(workspace_members)
-    diff -u <(preinstall_members) <(printf '%s\n' "$members")
     verify_workflow_matrix
     for def in client_audio@0/client_audio/law_category_slider_scales_only_its_own_sounds \
                client_app@0/main/law_settings_music_level_sets_the_music_bus_gain \
@@ -44,10 +42,15 @@ else
 
 # --- 1. matrix guard -------------------------------------------------------------
 workflow="$root/.github/workflows/build-client-artifact.yml"
-if (cd "$root" && bash deploy/qualify-release.sh --verify-workflow "$workflow") >/dev/null; then
+if (cd "$root" && bash deploy/qualify-release.sh --verify-workflow "$workflow"); then
     pass 'current workflow covers every workspace member'
 else
     fail 'current workflow covers every workspace member'
+fi
+if HIRSEL=false bash "$root/deploy/qualify-release.sh" --verify-workflow "$workflow" 2>/dev/null; then
+    fail 'the matrix cannot be verified when workspace discovery fails'
+else
+    pass 'failed workspace discovery stops matrix verification'
 fi
 grep -v '^ *specs: "fleet_control"$' "$workflow" > "$work/dropped.yml"
 if ! cmp -s "$workflow" "$work/dropped.yml" &&
