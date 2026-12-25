@@ -19,6 +19,29 @@ failures=0
 pass() { printf 'ok   %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1" >&2; failures=$((failures + 1)); }
 
+# Run separately with a populated package store. CI checks the other helpers before setup.
+if [[ ${1:-} == --workspace ]]; then
+    HIRSEL=${HIRSEL:-hirsel}
+    source "$root/deploy/qualify-release.sh"
+    members=$(workspace_members)
+    diff -u <(preinstall_members) <(printf '%s\n' "$members")
+    verify_workflow_matrix
+    for def in client_audio@0/client_audio/law_category_slider_scales_only_its_own_sounds \
+               client_app@0/main/law_settings_music_level_sets_the_music_bus_gain \
+               game_rules@0/game_rules/law_wave_ballot_catalog; do
+        if member_tests "${def%%@*}" --list --json --exact "ramshoot.ai/$def" > "$work/list" &&
+           jq -e --arg def "ramshoot.ai/$def" '
+               .exit == 0 and .outcome.kind == "Listed" and
+               ([.result.tests[].definition] | unique) == [$def]
+           ' "$work/list" >/dev/null; then
+            pass "$def"
+        else
+            fail "$def"
+            head -c 1000 "$work/list" >&2
+        fi
+    done
+else
+
 # --- 1. matrix guard -------------------------------------------------------------
 workflow="$root/.github/workflows/build-client-artifact.yml"
 if (cd "$root" && bash deploy/qualify-release.sh --verify-workflow "$workflow") >/dev/null; then
@@ -246,15 +269,21 @@ for macos in true false; do
     fi
 done
 
+fi
+
 # --- 4. law run -----------------------------------------------------------------------
 # Any failure fails qualification after one run, and a law --fail-fast left unstarted is named.
 qbin="$work/qbin"
 mkdir -p "$qbin"
+printf '%s\n' '#!/usr/bin/env bash' '[[ $* == "rev-parse HEAD" ]] && echo abc123' > "$qbin/git"
+chmod +x "$qbin/git"
 cat > "$qbin/hirsel" <<'SH'
 #!/usr/bin/env bash
-if [[ " $* " == *" --list "* ]]; then kind=list; else kind=run; fi
+if [[ $* == 'config export hirsel.hdata --json' ]]; then
+    kind=config
+elif [[ " $* " == *" --list "* ]]; then kind=list; else kind=run; fi
 printf '%s\n' "$kind" >> "$STUB_CALLS"
-[[ $kind == run ]] && printf '%s\n' "$*" >> "$STUB_CALLS.argv"
+printf '%s\n' "$*" >> "$STUB_CALLS.argv"
 n=$(grep -cx "$kind" "$STUB_CALLS")
 [[ -e $STUB_REPLIES/$kind.$n ]] || { printf 'unexpected %s call %s\n' "$kind" "$n" >&2; exit 98; }
 cat "$STUB_REPLIES/$kind.$n"
@@ -268,10 +297,12 @@ passed='{"v":2,"exit":0,"outcome":{"kind":"Passed"},"result":{"passed":true,"sum
 fail_fast='{"v":2,"exit":1,"outcome":{"kind":"Refused"},"result":{"passed":false,"summary":{"passed":0,"failed":1,"timed_out":0,"incomplete":0,"cached":0,"not_run":1},"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a","passed":false,"source":"executed"},{"definition":"ramshoot.ai/client_core@0/client_core/law_b","passed":false,"engine":"direct","not_run":true}]}}'
 law_failed='{"v":2,"exit":1,"outcome":{"kind":"Failed"},"result":{"passed":false,"summary":{"passed":0,"failed":1,"timed_out":0,"incomplete":0,"cached":0,"not_run":0},"tests":[{"definition":"ramshoot.ai/client_core@0/client_core/law_a","passed":false,"source":"executed"}]}}'
 
-# qualify <case> <reply rc> ...: replies in order, list replies before run replies.
+# qualify <case> <kind reply rc> ...: a config reply exercises default workspace discovery.
 qualify() {
     local name=$1 dir="$work/q-$1" reply rc kind n
     shift
+    local specs=(client_core)
+    if [[ $1 == config ]]; then specs=(); fi
     rm -rf "$dir"
     mkdir -p "$dir"
     while (( $# )); do
@@ -283,17 +314,39 @@ qualify() {
     done
     : > "$dir/calls"
     (cd "$root" && HIRSEL="$qbin/hirsel" PATH="$qbin:$PATH" STUB_CALLS="$dir/calls" \
-        STUB_REPLIES="$dir" QUALIFY_JOBS=1 bash deploy/qualify-release.sh client_core) \
+        STUB_REPLIES="$dir" QUALIFY_JOBS=1 bash deploy/qualify-release.sh "${specs[@]}") \
         > "$dir/out" 2>&1
 }
 calls() { paste -sd' ' "$work/q-$1/calls"; }
+
+workspace='{"v":2,"exit":0,"result":{"root":"pkg_v1.Workspace","value":{"root_package":{"case":"None"},"members":["client_audio","client_app"]}}}'
+if qualify discovery config "$workspace" 0 \
+    list "${listed//client_core/client_audio}" 0 run "${passed//client_core/client_audio}" 0 \
+    list "${listed//client_core/client_app}" 0 run "${passed//client_core/client_app}" 0 &&
+   [[ $(calls discovery) == 'config list run list run' ]] &&
+   [[ $(cut -d' ' -f3 "$work/q-discovery/calls.argv" | paste -sd' ') == 'hirsel.hdata client_audio client_audio client_app client_app' ]] &&
+   [[ $(grep -c '^test --member client_audio .* --fixture assets=assets ' "$work/q-discovery/calls.argv") == 2 ]] &&
+   [[ $(grep -c '^test --member client_app ' "$work/q-discovery/calls.argv") == 2 ]] &&
+   ! grep -q '^test --member client_app .* --fixture ' "$work/q-discovery/calls.argv"; then
+    pass 'discovery selects members in order and scopes fixtures to both list and run'
+else
+    fail 'discovery selects members in order and scopes fixtures to both list and run'
+fi
+for bad in "${workspace/client_app/client_audio}" "$(jq '.result.value.members = []' <<< "$workspace")" '{}'; do
+    if qualify invalid config "$bad" 0 || [[ $(calls invalid) != config ]]; then
+        fail 'invalid or empty discovery must fail before any test request'
+    fi
+done
+if qualify refused config "$workspace" 1 || [[ $(calls refused) != config ]]; then
+    fail 'failed discovery must not qualify even with partial output'
+fi
 
 if ! qualify law-failed list "$listed" 0 run "$law_failed" 1 && [[ $(calls law-failed) == 'list run' ]]; then
     pass 'a failing law fails qualification after one run'
 else
     fail 'a failing law fails qualification after one run'
 fi
-law_flags=" $(cat "$work/q-law-failed/calls.argv") "
+law_flags=" $(tail -n 1 "$work/q-law-failed/calls.argv") "
 if [[ $law_flags == *' --release '* && $law_flags == *' --frozen '* &&
       $law_flags == *' --rerun '* && $law_flags == *' --fail-fast '* ]]; then
     pass 'laws run released, frozen, rerun and fail-fast'
@@ -313,4 +366,4 @@ if (( failures )); then
     printf '%d release helper law(s) failed\n' "$failures" >&2
     exit 1
 fi
-printf 'All release helper laws passed\n'
+printf 'Release helper checks passed\n'

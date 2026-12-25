@@ -35,6 +35,28 @@ COMMON_ARGS=(
 )
 
 workspace_members() {
+    "$HIRSEL" config export hirsel.hdata --json | jq -er '
+        select(.v == 2 and .exit == 0 and .result.root == "pkg_v1.Workspace") |
+        .result.value |
+        select(.root_package.case == "None") |
+        .members |
+        select(type == "array" and length > 0 and length == (unique | length) and
+               all(.[]; type == "string" and length > 0 and (test("[:\\r\\n]") | not))) |
+        .[]
+    '
+}
+
+member_tests() {
+    local member=$1
+    shift
+    local args=(--member "$member" "${COMMON_ARGS[@]}")
+    # The CI seed refuses fixtures with --workspace. client_app uses per-law directory grants.
+    [[ $member != client_audio ]] || args+=(--fixture assets=assets)
+    "$HIRSEL" test "${args[@]}" "$@"
+}
+
+# Both workflows verify the matrix before setup-hirsel-direct installs Hirsel.
+preinstall_members() {
     awk '
         /members:[[:space:]]*\[/ { in_members = 1 }
         in_members {
@@ -51,7 +73,7 @@ workspace_members() {
 verify_workflow_matrix() {
     local workflow=${1:-.github/workflows/build-client-artifact.yml}
     local expected_members actual_specs
-    expected_members=$(workspace_members | LC_ALL=C sort)
+    expected_members=$(preinstall_members | LC_ALL=C sort)
     actual_specs=$(awk '
         /^[[:space:]]*specs:[[:space:]]*"/ {
             line = $0
@@ -177,6 +199,8 @@ list_workflow_shards() {
     ' "$workflow"
 }
 
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+
 if [[ "${1:-}" == "--list-shards" ]]; then
     list_workflow_shards "${2:-.github/workflows/build-client-artifact.yml}"
     exit
@@ -204,12 +228,8 @@ run_member_laws() {
         fi
     fi
 
-    local member_args=("${COMMON_ARGS[@]}")
-    # Hirsel refuses a fixture the member does not declare.
-    [[ "$member" != client_audio ]] || member_args+=(--fixture assets=assets)
-
     local list_json list_status=0
-    list_json=$("$HIRSEL" test "$member" "${member_args[@]}" --list --json) || list_status=$?
+    list_json=$(member_tests "$member" --list --json) || list_status=$?
     if (( list_status != 0 )); then
         printf '%s\n' "$list_json" >&2
         printf '%s qualification failed while listing tests\n' "$spec" >&2
@@ -269,7 +289,7 @@ run_member_laws() {
         "$(date -u +%H:%M:%S)" "$spec" "${#selected_defs[@]}" "$JOBS" "$TEST_TIMEOUT"
 
     local report result=0
-    report=$("$HIRSEL" test "$member" "${member_args[@]}" "${exact_args[@]}" \
+    report=$(member_tests "$member" "${exact_args[@]}" \
         --release --rerun --fail-fast -j "$JOBS" --test-timeout "$TEST_TIMEOUT" --json) || result=$?
     elapsed=$(( SECONDS - start_ts ))
 
@@ -314,7 +334,11 @@ run_member_laws() {
 
 specs=("$@")
 if (( ${#specs[@]} == 0 )); then
-    mapfile -t specs < <(workspace_members)
+    members=$(workspace_members) || {
+        printf 'Cannot discover a nonempty workspace of distinct member directories in hirsel.hdata\n' >&2
+        exit 1
+    }
+    mapfile -t specs <<< "$members"
 fi
 
 release_sha=$(git rev-parse HEAD)
