@@ -59,9 +59,9 @@ The server puts each new player on a team. To play on the other side, choose **S
 
 Install the [Hirsel toolchain](https://hirsel.ai/) and run these commands from the repository root on Linux x86-64. The client needs a Wayland session and a Vulkan 1.3 driver.
 
-Packages are read from a local store, `.store` by default. Hirsel cannot yet fetch Git-locked packages itself, so fill the store first the way CI does, with the `hirsel-package-store` action named in `.github/workflows/ci.yml`.
+Use a Hirsel toolchain whose dependencies match `hirsel.lock`. To fill the package store used below, run `hirsel fetch . --locked --package-store .store`. Hirsel fetches Git dependencies at their locked commits. If it reports a stale lock for a toolchain dependency, check the installed toolchain version before retrying.
 
-`--locked` holds the build to `hirsel.lock` and, on a machine whose toolchain has a remote cache set up, lets release builds reuse its signed binaries. `--frozen` keeps the build offline, so it never reads that cache; CI and release qualification use it.
+`--locked` holds the build to `hirsel.lock` and, on a machine whose toolchain has a remote cache set up, lets release builds reuse its signed binaries. CI uses the shared `hirsel-package-store` action and checks the workspace with `--frozen`, which requires the full locked dependency closure to be available offline.
 
 ```sh
 HIRSEL=${HIRSEL:-hirsel}
