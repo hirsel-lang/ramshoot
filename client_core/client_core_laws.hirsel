@@ -2190,6 +2190,263 @@ fn law_initial_clock_snap_bridges_predictor_history_without_hard_reset() -> Resu
     Ok(())
 }
 
+fn hitch_snapshot(
+    mut host: server.MatchCore,
+    mut b: SessionCore,
+    a_addr: Addr,
+    b_addr: Addr,
+    now: u64,
+) -> Result[Bytes, String] {
+    e2e_send(mut host, mut b, b_addr, now, true)?
+    let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+    let out = server.match_core_step_tick(mut host, now)
+    require(out.report.bound_zero_ok, "a hitch server tick allocated")?
+    let mut snapshot: Bytes = list.new()
+    for packet in out.packets {
+        if packet.to == b_addr {
+            let _ = session_core_ingest_local_datagram(mut b, packet.data, now)?
+        } else if packet.to == a_addr && packet.data[0] == netcode.types.PKT_SNAPSHOT {
+            snapshot = clone(packet.data)
+        }
+    }
+    require(list.len(snapshot) > 0u64, "missing snapshot during a client hitch")?
+    Ok(take snapshot)
+}
+
+fn hitch_recovery(
+    mut host: server.MatchCore,
+    mut a: SessionCore,
+    a_addr: Addr,
+    mut b: SessionCore,
+    b_addr: Addr,
+    gap: u32,
+    receive_first: bool,
+) -> Result[(), String] {
+    let dt = a.net.clock_ctrl.tick_dt_ns
+    let id: u64 = int.widen(a.client_id)
+    let mut held = e2e_idle_cmd()
+    let moving = gap == a.tick_hz * 7u32 / 20u32
+    for i in 0u32 .. 30u32 {
+        if moving && i >= 26u32 {
+            held.move_y = 32i8
+        }
+        let now: u64 = int.widen(host.srv.server_tick + 1u32) * dt
+        crowd_e2e_pair_tick(mut host, now, mut a, a_addr, held, mut b, b_addr, e2e_idle_cmd())?
+    }
+    let start = host.srv.server_tick
+    let snaps = a.stats.clock_hard_snaps
+    let inputs = a.stats.inputs_sent
+    let resets = a.predictor.stats.hard_resets
+    let corrections = a.predictor.stats.snaps
+    require(
+        a.net.clock_ctrl.synced
+            && snaps > 0u64
+            && a.net.client_tick == start + 2u32
+            && a.predictor.current.tick == a.net.client_tick
+            && host.srv.peer_ack_input_tick[id] == start,
+        "hitch must start with a synchronized, moving input stream",
+    )?
+    let mut delayed: List[Bytes] = list.new()
+    for offset in 1u32 ..= gap {
+        let now: u64 = int.widen(start + offset) * dt
+        let packet = hitch_snapshot(mut host, mut b, a_addr, b_addr, now)?
+        list.push(mut delayed, take packet)
+    }
+    let resume = start + gap + 1u32
+    let now: u64 = int.widen(resume) * dt
+    let newest: u64 = int.widen(gap - 1u32)
+    if receive_first {
+        let _ = session_core_ingest_local_datagram(mut a, delayed[newest], now)?
+        require(
+            a.predictor.current.tick == resume - 1u32
+                && a.net.client_tick == resume - 1u32
+                && a.stats.clock_hard_snaps == snaps,
+            "an early snapshot must retire the server's elapsed ticks before the first send",
+        )?
+    }
+    let mut out: Bytes = list.new()
+    let (_, sent) = session_core_build_local_input(mut a, now, held, None, mut out)?
+    let _ = server.match_core_ingest_plain(mut host, a_addr, out, now)
+    let prior = a.predictor.history.recorded
+    let fresh = hitch_snapshot(mut host, mut b, a_addr, b_addr, now)?
+    if !receive_first {
+        let _ = session_core_ingest_local_datagram(mut a, delayed[0], now)?
+        let _ = session_core_ingest_local_datagram(mut a, delayed[newest], now)?
+    }
+    let _ = session_core_ingest_local_datagram(mut a, fresh, now)?
+    let target = resume + 2u32
+    let jump = target - sent.tick
+    let writes: u64 = if jump > MAX_REPLAY_TICKS {
+        1u64
+    } else {
+        int.widen(jump)
+    }
+    require(
+        a.stats.clock_hard_snaps == snaps + 1u64
+            && a.net.clock_ctrl.synced
+            && a.net.client_tick == target
+            && a.predictor.current.tick == target
+            && a.stats.inputs_sent == inputs + 1u64
+            && a.predictor.history.recorded
+                == prior
+                    + writes, "HitchSnap at \(a.tick_hz) Hz after \(gap) ticks: sent=\(sent.tick) target=\(target) clock=\(a.net.client_tick) prediction=\(a.predictor.current.tick) writes=\(a.predictor.history.recorded - prior)",
+    )?
+    if jump <= MAX_REPLAY_TICKS {
+        for tick in (sent.tick + 1u32) ..= target {
+            let Some(frame) = history_get(a.predictor.history, tick) else {
+                return Error("missing bridged prediction at \(tick)")
+            }
+            require(
+                frame.cmd.tick == tick
+                    && frame.cmd.move_y == held.move_y
+                    && option.is_none(netcode.input.get_client_cmd(a.net.input_ring, tick)),
+                "a skipped tick must be predicted with held levels and never sent",
+            )?
+        }
+    } else {
+        require(
+            option.is_none(history_get(a.predictor.history, target - 1u32)),
+            "an oversized hitch must drop the gap",
+        )?
+    }
+    let _ = session_core_ingest_local_datagram(mut a, delayed[1], now)?
+    require(
+        a.clock_est.newest_tick == resume
+            && a.net.client_tick == target
+            && a.predictor.history.recorded == prior + writes,
+        "a reordered snapshot re-stepped the hitch",
+    )?
+    let x = host.srv.peer_chars[id].position.x
+    let mut walk = walk_cmd(0u32)
+    if !moving && float.gt(x, 121.0f32) {
+        walk.move_y = -127i8
+    }
+    let checks = a.predictor.stats.in_sync
+    for offset in 1u32 ..= 12u32 {
+        let tick = resume + offset
+        let at: u64 = int.widen(tick) * dt
+        crowd_e2e_pair_tick(mut host, at, mut a, a_addr, walk, mut b, b_addr, e2e_idle_cmd())?
+        require(
+            a.net.input_ring.latest_tick == target + offset
+                && a.net.client_tick == target + offset
+                && a.predictor.current.tick == target + offset,
+            "post-hitch inputs must continue exactly one per tick from the jump target",
+        )?
+        if tick > target {
+            let Some(frame) = history_get(a.predictor.history, tick) else {
+                return Error("lost a post-hitch movement frame")
+            }
+            require(
+                host.srv.peer_ack_input_tick[id] == tick
+                    && host.srv.peers[id].input_ring.last_cmd.move_y == walk.move_y
+                    && float.le(
+                        dist3(frame.capsule.position, host.srv.peer_chars[id].position),
+                        RECONCILE_EPSILON_M,
+                    ), "movement was late or diverged at \(tick) after \(gap) missed ticks",
+            )?
+        }
+    }
+    require(
+        float.gt(float.abs(host.srv.peer_chars[id].position.x - x), 0.01f32)
+            && a.predictor.stats.in_sync >= checks + 10u64
+            && a.stats.clock_hard_snaps == snaps + 1u64
+            && a.stats.inputs_sent == inputs + 13u64
+            && a.predictor.stats.hard_resets == resets
+            && a.predictor.stats.snaps == corrections
+            && a.predictor.history.recorded == prior + writes + 12u64
+            && a.stats.bound_refusals == 0u64
+            && a.predictor.stats.bound_refusals
+                == 0u64, "hitch recovery at \(a.tick_hz) Hz after \(gap) ticks: in_sync=\(a.predictor.stats.in_sync - checks) corrections=\(a.predictor.stats.snaps - corrections) resets=\(a.predictor.stats.hard_resets - resets)",
+    )
+}
+
+fn hitch_across_tick_wrap(
+    world: voxel.World,
+    frame: PredictedFrame,
+    hz: u32,
+) -> Result[(), String] {
+    let mut p = new_movement_predictor(hz, frame.class_id)
+    let mut base = frame
+    base.tick = 0xfffffffeu32
+    base.cmd.tick = base.tick
+    base.cmd.buttons = netcode.types.BTN_SPRINT | netcode.types.BTN_FIRE | netcode.types.BTN_JUMP
+    base.cmd.subtick_fire = 17u8
+    base.wave.flags = game_rules.WAVE_FLASHLIGHT | game_rules.WAVE_RELOAD_EDGE
+    base.step_eye.tick = base.tick
+    p.current = base
+    p.seeded = true
+    history_record(mut p.history, base)
+    predictor_bridge_starved(mut p, world, 2u32)
+    predictor_bridge_starved(mut p, world, 2u32)
+    predictor_bridge_starved(mut p, world, 0xffffffffu32)
+    require(p.history.recorded == 5u64, "a wrapped jump must fill each missing tick just once")?
+    for tick in [0xffffffffu32, 0u32, 1u32, 2u32] {
+        let Some(f) = history_get(p.history, tick) else {
+            return Error("missing wrapped prediction")
+        }
+        require(
+            f.cmd.tick == tick
+                && f.cmd.buttons == netcode.types.BTN_SPRINT
+                && f.cmd.subtick_fire == 0u8
+                && f.wave.flags == game_rules.WAVE_FLASHLIGHT,
+            "a bridged command repeated a press across tick zero",
+        )?
+    }
+    let mut own = own_from_frame(base, base.tick)
+    own.pos_x_mm += 250i32
+    let Ok(
+        Corrected(count),
+    ) = reconcile_bounded(
+        mut p,
+        world,
+        own,
+        aim_from_frame(base),
+        motion_from_frame(base),
+        2u32,
+    ) else {
+        return Error("a displacement before tick zero must correct the prediction")
+    }
+    require(count == 4u32 && p.current.tick == 2u32, "replay stopped at tick zero")?
+    let prior = p.history.recorded
+    predictor_bridge_starved(mut p, world, 0x40000000u32)
+    require(
+        p.current.tick == 0x40000000u32
+            && p.history.recorded == prior + 1u64
+            && option.is_none(history_get(p.history, 2u32)),
+        "a gap beyond history must advance directly to the new tick",
+    )
+}
+
+@test
+fn law_midgame_hitch_snaps_resume_once_at_the_next_input() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut cfg = e2e_cfg(73000099u64 + int.widen(hz))
+        cfg.tick_hz = hz
+        let mut host = server.match_core_open(cfg, 0u64)
+        let a_addr = Addr(ip: net.LOCALHOST_V4, port: 41897u16)
+        let b_addr = Addr(ip: net.LOCALHOST_V4, port: 41898u16)
+        let (ra, rb) = e2e_pair(mut host, a_addr, b_addr, 1897u64)?
+        let (_, _, y, z) = e2e_line(host.srv)?
+        e2e_place(mut host.srv, int.widen(ra.client_id), 121.0f32, y, z)
+        let mut a = new_session_core(admission_from_connect_response(ra), 0u64)?
+        let mut b = new_session_core(admission_from_connect_response(rb), 0u64)?
+        for (
+            gap,
+            receive_first,
+        ) in [
+            (3u32, false),
+            (hz / 5u32, true),
+            (hz * 7u32 / 20u32, false),
+            (MAX_REPLAY_TICKS, false),
+            (MAX_REPLAY_TICKS + 1u32, false),
+        ] {
+            hitch_recovery(mut host, mut a, a_addr, mut b, b_addr, gap, receive_first)?
+        }
+        hitch_across_tick_wrap(a.replica.map.world, a.predictor.current, hz)?
+    }
+    Ok(())
+}
+
 @test
 fn law_udp_challenge_connect_and_deploy_recover_from_loss(
     clk: Clock,

@@ -283,6 +283,7 @@ pub type PredictedFrame {
 pub type InputHistory {
     frames: Inline[PredictedFrame, 128],
     valid: Inline[bool, 128],
+    dropped_before: Option[u32],
     newest_tick: u32,
     recorded: u64,
 }
@@ -316,6 +317,7 @@ pub fn new_input_history() -> InputHistory {
     InputHistory(
         frames: [empty_predicted_frame(); 128],
         valid: [false; 128],
+        dropped_before: None,
         newest_tick: 0u32,
         recorded: 0u64,
     )
@@ -344,6 +346,7 @@ pub fn history_get(h: InputHistory, tick: u32) -> Option[PredictedFrame] noalloc
 }
 
 pub fn history_invalidate_all(mut h: InputHistory) noalloc {
+    h.dropped_before = None
     for i in 0u64 .. INPUT_HISTORY_SLOTS {
         h.valid[i] = false
     }
@@ -1089,6 +1092,28 @@ pub fn predictor_seed(
     p.seeded = true
 }
 
+fn replay_history(
+    mut p: MovementPredictor,
+    world: voxel.World,
+    base: PredictedFrame,
+    local_tick: u32,
+) -> (PredictedFrame, u32) {
+    let count = int.wrapping_sub(local_tick, base.tick)
+    if count > MAX_REPLAY_TICKS {
+        return (base, 0u32)
+    }
+    let mut prev = base
+    for offset in 0u32 .. count {
+        let tick = int.wrapping_add(base.tick, offset + 1u32)
+        let Some(rec) = history_get(p.history, tick) else {
+            return (prev, offset)
+        }
+        prev = simulate_predicted(mut p, prev, rec.cmd, rec.wave, world)
+        history_record(mut p.history, prev)
+    }
+    (prev, count)
+}
+
 fn predictor_seed_with_replay(
     mut p: MovementPredictor,
     world: voxel.World,
@@ -1098,7 +1123,7 @@ fn predictor_seed_with_replay(
     local_tick: u32,
 ) {
     let ack = own.ack_input_tick
-    if ack > 0u32 && local_tick >= ack && (local_tick - ack) <= MAX_REPLAY_TICKS {
+    if int.wrapping_sub(local_tick, ack) <= MAX_REPLAY_TICKS {
         if let Some(ack_rec) = history_get(p.history, ack) {
             let mut seeded = frame_with_vehicle_pose(
                 apply_authoritative(ack_rec, own, aim, motion),
@@ -1107,17 +1132,7 @@ fn predictor_seed_with_replay(
             seeded.tick = ack
             seeded.step_eye = rebase_step_eye(seeded.step_eye)
             history_record(mut p.history, seeded)
-            let mut prev = seeded
-            let mut t = ack + 1u32
-            while t <= local_tick {
-                let Some(rec) = history_get(p.history, t) else {
-                    break
-                }
-                let next = simulate_predicted(mut p, prev, rec.cmd, rec.wave, world)
-                history_record(mut p.history, next)
-                prev = next
-                t += 1u32
-            }
+            let (prev, _) = replay_history(mut p, world, seeded, local_tick)
             p.current = prev
             p.seeded = true
             return
@@ -1158,6 +1173,8 @@ pub fn reconcile_with_snapshot(
         } else {
             f.tick = ack
         }
+        f.cmd.tick = f.tick
+        f.step_eye.tick = f.tick
         p.current = f
         history_record(mut p.history, f)
         p.stats.hard_resets += 1u64
@@ -1210,21 +1227,8 @@ pub fn reconcile_with_snapshot(
         if !ammo_ok {
             p.stats.ammo_corrections += 1u64
         }
-        let mut prev = vehicle_frame
-        let mut replayed: u32 = 0u32
-        if local_tick > ack && local_tick - ack <= MAX_REPLAY_TICKS {
-            let mut t = ack + 1u32
-            while t <= local_tick {
-                let Some(rec) = history_get(p.history, t) else {
-                    break
-                }
-                let next = simulate_predicted(mut p, prev, rec.cmd, rec.wave, world)
-                history_record(mut p.history, next)
-                prev = next
-                replayed += 1u32
-                t += 1u32
-            }
-        }
+        let (replayed_frame, replayed) = replay_history(mut p, world, vehicle_frame, local_tick)
+        let mut prev = replayed_frame
         prev.capsule.position = veh_pos
         prev.capsule.velocity = veh_vel
         p.current = frame_with_vehicle_pose(prev, p)
@@ -1286,21 +1290,8 @@ pub fn reconcile_with_snapshot(
     }
     p.stats.last_post_error_m = dist3(corrected.capsule.position, auth_pos)
     history_record(mut p.history, corrected)
-    let mut prev = corrected
-    let mut replayed: u32 = 0u32
-    if local_tick > ack && local_tick - ack <= MAX_REPLAY_TICKS {
-        let mut t = ack + 1u32
-        while t <= local_tick {
-            let Some(rec) = history_get(p.history, t) else {
-                break
-            }
-            let next = simulate_predicted(mut p, prev, rec.cmd, rec.wave, world)
-            history_record(mut p.history, next)
-            prev = next
-            replayed += 1u32
-            t += 1u32
-        }
-    }
+    let (replayed_frame, replayed) = replay_history(mut p, world, corrected, local_tick)
+    let mut prev = replayed_frame
     // Replay may cross a tread on a different tick. Publish only the net
     // change from the already displayed prediction, keeping any unfinished
     // step in the same generation. Hard resets and life/seat changes stay cuts.
@@ -1349,43 +1340,70 @@ pub fn reconcile_bounded(
     }
 }
 
-// Advances the predictor across ticks skipped by a forward clock snap (`InitialSnap` / `HitchSnap`),
-// mirroring `netcode.input.consume_server_tick` and `server.wave_row_for_tick` on starved ticks
-// so `p.history` stays contiguous and those ticks reconcile without spurious hard resets.
+fn starved_command(previous: netcode.types.InputCmd, tick: u32) -> netcode.types.InputCmd noalloc {
+    let mut cmd = previous
+    cmd.tick = tick
+    cmd
+        .buttons &= netcode.types.BTN_ADS
+        | netcode.types.BTN_CROUCH
+        | netcode.types.BTN_PRONE
+        | netcode.types.BTN_SPRINT
+    cmd.subtick_fire = 0u8
+    cmd
+}
+
 pub fn predictor_bridge_starved(mut p: MovementPredictor, world: voxel.World, target_tick: u32) {
     if !p.seeded || !tick_after(target_tick, p.current.tick) {
         return
     }
     let gap = int.wrapping_sub(target_tick, p.current.tick)
+    let mut held_wave = p.current.wave
+    held_wave.flags &= game_rules.WAVE_INPUT_MASK ^ game_rules.WAVE_PRESSED
     if gap > MAX_REPLAY_TICKS {
+        // Cut the timeline once. Snapshots still in flight inside the cut have no frame to correct.
+        p.current.tick = target_tick
+        p.current.cmd = starved_command(p.current.cmd, target_tick)
+        p.current.wave = held_wave
+        p.current.pre_kick_aim = None
+        p.current.step_eye = rebase_step_eye(p.current.step_eye)
+        p.current.step_eye.tick = target_tick
+        history_invalidate_all(mut p.history)
+        p.history.dropped_before = Some(target_tick)
+        history_record(mut p.history, p.current)
         return
     }
     let mut t = int.wrapping_add(p.current.tick, 1u32)
     for _ in 0u32 .. gap {
-        let mut ext = p.current.cmd
-        ext.tick = t
-        ext
-            .buttons = ext.buttons
-            & (
-                netcode.types.BTN_ADS
-                    | netcode.types.BTN_CROUCH
-                    | netcode.types.BTN_PRONE
-                    | netcode.types.BTN_SPRINT
-            )
-        ext.subtick_fire = 0u8
-        let mut held_wave = p.current.wave
-        held_wave.flags &= game_rules.WAVE_INPUT_MASK ^ game_rules.WAVE_PRESSED
+        let ext = starved_command(p.current.cmd, t)
         let _ = predictor_step_kit(mut p, world, ext, held_wave)
         t = int.wrapping_add(t, 1u32)
     }
 }
 
-pub fn predictor_bridge_starved_bounded(
+fn reconcile_session_prediction(
     mut p: MovementPredictor,
     world: voxel.World,
+    own: netcode.types.OwnPlayerState,
+    aim: server.AimBaseline,
+    motion: Option[server.OwnerMotion],
+    last_input_tick: u32,
     target_tick: u32,
 ) -> Result[(), ()] {
+    let state_tick = own.ack_input_tick
+    let dropped = match p.history.dropped_before {
+        Some(cut) => tick_after(cut, state_tick),
+        None => false,
+    }
     let res = bound bytes 0 {
+        if !dropped {
+            p.history.dropped_before = None
+            // A snapshot can overtake our last input before the clock sees a late send.
+            if tick_after(state_tick, p.current.tick)
+                && int.wrapping_sub(target_tick, p.current.tick) <= MAX_REPLAY_TICKS {
+                predictor_bridge_starved(mut p, world, state_tick)
+            }
+            let _ = reconcile_with_snapshot(mut p, world, own, aim, motion, last_input_tick)
+        }
         predictor_bridge_starved(mut p, world, target_tick)
     }
     match res {
@@ -1675,33 +1693,27 @@ pub fn hull_predict(
     tick: u32,
     ring: netcode.input.ClientInputRing,
 ) noalloc {
-    if hp.vehicle_id == 0u16
-        || tick <= hp.tick
-        || tick - hp.tick >= (int.narrow(HULL_HISTORY) : u32) {
+    if hp.vehicle_id == 0u16 || !tick_after(tick, hp.tick) {
+        return
+    }
+    if int.wrapping_sub(tick, hp.tick) >= (int.narrow(HULL_HISTORY) : u32) {
+        hp.tick = tick
+        hull_record(mut hp, tick)
         return
     }
     let mut previous = netcode.types.empty_input_cmd(hp.tick)
     for offset in 0u32 .. (int.narrow(HULL_HISTORY) : u32) {
-        if offset > hp.tick {
-            break
-        }
-        if let Some(cmd) = netcode.input.get_client_cmd(ring, hp.tick - offset) {
+        if let Some(cmd) = netcode.input.get_client_cmd(ring, int.wrapping_sub(hp.tick, offset)) {
             previous = cmd
             break
         }
     }
-    while hp.tick < tick {
-        let t = hp.tick + 1u32
+    while hp.tick != tick {
+        let t = int.wrapping_add(hp.tick, 1u32)
         if let Some(cmd) = netcode.input.get_client_cmd(ring, t) {
             previous = cmd
         } else {
-            previous.tick = t
-            previous
-                .buttons &= netcode.types.BTN_ADS
-                | netcode.types.BTN_CROUCH
-                | netcode.types.BTN_PRONE
-                | netcode.types.BTN_SPRINT
-            previous.subtick_fire = 0u8
+            previous = starved_command(previous, t)
         }
         hull_step(mut hp, grid, previous)
         hp.tick = t
@@ -1719,7 +1731,7 @@ pub fn hull_reconcile(
     if hp.vehicle_id == 0u16 {
         return
     }
-    if state_tick > hp.tick {
+    if tick_after(state_tick, hp.tick) {
         hull_seed(mut hp, hp.vehicle_id, hp.generation, hp.kind, auth, state_tick)
         hp.corrections += 1u64
         return
