@@ -216,20 +216,18 @@ The wall times are observations only.
 The eight-shard profile attributed **21.6% of sampled cycles** to `netcode`'s `sort_ranked`
 and its callees (13.67 of 63.27 billion). That includes 10.2% in the comparison callback
 and 1.5% in the swap callback. Of 1,414 samples, none were lost or unresolved and 48 had
-incomplete stacks. Use the inclusive `sort_ranked` row to follow this cost across compiler
-versions. The earlier 26.6% summed self time in `sift_down_by_index` and the two callbacks.
+incomplete stacks. The earlier 26.6% summed self time in `sift_down_by_index` and the two callbacks.
 This build labels both heap helpers `{helper#70}`, a name it also uses for physics routines.
 
-For each viewer, [netcode's priority scheduler](https://github.com/hirsel-lang/netcode/blob/932da8f3f649810c15f6274d87941b89932d2c66/priority.hirsel#L646-L675)
-sorts the entire aged or accumulator list even when it needs only a prefix. A 1,200-byte
-datagram allows at most 190 scheduled candidates across all tiers. The next experiment in
-`netcode` is to compare a partial sort against the full sort for every prefix length, preserving the
-aged, duel and accumulator order and breaking equal scores by ascending entity ID. The encoder
-can skip a record that overflows and still fit a later one, so the average number packed is
-unsafe as a cutoff.
+Ramshoot now uses [netcode `a3a3b4fc32`](https://github.com/hirsel-lang/netcode/commit/a3a3b4fc32e0c98155d82d18a6af215f1a3f5d99).
+Its scheduler extracts only the requested prefix of each aged and accumulator list, preserving
+the full sort's order, including ties. On Hirsel `7b7de3c893` (`--release`, eight shards), all
+600 state and packet digest pairs matched the unchanged reference, with 152,400 packets and
+zero allocation refusals. The timings and profile above predate this change.
 
-To reproduce from the repository root, use a scratch checkout. This kit updates only the
-workspace's unrelated `s3` lock entry from 2.0.6 to 2.0.7. Subtract the zero-tick counters
+To reproduce the profile, run from the root of a scratch checkout of `bd5f447` with Hirsel
+`62bf3efcb4`. Both kits update only the workspace's unrelated `s3` lock entry from 2.0.6
+to 2.0.7. Subtract the zero-tick counters
 from the 300-tick counters and divide by 300. Time the eight-shard run separately from the
 digest check and profile.
 
