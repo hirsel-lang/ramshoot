@@ -60,8 +60,8 @@ verify_workflow_matrix() {
     local workflow=${1:-.github/workflows/build-client-artifact.yml}
     local expected_members
     expected_members=$(workspace_members) || return 1
-    "$HIRSEL" run tools/release_matrix --locked \
-        -- --verify "$expected_members" < "$workflow" || return 1
+    (cd tools/release_matrix && "$HIRSEL" run . --locked -- --verify "$expected_members") \
+        < "$workflow" || return 1
     printf 'Verified qualify matrix covers all %d workspace members\n' \
         "$(wc -l <<< "$expected_members")"
 }
@@ -187,7 +187,7 @@ run_member_laws() {
 
     local report result=0
     report=$(member_tests "$member" "${exact_args[@]}" \
-        --release --rerun --fail-fast -j "$JOBS" --test-timeout "$TEST_TIMEOUT" --json) || result=$?
+        --release --fail-fast -j "$JOBS" --test-timeout "$TEST_TIMEOUT" --json) || result=$?
     elapsed=$(( SECONDS - start_ts ))
 
     local summary_line

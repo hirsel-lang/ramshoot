@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Laws for the release helpers, run against stub gh and git commands. Nothing here
-# reaches GitHub.
+# Laws for the release helpers. The matrix tool uses locked packages. Publishing
+# runs against stub gh and git commands.
 #
 #   bash deploy/test-release-helpers.sh
 #
@@ -42,7 +42,7 @@ else
 
 # --- 1. matrix guard -------------------------------------------------------------
 workflow="$root/.github/workflows/build-client-artifact.yml"
-if (cd "$root" && bash deploy/qualify-release.sh --verify-workflow "$workflow"); then
+if (cd "$root" && bash deploy/qualify-release.sh --verify-workflow .github/workflows/build-client-artifact.yml); then
     pass 'current workflow covers every workspace member'
 else
     fail 'current workflow covers every workspace member'
@@ -221,7 +221,7 @@ fi
 # and builds share a matrix. Expanded with GitHub's include rules for both build_macos
 # values, it must give exactly the jobs the publish gate requires, under fail-fast.
 matrix_jobs() {
-    "${HIRSEL:-hirsel}" run "$root/tools/release_matrix" --locked -- "$2" < "$1"
+    (cd "$root/tools/release_matrix" && "${HIRSEL:-hirsel}" run . --locked -- "$2") < "$1"
 }
 required_jobs() {
     { list_shards "$workflow" | sed 's/.*/qualify (&)/'; printf 'build (ubuntu-latest)\n'
@@ -312,12 +312,17 @@ if ! qualify law-failed list "$listed" 0 run "$law_failed" 1 && [[ $(calls law-f
 else
     fail 'a failing law fails qualification after one run'
 fi
+for bad in "${passed/executed/cached}" "$(jq '.result.summary.cached = 1' <<< "$passed")" "${passed/law_a/law_other}"; do
+    if qualify stale list "$listed" 0 run "$bad" 0 || [[ $(calls stale) != 'list run' ]]; then
+        fail 'a cached or mismatched passing verdict must fail without retry'
+    fi
+done
 law_flags=" $(tail -n 1 "$work/q-law-failed/calls.argv") "
 if [[ $law_flags == *' --release '* && $law_flags == *' --frozen '* &&
-      $law_flags == *' --rerun '* && $law_flags == *' --fail-fast '* ]]; then
-    pass 'laws run released, frozen, rerun and fail-fast'
+      $law_flags != *' --rerun '* && $law_flags == *' --fail-fast '* ]]; then
+    pass 'laws run released, frozen and fail-fast without forcing reruns'
 else
-    fail 'laws run released, frozen, rerun and fail-fast'; printf '%s\n' "$law_flags" >&2
+    fail 'laws run released, frozen and fail-fast without forcing reruns'; printf '%s\n' "$law_flags" >&2
 fi
 if ! qualify fail-fast list "$listed" 0 run "$fail_fast" 1 && [[ $(calls fail-fast) == 'list run' ]] &&
    grep -qx 'NOT RUN ramshoot.ai/client_core@0/client_core/law_b: --fail-fast after an earlier failure' \
