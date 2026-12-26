@@ -4352,10 +4352,43 @@ fn same_capsule_position(a: PredictedFrame, b: PredictedFrame) -> bool {
         && float.to_bits32(a.capsule.position.z) == float.to_bits32(b.capsule.position.z)
 }
 
-// A mantle predicted on the client is the server's mantle, and a correction that lands mid climb
-// keeps it. A floor at 4.0 m carries a 1.5 m ledge whose face stands at z = 40 m; a soldier 10 cm
-// short of it walks in and presses jump once. The "server" here is a second predictor stepping
-// the same commands through `server.step_soldier`, the function the MatchServer runs.
+// Step movement independently of prediction. Use the predicted weapon row
+// so that only traversal can trigger a correction.
+fn vault_server_step(
+    prev: PredictedFrame,
+    p: MovementPredictor,
+    world: voxel.World,
+    cmd: netcode.types.InputCmd,
+) -> PredictedFrame {
+    let intent = server.traversal_intent_from_cmd(
+        server.character_input_from_cmd(cmd),
+        cmd,
+        true,
+        server.AIR_NONE,
+    )
+    let (
+        ch,
+        motion,
+    ) = server.step_traversal(
+        prev.capsule,
+        prev.motion,
+        intent,
+        world,
+        p.solids[0].store.bodies,
+        server.soldier_gravity(),
+        p.tick_hz,
+        p.dt_s,
+    )
+    let mut next = p.current
+    next.cmd = cmd
+    next.capsule = ch
+    next.motion = motion
+    next.step_eye = accumulate_step_eye(prev.step_eye, cmd.tick, prev.capsule, ch, false)
+    next
+}
+
+// A floor at 4.0 m carries a 1.5 m ledge whose face stands at z = 40 m; a soldier 10 cm
+// short of it walks in and presses jump once.
 // - Reconciled every tick against the server's state 6 ticks back, quantized to the wire (the
 //   wire says only "not grounded" mid climb), the client never snaps and ends on the 5.5 m top.
 // - A server state that differs mid climb only in the magazine (an unrelated correction) snaps
@@ -4367,12 +4400,16 @@ fn law_vault_prediction_matches_the_server_without_correction() -> Result[(), St
     let lag = 6u32
     let end = 80u32
     let mut client = law_vault_predictor(world)
-    let mut server_side = law_vault_predictor(world)
+    let mut auth = client.current
+    let mut history = new_input_history()
     for t in 1u32 ..= end {
-        let _ = predictor_step(mut client, world, law_vault_cmd(t))
-        let _ = predictor_step(mut server_side, world, law_vault_cmd(t))
+        let cmd = law_vault_cmd(t)
+        let predicted = predictor_step(mut client, world, cmd)
+        auth = vault_server_step(auth, client, world, cmd)
+        require(same_frame(predicted, auth), "uncorrected vault drifted from server movement")?
+        history_record(mut history, auth)
         if t > lag {
-            let Some(auth) = history_get(server_side.history, t - lag) else {
+            let Some(past) = history_get(history, t - lag) else {
                 return Error("the server replica lost a frame")
             }
             let Ok(
@@ -4380,9 +4417,9 @@ fn law_vault_prediction_matches_the_server_without_correction() -> Result[(), St
             ) = reconcile_bounded(
                 mut client,
                 world,
-                own_from_frame(auth, t - lag),
-                aim_from_frame(auth),
-                motion_from_frame(auth),
+                own_from_frame(past, t - lag),
+                aim_from_frame(past),
+                motion_from_frame(past),
                 t,
             ) else {
                 return Error("vault reconcile refused under bound bytes 0")
@@ -4409,7 +4446,7 @@ fn law_vault_prediction_matches_the_server_without_correction() -> Result[(), St
     )?
     let local = 30u32
     let ack = 24u32
-    let Some(mid) = history_get(server_side.history, ack) else {
+    let Some(mid) = history_get(history, ack) else {
         return Error("the server replica lost the mid-climb frame")
     }
     require(server.soldier_vaulting(mid.capsule), "tick 24 must be mid climb")?
@@ -4451,6 +4488,310 @@ fn law_vault_prediction_matches_the_server_without_correction() -> Result[(), St
         same_capsule_position(corrected.current, client.current),
         "a corrected climb must end where the predicted one did",
     )
+}
+
+fn vault_snapshot(
+    mut p: MovementPredictor,
+    world: voxel.World,
+    auth: PredictedFrame,
+) -> Result[ReconcileOutcome, String] {
+    let local = p.current.tick
+    let Ok(
+        result,
+    ) = reconcile_bounded(
+        mut p,
+        world,
+        own_from_frame(auth, auth.tick),
+        aim_from_frame(auth),
+        motion_from_frame(auth),
+        local,
+    ) else {
+        return Error("vault correction allocated")
+    }
+    Ok(result)
+}
+
+type VaultFollow: key = KeepRunning | PlantFeet | ReverseStick | RestartLate | BlockPath | LoseLip
+
+fn vault_carry_replay(hz: u32, over: bool, follow: VaultFollow) -> Result[(), String] {
+    let mut world = law_vault_world()
+    let mut p = new_movement_predictor(hz, game_rules.CLASS_ASSAULT)
+    let mut auth = p.current
+    // Across +X over a parapet or along +Z onto the dock. Neither the
+    // run-in speed nor the initial distance is exact on the wire.
+    if over {
+        for z in 70i32 .. 75i32 {
+            for y in 8i32 .. 10i32 {
+                let _ = voxel.world_set_voxel(mut world, 80i32, y, z, conquest_map.MAT_CONCRETE)
+            }
+        }
+        auth
+            .capsule = server.default_player_capsule(
+            math3d.vec3.new(39.4374f32, 4.0f32, 36.0f32),
+            math3d.FRAC_PI_2,
+        )
+        auth.capsule.velocity.x = 6.375f32
+    } else {
+        auth
+            .capsule = server.default_player_capsule(
+            math3d.vec3.new(40.0f32, 4.0f32, 39.4374f32),
+            0.0f32,
+        )
+        auth.capsule.velocity.z = 6.375f32
+    }
+    p.current = auth
+    p.seeded = true
+    let ack = hz / 20u32
+    let local = ack + hz / 20u32
+    let mut delayed = auth
+    let mut camera = new_view_camera()
+    let mut reference = new_view_camera()
+    let mut exit = 0u32
+    for t in 1u32 ..= (2u32 * hz) {
+        let ch = auth.capsule
+        let active = server.soldier_vaulting(ch)
+        let duration = server.vault_duration_s(ch.vault_start, ch.vault_end, over)
+        let last = active && float.ge(ch.vault_t + p.dt_s / duration, 1.0f32)
+        let mut cmd = law_vault_cmd(t)
+        if over {
+            cmd.yaw_q16 = 0u16
+        }
+        cmd.buttons |= netcode.types.BTN_SPRINT
+        cmd.move_y = if t <= ack {
+            127i8
+        } else if follow == PlantFeet
+            || (
+                follow == RestartLate
+                    && active
+                    && float.gt((1.0f32 - ch.vault_t) * duration, 0.15f32)
+            ) {
+            0i8
+        } else if follow == ReverseStick {
+            -127i8
+        } else {
+            127i8
+        }
+        let mut sent = cmd
+        // A brake seen only by prediction. On the lift (and again at the
+        // exact endpoint) position alone cannot distinguish the two inputs.
+        let wrong_exit = last && follow == KeepRunning
+        if t == ack || wrong_exit {
+            sent.move_y = 0i8
+        }
+        if t == local + 1u32 && follow == BlockPath {
+            for i in -2i32 .. 3i32 {
+                let _ = if over {
+                    voxel.world_set_voxel(
+                        mut world,
+                        81i32,
+                        11i32,
+                        72i32 + i,
+                        conquest_map.MAT_CONCRETE,
+                    )
+                } else {
+                    voxel.world_set_voxel(
+                        mut world,
+                        80i32 + i,
+                        12i32,
+                        80i32,
+                        conquest_map.MAT_CONCRETE,
+                    )
+                }
+            }
+        }
+        let predicted = predictor_step(mut p, world, sent)
+        let removed = t == local + 1u32 && follow == LoseLip
+        if removed {
+            for i in -2i32 .. 3i32 {
+                let _ = if over {
+                    voxel.world_set_voxel(mut world, 80i32, 9i32, 72i32 + i, voxel.MAT_AIR)
+                } else {
+                    voxel.world_set_voxel(mut world, 80i32 + i, 10i32, 80i32, voxel.MAT_AIR)
+                }
+            }
+        }
+        auth = vault_server_step(auth, p, world, cmd)
+        let now = int.widen(t) * 1000000000u64 / int.widen(hz)
+        let stance = server.character_stance_to_u8(auth.capsule.stance)
+        let expected_eye = camera_eye_at(mut reference, world, auth, stance, now)
+        let before = camera_eye_at(
+            mut camera,
+            world,
+            predicted,
+            server.character_stance_to_u8(predicted.capsule.stance),
+            now,
+        )
+        if t == ack || wrong_exit {
+            require(
+                same_capsule_position(predicted, auth)
+                    && float.gt(dist3(predicted.capsule.velocity, auth.capsule.velocity), 0.1f32),
+                "fixture did not isolate a carry error",
+            )?
+            delayed = auth
+        }
+        if t >= ack && t < local {
+            continue
+        }
+        if t == local || wrong_exit || removed {
+            let snapshot = if t == local {
+                delayed
+            } else {
+                auth
+            }
+            let snaps = p.stats.snaps
+            let Corrected(count) = vault_snapshot(mut p, world, snapshot)? else {
+                return Error("missed vault correction at tick \(t) hz=\(hz) over=\(over)")
+            }
+            require(count == t - snapshot.tick, "replayed wrong input range")?
+            camera_reconcile(
+                mut camera,
+                stair_checkpoint(predicted, snaps),
+                stair_checkpoint(p.current, p.stats.snaps),
+                now,
+            )
+            let after = camera_eye_at(mut camera, world, p.current, stance, now)
+            if !removed {
+                require(
+                    float.lt(dist3(before, after), 0.001f32),
+                    "momentum correction jumped the eye",
+                )?
+            }
+            if t == local {
+                let Some(stored) = history_get(p.history, ack) else {
+                    return Error("lost corrected vault sample")
+                }
+                let own = own_from_frame(delayed, ack)
+                require(
+                    float.eq(stored.capsule.velocity.x, cms_to_mps(own.vel_x_cms))
+                        && float.eq(stored.capsule.velocity.z, cms_to_mps(own.vel_z_cms))
+                        && float.eq(stored.capsule.vault_t, delayed.capsule.vault_t)
+                        && float.gt(
+                            dist3(stored.capsule.velocity, delayed.capsule.velocity),
+                            0.0001f32,
+                        ),
+                    "ack did not store quantized momentum and exact arc time",
+                )?
+            }
+        }
+        let current = p.current
+        let got = current.capsule
+        require(
+            current.tick == t
+                && current.cmd.tick == t
+                && p.history.newest_tick == t
+                && current.step_eye.tick == t
+                && float.eq(got.vault_t, auth.capsule.vault_t)
+                && server.soldier_vaulting(got) == server.soldier_vaulting(auth.capsule)
+                && current.motion.spent == auth.motion.spent
+                && float.lt(dist3(got.position, auth.capsule.position), 0.004f32)
+                && float.lt(
+                    dist3(got.velocity, auth.capsule.velocity),
+                    0.01f32,
+                ), "replay diverged at tick \(t) hz=\(hz) over=\(over)",
+        )?
+        if follow != LoseLip {
+            let eye = camera_eye_at(mut camera, world, current, stance, now)
+            require(float.lt(dist3(eye, expected_eye), 0.004f32), "eye left the server arc")?
+        }
+        let InSync = vault_snapshot(mut p, world, auth)? else {
+            return Error("wire rounding caused a second correction")
+        }
+        if active && !server.soldier_vaulting(got) {
+            exit = t
+            let speed = physics.math.v3_len(got.velocity)
+            if follow == KeepRunning {
+                require(float.gt(speed, 4.7f32), "lost sprint carry")?
+            } else if follow == RestartLate {
+                require(float.lt(float.abs(speed - 1.5f32), 0.18f32), "late restart missed")?
+            } else {
+                require(float.eq(speed, 0.0f32), "brake or obstruction left momentum")?
+            }
+            if follow == BlockPath || follow == LoseLip {
+                require(
+                    !last && got.jumped_since_grounded && current.motion.spent,
+                    "failed to drop",
+                )?
+            }
+        }
+        if exit != 0u32 && t >= exit + hz / 4u32 {
+            return Ok(())
+        }
+    }
+    Error("never finished traversal")
+}
+
+@test
+fn law_vault_carry_survives_quantized_replay() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        for over in [false, true] {
+            for follow in [KeepRunning, PlantFeet, ReverseStick, RestartLate, BlockPath, LoseLip] {
+                vault_carry_replay(hz, over, follow)?
+            }
+        }
+    }
+    Ok(())
+}
+
+// While the feet are still rising, a later grab or a shallower landing
+// can be within a centimetre of prediction with identical horizontal speed.
+@test
+fn law_vault_reconciles_arc_before_feet_separate() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        for shallow in [false, true] {
+            let mut world = law_vault_world()
+            let mut p = new_movement_predictor(hz, game_rules.CLASS_ASSAULT)
+            let mut auth = p.current
+            auth
+                .capsule = server.default_player_capsule(
+                math3d.vec3.new(40.0f32, 4.0f32, 39.55f32),
+                0.0f32,
+            )
+            p.current = auth
+            p.seeded = true
+            for t in 1u32 ..= 2u32 {
+                let mut cmd = law_vault_cmd(t)
+                cmd.move_y = 0i8
+                cmd.buttons = netcode.types.BTN_JUMP
+                let mut sent = cmd
+                if !shallow && t == 1u32 {
+                    sent.buttons = 0u16
+                }
+                let _ = predictor_step(mut p, world, sent)
+                if shallow && t == 1u32 {
+                    for x in 78i32 .. 83i32 {
+                        let _ = voxel.world_set_voxel(
+                            mut world,
+                            x,
+                            11i32,
+                            81i32,
+                            conquest_map.MAT_CONCRETE,
+                        )
+                    }
+                }
+                auth = vault_server_step(auth, p, world, cmd)
+            }
+            let a = p.current.capsule
+            let b = auth.capsule
+            require(
+                server.soldier_vaulting(a)
+                    && server.soldier_vaulting(b)
+                    && float.lt(dist3(a.position, b.position), RECONCILE_EPSILON_M)
+                    && float.eq(a.velocity.z, b.velocity.z)
+                    && float.eq(a.vault_t, b.vault_t) == shallow
+                    && float.eq(a.vault_end.z, b.vault_end.z) != shallow,
+                "did not isolate arc disagreement",
+            )?
+            let Corrected(0u32) = vault_snapshot(mut p, world, auth)? else {
+                return Error("accepted wrong arc at matching feet")
+            }
+            require(
+                float.eq(p.current.capsule.vault_t, b.vault_t)
+                    && float.eq(p.current.capsule.vault_end.z, b.vault_end.z),
+                "snapshot left the predicted arc in place",
+            )?
+        }
+    }
+    Ok(())
 }
 
 // The client predicts the chute the server reports. A soldier 30 m over the ledge world's floor
