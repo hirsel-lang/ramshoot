@@ -108,6 +108,21 @@ under `/Applications` or `HOME/Applications`.
 Build the standalone members with the shared Hirsel kit and the pinned lock.
 The approval digest is tied to the manifest and target.
 
+Linux release builds add one deterministic runtime preparation step after the
+`bootstrap-e53f1099` seed is installed. `deploy/prepare-wayland-hirsel.sh`
+applies `deploy/wayland-e53f109959.patch` to the public Hirsel revision
+`e53f109959f56bf63b107b903ac2c7a58beebdcf`, rebuilds only the direct shell,
+and stages the patched launcher and `toolchain/tasks-shell` under the runner's
+temporary directory. The seed archive is pinned to
+`923385bab5cdf76405d241393de6a2aa6586e42a5abf4c587daec54620f95083`, the
+patch to `19654f3389f2582bdabfc4638feb1873facfb3e4f4a04425030b8a8eff5c510e`,
+and the resulting `tasks-shell` to
+`2b79b916dfe51d6ed61dff65b18cfd8dc0d47879cb81f264e7d7e0daf8aac578`.
+This raises the Wayland event queue past 64 records without adding a binary to
+the repository. The helper also accepts `HIRSEL_WAYLAND_SEED_ROOT` for the
+already-unpacked setup action root, which is how the GitHub workflow avoids a
+second seed download.
+
 ```sh
 cd deploy/launcher
 hirsel fetch . --locked
