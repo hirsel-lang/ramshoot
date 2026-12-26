@@ -85,6 +85,7 @@ pub type VoiceRoutes: key + send + cross {
     near: bool,
     squad_epoch: u32,
     near_epoch: u32,
+    near_speakers: Inline[u64, 4],
 }
 
 /// Where a remote speaker stands and the path their voice takes to the listener.
@@ -94,10 +95,13 @@ pub type SpeakerPlace: send + cross {
     path: AcousticOcclusion,
 }
 
-/// The microphone's two encoders, one per channel.
+/// Separate histories keep squad and rescue speech out of subsequent public packets.
 pub type VoiceEncoder {
     squad: opus_dnn.Encoder,
     near: opus_dnn.Encoder,
+    rescue: opus_dnn.Encoder,
+    rescue_prefix: Option[Inline[u8, 2]],
+    rescue_scratch: Bytes,
     scratch: Bytes,
     frames_encoded: u64,
     total_encoded_bytes: u64,
@@ -141,9 +145,13 @@ pub fn create_voice_encoder(
 ) -> Result[VoiceEncoder, opus_dnn.Error] {
     let squad = voice_encoder(opus_f)?
     let near = voice_encoder(opus_f)?
+    let rescue = voice_encoder(opus_f)?
     Ok(VoiceEncoder(
         squad: take squad,
         near: take near,
+        rescue: take rescue,
+        rescue_prefix: None,
+        rescue_scratch: alloc_zero_bytes(client_core.VOIP_FRAME_MAX_BYTES - 2u64),
         scratch: alloc_zero_bytes(client_core.VOIP_FRAME_MAX_BYTES),
         frames_encoded: 0u64,
         total_encoded_bytes: 0u64,
@@ -188,12 +196,19 @@ pub fn voice_routes(hook: client_core.VoipHookState) -> VoiceRoutes noalloc {
         near: hook.proximity_channel,
         squad_epoch: hook.squad_epoch,
         near_epoch: hook.proximity_epoch,
+        near_speakers: hook.near_speakers,
     )
 }
 
 /// No channel open, as in the menus.
 pub fn closed_voice_routes() -> VoiceRoutes noalloc {
-    VoiceRoutes(squad: false, near: false, squad_epoch: 0u32, near_epoch: 0u32)
+    VoiceRoutes(
+        squad: false,
+        near: false,
+        squad_epoch: 0u32,
+        near_epoch: 0u32,
+        near_speakers: [0u64; 4],
+    )
 }
 
 // Nearby voice is placed only within this squared distance (35 m) of the listener.
@@ -273,19 +288,30 @@ pub fn encode_voice_frame(
     squad: bool,
     mono_f32_pcm: Bytes,
 ) -> Result[client_core.VoipFrame, opus_dnn.Error] {
-    let written = if squad {
-        opus_dnn.encode_f32(mut enc.squad, mono_f32_pcm, mut enc.scratch)?
-    } else {
-        opus_dnn.encode_f32(mut enc.near, mono_f32_pcm, mut enc.scratch)?
-    }
     let mut payload: Inline[u8, 160] = [0u8; 160]
-    let copy_len = if written > client_core.VOIP_FRAME_MAX_BYTES {
-        client_core.VOIP_FRAME_MAX_BYTES
+    let rescue = if squad {
+        None
     } else {
-        written
+        enc.rescue_prefix
     }
-    for i in 0u64 .. copy_len {
-        payload[i] = enc.scratch[i]
+    let written = if let Some(prefix) = rescue {
+        let n = opus_dnn.encode_f32(mut enc.rescue, mono_f32_pcm, mut enc.rescue_scratch)?
+        payload[0] = prefix[0]
+        payload[1] = prefix[1]
+        for i in 0u64 .. n {
+            payload[i + 2u64] = enc.rescue_scratch[i]
+        }
+        n + 2u64
+    } else {
+        let n = if squad {
+            opus_dnn.encode_f32(mut enc.squad, mono_f32_pcm, mut enc.scratch)?
+        } else {
+            opus_dnn.encode_f32(mut enc.near, mono_f32_pcm, mut enc.scratch)?
+        }
+        for i in 0u64 .. n {
+            payload[i] = enc.scratch[i]
+        }
+        n
     }
     enc.frames_encoded += 1u64
     enc.total_encoded_bytes += written
@@ -293,7 +319,7 @@ pub fn encode_voice_frame(
         seq: seq,
         speaker_id: speaker_id,
         squad: squad,
-        len: int.truncate(copy_len),
+        len: int.truncate(written),
         payload: payload,
     ))
 }
@@ -611,17 +637,31 @@ fn queue_live_frame(mut vp: VoicePlayout, slot: u64, frame: client_core.VoipFram
 pub fn set_voice_routes(mut vp: VoicePlayout, routes: VoiceRoutes) {
     let squad = !routes.squad || routes.squad_epoch != vp.routes.squad_epoch
     let near = !routes.near || routes.near_epoch != vp.routes.near_epoch
-    vp.routes = routes
-    if squad || near {
+    if squad || near || routes.near_speakers != vp.routes.near_speakers {
         for slot in 0u64 .. VOIP_MAX_TALKERS {
-            purge_live_routes(mut vp, slot, squad, near)
+            let id = vp.slot_speaker_ids[slot]
+            let blocked = near || !client_core.near_voice_allowed(routes.near_speakers, id)
+            if squad || blocked {
+                purge_live_routes(mut vp, slot, squad, blocked)
+            }
         }
     }
+    vp.routes = routes
 }
 
 /// Queues one received frame for its talker, unless its channel is closed.
 pub fn receive_voice(mut vp: VoicePlayout, frame: client_core.VoipFrame) {
-    if (frame.squad && !vp.routes.squad) || (!frame.squad && !vp.routes.near) {
+    if (frame.squad && !vp.routes.squad)
+        || (
+            !frame.squad
+                && (
+                    !vp.routes.near
+                        || !client_core.near_voice_allowed(
+                            vp.routes.near_speakers,
+                            frame.speaker_id,
+                        )
+                )
+        ) {
         return
     }
     let pkt_len: u64 = int.widen(frame.len)
@@ -898,6 +938,11 @@ fn proximity_fade(distance: f64) -> f64 noalloc {
     t * t * (3.0 - 2.0 * t)
 }
 
+fn proximity_gain(distance: f64) -> f64 noalloc {
+    let d = distance / 12.0
+    0.85 * proximity_fade(distance) / (1.0 + d * d)
+}
+
 fn mix_decoded_voice(
     mut head: Head,
     direction: math3d.Vec3,
@@ -916,7 +961,7 @@ fn mix_decoded_voice(
         let relative = math3d.vec3.sub(speaker.pos_m, listener)
         if near_in_range(relative) {
             let occ = speaker.path
-            let distance = std.float.max(1.5, float.widen(math3d.vec3.length(relative)))
+            let distance = float.widen(math3d.vec3.length(relative))
             spatial_mix(
                 mut head,
                 mono,
@@ -924,7 +969,7 @@ fn mix_decoded_voice(
                 relative,
                 direction,
                 occ.lowpass_cutoff_hz,
-                0.85 * float.widen(occ.transmission) * 1.5 / distance * proximity_fade(distance),
+                float.widen(occ.transmission) * proximity_gain(distance),
             )
             return Ok(true)
         }

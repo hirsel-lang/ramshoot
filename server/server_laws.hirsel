@@ -12955,12 +12955,31 @@ fn voice_law_send(
     squad: bool,
     seq: u64,
 ) -> Result[(), String] waits {
+    voice_law_send_as(mut c, to, squad, false, seq)
+}
+
+fn voice_law_send_as(
+    mut c: TestUdpClient,
+    to: Addr,
+    squad: bool,
+    rescue: bool,
+    seq: u64,
+) -> Result[(), String] waits {
+    let mut payload: Inline[u8, 160] = [0x5Au8; 160]
+    if rescue {
+        payload[0] = VOIP_RESCUE_PREFIX[0]
+        payload[1] = VOIP_RESCUE_PREFIX[1]
+    }
     let voice = VoipWirePacket(
         seq: int.truncate(seq),
         speaker_id: 0u16,
         squad: squad,
-        payload_len: 32u16,
-        payload: [0x5Au8; 160],
+        payload_len: if rescue {
+            34u16
+        } else {
+            32u16
+        },
+        payload: payload,
     )
     let mut plain: Bytes = list.with_capacity(VOIP_WIRE_HEADER_BYTES + VOIP_MAX_PAYLOAD_BYTES)
     let _ = encode_voip_wire(mut plain, voice)?
@@ -13023,6 +13042,10 @@ fn voice_law_drain(
                 return Error("listener could not open a relayed voice datagram")
             }
             let v = decode_voip_wire(plain)?
+            require(
+                v.payload_len == 32u16 && v.payload[0] == 0x5Au8 && v.payload[31] == 0x5Au8,
+                "voice relay changed the payload or passed the rescue prefix to playback",
+            )?
             seen.voice_from = Some(v.speaker_id)
             seen.voice_squad = v.squad
         } else if outer.pkt_type == netcode.types.PKT_SNAPSHOT {
@@ -13277,11 +13300,73 @@ fn voice_law_revive(mut srv: MatchServer, pid: u64, east_m: f32) {
     voice_law_place(mut srv, pid, east_m)
 }
 
-// Nearby voice is relayed only where the client can play it: speaker and listener both alive by
-// the server's life state and strictly inside the 35 m playback range. A downed or dead speaker,
-// or a downed or dead listener, gets no nearby voice even while snapshots still hold the speaker;
-// squad radio keeps reaching a downed squadmate from a downed speaker, cross-team nearby stays
-// open while both are alive, and a smoke-hidden enemy is dropped from scope and voice together.
+// One sender, a visible rival and a teammate from another squad. Deliver both ordinary
+// and rescue bursts across every life transition, including packets late across revival.
+fn voice_law_rescue_pairs(
+    mut srv: MatchServer,
+    clk: Clock,
+    mut t: VoiceLawTrio,
+    mut seq: u64,
+    mut wrong: String,
+) -> Result[(), String] waits {
+    let alive = game_rules.LIFE_ALIVE
+    let down = game_rules.LIFE_DOWNED
+    let dead = game_rules.LIFE_DEAD
+    let (a, b, c) = (t.ai, t.bi, t.ci)
+    let squad = srv.rules.combatants.squad_id[c]
+    voice_law_place(mut srv, b, 20.0f32)
+    voice_law_place(mut srv, c, 24.0f32)
+    voice_law_down(mut srv, b)
+    let _ = voice_law_tick(mut srv, clk, mut t.a, b)?
+    let _ = voice_law_drain(mut t.c, clk, host.mono_ns(clk))?
+    require(
+        t.c.net_cli.baselines.entities[b].in_scope,
+        "a downed ally must have a real snapshot pose",
+    )?
+    srv.rules.combatants.squad_id[c] = game_rules.UNASSIGNED_SQUAD
+    for speaker in [alive, down, dead] {
+        for listener in [alive, down, dead] {
+            srv.rules.combatants.life_state[b] = speaker
+            srv.rules.combatants.life_state[a] = listener
+            srv.rules.combatants.life_state[c] = listener
+            for rescue in [false, true] {
+                voice_law_send_as(mut t.b, srv.bound_addr, false, rescue, seq)?
+                seq += 1u64
+                let _ = server_poll_udp(mut srv, clk, host.wall_ms(clk), 50000000u64, 4u64)
+                let rival = voice_law_drain(mut t.a, clk, host.mono_ns(clk))?
+                let mate = voice_law_drain(mut t.c, clk, host.mono_ns(clk))?
+                let case = "speaker=\(speaker) listener=\(listener) rescue=\(rescue)"
+                let enemy_ok = !rescue && speaker == alive && listener == alive
+                let mate_ok = (speaker == alive && listener != dead)
+                    || (speaker == down && listener == alive && rescue)
+                voice_law_expect(
+                    mut wrong, "rival \(case)",
+                    enemy_ok,
+                    option.is_some(rival.voice_from),
+                )
+                voice_law_expect(
+                    mut wrong, "mate \(case)",
+                    mate_ok,
+                    option.is_some(mate.voice_from),
+                )
+                for seen in [rival, mate] {
+                    if let Some(id) = seen.voice_from {
+                        require(
+                            (int.widen(id) : u64) == b && !seen.voice_squad,
+                            "wrong rescue speaker or channel",
+                        )?
+                    }
+                }
+            }
+        }
+    }
+    voice_law_revive(mut srv, a, 0.0f32)
+    voice_law_revive(mut srv, b, 20.0f32)
+    voice_law_revive(mut srv, c, 120.0f32)
+    srv.rules.combatants.squad_id[c] = squad
+    Ok(())
+}
+
 @test
 fn law_nearby_voice_needs_living_ends_inside_playable_range(
     clk: Clock,
@@ -13313,7 +13398,7 @@ fn law_nearby_voice_needs_living_ends_inside_playable_range(
     seq += 1u64
     voice_law_expect(mut wrong, "alive-squad", true, heard)
 
-    // 2. Downed speaker: squad only.
+    // 2. A downed speaker cannot reach a rival. Squad radio is unchanged.
     voice_law_down(mut srv, bi)
     let downed_scope = voice_law_tick(mut srv, clk, mut t.a, bi)?
     let heard = voice_law_heard(mut srv, clk, mut t.b, mut t.a, false, seq)?
@@ -13339,7 +13424,7 @@ fn law_nearby_voice_needs_living_ends_inside_playable_range(
     seq += 1u64
     voice_law_expect(mut wrong, "back-speaker-near", true, heard)
 
-    // 5. Downed listener: no nearby voice; a downed squadmate still hears squad radio.
+    // 5. A downed listener cannot hear a rival. A downed squadmate still hears squad radio.
     voice_law_down(mut srv, ai)
     voice_law_down(mut srv, ci)
     let downed_listener_scope = voice_law_tick(mut srv, clk, mut t.a, bi)?
@@ -13372,6 +13457,8 @@ fn law_nearby_voice_needs_living_ends_inside_playable_range(
         seq += 1u64
         voice_law_expect(mut wrong, "range-\(d)", expect, heard)
     }
+
+    voice_law_rescue_pairs(mut srv, clk, mut t, mut seq, mut wrong)?
 
     // 8. Smoke between the two drops the enemy from scope and nearby voice together; squad
     // radio is untouched.
