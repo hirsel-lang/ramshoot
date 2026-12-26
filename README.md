@@ -2,7 +2,7 @@
 
 Ramshoot is a first-person shooter on a destructible waterfront. In **Last Call**, two crews of six race to the ferry bell on the red bridge. Drag a downed teammate into the circle before your crew takes it and the bell rings them back to their feet.
 
-**Try 6v6 Last Call on `main`.** [Play with 11 bots](#try-last-call-on-main) or [run two clients on one machine](#play-on-one-machine). The [published v0.9.0-alpha](#install-the-published-alpha) predates Last Call.
+**[Install the latest alpha](#install-the-published-alpha)** · [Build from source](#try-last-call-on-main) · [Play on one machine](#play-on-one-machine)
 
 ## Your first crossing
 
@@ -20,7 +20,7 @@ First to **60 points** wins. After three minutes, the trailing crew gets one 15-
 | --- | --- |
 | Move | **WASD** and mouse look. Hold **Shift** to sprint, **Ctrl** or **C** to crouch, **Z** to lie prone. Press **Space** to jump or vault a low obstacle. |
 | Shoot | Hold **right mouse** to aim, **left mouse** to fire. **R** reloads, **1** and **2** select primary and sidearm. Tap **middle mouse** to ping. |
-| Rescue | Within 2 m of a downed teammate, hold **F** and move to drag them. Release to let go. As a Medic, hold **E** at the revive prompt for 2.5 seconds. |
+| Rescue | Within 2 m of a downed teammate, hold **F** and move to drag them. Release to let go. As a Medic, hold **E** at the revive prompt for 2.5 seconds. After a save, tap **K** at the prompt to thank your rescuer. |
 | Get help | Hold **H** to bandage. When down, tap **H** to call a medic. Hold **E** to give up. |
 | Look up controls | Hold **F1** for controls or **Tab** for scores. **Esc** opens the menu. Online play continues. |
 
@@ -28,11 +28,11 @@ First to **60 points** wins. After three minutes, the trailing crew gets one 15-
 
 Hold **B** or **Caps Lock** for squad radio. Hold **V** to talk nearby. While you're alive, opponents within 35 m can hear you. When down, hold **V** to call only living teammates nearby, even with open mic selected.
 
-In **Settings → Microphone**, choose push to talk or open mic and its channel. Set **Mic level** to zero to mute yourself. Switch **Hear squad voice** and **Hear nearby voice** independently, or turn **Audio → Voice chat** down to zero to silence both. You can play without a mic.
+In **Esc → Voices**, mute an individual player for this match. In **Settings → Microphone**, choose push to talk or open mic and its channel. Set **Mic level** to zero to mute yourself. Switch **Hear squad voice** and **Hear nearby voice** independently, or turn **Audio → Voice chat** down to zero to silence both. You can play without a mic.
 
 ## Try Last Call on main
 
-Use Linux x86-64 with Wayland, Vulkan 1.3 and PipeWire. On Debian or Ubuntu, install `libvulkan-dev libwayland-dev libxkbcommon-dev libpipewire-0.3-dev`. CI uses [Hirsel](https://hirsel.ai/) `bootstrap-c68e2bf5` with `s3` 2.0.7 in both locks.
+Use Linux x86-64 with Wayland, Vulkan 1.3 and PipeWire. On Debian or Ubuntu, install `libvulkan-dev libwayland-dev libxkbcommon-dev libpipewire-0.3-dev`. The [CI workflow](.github/workflows/ci.yml) pins the [Hirsel](https://hirsel.ai/) build that matches the workspace locks.
 
 Run from the repository root so the game finds `assets/`. The launcher supplies the network resolver.
 
@@ -47,7 +47,14 @@ hirsel launcher run target/ramshoot-client -- --solo
 
 ### Play on one machine
 
-After building the client above, exit practice. Build the matching server and leave it running in the first terminal.
+Both release tarballs include a matching dedicated server. In the extracted directory, run the server in one terminal and open a client in another. Repeat the client command for a second player.
+
+```sh
+./ramshoot-server --mode last-call --tick-hz 60 --http-bind 127.0.0.1:8080 --room-ports 27016-27017
+./ramshoot-client --lobby http://127.0.0.1:8080
+```
+
+If you're building from source, exit practice and start the matching server in the first terminal.
 
 ```sh
 hirsel build server_app --release --frozen --package-store .store -o target/ramshoot-server
@@ -73,19 +80,22 @@ At the results screen, **Play again** or **Enter** starts another practice round
 
 ## Install the published alpha
 
-[Download v0.9.0-alpha](https://github.com/hirsel-lang/ramshoot/releases/tag/v0.9.0-alpha) for Linux x86-64 or Apple Silicon on macOS 26 or newer. This command installs that version without `sudo`.
+[Download the latest alpha](https://github.com/hirsel-lang/ramshoot/releases/latest) for Linux x86-64 or Apple Silicon on macOS 26 or newer. To install or update without `sudo` and play with 11 bots, run
 
 ```sh
-curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --version v0.9.0-alpha
+curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh
+ramshoot --solo
 ```
 
-Launch `ramshoot` from your app launcher or terminal. The installer checks `SHA256SUMS.txt`. Use `ramshoot --version` to check the installed version and `ramshoot --update` for the latest release. Replace `--version v0.9.0-alpha` in the installer command with `--uninstall` to remove it.
+The installer checks `SHA256SUMS.txt`. Use `ramshoot --version` to check the installed version and `ramshoot --update` to update it. Last Call needs v0.10.0-alpha or later and a matching server for online play. To uninstall, run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall`.
 
 ## Benchmarks
 
 See the [design](DESIGN.md), [Last Call server probe](BENCH-254.md#last-call-on-the-bridge) and [254-player measurements](BENCH-254.md). For desktop performance, start with the [scripted crossing](#benchmark-last-call).
 
 ### Benchmark Last Call
+
+With the installed game, run `ramshoot --benchmark last-call` for the same crossing on every run. To profile your own round instead, run `ramshoot --solo --profile-frames` and quit normally.
 
 From the repository root, start the release client directly through Hirsel to bypass the packaged desktop updater. The first command opens a window. Press Esc to abort. The second runs a short headless check.
 
