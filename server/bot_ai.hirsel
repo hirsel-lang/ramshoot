@@ -312,7 +312,11 @@ fn new_match_bot(srv: MatchServer, slot: u64, rank: u64) -> MatchBot noalloc {
         skill: 0.5f32,
         role: role,
         vehicle: vehicle,
-        objective: 0u8,
+        objective: if srv.spec.mode == game_rules.MODE_LAST_CALL {
+            game_rules.LAST_CALL_FLAG
+        } else {
+            0u8
+        },
         objective_tick: 0u32,
         yaw: u16_angle_to_rad(srv.peer_yaw[slot]),
         pitch: 0.0f32,
@@ -381,6 +385,10 @@ fn new_match_bot(srv: MatchServer, slot: u64, rank: u64) -> MatchBot noalloc {
     )
     // One skill scalar per bot, spread across the roster.
     bot.skill = 0.35f32 + 0.6f32 * bot_rand(mut bot.rng)
+    if srv.spec.mode == game_rules.MODE_LAST_CALL {
+        let level = (rank / 2u64 + srv.spec.seed % 6u64) % 6u64
+        bot.skill = 0.32f32 + 0.1f32 * float.from_int(level)
+    }
     bot.lateral = bot_rand(mut bot.rng) - 0.5f32
     bot.orbit = bot_rand(mut bot.rng) * 6.2831855f32
     bot
@@ -763,6 +771,11 @@ fn bot_think(srv: MatchServer, pid: u64, mut bot: MatchBot, mut los: u32) {
             && bot.last_cmd.buttons & BTN_BANDAGE == 0u16 {
             idle.buttons = BTN_BANDAGE
         }
+        if life == game_rules.LIFE_DOWNED
+            && srv.spec.mode == game_rules.MODE_LAST_CALL
+            && bot_gives_up(srv, pid, bot, think) {
+            idle.buttons = netcode.types.BTN_USE_SEAT
+        }
         bot.last_cmd = idle
         bot.anchor_tick = tick
         return
@@ -837,7 +850,11 @@ fn bot_deploy_request(srv: MatchServer, pid: u64, mut bot: MatchBot) -> LoadoutR
         let objective = bot_pick_objective(srv, pid, bot)
         let goal = srv.rules.conquest.points[int.widen(objective)]
         let mut best = 1000000000.0f32
-        let n: u64 = int.widen(srv.rules.conquest.point_count)
+        let n: u64 = if srv.spec.mode == game_rules.MODE_LAST_CALL {
+            0u64
+        } else {
+            int.widen(srv.rules.conquest.point_count)
+        }
         for i in 0u64 .. n {
             let point = srv.rules.conquest.points[i]
             if point.active == 0u8 || point.contested || !team_owns(point.owner, team) {
@@ -897,6 +914,9 @@ fn bot_flag_active(c: game_rules.ConquestState, i: u64) -> bool noalloc {
 // Squads spread over the flags their team does not hold; one squad in four holds a flag the
 // team already owns.
 fn bot_pick_objective(srv: MatchServer, pid: u64, bot: MatchBot) -> u8 noalloc {
+    if srv.spec.mode == game_rules.MODE_LAST_CALL {
+        return game_rules.LAST_CALL_FLAG
+    }
     let team = srv.rules.combatants.team[pid]
     let squad: u64 = int.widen(srv.rules.combatants.squad_id[pid])
     let home = if team == game_rules.TEAM_A_U8 {
@@ -1152,6 +1172,10 @@ fn bot_perceive(
             let point = bot_target_point(srv, t)
             if float.lt(physics.math.v3_len_sq(physics.math.v3_sub(point, eye)), reach * reach)
                 && bot_clear_line(srv, eye, point) {
+                if srv.spec.mode == game_rules.MODE_LAST_CALL
+                    && tick - bot.target_seen_tick > bot_ticks(hz, 0.5f32) {
+                    bot_react(srv, mut bot, srv.rules.combatants.move_speed_mps[t])
+                }
                 bot.target_seen_tick = tick
                 bot.last_known = bot_position(srv, t)
             } else if tick - bot.target_seen_tick > bot_ticks(hz, BOT_MEMORY_S) {
@@ -1251,6 +1275,7 @@ fn bot_perceive(
 fn bot_acquire(srv: MatchServer, mut bot: MatchBot, other: u64) noalloc {
     let tick = srv.server_tick
     let fresh = bot.target == BOT_NO_TARGET
+        || (srv.spec.mode == game_rules.MODE_LAST_CALL && bot.target != int.truncate(other))
     bot.target = int.truncate(other)
     bot.target_seen_tick = tick
     bot.last_known = bot_position(srv, other)
@@ -1514,7 +1539,13 @@ fn bot_foot_tick(
         bot_plan_foot(srv, pid, mut bot, pos)
     }
     let engaged = bot.target != BOT_NO_TARGET
-    let visible = engaged && tick - bot.target_seen_tick <= bot_ticks(hz, 0.3f32)
+    let bell = srv.spec.mode == game_rules.MODE_LAST_CALL
+    let visible = engaged
+        && if bell {
+            tick - bot.target_seen_tick < order.max(1u32, hz / BOT_THINK_HZ)
+        } else {
+            tick - bot.target_seen_tick <= bot_ticks(hz, 0.3f32)
+        }
     // An empty enemy hull in sight, with no soldier to fight.
     let hull_up = !engaged
         && bot.breach == vehicles.NO_SLOT
@@ -1637,7 +1668,14 @@ fn bot_foot_tick(
         }
     } else if engaged {
         let t: u64 = int.widen(bot.target)
-        let point = if visible {
+        let point = if visible && bell {
+            let chest = stance_eye_height_m(srv.rules.combatants.stance[t]) - 0.4f32
+            math3d.vec3.new(
+                bot.last_known.x,
+                bot.last_known.y + physics.math.max_f32(0.25f32, chest),
+                bot.last_known.z,
+            )
+        } else if visible {
             bot_shot_point(srv, eye, t, weapon)
         } else {
             math3d.vec3.new(bot.last_known.x, bot.last_known.y + 1.2f32, bot.last_known.z)
@@ -1681,6 +1719,14 @@ fn bot_foot_tick(
         )
         want_yaw = bot_yaw_to(d)
         want_pitch = 0.5f32 * bot_pitch_to(d)
+    } else if bell && bot.hold {
+        let forward = if srv.rules.combatants.team[pid] == game_rules.TEAM_A_U8 {
+            1.0f32
+        } else {
+            -1.0f32
+        }
+        let pt = srv.rules.conquest.points[int.widen(bot.objective)]
+        want_yaw = bot_yaw_to(math3d.vec3.new(pt.px - pos.x, 0.0f32, forward * 8.0f32))
     } else if bot.has_goal {
         let d = physics.math.v3_sub(bot.goal, pos)
         if float.gt(d.x * d.x + d.z * d.z, 0.04f32) {
@@ -1739,6 +1785,8 @@ fn bot_foot_tick(
         wx = bot.unstick_x
         wz = bot.unstick_z
         sprint = false
+    } else if bell && !bot.hold && !bot.off_route && bot_near_flag(srv, pos) {
+        sprint = !want_bandage
     } else if visible && !bot.off_route {
         // Fight on the move: strafe across the line of fire, closing only when far.
         if tick >= bot.strafe_tick {
@@ -1752,7 +1800,9 @@ fn bot_foot_tick(
         let fx = physics.math.b3_cos(bot.yaw)
         let fz = physics.math.b3_sin(bot.yaw)
         // Keep pressing the objective while trading fire; only a close enemy pins the bot.
-        let advance = if float.gt(target_dist, 8.0f32) {
+        let advance = if bell {
+            1.6f32
+        } else if float.gt(target_dist, 8.0f32) {
             0.7f32
         } else {
             0.4f32
@@ -2365,6 +2415,23 @@ fn bot_vault_ready(
     )
 }
 
+fn bot_bell_post(bot: MatchBot, flag: math3d.Vec3, team: u8) -> math3d.Vec3 noalloc {
+    let dir = if team == game_rules.TEAM_A_U8 {
+        1.0f32
+    } else {
+        -1.0f32
+    }
+    let (side, depth) = match bot.rank / 2u64 % 6u64 {
+        0u64 => (-0.8f32, 2.1f32),
+        1u64 => (-1.9f32, -1.8f32),
+        2u64 => (-3.4f32, 0.4f32),
+        3u64 => (3.4f32, -0.5f32),
+        4u64 => (1.3f32, 1.5f32),
+        _ => (0.6f32, -3.2f32),
+    }
+    math3d.vec3.new(flag.x + dir * (side + bot.lateral), flag.y, flag.z + dir * depth)
+}
+
 // Decide where to walk: to an assigned vehicle, a spot inside the objective, or down the flag's
 // route field. Notice when the bot has stopped making progress and break it loose.
 fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3) noalloc {
@@ -2396,7 +2463,12 @@ fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3
     }
     let point = srv.rules.conquest.points[int.widen(bot.objective)]
     let flag = math3d.vec3.new(point.px, point.py, point.pz)
-    let field: u64 = int.widen(bot.objective)
+    let bell = srv.spec.mode == game_rules.MODE_LAST_CALL
+    let field: u64 = if bell {
+        bot_bell_approach(bot, pos, flag, srv.rules.combatants.team[pid])
+    } else {
+        int.widen(bot.objective)
+    }
     let nav = view srv.bot_nav
     let feet: i32 = bot_stand_voxel(srv.map.world, pos)
     // The node under the bot only describes it when the bot stands at that node's height; beside
@@ -2414,7 +2486,7 @@ fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3
         None => None,
     }
     let at_source = match here {
-        Some(c) => nav_distance(nav, field, c) == 0u16,
+        Some(c) => nav_distance(nav, int.widen(bot.objective), c) == 0u16,
         None => false,
     }
     // A holding bot keeps holding while it stands in the capture sphere. A bot that holds on one
@@ -2435,7 +2507,9 @@ fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3
                 && float.lt(float.abs(dy), 2.0f32)
         )
     if inside {
-        if !bot.hold || tick - bot.hold_tick > bot_ticks(hz, 4.0f32) {
+        if bell {
+            bot.hold_point = bot_bell_post(bot, flag, srv.rules.combatants.team[pid])
+        } else if !bot.hold || tick - bot.hold_tick > bot_ticks(hz, 4.0f32) {
             let a = bot_rand(mut bot.rng) * 6.2831855f32
             let r = point.radius * 0.55f32 * bot_rand(mut bot.rng)
             bot

@@ -1,0 +1,306 @@
+type BellBank: cross {
+    sight: u32,
+    fired: u32,
+    entry: u32,
+    crossed: u32,
+    players_in: u32,
+    west: bool,
+    east: bool,
+    downs: u32,
+    deaths: u32,
+    revives: u32,
+    takes: u32,
+    rallied: u32,
+    hq: u32,
+    squad: u32,
+}
+
+fn empty_bell_bank() -> BellBank {
+    BellBank(
+        sight: 0u32,
+        fired: 0u32,
+        entry: 0u32,
+        crossed: 0u32,
+        players_in: 0u32,
+        west: false,
+        east: false,
+        downs: 0u32,
+        deaths: 0u32,
+        revives: 0u32,
+        takes: 0u32,
+        rallied: 0u32,
+        hq: 0u32,
+        squad: 0u32,
+    )
+}
+
+type BellFixture: cross {
+    seed: u64,
+    hz: u32,
+}
+
+type BellRun: cross {
+    banks: Inline[BellBank, 2],
+    line: String,
+}
+
+fn bell_bank(team: u8) -> u64 {
+    if team == game_rules.TEAM_A_U8 {
+        0u64
+    } else {
+        1u64
+    }
+}
+
+fn bell_opening(srv: MatchServer) -> Result[(), String] {
+    let mut count = [0u64; 2]
+    let mut pads = [0u64; 2]
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        let Some(bot) = srv.bots[pid] else {
+            continue
+        }
+        let team = srv.rules.combatants.team[pid]
+        let bank = bell_bank(team)
+        let pos = bot_position(srv, pid)
+        require(
+            srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
+                && bot.role == BOT_ROLE_INFANTRY
+                && bot.objective == game_rules.LAST_CALL_FLAG,
+            "bot did not start on foot targeting the bell",
+        )?
+        count[bank] += 1u64
+        for i in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
+            let pad = if team == game_rules.TEAM_A_U8 {
+                srv.map.layout.team_a_spawns[i]
+            } else {
+                srv.map.layout.team_b_spawns[i]
+            }
+            if float.lt(horizontal_distance_sq(pos, pad.pos), 0.01f32) {
+                pads[bank] = pads[bank] | (1u64 << i)
+            }
+        }
+    }
+    for bank in 0u64 .. 2u64 {
+        require(count[bank] == 6u64 && pads[bank] == 15u64, "uneven HQ opening")?
+    }
+    Ok(())
+}
+
+fn bell_match(take fixture: BellFixture) -> Result[BellRun, String] {
+    let BellFixture(seed, hz) = take fixture
+    let mut cfg = default_test_server_cfg(261226u64, seed, true)
+    cfg.spec = game_rules.last_call_spec(seed)
+    cfg.tick_hz = hz
+    let mut srv = result.unwrap(new_match_core(cfg, 0u64))
+    require(
+        option.is_some(srv.rules.conquest.last_call) && srv.battlefield.slot_count == 0u32,
+        "server did not start an infantry Last Call match",
+    )?
+    // Last Call waits for a deployed local player. Start through normal input, then
+    // give the room to the bots before the first movement of either crew.
+    let starter = admit_local_viewer(
+        mut srv,
+        net.localhost(41001u16),
+        1u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Starter",
+        0u64,
+    )
+    require(starter.accepted, "local player could not start Last Call")?
+    let slot: u64 = int.widen(starter.client_id)
+    let (bundle, aim) = bot_input_packet(srv, slot, netcode.types.empty_input_cmd(0u32), 0u32)
+    require(deliver_input(mut srv, slot, bundle, aim), "starter input refused")?
+    let first = step_core_tick_plain(mut srv, 0u64)
+    require(
+        first.bound_zero_ok
+            && game_rules.conquest_is_live(srv.rules.conquest)
+            && release_peer_state(mut srv, slot),
+        "match did not leave warmup",
+    )?
+    let _ = result.unwrap(fill_bots(mut srv, 12u16))
+    bell_opening(srv)?
+    let mut banks = [empty_bell_bank(); 2]
+    let mut entered = [false; 254]
+    let mut deploys = srv.peer_deploy_seq
+    let mut contest = 0u32
+    let mut line = "LAST_CALL seed=\(seed) hz=\(hz)"
+    let limit = (game_rules.LAST_CALL_SECONDS + game_rules.OVERTIME_SECONDS) * hz
+    let bell: u64 = int.widen(game_rules.LAST_CALL_FLAG)
+    while game_rules.conquest_is_live(srv.rules.conquest) {
+        if srv.server_tick >= limit {
+            return Error("Last Call exceeded its clock")
+        }
+        let before = srv.rules.events.total_pushed
+        let tick = srv.server_tick + 1u32
+        let now_ns = (int.widen(tick) : u64) * srv.tick_dt_ns
+        let report = step_core_tick_plain(mut srv, now_ns)
+        if !report.bound_zero_ok || srv.server_tick != tick {
+            return Error("Last Call simulation missed a tick")
+        }
+        let pt = srv.rules.conquest.points[bell]
+        if pt.contested {
+            contest += 1u32
+        }
+        for pid in SERVER_MAX_PLAYERS - 12u64 .. SERVER_MAX_PLAYERS {
+            let Some(bot) = srv.bots[pid] else {
+                return Error("bot left during the round")
+            }
+            if bot.objective != game_rules.LAST_CALL_FLAG
+                || pt.active == 0u8
+                || bot.role != BOT_ROLE_INFANTRY
+                || bot.hull != vehicles.NO_SLOT
+                || bot.breach != vehicles.NO_SLOT
+                || bot.repair_slot != BOT_NO_HULL {
+                return Error("bot chasing a vehicle or dormant flag")
+            }
+            let bank = bell_bank(srv.rules.combatants.team[pid])
+            if bot.last_cmd.buttons & BTN_FIRE_PRESS != 0u16 && tick - 1u32 < bot.react_tick {
+                return Error("bot fired before its reaction window")
+            }
+            if let Some(req) = bot.last_deploy {
+                if req.flags != 0u8 || srv.peer_deploy_seq[pid] == deploys[pid] {
+                    return Error("trapped bot or refused deployment")
+                }
+                deploys[pid] = srv.peer_deploy_seq[pid]
+                if req.spawn_kind == SPAWN_HQ {
+                    banks[bank].hq += 1u32
+                } else if req.spawn_kind == SPAWN_SQUAD_LEADER
+                    || req.spawn_kind == SPAWN_SQUAD_BEACON {
+                    banks[bank].squad += 1u32
+                } else {
+                    return Error("Last Call bot tried to deploy on a flag or vehicle")
+                }
+            }
+            if bot.target != BOT_NO_TARGET && banks[bank].sight == 0u32 {
+                banks[bank].sight = tick
+            }
+            if srv.peer_fired_this_tick[pid] && banks[bank].fired == 0u32 {
+                banks[bank].fired = tick
+            }
+            if srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE {
+                continue
+            }
+            let pos = bot_position(srv, pid)
+            let dx = pos.x - pt.px
+            let dy = pos.y - pt.py
+            let dz = pos.z - pt.pz
+            if float.lt(float.abs(dz), 6.0f32) && float.gt(pos.y, 5.0f32) {
+                banks[bank].west = banks[bank].west || float.lt(dx, -14.0f32)
+                banks[bank].east = banks[bank].east || float.gt(dx, 14.0f32)
+            }
+            if float.le(dx * dx + dy * dy + dz * dz, pt.radius * pt.radius) {
+                if !entered[pid] {
+                    entered[pid] = true
+                    banks[bank].players_in += 1u32
+                }
+                if banks[bank].entry == 0u32 {
+                    banks[bank].entry = tick
+                }
+                let depth = if bank == 0u64 {
+                    dz
+                } else {
+                    -dz
+                }
+                if banks[bank].crossed == 0u32 && float.gt(depth, 0.5f32) {
+                    banks[bank].crossed = tick
+                }
+            }
+        }
+        let delta = srv.rules.events.total_pushed - before
+        for i in 0u64 .. delta {
+            let ev = option.unwrap(game_rules.event_ring_latest(srv.rules.events, delta - i - 1u64))
+            if ev.kind == game_rules.EvFlagCaptured {
+                let bank = bell_bank(ev.team)
+                require(
+                    ev.weapon_or_flag_id == game_rules.LAST_CALL_FLAG
+                        && team_owns(pt.owner, ev.team)
+                        && int.widen(ev.actor_id) < SERVER_MAX_PLAYERS
+                        && option.is_some(srv.bots[int.widen(ev.actor_id)]),
+                    "bell was not taken by the credited bot",
+                )?
+                banks[bank].takes += 1u32
+                banks[bank].rallied += int.widen(ev.target_id)
+                string.push(mut line, " ring=\(tick)/\(ev.team)/\(ev.actor_id)/\(ev.target_id)")
+            } else if ev.kind == game_rules.EvDowned
+                || ev.kind == game_rules.EvKill
+                || ev.kind == game_rules.EvRevive {
+                let bank = bell_bank(srv.rules.combatants.team[int.widen(ev.target_id)])
+                if ev.kind == game_rules.EvDowned {
+                    banks[bank].downs += 1u32
+                } else if ev.kind == game_rules.EvKill {
+                    banks[bank].deaths += 1u32
+                } else {
+                    banks[bank].revives += 1u32
+                }
+            }
+        }
+    }
+    let c = view srv.rules.conquest
+    let a = game_rules.LAST_CALL_GOAL - c.tickets_b
+    let b = game_rules.LAST_CALL_GOAL - c.tickets_a
+    string.push(mut line, " end=\(srv.server_tick) contest=\(contest) score=\(a)-\(b)\n")
+    for bank in 0u64 .. 2u64 {
+        let s = banks[bank]
+        string.push(mut line, "  team=\(bank + 1u64) sight=\(s.sight) shot=\(s.fired)")
+        string.push(mut line, " entry=\(s.entry) cross=\(s.crossed) entered=\(s.players_in)")
+        string.push(mut line, " west=\(s.west) east=\(s.east) downs=\(s.downs) deaths=\(s.deaths)")
+        string.push(mut line, " revives=\(s.revives) takes=\(s.takes) rallied=\(s.rallied)")
+        string.push(mut line, " hq=\(s.hq) squad=\(s.squad)\n")
+    }
+    Ok(BellRun(banks: banks, line: take line))
+}
+
+@test
+fn law_last_call_bots_fight_from_both_banks(tasks: Tasks, out: Stdout) -> Result[(), String] waits {
+    let mut jobs: List[Task[Result[BellRun, String]]] = list.with_capacity(4u64)
+    for seed in [0u64, 1u64, 261226u64, 0xffffffffffffffffu64] {
+        let fixture = BellFixture(seed: seed, hz: 120u32)
+        let Ok(
+            take job,
+        ) = task.try_spawn_unit(tasks, bytes BOT_MATCH_TASK_BYTES, take fixture, bell_match) else {
+            return Error("no task capacity for a Last Call match")
+        }
+        list.push(mut jobs, take job)
+    }
+    let mut takes = [0u32; 2]
+    let mut crosses = [0u32; 2]
+    let mut west = [false; 2]
+    let mut east = [false; 2]
+    let mut contested_rounds = 0u32
+    while let Some(take job) = list.pop(mut jobs) {
+        let Ok(take outcome) = task.join(take job) else {
+            return Error("Last Call match task failed")
+        }
+        let run = outcome?
+        let _ = stdout.write(out, run.line)
+        if run.banks[0].takes > 0u32 && run.banks[1].takes > 0u32 {
+            contested_rounds += 1u32
+        }
+        for i in 0u64 .. 2u64 {
+            let s = run.banks[i]
+            require(
+                s.players_in >= 2u32 && s.sight > 0u32 && s.fired > s.sight && s.downs > 0u32,
+                "one bank failed to fight its way to the bell",
+            )?
+            takes[i] += s.takes
+            west[i] = west[i] || s.west
+            east[i] = east[i] || s.east
+            if s.crossed > 0u32 {
+                crosses[i] += 1u32
+            }
+        }
+    }
+    require(
+        west[0] && east[0] && west[1] && east[1],
+        "both crews must reach both high walks across the seed set",
+    )?
+    require(
+        takes[0] >= 2u32
+            && takes[1] >= 2u32
+            && contested_rounds >= 2u32
+            && crosses[0] >= 2u32
+            && crosses[1] >= 2u32,
+        "Last Call bots failed to cross and retake from both banks",
+    )
+}
