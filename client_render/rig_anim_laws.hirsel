@@ -2050,6 +2050,228 @@ fn law_viewmodel_reload_cancel_returns_to_idle_within_one_frame() -> Result[(), 
     Ok(())
 }
 
+// Sample at the same instants on every clock. Clock zero includes a 100 ms stall in each
+// long segment. The accepted sequence stays in the picture until the next round.
+fn anim_law_handling_track(
+    catalog: RigCatalog,
+    timing: HeldReloadTiming,
+    weapon: u8,
+    hz: u32,
+) -> Result[Inline[PoseJoint, 15], String] {
+    let mut state = new_held_anim_state()
+    let mut input = anim_law_held_input(weapon)
+    input.dt_s = 0.0f32
+    let Some(rest) = held_animation_pose(mut state, catalog, timing, input) else {
+        return Error("missing starting hip pose")
+    }
+    let mut track: Inline[PoseJoint, 15] = [rest.pose.root; 15]
+    let spans: Inline[u32, 15] = [
+        6u32,
+        6u32, // turn right and up, stop
+        1u32,
+        3u32,
+        8u32, // single shot, return, rest
+        3u32,
+        2u32,
+        13u32, // fall, contact, recover
+        6u32,
+        1u32,
+        2u32,
+        3u32,
+        6u32, // sprint, fire twice 100 ms apart, keep running
+        1u32,
+        9u32, // fire during a turn, draw the sidearm
+    ]
+    for i in 0u64 .. 15u64 {
+        let turn = i == 0u64 || i == 13u64
+        let shot = i == 2u64 || i == 9u64 || i == 11u64 || i == 13u64
+        if shot {
+            input.shot_sequence = Some(int.narrow(i))
+        }
+        input.grounded = i != 5u64
+        input.stepping = input.grounded
+        input.vertical_vel_mps = if input.grounded {
+            0.0f32
+        } else {
+            -6.0f32
+        }
+        input.speed_mps = if i >= 8u64 && i <= 12u64 {
+            6.8f32
+        } else {
+            0.0f32
+        }
+        if i == 14u64 {
+            input.weapon_id = game_rules.WPN_SIDEARM
+            input.dt_s = 0.0f32
+            let Some(draw) = held_animation_pose(mut state, catalog, timing, input) else {
+                return Error("missing draw after firing")
+            }
+            require(
+                !draw.firearm_shot
+                    && law_near(draw.pose.root.rows[2], 0.0f32)
+                    && law_near(draw.pose.root.rows[11], -0.40f32),
+                "new weapon inherited the old turn or shot",
+            )?
+        }
+        let duration = spans[i] * 8u32
+        let mut left = duration
+        while left > 0u32 {
+            let step = if hz == 0u32 {
+                if left == duration && left >= 24u32 {
+                    24u32
+                } else {
+                    2u32
+                }
+            } else {
+                240u32 / hz
+            }
+            input.dt_s = (float.from_int(step) : f32) / 240.0f32
+            input.look_yaw_delta = if turn {
+                0.6f32 * input.dt_s
+            } else {
+                0.0f32
+            }
+            input.look_pitch_delta = if turn {
+                0.4f32 * input.dt_s
+            } else {
+                0.0f32
+            }
+            let Some(held) = held_animation_pose(mut state, catalog, timing, input) else {
+                return Error("missing handling pose")
+            }
+            require(
+                held.firearm_shot == (shot && left == duration) && anim_law_rigid(held.pose.root),
+                "held shot missed, replayed or produced a non-rigid transform",
+            )?
+            track[i] = held.pose.root
+            left -= step
+        }
+        input.dt_s = 0.0f32
+        let Some(repeated) = held_animation_pose(mut state, catalog, timing, input) else {
+            return Error("missing repeated frame")
+        }
+        require(!repeated.firearm_shot, "repeated frame fired again")?
+        for j in 0u64 .. 12u64 {
+            require(
+                float.eq(repeated.pose.root.rows[j], track[i].rows[j]),
+                "repeated frame moved the held weapon",
+            )?
+        }
+    }
+    Ok(track)
+}
+
+@test
+fn law_held_handling_at_equal_elapsed_time(out: Stdout) -> Result[(), String] {
+    let catalog = law_rig_catalog()?
+    let timing = new_held_reload_timing(120u32)
+    let mut batch = new_rig_anim_batch()
+    let mut frame = new_rig_frame()
+    let mut previous_lag = 0.0f32
+    let mut previous_kick = 0.0f32
+    let mut previous_dip = 0.0f32
+    for weapon in [game_rules.WPN_SMG, game_rules.WPN_ASSAULT_RIFLE, game_rules.WPN_LMG] {
+        let path = anim_law_handling_track(catalog, timing, weapon, 30u32)?
+        let mut error = 0.0f32
+        for hz in [60u32, 120u32, 240u32, 0u32] {
+            let other = anim_law_handling_track(catalog, timing, weapon, hz)?
+            for i in 0u64 .. 15u64 {
+                for j in 0u64 .. 12u64 {
+                    let delta = float.abs(path[i].rows[j] - other[i].rows[j])
+                    error = std.float.max_f32(error, delta)
+                    require(
+                        float.lt(delta, 0.00001f32),
+                        "held transform changed with refresh rate or hitch",
+                    )?
+                }
+            }
+        }
+        let lag = path[0].rows[2]
+        let kick = path[2].rows[11] + 0.45f32
+        let dip = -0.20f32 - path[6].rows[7]
+        require(
+            float.gt(lag, previous_lag + 0.001f32)
+                && float.lt(lag, 0.0262f32)
+                && float.gt(path[0].rows[6], 0.003f32)
+                && float.lt(float.abs(path[1].rows[2]), 0.0005f32),
+            "barrel must trail both axes, then settle within 200 ms",
+        )?
+        require(
+            float.gt(kick, previous_kick + 0.004f32)
+                && float.lt(kick, 0.055f32)
+                && float.gt(path[2].rows[11], path[3].rows[11])
+                && float.gt(path[3].rows[11], -0.45f32)
+                && float.lt(float.abs(path[4].rows[11] + 0.45f32), 0.0001f32),
+            "accepted round must drive back, then return to the shoulder",
+        )?
+        require(
+            float.gt(dip, previous_dip + 0.002f32)
+                && float.lt(dip, 0.055f32)
+                && float.lt(float.abs(path[7].rows[7] + 0.20f32), 0.0003f32),
+            "landing load must follow weapon weight and settle without floating",
+        )?
+        previous_lag = lag
+        previous_kick = kick
+        previous_dip = dip
+        require(
+            float.gt(path[8].rows[2], 0.28f32)
+                && float.gt(path[12].rows[2], 0.28f32)
+                && float.lt(float.abs(path[9].rows[2]), 0.01f32)
+                && float.lt(float.abs(path[10].rows[2]), 0.0001f32)
+                && float.lt(float.abs(path[11].rows[2]), 0.0001f32)
+                && law_near(path[14].rows[11], -0.45f32),
+            "sprint carry must clear for the burst, resume after it and release on equip",
+        )?
+        let mut pixels = 0.0f32
+        for optic in [game_rules.OPTIC_STOCK, game_rules.OPTIC_RED_DOT] {
+            let mut input = anim_law_held_input(weapon)
+            let mut state = new_held_anim_state()
+            input.optic = optic
+            input.ads_blend = 1.0f32
+            input.dt_s = 0.1f32
+            input.grounded = false
+            input.vertical_vel_mps = -6.0f32
+            let _ = held_animation_pose(mut state, catalog, timing, input)
+            input.grounded = true
+            input.vertical_vel_mps = 0.0f32
+            input.dt_s = 1.0f32 / 30.0f32
+            input.strafe_mps = 4.5f32
+            input.speed_mps = 4.5f32
+            input.look_yaw_delta = 0.08f32
+            input.look_pitch_delta = -0.06f32
+            input.shot_sequence = Some(8u32)
+            let Some(held) = held_animation_pose(mut state, catalog, timing, input) else {
+                return Error("missing ADS landing pose")
+            }
+            anim_law_pack_held(mut frame, mut batch, catalog, held)?
+            let model = option.unwrap(rig_model(catalog, held.pose.mesh_id))
+            let proj = held_projection(
+                held_fov_y_deg(weapon, optic, 1.0f32),
+                16.0f32 / 9.0f32,
+                256.0f32,
+            )
+            for socket in [model.sockets.rear_sight, model.sockets.front_post] {
+                let offset = sight_native_pixels(
+                    frame,
+                    held.pose,
+                    option.unwrap(socket),
+                    proj,
+                    1920.0f32,
+                    1080.0f32,
+                )
+                pixels = std.float.max_f32(pixels, offset)
+                require(float.le(offset, 1.0f32), "landing or firing moved the ADS sight ray")?
+            }
+        }
+        let mut line = string.from("weapon \(weapon) lag_urad \(anim_law_mm(lag * 1000.0f32))")
+        string.push(mut line, " kick_mm \(anim_law_mm(kick)) dip_mm \(anim_law_mm(dip))")
+        string.push(mut line, " max_delta_ppm \(anim_law_mm(error * 1000.0f32))")
+        string.push(mut line, " ADS_millipixels \(anim_law_mm(pixels))\n")
+        let _ = stdout.write(out, line)
+    }
+    Ok(())
+}
+
 @test
 fn law_held_equip_sprint_bolt_cycle_and_blowback_animations() -> Result[(), String] {
     let catalog = law_rig_catalog()?
