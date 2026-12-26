@@ -1,23 +1,4 @@
-// Ramshoot — voice capture and encoding on the presenter, and six-talker Opus 1.5.2 playout on the
-// sound task.
-// - 48 kHz mono, 20 ms frames (960 samples) with LACE speech enhancement.
-// - Squad channel: clear 2D radio mix (zero spatial attenuation/occlusion).
-// - Proximity channel: 3D HRTF spatialized with exact L0/AND-mip occlusion + A8 reverb.
-pub const VOIP_FRAME_SAMPLES: u64 = 960u64
-
-pub const VOIP_TARGET_BITRATE_BPS: i32 = 32000i32
-
-pub const VOIP_COMPLEXITY: i32 = 8i32
-
-pub const VOIP_EXPECTED_LOSS_PCT: i32 = 20i32
-
-pub const VOIP_DRED_DURATION_FRAMES: i32 = 20i32
-
-pub const VOIP_DECODER_COMPLEXITY: i32 = opus_dnn.DECODER_COMPLEXITY_LACE
-
-/// Lost frames conceal with classic PLC: in the contained codec neural PLC costs longer than the
-/// 20 ms it hides, which stalls the presenter that mixes the block.
-pub const VOIP_CONCEAL_COMPLEXITY: i32 = opus_dnn.DECODER_COMPLEXITY_DEEP_PLC - 1i32
+pub const VOIP_FRAME_SAMPLES: u64 = opus.ENCODE_SAMPLES
 
 pub const VOIP_MAX_TALKERS: u64 = 6u64
 
@@ -97,20 +78,21 @@ pub type SpeakerPlace: send + cross {
 
 /// Separate histories keep squad and rescue speech out of subsequent public packets.
 pub type VoiceEncoder {
-    squad: opus_dnn.Encoder,
-    near: opus_dnn.Encoder,
-    rescue: opus_dnn.Encoder,
+    squad: opus.Encoder,
+    near: opus.Encoder,
+    rescue: opus.Encoder,
     rescue_prefix: Option[Inline[u8, 2]],
-    rescue_scratch: Bytes,
-    scratch: Bytes,
+    work: Box[opus.EncodeScratch],
+    packet: Bytes,
     frames_encoded: u64,
     total_encoded_bytes: u64,
 }
 
-/// Six remote talkers' playout queues and decoders (LACE).
+/// Six independent talker histories share one sequential decoder workspace.
 pub type VoicePlayout {
     plc_frames: u64,
-    decoders: List[opus_dnn.Decoder],
+    decoders: List[opus.Decoder],
+    work: Box[opus.Scratch],
     slot_speaker_ids: Inline[u16, 6],
     spatial_speaker_ids: Inline[u16, 6],
     slot_last_used: Inline[u64, 6],
@@ -123,53 +105,33 @@ pub type VoicePlayout {
     live_drained: u64,
     places: Inline[Option[SpeakerPlace], 6],
     dec_pcm_scratch: Bytes,
-    pkt_scratch: Bytes,
     frames_decoded: u64,
     squad_frames_mixed: u64,
     proximity_frames_mixed: u64,
 }
 
-fn voice_encoder(opus_f: Foreign[opus_dnn.Opus]) -> Result[opus_dnn.Encoder, opus_dnn.Error] {
-    let mut enc = opus_dnn.encoder(opus_f, Mono)?
-    opus_dnn.set_bitrate(mut enc, VOIP_TARGET_BITRATE_BPS)?
-    opus_dnn.set_complexity(mut enc, VOIP_COMPLEXITY)?
-    opus_dnn.set_fec(mut enc, false)?
-    opus_dnn.set_dtx(mut enc, true)?
-    opus_dnn.set_packet_loss_percent(mut enc, VOIP_EXPECTED_LOSS_PCT)?
-    opus_dnn.set_dred_duration(mut enc, VOIP_DRED_DURATION_FRAMES)?
-    Ok(take enc)
-}
-
-pub fn create_voice_encoder(
-    opus_f: Foreign[opus_dnn.Opus],
-) -> Result[VoiceEncoder, opus_dnn.Error] {
-    let squad = voice_encoder(opus_f)?
-    let near = voice_encoder(opus_f)?
-    let rescue = voice_encoder(opus_f)?
-    Ok(VoiceEncoder(
-        squad: take squad,
-        near: take near,
-        rescue: take rescue,
+pub fn create_voice_encoder() -> VoiceEncoder {
+    VoiceEncoder(
+        squad: opus.encoder(),
+        near: opus.encoder(),
+        rescue: opus.encoder(),
         rescue_prefix: None,
-        rescue_scratch: alloc_zero_bytes(client_core.VOIP_FRAME_MAX_BYTES - 2u64),
-        scratch: alloc_zero_bytes(client_core.VOIP_FRAME_MAX_BYTES),
+        work: box.new(opus.encode_scratch()),
+        packet: alloc_zero_bytes(opus.ENCODE_BYTES),
         frames_encoded: 0u64,
         total_encoded_bytes: 0u64,
-    ))
+    )
 }
 
-pub fn create_voice_playout(
-    opus_f: Foreign[opus_dnn.Opus],
-) -> Result[VoicePlayout, opus_dnn.Error] {
-    let mut decoders: List[opus_dnn.Decoder] = list.with_capacity(VOIP_MAX_TALKERS)
+pub fn create_voice_playout() -> VoicePlayout {
+    let mut decoders: List[opus.Decoder] = list.with_capacity(VOIP_MAX_TALKERS)
     for _ in 0u64 .. VOIP_MAX_TALKERS {
-        let mut dec = opus_dnn.decoder(opus_f, Mono)?
-        opus_dnn.set_decoder_complexity(mut dec, VOIP_DECODER_COMPLEXITY)?
-        list.push(mut decoders, take dec)
+        list.push(mut decoders, opus.decoder(Mono))
     }
-    Ok(VoicePlayout(
+    VoicePlayout(
         plc_frames: 0u64,
         decoders: take decoders,
+        work: box.new(opus.scratch()),
         slot_speaker_ids: [game_rules.INVALID_PLAYER_ID; 6],
         spatial_speaker_ids: [game_rules.INVALID_PLAYER_ID; 6],
         slot_last_used: [0u64; 6],
@@ -181,12 +143,11 @@ pub fn create_voice_playout(
         live_dropped: 0u64,
         live_drained: 0u64,
         places: [None; 6],
-        dec_pcm_scratch: alloc_zero_bytes(VOIP_FRAME_SAMPLES * 4u64),
-        pkt_scratch: list.with_capacity(client_core.VOIP_FRAME_MAX_BYTES),
+        dec_pcm_scratch: alloc_zero_bytes(opus.VOICE_PCM_BYTES),
         frames_decoded: 0u64,
         squad_frames_mixed: 0u64,
         proximity_frames_mixed: 0u64,
-    ))
+    )
 }
 
 /// The channels the listener has open.
@@ -247,7 +208,6 @@ fn resolve_speaker_slot(mut vp: VoicePlayout, speaker_id: u16) -> u64 {
     } else {
         oldest
     }
-    let _ = opus_dnn.decoder_reset(mut vp.decoders[chosen])
     vp.slot_speaker_ids[chosen] = speaker_id
     vp.slot_last_used[chosen] = vp.slot_clock
     vp.live[chosen] = idle_live_voice()
@@ -271,7 +231,7 @@ pub fn voice_heard(vp: VoicePlayout) -> Inline[u16, 6] noalloc {
 }
 
 /// Forgets every remote talker, for a new match.
-fn reset_live_voices(mut vp: VoicePlayout) {
+pub fn reset_live_voices(mut vp: VoicePlayout) {
     for slot in 0u64 .. VOIP_MAX_TALKERS {
         vp.slot_speaker_ids[slot] = game_rules.INVALID_PLAYER_ID
         vp.spatial_speaker_ids[slot] = game_rules.INVALID_PLAYER_ID
@@ -287,32 +247,23 @@ pub fn encode_voice_frame(
     seq: u16,
     squad: bool,
     mono_f32_pcm: Bytes,
-) -> Result[client_core.VoipFrame, opus_dnn.Error] {
+) -> Result[client_core.VoipFrame, opus.EncodeError] noalloc {
     let mut payload: Inline[u8, 160] = [0u8; 160]
-    let rescue = if squad {
-        None
-    } else {
-        enc.rescue_prefix
-    }
-    let written = if let Some(prefix) = rescue {
-        let n = opus_dnn.encode_f32(mut enc.rescue, mono_f32_pcm, mut enc.rescue_scratch)?
+    let mut offset = 0u64
+    let n = if squad {
+        opus.encode_voice(mut enc.squad, mut enc.work, mono_f32_pcm, mut enc.packet)?
+    } else if let Some(prefix) = enc.rescue_prefix {
         payload[0] = prefix[0]
         payload[1] = prefix[1]
-        for i in 0u64 .. n {
-            payload[i + 2u64] = enc.rescue_scratch[i]
-        }
-        n + 2u64
+        offset = 2u64
+        opus.encode_voice(mut enc.rescue, mut enc.work, mono_f32_pcm, mut enc.packet)?
     } else {
-        let n = if squad {
-            opus_dnn.encode_f32(mut enc.squad, mono_f32_pcm, mut enc.scratch)?
-        } else {
-            opus_dnn.encode_f32(mut enc.near, mono_f32_pcm, mut enc.scratch)?
-        }
-        for i in 0u64 .. n {
-            payload[i] = enc.scratch[i]
-        }
-        n
+        opus.encode_voice(mut enc.near, mut enc.work, mono_f32_pcm, mut enc.packet)?
     }
+    for i in 0u64 .. n {
+        payload[offset + i] = enc.packet[i]
+    }
+    let written = offset + n
     enc.frames_encoded += 1u64
     enc.total_encoded_bytes += written
     Ok(client_core.VoipFrame(
@@ -412,7 +363,7 @@ pub fn voice_capture_silent(capture: VoiceCapture) -> bool noalloc {
     capture.quiet_frames >= VOICE_NO_SIGNAL_FRAMES
 }
 
-pub type MicError = MicDevice(miniaudio.Error) | MicCodec(opus_dnn.Error)
+pub type MicError = MicDevice(miniaudio.Error) | MicCodec(opus.EncodeError)
 
 fn select_capture_route(mut capture: VoiceCapture, route: game_rules.VoiceRoute) noalloc {
     if capture.route != Some(route) {
@@ -446,7 +397,16 @@ pub fn pump_voice_capture(
         settings,
         ptt,
         count,
-        scoped fn(pcm: Bytes) -> Result[bool, MicError] {
+        scoped fn(pcm: Bytes, restart: bool) -> Result[bool, MicError] {
+            if restart {
+                if squad {
+                    opus.reset_encoder(mut enc.squad)
+                } else if option.is_some(enc.rescue_prefix) {
+                    opus.reset_encoder(mut enc.rescue)
+                } else {
+                    opus.reset_encoder(mut enc.near)
+                }
+            }
             let frame = match encode_voice_frame(
                 mut enc,
                 game_rules.INVALID_PLAYER_ID,
@@ -467,7 +427,7 @@ fn collect_voice_frames(
     settings: client_core.MicSettings,
     ptt: bool,
     count: u64,
-    on_frame: scoped fn(Bytes) -> Result[bool, MicError],
+    on_frame: scoped fn(Bytes, bool) -> Result[bool, MicError],
 ) -> Result[bool, MicError] {
     let open = settings.mode == OpenMic
     if settings.level == 0u8 || (!open && !ptt) {
@@ -518,17 +478,19 @@ fn collect_voice_frames(
                 }
                 continue
             }
-            if !capture.gate {
+            let mut restart = !capture.gate
+            if restart {
                 capture.gate = true
                 // Open mic starts one frame early so a soft onset is not clipped.
                 if capture.prior_ready {
                     capture.prior_ready = false
-                    if on_frame(capture.prior)? {
+                    if on_frame(capture.prior, true)? {
+                        restart = false
                         sent = true
                     }
                 }
             }
-            if on_frame(capture.pcm)? {
+            if on_frame(capture.pcm, restart)? {
                 sent = true
             } else {
                 capture.gate = false
@@ -727,7 +689,7 @@ pub fn next_live_frame(mut vp: VoicePlayout, slot: u64) -> LiveStep {
     }
     if let Some(f) = frame {
         if !vp.live[slot].stream || f.squad != vp.live[slot].squad {
-            let _ = opus_dnn.decoder_reset(mut vp.decoders[slot])
+            opus.reset(mut vp.decoders[slot])
             vp.live[slot].stream = true
             vp.live[slot].squad = f.squad
             vp.spatial_speaker_ids[slot] = game_rules.INVALID_PLAYER_ID
@@ -830,15 +792,17 @@ fn decode_live_frame(
     mut vp: VoicePlayout,
     slot: u64,
     frame: Option[client_core.VoipFrame],
-) -> bool {
+) -> bool noalloc {
     let decoded = if let Some(f) = frame {
-        list.clear(mut vp.pkt_scratch)
-        for i in 0u64 .. int.widen(f.len) {
-            let _ = list.push_within(mut vp.pkt_scratch, f.payload[i])
-        }
-        decode_voice_packet(mut vp.decoders[slot], vp.pkt_scratch, mut vp.dec_pcm_scratch)
+        let packet = list.slice(inline.as_list(f.payload), 0u64, int.widen(f.len))
+        opus.decode_voice(
+            mut vp.decoders[slot],
+            mut vp.work,
+            VoicePacket(packet),
+            mut vp.dec_pcm_scratch,
+        )
     } else {
-        conceal_voice_frame(mut vp.decoders[slot], mut vp.dec_pcm_scratch)
+        opus.decode_voice(mut vp.decoders[slot], mut vp.work, VoiceLost, mut vp.dec_pcm_scratch)
     }
     let whole = match decoded {
         Ok(samples) => samples == VOIP_FRAME_SAMPLES,
@@ -908,28 +872,6 @@ pub fn play_live_block(
     }
     vp.frames_decoded += 1u64
     Ok(true)
-}
-
-pub fn conceal_voice_frame(
-    mut dec: opus_dnn.Decoder,
-    mut pcm: Bytes,
-) -> Result[u64, opus_dnn.Error] {
-    opus_dnn.set_decoder_complexity(mut dec, VOIP_CONCEAL_COMPLEXITY)?
-    let samples = opus_dnn.decode_view_f32(mut dec, None, mut pcm)
-    opus_dnn.set_decoder_complexity(mut dec, VOIP_DECODER_COMPLEXITY)?
-    samples
-}
-
-/// A DTX packet (one byte) carries no audio and decodes as a lost frame, so it conceals the same way.
-pub fn decode_voice_packet(
-    mut dec: opus_dnn.Decoder,
-    packet: Bytes,
-    mut pcm: Bytes,
-) -> Result[u64, opus_dnn.Error] {
-    if list.len(packet) <= 1u64 {
-        return conceal_voice_frame(mut dec, mut pcm)
-    }
-    opus_dnn.decode_view_f32(mut dec, Some(view packet), mut pcm)
 }
 
 // Nearby voice fades out over the last 5 m of its 35 m range.

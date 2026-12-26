@@ -111,11 +111,9 @@ fn open_law_audio(
     tasks: Tasks,
     clk: Clock,
     audio: Foreign[miniaudio.Audio],
-    opus: Foreign[opus_dnn.Opus],
-    stereo: Foreign[opus_native.Opus],
     take bank: client_audio.SfxBank,
 ) -> Result[AudioBridge, String] waits {
-    open_audio(tasks, clk, audio, opus, stereo, take bank, None, true, system_audio_choices())
+    open_audio(tasks, clk, audio, take bank, None, true, system_audio_choices())
 }
 
 /// Waits up to two seconds for the sound task to report `state`.
@@ -141,11 +139,8 @@ type LawMic {
     voice: client_audio.VoiceEncoder,
 }
 
-fn open_law_mic(opus: Foreign[opus_dnn.Opus]) -> Result[LawMic, String] {
-    let Ok(take voice) = client_audio.create_voice_encoder(opus) else {
-        return Error("could not open the Opus encoder")
-    }
-    Ok(LawMic(capture: client_audio.new_voice_capture(), voice: take voice))
+fn open_law_mic() -> LawMic {
+    LawMic(capture: client_audio.new_voice_capture(), voice: client_audio.create_voice_encoder())
 }
 
 /// A listening client whose mix the law hears block by block: the presenter's orders go through
@@ -163,16 +158,12 @@ type LawEar {
     radio_rms: f64,
 }
 
-fn open_law_ear(
-    opus: Foreign[opus_dnn.Opus],
-    take bank: client_audio.SfxBank,
-    started_ns: u64,
-) -> Result[LawEar, String] {
+fn open_law_ear(take bank: client_audio.SfxBank, started_ns: u64) -> Result[LawEar, String] {
     let (
         take orders,
         take inbox,
     ): (Sender[OutputOrder], Receiver[OutputOrder]) = channel.new(OUTPUT_ORDERS)
-    let player = client_audio.create_audio_player(opus, take bank)?
+    let player = client_audio.create_audio_player(take bank)?
     Ok(LawEar(
         game: client_audio.new_game_audio(),
         orders: take orders,
@@ -248,11 +239,9 @@ fn law_open_mic_carries_a_whole_utterance(
     tasks: Tasks,
     clk: Clock,
     audio: Foreign[miniaudio.Audio],
-    opus: Foreign[opus_dnn.Opus],
-    stereo: Foreign[opus_native.Opus],
     out: Stdout,
 ) -> Result[(), String] waits {
-    let mut bridge = open_law_audio(tasks, clk, audio, opus, stereo, silent_sfx_bank())?
+    let mut bridge = open_law_audio(tasks, clk, audio, silent_sfx_bank())?
     let (
         take requests,
         take rx,
@@ -328,7 +317,6 @@ fn law_loopback_squad_burst_plays_whole_and_gapless(
     network: Net,
     clk: Clock,
     tasks: Tasks,
-    opus: Foreign[opus_dnn.Opus],
     out: Stdout,
 ) -> Result[(), String] waits {
     let key = b"ramshoot-scratch-voice-burst-key"
@@ -348,8 +336,8 @@ fn law_loopback_squad_burst_plays_whole_and_gapless(
         "two solo joiners on one team must share a squad",
     )?
     let mut game = new_live_match(take b, None, take joined)
-    let mut sender = open_law_mic(opus)?
-    let mut receiver = open_law_ear(opus, silent_sfx_bank(), host.mono_ns(clk))?
+    let mut sender = open_law_mic()
+    let mut receiver = open_law_ear(silent_sfx_bank(), host.mono_ns(clk))?
     let map = conquest_map.generate_map_for_spec(game.shown.view.spec)
     let cam = client_render.CameraParams(
         pos_m: math3d.vec3.new(12.0f32, 4.0f32, 20.0f32),
@@ -458,4 +446,187 @@ fn law_loopback_squad_burst_plays_whole_and_gapless(
     require(sent >= 45u64 && float.gt(max_rms, 0.003f64), "speaker burst never became audible")?
     require(mixed == sent, "every frame of the burst must reach the listener's mixer")?
     require(gaps == 0u64, "a continuous talk burst must play without silent blocks")
+}
+
+fn law_hear_opus_block(mut ear: LawEar) -> Result[(), String] {
+    let now = ear.blocks * 20000000u64 + 1u64
+    let Ok(Ok(())) = (
+        bound bytes 0 {
+            law_ear_hear(mut ear, now)
+        }
+    ) else {
+        return Error("the live voice and score mix must render without allocating")
+    }
+    require(!ear.player.engine.music_decode_failed, "a shipped stereo packet failed to decode")
+}
+
+fn law_hear_stereo_phrase(mut ear: LawEar) -> Result[(), String] {
+    let mut energy = 0.0f64
+    let mut side = 0.0f64
+    for block in 0u64 .. 150u64 {
+        law_hear_opus_block(mut ear)?
+        if block >= 103u64 {
+            for i in 0u64 .. client_audio.AUDIO_BLOCK_FRAMES {
+                let left = float.widen(client_audio.read_f32_le(ear.output, i * 2u64))
+                let right = float.widen(client_audio.read_f32_le(ear.output, i * 2u64 + 1u64))
+                energy += left * left + right * right
+                side += (left - right) * (left - right)
+            }
+        }
+    }
+    require(
+        float.gt(energy, 0.001) && float.gt(side, 0.000001),
+        "each phrase must reach the master in stereo after the outgoing lane has faded",
+    )
+}
+
+@test
+fn law_live_opus_voice_and_stereo_pack(assets: Dir) -> Result[(), String] waits {
+    let mut ear = open_law_ear(silent_sfx_bank(), 0u64)?
+    let Some(take pack) = read_law_soundtrack(assets) else {
+        return Error("read the shipped soundtrack")
+    }
+    client_audio.engine_install_music(
+        mut ear.player.engine,
+        client_audio.create_music_bus(take pack),
+    )
+    order_menu_audio(
+        mut ear.game,
+        ear.orders,
+        LobbyMusic,
+        client_core.default_mixer_volumes(),
+        0u64,
+    )?
+    law_hear_stereo_phrase(mut ear)?
+
+    let mut mic = open_law_mic()
+    let (
+        take requests,
+        take rx,
+    ): (Sender[SessionRequest], Receiver[SessionRequest]) = channel.new(16u64)
+    let settings = client_core.MicSettings(mode: PushToTalk, level: 100u8, threshold: 4u8)
+    let mut first = client_core.empty_voip_frame()
+    let routes = client_audio.voice_routes(client_core.new_voip_hook_state(0u16))
+    client_audio.set_voice_routes(mut ear.player.voice, routes)
+    ear.player.voice.places[
+        0u64
+    ] = Some(client_audio.SpeakerPlace(
+        id: 7u16,
+        pos_m: math3d.vec3.new(2.0f32, 0.0f32, -1.0f32),
+        path: client_audio.AcousticOcclusion(
+            solid_voxels: 0u32,
+            weighted_thickness: 0.0f32,
+            transmission: 1.0f32,
+            lowpass_cutoff_hz: client_audio.OCCLUSION_MAX_CUTOFF_HZ,
+            occluded: false,
+        ),
+    ))
+    let mut seq = 65530u16
+    for squad in [true, false, true, false] {
+        let mut phase = 0u64
+        for step in 0u64 .. 10u64 {
+            let gain = if step >= 4u64 && step <= 8u64 {
+                0.0f32
+            } else {
+                0.3f32
+            }
+            let sent = queue_bridge_voice(
+                mut mic.capture,
+                mut mic.voice,
+                requests,
+                settings,
+                true,
+                squad,
+                scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+                    Ok(voice_law_fill_tone(mut pcm, 960u64, mut phase, gain))
+                },
+            )?
+            require(sent == (step != 0u64), "only the stale device ring must be discarded")?
+            if !sent {
+                continue
+            }
+            let Ok(Voice(packet)) = channel.try_receive(rx) else {
+                return Error("missing capture packet")
+            }
+            require(packet.squad == squad, "wrong outgoing voice audience")?
+            if step == 1u64 {
+                if first.len == 0u16 {
+                    first = packet
+                }
+                require(packet.payload == first.payload, "capture overlap leaked across a restart")?
+            }
+            let dtx = step == 7u64 || step == 8u64
+            require(
+                packet.len
+                    == (
+                        if dtx {
+                            1u16
+                        } else {
+                            80u16
+                        }
+                    ),
+                "incorrect speech or DTX length",
+            )?
+            let mut frame = packet
+            frame.speaker_id = 7u16
+            frame.seq = seq
+            seq = int.wrapping_add(seq, 1u16)
+            if step != 2u64 {
+                require(play_sound(ear.orders, Voice(frame)), "queue the received packet")?
+            }
+        }
+        let plc = ear.player.voice.plc_frames
+        let played = ear.player.voice.frames_decoded
+        for block in 0u64 .. 9u64 {
+            law_hear_opus_block(mut ear)?
+            let radio = ear.radio_rms
+            let near = client_audio.stereo_rms(ear.player.stereo, client_audio.AUDIO_BLOCK_FRAMES)
+            let (active, closed) = if squad {
+                (radio, near)
+            } else {
+                (near, radio)
+            }
+            require(float.eq(closed, 0.0), "speech reached the previous audience")?
+            if block <= 2u64 || block == 8u64 {
+                require(
+                    float.gt(active, 0.003),
+                    "speech, PLC and DTX recovery must remain audible",
+                )?
+            }
+        }
+        require(
+            ear.player.voice.plc_frames == plc + 1u64
+                && ear.player.voice.frames_decoded == played + 8u64,
+            "only the missing sequence should be concealed, including over sequence wrap",
+        )?
+    }
+    client_audio.reset_live_voices(mut ear.player.voice)
+    law_hear_opus_block(mut ear)?
+    require(
+        float.eq(ear.radio_rms, 0.0)
+            && float.eq(
+                client_audio.stereo_rms(ear.player.stereo, client_audio.AUDIO_BLOCK_FRAMES),
+                0.0,
+            ),
+        "the reset must stop all speech and concealment",
+    )?
+    for background in [
+        client_audio.MusicDeployOverview,
+        client_audio.MusicMenuWorks,
+        client_audio.MusicPostMatch,
+    ] {
+        client_audio.engine_set_music_background(mut ear.player.engine, Some(background))
+        law_hear_stereo_phrase(mut ear)?
+    }
+    for cue in [
+        client_audio.ScoreDeploy,
+        client_audio.ScoreCapture,
+        client_audio.ScoreOvertime,
+        client_audio.ScoreVictory,
+        client_audio.ScoreDefeat,
+    ] {
+        require(play_sound(ear.orders, Score(cue)), "queue score change")?
+        law_hear_stereo_phrase(mut ear)?
+    }
+    Ok(())
 }

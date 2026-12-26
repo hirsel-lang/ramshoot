@@ -30,8 +30,6 @@ COMMON_ARGS=(
     --grant "Net=UdpBind $loopback;UdpSend $loopback;Resolve 127.0.0.1;Listen $loopback;Connect $loopback"
     --grant Foreign=hirsel.ai/gfx@1/gfx/Gfx
     --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
-    --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus
-    --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus
 )
 
 workspace_members() {
