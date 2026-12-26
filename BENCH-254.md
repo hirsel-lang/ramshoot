@@ -359,13 +359,20 @@ client input sends and is reported separately from the server total.
 `SOAK_254_WALL_NS` gives sums and per-tick percentiles for the entire loop. Each
 tick starts at the end of the preceding receive batch and ends after decoding
 the last snapshot. Pacing measures the sleep call, including the first wait.
-Client send includes command preparation, sealing and UDP sends. Receive includes
-copying datagrams out of the socket buffer. Decode covers authentication, snapshot
-processing and validation. Bookkeeping is the remaining time between these
+Client send includes command preparation, sealing and UDP sends. Receive reads
+each datagram into a reusable buffer. Decode reads its exact byte range before
+the next receive. Bookkeeping is the remaining time between these
 intervals and server service, including counters and sample recording. The probe
 checks that all six intervals account for the full loop. Setup and final checks
 are timed separately. Wire totals count sealed UDP payload bytes in each direction.
 The service and wall tail rows show the stages on the actual p99 and maximum ticks.
+
+`SOAK_254_DECODE_NS` breaks down `client_decode` for all 254 datagrams per tick.
+`packet_open` covers the outer header, replay check and authenticated open.
+`validate` checks the recipient and reads the wave, dated aim and world sections.
+`netcode` measures `client_handle_snapshot_payload`, including its own validation
+and state updates. `control` drains control events and checks the snapshot tick.
+`other` includes the MTU check, timer reads and accounting outside those spans.
 
 ## Last Call on the bridge
 

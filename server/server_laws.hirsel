@@ -121,6 +121,17 @@ fn recv_one_udp(
     mut buf: Bytes,
     mut pkts: List[UdpPacket],
 ) -> Result[Bytes, String] waits {
+    let (at, end) = recv_udp_range(mut sock, clk, timeout_ns, mut buf, mut pkts)?
+    Ok(clone(list.slice(buf, at, end)))
+}
+
+fn recv_udp_range(
+    mut sock: UdpSocket,
+    clk: Clock,
+    timeout_ns: u64,
+    mut buf: Bytes,
+    mut pkts: List[UdpPacket],
+) -> Result[(u64, u64), String] waits {
     list.clear(mut buf)
     list.clear(mut pkts)
     let deadline = host.mono_ns(clk) + timeout_ns
@@ -131,11 +142,7 @@ fn recv_one_udp(
         return Error("udp_recv returned 0 packets")
     }
     let UdpPacket(at: p_at, len: p_len, ..) = pkts[0]
-    let mut out: Bytes = list.with_capacity(p_len)
-    for i in 0u64 .. p_len {
-        let _ = list.push_within(mut out, buf[p_at + i])
-    }
-    Ok(take out)
+    Ok((p_at, p_at + p_len))
 }
 
 // Performs a complete real-UDP SipHash cookie + JoinTicket handshake for one client against `srv`.
@@ -750,6 +757,17 @@ fn soak_send_input(
     send_one_udp(mut bot.sock, to, bot.net_cli.scratch.sealed, mut tx_meta)
 }
 
+type SoakDecode {
+    open_ns: u64,
+    validate_ns: u64,
+    netcode_ns: u64,
+    control_ns: u64,
+}
+
+fn empty_soak_decode() -> SoakDecode {
+    SoakDecode(open_ns: 0u64, validate_ns: 0u64, netcode_ns: 0u64, control_ns: 0u64)
+}
+
 fn soak_decode_snapshot(
     mut bot: TestUdpClient,
     pkt: Bytes,
@@ -758,8 +776,32 @@ fn soak_decode_snapshot(
     mut open_plain: Bytes,
     empty_extra: Bytes,
 ) -> Result[u64, String] {
+    let mut times = empty_soak_decode()
+    soak_decode_timed(
+        mut bot,
+        pkt,
+        now_ns,
+        expected_tick,
+        mut open_plain,
+        empty_extra,
+        None,
+        mut times,
+    )
+}
+
+fn soak_decode_timed(
+    mut bot: TestUdpClient,
+    pkt: Bytes,
+    now_ns: u64,
+    expected_tick: u32,
+    mut open_plain: Bytes,
+    empty_extra: Bytes,
+    timing: Option[Clock],
+    mut times: SoakDecode,
+) -> Result[u64, String] {
     let wlen = list.len(pkt)
     require(wlen > 0u64 && wlen <= SERVER_MAX_DATAGRAM_BYTES, "bot received oversize datagram")?
+    let before_open = native_timing_ns(timing, 0u64)
     let (
         hdr,
         _,
@@ -772,6 +814,7 @@ fn soak_decode_snapshot(
         empty_extra,
         mut open_plain,
     ))
+    let opened = native_timing_ns(timing, before_open)
     require(
         hdr.pkt_type == netcode.types.PKT_SNAPSHOT && hdr.conn_id == bot.net_cli.conn_id,
         "snapshot addressed to the wrong bot",
@@ -798,6 +841,7 @@ fn soak_decode_snapshot(
     }
     bot.last_world = world
     list.truncate(mut open_plain, length)
+    let validated = native_timing_ns(timing, opened)
     let (
         snap,
         _,
@@ -809,8 +853,14 @@ fn soak_decode_snapshot(
         open_plain,
         no_reconcile,
     ))
+    let handled = native_timing_ns(timing, validated)
     while let Some(_) = netcode.transport.client_next_control_event(mut bot.net_cli) {}
     require(snap.server_tick == expected_tick, "bot decoded unexpected server_tick")?
+    let checked = native_timing_ns(timing, handled)
+    times.open_ns += opened - before_open
+    times.validate_ns += validated - opened
+    times.netcode_ns += handled - validated
+    times.control_ns += checked - handled
     Ok(wlen)
 }
 
@@ -1198,6 +1248,7 @@ type SoakServiceSample {
     send_ns: u64,
     receive_ns: u64,
     decode_ns: u64,
+    decode: SoakDecode,
     bookkeeping_ns: u64,
     wall_ns: u64,
     late_ns: u64,
@@ -1231,6 +1282,12 @@ fn append_soak_tail(
             string.push(mut line, " wall_ns=\(s.wall_ns) pacing_ns=\(s.pacing_ns)")
             string.push(mut line, " send_ns=\(s.send_ns) receive_ns=\(s.receive_ns)")
             string.push(mut line, " decode_ns=\(s.decode_ns) bookkeeping_ns=\(s.bookkeeping_ns)")
+            string.push(
+                mut line, " open_ns=\(s.decode.open_ns) validate_ns=\(s.decode.validate_ns)",
+            )
+            string.push(
+                mut line, " netcode_ns=\(s.decode.netcode_ns) control_ns=\(s.decode.control_ns)",
+            )
             string.push(mut line, " late_ns=\(s.late_ns) ingress_ns=\(s.ingress_ns)")
             string.push(
                 mut line, " movement_ns=\(s.report.movement_ns) gameplay_ns=\(s.report.gameplay_ns)",
@@ -1261,6 +1318,26 @@ fn append_soak_wall(
         downlink += s.downlink_bytes
     }
     string.push(mut line, "SOAK_254_WIRE uplink_bytes=\(uplink) downlink_bytes=\(downlink)\n")
+    for stage in ["packet_open", "validate", "netcode", "control", "other"] {
+        list.clear(mut values)
+        let mut sum = 0u64
+        for s in samples {
+            let d = s.decode
+            let value = match stage {
+                "packet_open" => d.open_ns,
+                "validate" => d.validate_ns,
+                "netcode" => d.netcode_ns,
+                "control" => d.control_ns,
+                "other" => s.decode_ns - (d.open_ns + d.validate_ns + d.netcode_ns + d.control_ns),
+                _ => fail("unknown soak decode interval"),
+            }
+            list.push(mut values, value)
+            sum += value
+        }
+        let p = soak_percentiles(mut values)?
+        string.push(mut line, "SOAK_254_DECODE_NS \(stage) sum=\(sum) p50=\(p.p50) p95=\(p.p95)")
+        string.push(mut line, " p99=\(p.p99) max=\(p.maximum)\n")
+    }
     for stage in [
         "pacing",
         "client_send",
@@ -1501,18 +1578,24 @@ fn run_254_socket_soak(
         )?
         let mut receive_ns = 0u64
         let mut decode_ns = 0u64
+        let mut decode = empty_soak_decode()
         let mut downlink_bytes = 0u64
         for bi in 0u64 .. bot_count {
             let read_start = host.mono_ns(clk)
-            let pkt = recv_one_udp(mut bots[bi].sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+            let (
+                at,
+                end,
+            ) = recv_udp_range(mut bots[bi].sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
             let decode_start = host.mono_ns(clk)
-            let wlen = soak_decode_snapshot(
+            let wlen = soak_decode_timed(
                 mut bots[bi],
-                pkt,
+                list.slice(rx_buf, at, end),
                 recv_now,
                 tick,
                 mut open_plain,
                 empty_extra,
+                Some(clk),
+                mut decode,
             )?
             decode_ns += host.mono_ns(clk) - decode_start
             receive_ns += decode_start - read_start
@@ -1526,6 +1609,15 @@ fn run_254_socket_soak(
         let send_ns = tick_start - send_now
         let measured = pacing_ns + send_ns + service_ns + receive_ns + decode_ns
         require(measured <= wall_ns, "overlapping soak wall measurements")?
+        require(
+            decode.open_ns > 0u64
+                && decode.validate_ns > 0u64
+                && decode.netcode_ns > 0u64
+                && decode.control_ns > 0u64
+                && decode.open_ns + decode.validate_ns + decode.netcode_ns + decode.control_ns
+                    <= decode_ns,
+            "missing or overlapping client decode measurements",
+        )?
         list.push(
             mut service_samples,
             SoakServiceSample(
@@ -1539,6 +1631,7 @@ fn run_254_socket_soak(
                 send_ns: send_ns,
                 receive_ns: receive_ns,
                 decode_ns: decode_ns,
+                decode: decode,
                 bookkeeping_ns: wall_ns - measured,
                 wall_ns: wall_ns,
                 late_ns: late_ns,
