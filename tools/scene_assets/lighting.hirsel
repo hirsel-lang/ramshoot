@@ -1,0 +1,409 @@
+type V = shader.Value
+
+type P = shader.Program
+
+fn f(x: f32, mut p: P) -> V {
+    shader.real(x, mut p)
+}
+
+fn add(a: V, b: V, mut p: P) -> V {
+    shader.binary(Add, a, b, mut p)
+}
+
+fn sub(a: V, b: V, mut p: P) -> V {
+    shader.binary(Sub, a, b, mut p)
+}
+
+fn mul(a: V, b: V, mut p: P) -> V {
+    shader.binary(Mul, a, b, mut p)
+}
+
+fn times(a: V, x: f32, mut p: P) -> V {
+    shader.scale(a, f(x, mut p), mut p)
+}
+
+fn rgb(r: f32, g: f32, b: f32, mut p: P) -> V {
+    shader.vec3(f(r, mut p), f(g, mut p), f(b, mut p), mut p)
+}
+
+fn pushed_float(i: u32, mut p: P) -> V {
+    shader.bits(Float, shader.push(i, mut p), mut p)
+}
+
+fn project(buffer: V, pos: V, mut p: P) -> V {
+    let matrix = shader.read_mat4(buffer, shader.uint(0, mut p), mut p)
+    shader.transform(matrix, shader.with_w(pos, f(1.0, mut p), mut p), mut p)
+}
+
+fn unpack_srgb_rgba8(packed: V, mut p: P) -> V {
+    let c = shader.unpack_rgba8(packed, mut p)
+    let linear = shader.srgb_decode(shader.xyz(c, mut p), mut p)
+    shader.with_w(linear, shader.lane(c, 3, mut p), mut p)
+}
+
+fn finish_opaque_srgb(linear_rgb: V, sv_pos_xy: V, mut p: P) -> V {
+    let c = shader.binary(Max, linear_rgb, rgb(0.0, 0.0, 0.0, mut p), mut p)
+    let knee = shader.splat(f(0.8, mut p), 3, mut p)
+    let rolloff = shader.unary(Exp, times(sub(knee, c, mut p), 5.0, mut p), mut p)
+    let compressed = sub(shader.splat(f(1.0, mut p), 3, mut p), times(rolloff, 0.2, mut p), mut p)
+    let mapped = shader.ternary(Choose, shader.binary(Le, c, knee, mut p), c, compressed, mut p)
+    let pixel = shader.unary(Floor, sv_pos_xy, mut p)
+    let step = shader.vec2(f(0.06711056, mut p), f(0.00583715, mut p), mut p)
+    let seed = shader.unary(Fract, shader.binary(Dot, pixel, step, mut p), mut p)
+    let noise = shader.unary(Fract, times(seed, 52.9829189, mut p), mut p)
+    let delta = times(sub(noise, f(0.5, mut p), mut p), 1.0 / 255.0, mut p)
+    let display = add(shader.srgb_encode(mapped, mut p), shader.splat(delta, 3, mut p), mut p)
+    shader.srgb_decode(display, mut p)
+}
+
+fn lighting_srgb(r: f32, g: f32, b: f32, mut p: P) -> V {
+    shader.srgb_decode(rgb(r / 255.0, g / 255.0, b / 255.0, mut p), mut p)
+}
+
+fn sky_horizon_linear(mut p: P) -> V {
+    lighting_srgb(189.0, 217.0, 232.0, mut p)
+}
+
+fn sky_zenith_linear(mut p: P) -> V {
+    lighting_srgb(66.0, 123.0, 195.0, mut p)
+}
+
+fn sky_sun_linear(mut p: P) -> V {
+    lighting_srgb(255.0, 240.0, 207.0, mut p)
+}
+
+fn frame_is_night(frame: V, mut p: P) -> V {
+    let flags = shader.load(frame, shader.uint(36, mut p), mut p)
+    let night = shader.binary(BitAnd, flags, shader.uint(65536, mut p), mut p)
+    shader.binary(Ne, night, shader.uint(0, mut p), mut p)
+}
+
+fn frame_map_id(frame: V, mut p: P) -> V {
+    shader.field(shader.load(frame, shader.uint(36, mut p), mut p), 8, 8, mut p)
+}
+
+type SkyLight {
+    color: V,
+    intensity: V,
+    tint: V,
+    night: V,
+    late: V,
+}
+
+fn sky_light(frame: V, mut p: P) -> SkyLight {
+    let sun = shader.read_vector(frame, shader.uint(24, mut p), shader.F4, mut p)
+    let color = shader.xyz(sun, mut p)
+    let intensity = shader.lane(sun, 3, mut p)
+    let night = frame_is_night(frame, mut p)
+    // Late Shift alone has a blue sun component below daylight's 0.78 (0.58).
+    let late = shader.binary(Lt, shader.lane(sun, 2, mut p), f(0.68, mut p), mut p)
+    let relative = shader.binary(Div, color, rgb(1.0, 0.92, 0.78, mut p), mut p)
+    let day = shader.scale(relative, times(intensity, 1.0 / 1.05, mut p), mut p)
+    let tint = shader.ternary(Choose, night, rgb(0.18, 0.24, 0.36, mut p), day, mut p)
+    SkyLight(color, intensity, tint, night, late)
+}
+
+fn sky_tint(frame: V, mut p: P) -> V {
+    sky_light(frame, mut p).tint
+}
+
+fn sky_horizon(sky: SkyLight, mut p: P) -> V {
+    let day = mul(sky_horizon_linear(mut p), sky.tint, mut p)
+    let warm = shader.ternary(
+        Choose,
+        sky.late,
+        lighting_srgb(249.0, 190.0, 147.0, mut p),
+        day,
+        mut p,
+    )
+    shader.ternary(Choose, sky.night, lighting_srgb(18.0, 29.0, 48.0, mut p), warm, mut p)
+}
+
+fn sky_horizon_for(frame: V, mut p: P) -> V {
+    sky_horizon(sky_light(frame, mut p), mut p)
+}
+
+fn eval_sky_gradient(ray: V, frame: V, mut p: P) -> V {
+    let sky = sky_light(frame, mut p)
+    let h = sky_horizon(sky, mut p)
+    let day = mul(sky_zenith_linear(mut p), sky.tint, mut p)
+    let blue = shader.ternary(
+        Choose,
+        sky.late,
+        lighting_srgb(90.0, 124.0, 159.0, mut p),
+        day,
+        mut p,
+    )
+    let z = shader.ternary(Choose, sky.night, lighting_srgb(6.0, 10.0, 20.0, mut p), blue, mut p)
+    let y = shader.lane(ray, 1, mut p)
+    let above = shader.binary(Pow, shader.saturate(y, mut p), f(0.52, mut p), mut p)
+    let below = shader.saturate(times(y, -3.0, mut p), mut p)
+    let low = shader.mix(h, times(h, 0.72, mut p), below, mut p)
+    shader.mix(low, z, above, mut p)
+}
+
+fn lighting_haze(ray: V, direction: V, color: V, intensity: V, mut p: P) -> V {
+    let dot = shader.binary(Dot, ray, direction, mut p)
+    let mu = shader.ternary(Clamp, dot, f(-1.0, mut p), f(1.0, mut p), mut p)
+    let denom = sub(f(1.5184, mut p), times(mu, 1.44, mut p), mut p)
+    let ratio = shader.binary(Div, f(0.0784, mut p), denom, mut p)
+    let strength = shader.ternary(Smoothstep, f(0.65, mut p), f(1.1, mut p), intensity, mut p)
+    let phase = mul(ratio, shader.unary(Sqrt, ratio, mut p), mut p)
+    shader.scale(color, mul(strength, phase, mut p), mut p)
+}
+
+fn sun_haze(ray: V, frame: V, mut p: P) -> V {
+    let direction = shader.read_vector(frame, shader.uint(20, mut p), shader.F3, mut p)
+    let sun = shader.read_vector(frame, shader.uint(24, mut p), shader.F4, mut p)
+    lighting_haze(ray, direction, shader.xyz(sun, mut p), shader.lane(sun, 3, mut p), mut p)
+}
+
+fn apply_aerial_fog(color: V, from_eye: V, frame: V, mut p: P) -> V {
+    let sky = sky_light(frame, mut p)
+    let direction = shader.read_vector(frame, shader.uint(20, mut p), shader.F3, mut p)
+    let density = shader.read_vector(frame, shader.uint(31, mut p), shader.F, mut p)
+    let dist = shader.unary(Length, from_eye, mut p)
+    let safe_dist = shader.binary(Max, dist, f(0.0001, mut p), mut p)
+    let ray = shader.binary(Div, from_eye, shader.splat(safe_dist, 3, mut p), mut p)
+    let far = shader.binary(Max, sub(dist, f(20.0, mut p), mut p), f(0.0, mut p), mut p)
+    let depth = mul(shader.unary(Neg, density, mut p), far, mut p)
+    let opacity = sub(f(1.0, mut p), shader.unary(Exp, depth, mut p), mut p)
+    let fog = shader.binary(Min, f(0.22, mut p), opacity, mut p)
+    let haze = lighting_haze(ray, direction, sky.color, sky.intensity, mut p)
+    let air = add(sky_horizon(sky, mut p), times(haze, 0.48, mut p), mut p)
+    let luma = shader.binary(Dot, color, rgb(0.2126, 0.7152, 0.0722, mut p), mut p)
+    let lit = shader.ternary(Smoothstep, f(0.04, mut p), f(0.36, mut p), luma, mut p)
+    let shade = mul(color, rgb(0.97, 1.05, 1.18, mut p), mut p)
+    let late = shader.mix(shade, color, lit, mut p)
+    shader.mix(shader.ternary(Choose, sky.late, late, color, mut p), air, fog, mut p)
+}
+
+fn roof_column(coord: V, mut p: P) -> V {
+    let clamped = shader.ternary(Clamp, coord, f(0.0, mut p), f(255.0, mut p), mut p)
+    shader.cast(Uint, clamped, mut p)
+}
+
+fn roof_word(roof: V, x_word: V, z: V, mut p: P) -> V {
+    let row = mul(z, shader.uint(64, mut p), mut p)
+    shader.load(roof, add(row, x_word, mut p), mut p)
+}
+
+fn roof_open(word: V, x: V, y: V, mut p: P) -> V {
+    let shift = mul(shader.field(x, 0, 2, mut p), shader.uint(8, mut p), mut p)
+    let height = shader.field(shader.binary(Shr, word, shift, mut p), 0, 8, mut p)
+    let open = shader.binary(Le, shader.cast(Float, height, mut p), y, mut p)
+    shader.ternary(Choose, open, f(1.0, mut p), f(0.0, mut p), mut p)
+}
+
+fn eval_enclosure_openness(roof_buf: V, p_abs: V, n_geo: V, mut p: P) -> V {
+    let air = add(p_abs, times(n_geo, 0.05, mut p), mut p)
+    let voxel = shader.unary(Floor, times(air, 2.0, mut p), mut p)
+    let x = shader.lane(voxel, 0, mut p)
+    let y = shader.lane(voxel, 1, mut p)
+    let z = shader.lane(voxel, 2, mut p)
+    let two = f(2.0, mut p)
+    let cx = roof_column(x, mut p)
+    let cz = roof_column(z, mut p)
+    let left = roof_column(sub(x, two, mut p), mut p)
+    let right = roof_column(add(x, two, mut p), mut p)
+    let back = roof_column(sub(z, two, mut p), mut p)
+    let front = roof_column(add(z, two, mut p), mut p)
+    let shift = shader.uint(2, mut p)
+    let center_word = shader.binary(Shr, cx, shift, mut p)
+    let left_word = shader.binary(Shr, left, shift, mut p)
+    let right_word = shader.binary(Shr, right, shift, mut p)
+    let a = roof_word(roof_buf, left_word, cz, mut p)
+    let b = roof_word(roof_buf, right_word, cz, mut p)
+    // Four heights per word, so the center always shares a read with one of x +/- 2.
+    let same = shader.binary(Eq, center_word, left_word, mut p)
+    let center = shader.ternary(Choose, same, a, b, mut p)
+    let c = roof_word(roof_buf, center_word, back, mut p)
+    let d = roof_word(roof_buf, center_word, front, mut p)
+    let across = add(roof_open(a, left, y, mut p), roof_open(b, right, y, mut p), mut p)
+    let along = add(roof_open(c, cx, y, mut p), roof_open(d, cx, y, mut p), mut p)
+    let total = add(roof_open(center, cx, y, mut p), add(across, along, mut p), mut p)
+    times(total, 0.2, mut p)
+}
+
+fn shadow_tap(texture: V, ij: V, limit_xy: V, depth: V, bias: V, mut p: P) -> V {
+    let one = f(1.0, mut p)
+    let visibility = shader.local(one, mut p)
+    let inside = shader.binary(Lt, shader.bits(Uint, ij, mut p), limit_xy, mut p)
+    shader.begin_if(shader.unary(All, inside, mut p), mut p)
+    let texel = shader.fetch(texture, ij, shader.uint(0, mut p), mut p)
+    let bound = add(shader.lane(texel, 0, mut p), bias, mut p)
+    let lit = shader.binary(Le, depth, bound, mut p)
+    shader.set(visibility, shader.ternary(Choose, lit, one, f(0.0, mut p), mut p), mut p)
+    shader.end(mut p)
+    shader.get(visibility, mut p)
+}
+
+fn shadow_filter(
+    texture: V,
+    frame: V,
+    uv: V,
+    depth: V,
+    normal_xy: V,
+    ndotl: V,
+    span: V,
+    mut p: P,
+) -> V {
+    let inv_res = shader.read_vector(frame, shader.uint(29, mut p), shader.F, mut p)
+    let safe = shader.binary(Max, inv_res, f(0.000001, mut p), mut p)
+    let res = shader.binary(Div, f(1.0, mut p), safe, mut p)
+    let limit_xy = shader.splat(shader.cast(Uint, res, mut p), 2, mut p)
+    let half = shader.splat(f(0.5, mut p), 2, mut p)
+    let tex_pos = sub(shader.scale(uv, res, mut p), half, mut p)
+    let base = shader.unary(Floor, tex_pos, mut p)
+    let ij = shader.cast(Sint, base, mut p)
+    let frac = sub(tex_pos, base, mut p)
+    let dx = shader.lane(frac, 0, mut p)
+    let dy = shader.lane(frac, 1, mut p)
+    let bias = shader.binary(Div, f(0.0015, mut p), span, mut p)
+
+    // write_frame projects R/112, U/112, -L/span. On the receiver plane a texel
+    // step changes depth by dot(N, R*du - U*dv) * texel_m / (dot(N,L) * span).
+    let axes = shader.vec2(f(112.0, mut p), f(-112.0, mut p), mut p)
+    let denom = mul(shader.binary(Max, ndotl, f(0.08, mut p), mut p), span, mut p)
+    let step = shader.binary(Div, times(inv_res, 224.0, mut p), denom, mut p)
+    let slope = shader.scale(mul(normal_xy, axes, mut p), step, mut p)
+    let z00 = sub(depth, shader.binary(Dot, slope, frac, mut p), mut p)
+    let z10 = add(z00, shader.lane(slope, 0, mut p), mut p)
+    let z01 = add(z00, shader.lane(slope, 1, mut p), mut p)
+    let z11 = add(z10, shader.lane(slope, 1, mut p), mut p)
+    let zero = shader.sint(0, mut p)
+    let one = shader.sint(1, mut p)
+    let ij10 = add(ij, shader.vec2(one, zero, mut p), mut p)
+    let ij01 = add(ij, shader.vec2(zero, one, mut p), mut p)
+    let ij11 = add(ij, shader.vec2(one, one, mut p), mut p)
+    let a = shadow_tap(texture, ij, limit_xy, z00, bias, mut p)
+    let b = shadow_tap(texture, ij10, limit_xy, z10, bias, mut p)
+    let c = shadow_tap(texture, ij01, limit_xy, z01, bias, mut p)
+    let d = shadow_tap(texture, ij11, limit_xy, z11, bias, mut p)
+    shader.mix(shader.mix(a, b, dx, mut p), shader.mix(c, d, dx, mut p), dy, mut p)
+}
+
+fn eval_sun_shadow(shadow_tex: V, frame: V, p_rel: V, n_geo: V, mut p: P) -> V {
+    let zero = f(0.0, mut p)
+    let one = f(1.0, mut p)
+    let visibility = shader.local(zero, mut p)
+    let sun = shader.read_vector(frame, shader.uint(20, mut p), shader.F4, mut p)
+    let ndotl = shader.binary(Dot, n_geo, shader.xyz(sun, mut p), mut p)
+    shader.begin_if(shader.binary(Gt, ndotl, zero, mut p), mut p)
+    shader.set(visibility, one, mut p)
+    let matrix = shader.read_mat4(frame, shader.uint(0, mut p), mut p)
+    let lp = shader.transform(matrix, shader.with_w(p_rel, one, mut p), mut p)
+    let xyz = shader.xyz(lp, mut p)
+    let uvw = add(mul(xyz, rgb(0.5, -0.5, 1.0, mut p), mut p), rgb(0.5, 0.5, 0.0, mut p), mut p)
+    let inside = shader.binary(Eq, uvw, shader.saturate(uvw, mut p), mut p)
+    shader.begin_if(shader.unary(All, inside, mut p), mut p)
+    let uv = shader.swizzle2(uvw, 0, 1, mut p)
+    let z = shader.lane(lp, 2, mut p)
+    let span = shader.binary(Max, shader.lane(sun, 3, mut p), one, mut p)
+    let normal = shader.transform(matrix, shader.with_w(n_geo, zero, mut p), mut p)
+    let xy = shader.swizzle2(normal, 0, 1, mut p)
+    let filtered = shadow_filter(shadow_tex, frame, uv, z, xy, ndotl, span, mut p)
+    shader.set(visibility, filtered, mut p)
+    shader.end(mut p)
+    shader.end(mut p)
+    shader.get(visibility, mut p)
+}
+
+fn combat_light(lights: V, count: V, pos: V, n: V, wrap: V, mut p: P) -> V {
+    let zero = f(0.0, mut p)
+    let one = f(1.0, mut p)
+    let sum = shader.local(shader.splat(zero, 3, mut p), mut p)
+    let active = shader.field(count, 0, 8, mut p)
+    let end_index = shader.binary(Min, active, shader.uint(8, mut p), mut p)
+    let index = shader.local(shader.uint(0, mut p), mut p)
+    shader.begin_loop(mut p)
+    let j = shader.get(index, mut p)
+    shader.break_if(shader.binary(Ge, j, end_index, mut p), mut p)
+    shader.set(index, add(j, shader.uint(1, mut p), mut p), mut p)
+    let offset = mul(j, shader.uint(8, mut p), mut p)
+    let center = shader.read_vector(lights, offset, shader.F4, mut p)
+    let radius = shader.lane(center, 3, mut p)
+    let cone_light = shader.binary(Lt, radius, zero, mut p)
+    let range = shader.unary(Neg, radius, mut p)
+    let clip_end = add(range, f(0.65, mut p), mut p)
+    let reach = shader.ternary(Choose, cone_light, clip_end, radius, mut p)
+    let delta = sub(shader.xyz(center, mut p), pos, mut p)
+    let d2 = shader.binary(Dot, delta, delta, mut p)
+    let reach2 = mul(reach, reach, mut p)
+    shader.continue_if(shader.binary(Ge, d2, reach2, mut p), mut p)
+
+    let detail = add(offset, shader.uint(4, mut p), mut p)
+    let color = shader.read_vector(lights, detail, shader.F4, mut p)
+    let power = shader.lane(color, 3, mut p)
+    let safe = shader.binary(Max, d2, f(0.00001, mut p), mut p)
+    let toward = shader.scale(delta, shader.unary(Rsqrt, safe, mut p), mut p)
+    let cosine = shader.saturate(shader.binary(Dot, n, toward, mut p), mut p)
+    let ndotl = shader.mix(cosine, one, wrap, mut p)
+    let previous = shader.get(sum, mut p)
+    shader.begin_if(cone_light, mut p)
+    let axis = shader.unary(Normalize, shader.xyz(color, mut p), mut p)
+    let angle = shader.binary(Dot, shader.unary(Neg, toward, mut p), axis, mut p)
+    let cone = shader.ternary(Smoothstep, f(0.898, mut p), f(0.966, mut p), angle, mut p)
+    shader.continue_if(shader.binary(Le, cone, zero, mut p), mut p)
+    let dist = shader.unary(Sqrt, safe, mut p)
+    let u = shader.saturate(shader.binary(Div, dist, clip_end, mut p), mut p)
+    let fall = sub(one, mul(u, u, mut p), mut p)
+    let clip_start = add(range, f(0.15, mut p), mut p)
+    let fade = sub(one, shader.ternary(Smoothstep, clip_start, clip_end, dist, mut p), mut p)
+    let beam = mul(mul(cone, fade, mut p), mul(fall, fall, mut p), mut p)
+    let strength = mul(mul(power, ndotl, mut p), beam, mut p)
+    let gain = shader.binary(Div, strength, shader.binary(Max, d2, f(0.35, mut p), mut p), mut p)
+    let lamp = shader.scale(rgb(1.0, 0.96, 0.88, mut p), gain, mut p)
+    shader.set(sum, add(previous, lamp, mut p), mut p)
+    shader.otherwise(mut p)
+    let ratio = shader.binary(Div, d2, reach2, mut p)
+    let radial = sub(one, mul(ratio, ratio, mut p), mut p)
+    let flux = mul(mul(power, ndotl, mut p), mul(radial, radial, mut p), mut p)
+    let intensity = shader.binary(Div, flux, shader.binary(Max, d2, f(0.16, mut p), mut p), mut p)
+    let point = shader.scale(shader.xyz(color, mut p), intensity, mut p)
+    shader.set(sum, add(previous, point, mut p), mut p)
+    shader.end(mut p)
+    shader.end(mut p)
+    shader.get(sum, mut p)
+}
+
+@test
+fn lighting_fragment(out: Stdout) -> Result[(), WriteError] waits {
+    let mut p = shader.program("fs_lighting", Fragment, 8)
+    let screen = shader.input(Position, shader.F4, mut p)
+    let pos = shader.input(Smooth(0), shader.F3, mut p)
+    let normal = shader.input(Smooth(1), shader.F3, mut p)
+    let packed = shader.input(Flat(2), shader.U, mut p)
+    let camera = shader.push(0, mut p)
+    let frame = shader.push(1, mut p)
+    let eye = shader.read_vector(camera, shader.uint(60, mut p), shader.F3, mut p)
+    let origin = shader.read_vector(frame, shader.uint(16, mut p), shader.F3, mut p)
+    let texture = shader.load(frame, shader.uint(32, mut p), mut p)
+    let lights = shader.load(frame, shader.uint(33, mut p), mut p)
+    let count = shader.load(frame, shader.uint(36, mut p), mut p)
+    let roof = shader.load(frame, shader.uint(38, mut p), mut p)
+    let n = shader.unary(Normalize, normal, mut p)
+    let from_eye = sub(pos, eye, mut p)
+    let ray = shader.unary(Normalize, from_eye, mut p)
+    let sun = eval_sun_shadow(texture, frame, pos, n, mut p)
+    let open = eval_enclosure_openness(roof, add(origin, pos, mut p), n, mut p)
+    let direct = shader.scale(sky_sun_linear(mut p), sun, mut p)
+    let ambient = shader.scale(eval_sky_gradient(ray, frame, mut p), open, mut p)
+    let dynamic = combat_light(lights, count, pos, n, f(0.0, mut p), mut p)
+    let light = add(add(direct, ambient, mut p), dynamic, mut p)
+    let albedo = unpack_srgb_rgba8(packed, mut p)
+    let scene = mul(shader.xyz(albedo, mut p), light, mut p)
+    let fogged = apply_aerial_fog(scene, from_eye, frame, mut p)
+    let xy = shader.swizzle2(screen, 0, 1, mut p)
+    let color = finish_opaque_srgb(fogged, xy, mut p)
+    shader.output(Color, shader.with_w(color, shader.lane(albedo, 3, mut p), mut p), mut p)
+    let compiled = result.unwrap(shader.compile(p))
+    assert(compiled.stage == Fragment && compiled.entry == "fs_lighting")
+    assert(compiled.words[0] == 0x07230203u32 && compiled.words[1] == 0x00010600u32)
+    assert(string.find(compiled.metal, 0, "fragment Out_fs_lighting") != None)
+    assert(string.find(compiled.metal, 0, ".read(uint2(") != None)
+    assert(string.find(compiled.metal, 0, "while (true)") != None)
+    let mut encoded = string.new()
+    string.push_base64(mut encoded, shader.bytes_le(compiled))
+    stdout.write_line(out, encoded)
+}
