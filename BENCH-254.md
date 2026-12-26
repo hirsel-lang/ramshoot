@@ -355,3 +355,40 @@ Each invocation of `./soak-254` runs the full match and prints the counters, sta
 finishing shards and deadline misses. It exits unsuccessfully if the server total reaches
 6,465,000 ns at p50, 8,330,000 ns at p99 or 7,460,000 ns at max. Deadline lateness includes
 client input sends and is reported separately from the server total.
+
+## Last Call on the bridge
+
+This separate probe runs the featured Swiss Works match at 120 Hz with fog of war
+and 12 seats. Six authenticated UDP clients take bot seats, then two more join
+after 480 ticks. Eight is the normal per-source limit. Each client starts near
+the bell and sends movement and fire commands for the rest of the match. The
+first window captures the bell and the next 480 ticks cover a contested deck.
+The probe checks every input and snapshot, the 1,200-byte MTU, bot replacement,
+movement, shots and the allocation bound. Timing has no pass threshold.
+
+```sh
+loopback='127.0.0.1/32 0-65535'
+"$HIRSEL" test server --release --frozen --package-store "${PACKAGE_STORE:-.store}" \
+  --entry ramshoot.ai/server@0/server/benchmark_last_call \
+  --set build.root_limit=1610612736 --grant Args --grant Clock --grant Tasks --grant Stdout \
+  --grant "Net=UdpBind $loopback;UdpSend $loopback" -o ./last-call
+./last-call
+./last-call --eight
+```
+
+The default runs on the lead unit. `--eight` exercises the former eight-shard
+configuration. On Linux, prefix either command with
+`perf stat -e task-clock,context-switches,instructions:u --` for whole-process CPU
+use including clients and setup. Compare interleaved runs on the same cores.
+
+Each window has its own cadence. Seat admission times are separate. The generator
+queues inputs before the scheduled start. Server time spans UDP ingress through
+the hosted tick's final send. `host_other` includes fog of war and the remaining
+host work. Worker spans report the longest compute time in each parallel phase
+and overlap the phase totals. UDP measures the longest send. The generator covers
+input production and client receive and decode. `synchronized` sums generator
+and server work, excluding pacing sleeps. `late` counts finishes past the next
+scheduled tick, including any start delay. `server_over` and `sync_over` count
+work longer than one tick. The two tail rows identify the actual p99 and maximum
+server ticks. Snapshot bytes total the sealed datagrams per tick. World bytes
+measure the first client's decoded world section re-encoded outside the timed work.

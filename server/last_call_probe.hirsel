@@ -1,0 +1,467 @@
+const BRIDGE_WINDOW: u64 = 480u64
+
+type BridgeSample {
+    tick: u32,
+    report: HotTickReport,
+    ingress: u64,
+    server: u64,
+    generator: u64,
+    wake: u64,
+    late: u64,
+    wire: u64,
+    world: u64,
+    shots: u64,
+    contested: bool,
+}
+
+fn bridge_join(
+    clk: Clock,
+    network: Net,
+    mut srv: MatchServer,
+    seats: Sender[SeatRequest],
+    inbox: Receiver[SeatRequest],
+    index: u64,
+) -> Result[TestUdpClient, String] waits {
+    let ms = host.wall_ms(clk)
+    let Some(hold) = law_held(law_reserve_served(mut srv, seats, inbox, index + 1u64, ms)) else {
+        return Error("Last Call seat refused")
+    }
+    let ticket = law_seat_ticket(srv, make_player_id(index), ms, hold)
+    let north = index % 2u64 == 0u64
+    let team = if north {
+        game_rules.TEAM_A_U8
+    } else {
+        game_rules.TEAM_B_U8
+    }
+    let mut peer = handshake_one_client(
+        network,
+        clk,
+        mut srv,
+        take ticket,
+        0x52414d00u64 + index,
+        team,
+        game_rules.CLASS_ASSAULT,
+        ms,
+    )?
+    let pid: u64 = int.widen(peer.net_cli.client_id)
+    require(
+        srv.rules.combatants.team[pid] == team
+            && srv.active_players == 12u16
+            && int.widen(srv.bot_count) + index == 11u64
+            && held_seats(srv) == 0u16,
+        "admitted peer did not replace one bot on its own bank",
+    )?
+    peer.net_cli.client_tick = srv.server_tick
+    let bell = srv.rules.conquest.points[game_rules.LAST_CALL_FLAG]
+    let x = bell.px + float.from_int(index / 2u64) * 2.0f32 - 3.0f32
+    let z = if north {
+        -2.0f32
+    } else if index == 7u64 {
+        2.0f32
+    } else {
+        6.0f32
+    }
+    let pos = math3d.vec3.new(x, bell.py, bell.pz + z)
+    place_law_capsule(mut srv, pid, default_player_capsule(pos, 0.0f32))
+    Ok(take peer)
+}
+
+fn bridge_command(index: u64, tick: u32) -> netcode.types.InputCmd {
+    let mut cmd = netcode.types.empty_input_cmd(tick)
+    let north = index % 2u64 == 0u64
+    cmd.yaw_q16 = if north {
+        16384u16
+    } else {
+        49152u16
+    }
+    cmd.move_x = if (tick / 30u32) % 2u32 == 0u32 {
+        48i8
+    } else {
+        -48i8
+    }
+    if !north && tick > 375u32 && tick <= 470u32 {
+        cmd.move_y = 127i8
+    }
+    // Cover the approach over the other bank's heads, then aim across the deck.
+    if tick <= int.narrow(BRIDGE_WINDOW) {
+        cmd.pitch_q16 = 6000i16
+    }
+    if (tick + int.narrow(index * 5u64)) % 43u32 < 5u32 {
+        cmd.buttons = netcode.types.BTN_FIRE
+    }
+    cmd.weapon_slot = game_rules.SLOT_PRIMARY
+    cmd
+}
+
+fn bridge_window(
+    clk: Clock,
+    mut srv: MatchServer,
+    seats: Receiver[SeatRequest],
+    mut clients: List[TestUdpClient],
+    mut output: String,
+) -> Result[(), String] waits {
+    let peers = list.len(clients)
+    let mut samples: List[BridgeSample] = list.with_capacity(BRIDGE_WINDOW)
+    let mut tx: List[UdpTx] = list.with_capacity(1u64)
+    let mut buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut packets: List[UdpPacket] = list.with_capacity(16u64)
+    let mut plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let empty: Bytes = list.new()
+    let mut world: Bytes = list.with_capacity(SNAPSHOT_TRAILER_CAPACITY)
+    let inputs = srv.stats.inputs_ingested
+    let snapshots = srv.stats.snapshots_sent
+    let mut sent = 0u64
+    let mut decoded = 0u64
+    let mut peer_shots = 0u64
+    let mut moving = 0u64
+    let mut captures = 0u64
+    let mut contested = 0u64
+    let mut peak = 0u64
+    let start = host.mono_ns(clk)
+    for i in 0u64 .. BRIDGE_WINDOW {
+        let tick = srv.server_tick + 1u32
+        let due = tick_deadline(start, i, 120u64)
+        let next = tick_deadline(start, i + 1u64, 120u64)
+        let prepare = host.mono_ns(clk)
+        for j in 0u64 .. peers {
+            let cmd = bridge_command(j, tick)
+            sent += soak_send_input(mut clients[j], srv.bound_addr, prepare, cmd, mut tx)?
+        }
+        let queued = host.mono_ns(clk)
+        host.sleep_until(clk, due)
+        let began = host.mono_ns(clk)
+        let mut got = server_poll_udp(mut srv, clk, host.wall_ms(clk), 0u64, peers)
+        while got < peers {
+            let left = int.saturating_sub(next, host.mono_ns(clk))
+            if left == 0u64 {
+                break
+            }
+            let n = server_poll_udp(mut srv, clk, host.wall_ms(clk), left, peers - got)
+            if n == 0u64 {
+                break
+            }
+            got += n
+        }
+        let ingested = host.mono_ns(clk)
+        let (report, _) = host_tick(mut srv, seats, clk, ingested)
+        let finished = host.mono_ns(clk)
+        if list.len(srv.shards) != 0u64 {
+            require(
+                option.is_some(report.movement_last_shard)
+                    && option.is_some(report.snapshot_last_shard)
+                    && report.movement_worker_ns > 0u64
+                    && report.snapshot_worker_ns > 0u64,
+                "missing Last Call worker timings",
+            )?
+        }
+        require(
+            got == peers
+                && srv.stats.inputs_ingested - inputs == sent
+                && report.server_tick == tick
+                && report.active_players == 12u16
+                && report.bound_zero_ok
+                && int.widen(report.snapshots_built) == peers
+                && report.max_datagram_bytes > 0u64
+                && report.max_datagram_bytes <= 1200u64,
+            "Last Call missed a tick, input, snapshot, allocation bound or MTU",
+        )?
+        let mut wire = 0u64
+        let mut largest = 0u64
+        for j in 0u64 .. peers {
+            let pkt = recv_one_udp(mut clients[j].sock, clk, 100000000u64, mut buf, mut packets)?
+            let payload_size = soak_decode_snapshot(
+                mut clients[j],
+                pkt,
+                finished,
+                tick,
+                mut plain,
+                empty,
+            )?
+            wire += payload_size
+            largest = order.max(largest, payload_size)
+            decoded += 1u64
+        }
+        let decoded_at = host.mono_ns(clk)
+        require(largest == report.max_datagram_bytes, "wire and server disagree on peak size")?
+        peak = order.max(peak, largest)
+        for client in clients {
+            let id: u64 = int.widen(client.net_cli.client_id)
+            if srv.peer_fired_this_tick[id] {
+                peer_shots += 1u64
+            }
+            if float.gt(float.abs(srv.peer_vel_x[id]) + float.abs(srv.peer_vel_z[id]), 0.1f32) {
+                moving += 1u64
+            }
+        }
+        let bell = srv.rules.conquest.points[game_rules.LAST_CALL_FLAG]
+        if bell.contested {
+            contested += 1u64
+        }
+        if bell.owner != game_rules.TeamNone {
+            captures += 1u64
+        }
+        list.clear(mut world)
+        append_snapshot_world(mut world, clients[0].last_world)
+        require(
+            snapshot_world_bytes(world) == Some(list.len(world))
+                && clients[0].last_world.terrain_revision == srv.snapshot.world.terrain_revision,
+            "Last Call world section failed to round trip",
+        )?
+        list.push(
+            mut samples,
+            BridgeSample(
+                tick: tick,
+                report: report,
+                ingress: ingested - began,
+                server: finished - began,
+                generator: (queued - prepare) + (decoded_at - finished),
+                wake: int.saturating_sub(began, due),
+                late: int.saturating_sub(finished, next),
+                wire: wire,
+                world: list.len(world),
+                shots: srv.tick_shots.count,
+                contested: bell.contested,
+            ),
+        )
+    }
+    let expected = BRIDGE_WINDOW * peers
+    let ingested = srv.stats.inputs_ingested - inputs
+    let emitted = srv.stats.snapshots_sent - snapshots
+    require(
+        sent == expected
+            && decoded == expected
+            && ingested == expected
+            && emitted == expected
+            && srv.stats.ch1_queue_overflows == 0u64
+            && srv.stats.carve_admission_refusals == 0u64
+            && srv.stats.bound_zero_refusals == 0u64
+            && peer_shots > 0u64
+            && moving > 0u64,
+        "Last Call incomplete delivery, refused tick or no live peer movement/fire",
+    )?
+    string.push(mut output, "LAST_CALL peers=\(peers) bots=\(srv.bot_count) ticks=\(BRIDGE_WINDOW)")
+    string.push(
+        mut output, " inputs=\(ingested) snapshots=\(emitted) decoded=\(decoded) mtu=\(peak)",
+    )
+    string.push(
+        mut output, " drops=\(sent - ingested + emitted - decoded) bound_refusals=\(srv.stats.bound_zero_refusals)",
+    )
+    string.push(mut output, " peer_shots=\(peer_shots) moving_peer_ticks=\(moving)")
+    string.push(mut output, " held_ticks=\(captures) contested_ticks=\(contested)\n")
+    require(
+        captures > 0u64 && (peers == 6u64 || contested > 0u64),
+        "missing bell takeover or contest",
+    )?
+    bridge_report(mut output, samples, list.len(srv.shards))
+    Ok(())
+}
+
+fn bridge_report(mut output: String, samples: List[BridgeSample], workers: u64) {
+    let mut late = 0u64
+    let mut over = 0u64
+    let mut sync_over = 0u64
+    let mut wire = 0u64
+    let mut shots = 0u64
+    for s in samples {
+        if s.late > 0u64 {
+            late += 1u64
+        }
+        if s.server > 8333333u64 {
+            over += 1u64
+        }
+        if s.server + s.generator > 8333333u64 {
+            sync_over += 1u64
+        }
+        wire += s.wire
+        shots += s.shots
+    }
+    string.push(
+        mut output, "LAST_CALL_TICKS late=\(late) server_over=\(over) sync_over=\(sync_over)",
+    )
+    string.push(mut output, " snapshot_bytes=\(wire) shots=\(shots)\n")
+    let mut values: List[u64] = list.with_capacity(BRIDGE_WINDOW)
+    for stage in [
+        "ingress",
+        "movement",
+        "gameplay",
+        "snapshot",
+        "udp",
+        "host_other",
+        "movement_worker",
+        "snapshot_worker",
+        "server",
+        "generator",
+        "synchronized",
+        "start_delay",
+        "lateness",
+        "snapshot_bytes",
+        "world_bytes",
+    ] {
+        if workers == 0u64 && (stage == "movement_worker" || stage == "snapshot_worker") {
+            continue
+        }
+        list.clear(mut values)
+        for s in samples {
+            let value = match stage {
+                "ingress" => s.ingress,
+                "movement" => s.report.movement_ns,
+                "gameplay" => s.report.gameplay_ns,
+                "snapshot" => s.report.snapshots_ns,
+                "udp" => s.report.udp_ns,
+                "host_other" => s.server -
+                    s.ingress -
+                    s.report.movement_ns -
+                    s.report.gameplay_ns -
+                    s.report.snapshots_ns -
+                    s.report.udp_ns,
+                "movement_worker" => s.report.movement_worker_ns,
+                "snapshot_worker" => s.report.snapshot_worker_ns,
+                "server" => s.server,
+                "generator" => s.generator,
+                "synchronized" => s.generator + s.server,
+                "start_delay" => s.wake,
+                "lateness" => s.late,
+                "snapshot_bytes" => s.wire,
+                "world_bytes" => s.world,
+                _ => fail("unknown Last Call stage"),
+            }
+            list.push(mut values, value)
+        }
+        list.sort_ordered(mut values)
+        let n = list.len(values)
+        let p50 = values[soak_percentile_index(n, 50u64)]
+        let p95 = values[soak_percentile_index(n, 95u64)]
+        let p99 = values[soak_percentile_index(n, 99u64)]
+        let peak = values[n - 1u64]
+        let unit = if stage == "snapshot_bytes" || stage == "world_bytes" {
+            "BYTES"
+        } else {
+            "NS"
+        }
+        string.push(
+            mut output, "LAST_CALL_\(unit) \(stage) p50=\(p50) p95=\(p95) p99=\(p99) max=\(peak)\n",
+        )
+        if stage == "server" {
+            for (rank, duration) in [("p99", p99), ("max", peak)] {
+                for s in samples {
+                    if s.server == duration {
+                        string.push(
+                            mut output, "LAST_CALL_TAIL \(rank) tick=\(s.tick) server_ns=\(duration)",
+                        )
+                        string.push(mut output, " ingress_ns=\(s.ingress) start_delay_ns=\(s.wake)")
+                        string.push(
+                            mut output, " movement_ns=\(s.report.movement_ns) gameplay_ns=\(s.report.gameplay_ns)",
+                        )
+                        string.push(
+                            mut output, " snapshot_ns=\(s.report.snapshots_ns) udp_ns=\(s.report.udp_ns)",
+                        )
+                        if workers > 0u64 {
+                            let m = option.unwrap(s.report.movement_last_shard)
+                            let e = option.unwrap(s.report.snapshot_last_shard)
+                            string.push(
+                                mut output, " movement_worker_ns=\(s.report.movement_worker_ns) movement_last=\(m)",
+                            )
+                            string.push(
+                                mut output, " snapshot_worker_ns=\(s.report.snapshot_worker_ns) snapshot_last=\(e)",
+                            )
+                        }
+                        string.push(
+                            mut output, " shots=\(s.shots) contested=\(s.contested) wire=\(s.wire) world=\(s.world)\n",
+                        )
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn bridge_match(
+    clk: Clock,
+    tasks: Tasks,
+    network: Net,
+    shards: u64,
+    mut output: String,
+) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(261227u64, 0x52414d53484f4f54u64, true)
+    cfg.spec = game_rules.last_call_spec(cfg.spec.seed)
+    cfg.tick_hz = 120u32
+    cfg.shards = shards
+    cfg.udp_buffer_bytes = 212992u32
+    cfg.max_slots_per_source = DEFAULT_MAX_SLOTS_PER_SOURCE
+    let Ok(take server) = new_match_server(network, clk, tasks, cfg) else {
+        return Error("Last Call UDP bind failed")
+    }
+    let mut srv = take server
+    let capacity = fleet_control.LAST_CALL_PLAYERS
+    let actual = order.max(1u64, list.len(srv.shards))
+    require(
+        actual
+            == (
+                if shards == 0u64 {
+                    1u64
+                } else {
+                    shards
+                }
+            ),
+        "wrong Last Call shard count",
+    )?
+    require(
+        srv.map.layout.spec == cfg.spec
+            && srv.battlefield.slot_count == 0u32
+            && option.is_some(srv.rules.conquest.last_call)
+            && srv.use_fow,
+        "expected the Swiss Works Last Call match",
+    )?
+    require(result.is_ok(fill_bots(mut srv, capacity)), "Last Call bot fill failed")?
+    let policy = SeatPolicy(humans: capacity, fill: capacity)
+    require(result.is_ok(enable_seats(mut srv, policy)), "Last Call seats refused")?
+    let (take seats, take inbox): (Sender[SeatRequest], Receiver[SeatRequest]) = channel.new(64u64)
+    let mut clients: List[TestUdpClient] = list.with_capacity(8u64)
+    string.push(
+        mut output, "LAST_CALL_UDP hz=120 seats=\(capacity) shards=\(actual) seed=\(cfg.spec.seed)\n",
+    )
+    for count in [6u64, 8u64] {
+        let joined = list.len(clients)
+        let before = host.mono_ns(clk)
+        for j in joined .. count {
+            let client = bridge_join(clk, network, mut srv, seats, inbox, j)?
+            list.push(mut clients, take client)
+        }
+        let cost = host.mono_ns(clk) - before
+        string.push(
+            mut output, "LAST_CALL_JOIN at_tick=\(srv.server_tick) seats=\(count - joined) elapsed_ns=\(cost)\n",
+        )
+        bridge_window(clk, mut srv, inbox, mut clients, mut output)?
+    }
+    let _ = take clients
+    close_match_server(take srv)
+    Ok(())
+}
+
+pub fn benchmark_last_call(
+    argv: Args,
+    clk: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    network: Net,
+) -> Result[(), Exit] waits {
+    let shards = if args.len(argv) == 0u64 {
+        0u64
+    } else if args.len(argv) == 1u64 && option.unwrap(args.get(argv, 0u64)) == "--eight" {
+        8u64
+    } else {
+        let _ = stdout.write_line(out, "usage: last-call [--eight]")
+        return Error(Exit(status: 2u8))
+    }
+    let mut output = string.with_capacity(8192u64)
+    if let Error(why) = bridge_match(clk, tasks, network, shards, mut output) {
+        string.push(mut output, "\(why)\n")
+        let _ = stdout.write(out, output)
+        return Error(Exit(status: 1u8))
+    }
+    if result.is_err(stdout.write(out, output)) {
+        return Error(Exit(status: 1u8))
+    }
+    Ok(())
+}

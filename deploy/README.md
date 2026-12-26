@@ -9,7 +9,8 @@ organization, and `~/.config/hirsel/cloudflare.env`.
 The container starts `ramshoot-server --fly` as UID and GID 65534. The featured
 match opens on UDP 27015 with Last Call at Swiss Works, Late Shift. Its 12 seats
 start filled with bots. Humans take their places, and the round starts when a
-human deploys. The server runs at 120 Hz with eight shards and requests
+human deploys. Last Call runs at 120 Hz on the lead unit. Classic modes default
+to eight shards. Use `--shards 1..8` to override either default. The server requests
 212,992-byte UDP socket buffers, the Machine's kernel limit. HTTP listens on
 `0.0.0.0:8080`.
 
