@@ -9,6 +9,7 @@ pub type GameAudio {
     // The flag the listener stood on last frame and its capture fraction there.
     capture_flag: u8,
     capture_progress: f32,
+    bell_tick: Option[u32],
     repair_ready_ns: u64,
     round_score: RoundScore,
     score_has_spawned: bool,
@@ -34,6 +35,7 @@ pub fn new_game_audio() -> GameAudio {
         reload_progress: 0.0f32,
         capture_flag: client_core.NO_FLAG,
         capture_progress: 0.0f32,
+        bell_tick: None,
         repair_ready_ns: 0u64,
         round_score: new_round_score(),
         score_has_spawned: false,
@@ -204,6 +206,7 @@ pub const REPAIR_TICK_GAP_NS: u64 = 180000000u64
 fn drain_audio_events(
     mut events: client_core.AudioEventRing,
     mut repair_ready_ns: u64,
+    last_call: bool,
     now: u64,
     world: voxel.World,
     local_id: u16,
@@ -214,6 +217,7 @@ fn drain_audio_events(
     let mut objective: Option[ScoreCue] = None
     while let Some(event) = client_core.audio_event_pop(mut events) {
         match event {
+            EvFlagState(..) if last_call => continue,
             EvFlagState(false, true, _) => {
                 objective = Some(ScoreLoss)
             },
@@ -262,7 +266,55 @@ pub fn capture_tick_step(same_flag: bool, previous: f32, current: f32) -> Option
     step
 }
 
-// A rising tick as the listener alone takes their flag toward full capture.
+fn update_bell(
+    mut state: GameAudio,
+    vm: client_core.HudViewModel,
+    pos: math3d.Vec3,
+    gain: f32,
+    queue: scoped fn(SfxEvent) -> (),
+) {
+    let bell: u64 = int.widen(game_rules.LAST_CALL_FLAG)
+    let flag = vm.flags[bell]
+    let live = client_core.hud_flag_active(vm, bell)
+        && !client_core.match_round_ended(vm, 0u32)
+        && !state.round_score.finished
+    // The first presented snapshot is history. Expiry and stale snapshots never rewind it.
+    let previous = state.bell_tick
+    let tick = if let Some(moment) = vm.bell_recent {
+        moment.tick
+    } else {
+        0u32
+    }
+    let heard = option.unwrap_or(previous, tick)
+    state.bell_tick = Some(order.max(heard, tick))
+    if live && tick > heard {
+        let dx = pos.x - flag.pos_x
+        let dz = pos.z - flag.pos_z
+        let near = 900.0f32 / (900.0f32 + dx * dx + dz * dz)
+        let level = gain * (0.40f32 + 0.25f32 * near)
+        queue(make_cue(Chime(ChimeSignalBell), pos, true, level, false))
+    }
+    let taking = live
+        && vm.capture_flag == game_rules.LAST_CALL_FLAG
+        && vm.life_state == game_rules.LIFE_ALIVE
+        && !vm.contested
+        && vm.capture_team == vm.local_team
+        && flag.owner_team != vm.local_team
+        && float.lt(vm.capture_progress, 1.0f32)
+    if taking
+        && state.capture_flag == game_rules.LAST_CALL_FLAG
+        && float.lt(state.capture_progress, CAPTURE_TICK_FROM)
+        && float.ge(vm.capture_progress, CAPTURE_TICK_FROM) {
+        queue(make_cue(Chime(ChimeCaptureTick(0u8)), pos, true, 0.12f32 * gain, false))
+    }
+    state.capture_flag = if taking {
+        game_rules.LAST_CALL_FLAG
+    } else {
+        client_core.NO_FLAG
+    }
+    state.capture_progress = vm.capture_progress
+}
+
 fn update_capture(
     mut state: GameAudio,
     vm: client_core.HudViewModel,
@@ -270,6 +322,10 @@ fn update_capture(
     gain: f32,
     queue: scoped fn(SfxEvent) -> (),
 ) {
+    if vm.spec.mode == game_rules.MODE_LAST_CALL {
+        update_bell(mut state, vm, pos, gain, queue)
+        return
+    }
     let ours = vm.capture_flag != client_core.NO_FLAG
         && !vm.contested
         && vm.capture_team == vm.local_team
@@ -378,6 +434,9 @@ fn reset_round_score(mut state: GameAudio) {
 /// Starts a round: its first scene forgets the last one's talkers and musical cue.
 pub fn reset_audio_round(mut state: GameAudio) {
     reset_round_score(mut state)
+    state.bell_tick = None
+    state.capture_flag = client_core.NO_FLAG
+    state.capture_progress = 0.0f32
     state.round = int.wrapping_add(state.round, 1u32)
     state.scene_ns = None
 }
@@ -424,16 +483,18 @@ fn select_music(
     } else {
         (vm.tickets_a, vm.tickets_b)
     }
-    round_score_update(
-        mut state.round_score,
-        now,
-        playing,
-        spawned,
-        objective,
-        seconds_left,
-        ours,
-        theirs,
-    )
+    let clock = if vm.spec.mode == game_rules.MODE_LAST_CALL {
+        // The displayed countdown can reach zero while the overtime sync is in flight.
+        // Only the server closing the objective (or spending the last point) ends play.
+        if client_core.match_round_ended(vm, 0u32) {
+            BellClock(0u32)
+        } else {
+            BellClock(order.max(1u32, order.max(vm.overtime_s, client_core.last_call_seconds(vm))))
+        }
+    } else {
+        TicketClock(seconds_left)
+    }
+    round_score_update(mut state.round_score, now, playing, spawned, objective, clock, ours, theirs)
 }
 
 fn scale_pcm(mut pcm: Bytes, gain: f32) {
@@ -537,6 +598,11 @@ pub fn observe_match_audio(
         now,
         seconds_left,
         scoped fn(cue: SfxEvent) {
+            if let Chime(_) = cue.cue {
+                if volumes.master == 0u8 || volumes.interface == 0u8 {
+                    return
+                }
+            }
             let _ = send(Cue(cue, cue_path(map.world, map.mats, cue, listener.pos_m)))
         },
     )
@@ -650,6 +716,7 @@ fn observe_match_cues(
     let objective = drain_audio_events(
         mut events,
         mut state.repair_ready_ns,
+        vm.spec.mode == game_rules.MODE_LAST_CALL,
         now,
         world,
         client_id,

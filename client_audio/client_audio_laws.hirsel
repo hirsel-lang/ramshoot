@@ -1797,7 +1797,7 @@ fn law_round_score_tape(
             block < 9000u64,
             block == 0u64 || block == 8300u64,
             objective,
-            seconds,
+            TicketClock(seconds),
             ours,
             450i32,
         )
@@ -2629,7 +2629,7 @@ fn law_every_cue_meets_its_category_loudness_and_band(assets: Dir) -> Result[(),
     }
     let chimes: Inline[
         CombatChime,
-        12,
+        13,
     ] = [
         ChimeHitMarker,
         ChimeHeadshot,
@@ -2637,6 +2637,7 @@ fn law_every_cue_meets_its_category_loudness_and_band(assets: Dir) -> Result[(),
         ChimeArmorHit,
         ChimeFlagCaptured,
         ChimeFlagLost,
+        ChimeSignalBell,
         ChimeOvertime,
         ChimeDowned,
         ChimeRicochet,
@@ -3740,8 +3741,6 @@ fn law_live_tick(
         pitch_rad: 0.0f32,
         vel_mps: math3d.vec3.zero(),
     )
-    let mut volumes = volumes
-    volumes.music = 0u8
     let work = bound bytes 0 {
         if mode == LobbyMusic {
             observe_menu_audio(
@@ -3778,6 +3777,348 @@ fn law_live_tick(
         Ok(take result) => take result,
         Error(_) => Error("a live audio tick exceeded its zero-byte budget"),
     }
+}
+
+fn law_bell_score(mut vm: client_core.HudViewModel) -> Result[(), String] {
+    let mut game = new_game_audio()
+    for team in [game_rules.TEAM_A_U8, game_rules.TEAM_B_U8] {
+        vm.local_team = team
+        reset_audio_round(mut game)
+        vm.active_flags = 4u8
+        vm.tickets_a = 60i32
+        vm.tickets_b = 60i32
+        for elapsed in 0u64 .. 181u64 {
+            vm.match_clock_s = float.from_int(180u64 - elapsed)
+            let cue = select_music(mut game, MatchMusic, vm, elapsed * 1000000000u64, 0u64, None)
+            let expected: Option[ScoreCue] = match elapsed {
+                0u64 => Some(ScoreDeploy),
+                165u64 => Some(ScoreOvertime),
+                _ => None,
+            }
+            require(cue == expected, "only the closing fifteen seconds should lift the score")?
+        }
+        for elapsed in 0u64 .. 15u64 {
+            vm.overtime_s = int.narrow(15u64 - elapsed)
+            vm.match_clock_s = float.from_int(vm.overtime_s)
+            let now = (180u64 + elapsed) * 1000000000u64
+            require(
+                select_music(mut game, MatchMusic, vm, now, 0u64, None) == None,
+                "overtime must continue the phrase without a false result or a restart",
+            )?
+        }
+        vm.overtime_s = 0u32
+        vm.active_flags = 0u8
+        vm.match_clock_s = 0.0f32
+        require(
+            select_music(mut game, DeployMusic, vm, 195000000000u64, 600u64, None)
+                == Some(ScoreDraw),
+            "a level finish deserves the draw phrase even on the deploy screen",
+        )?
+        reset_audio_round(mut game)
+        vm.active_flags = 4u8
+        vm.match_clock_s = 120.0f32
+        for points in 0i32 .. 61i32 {
+            vm.tickets_b = 60i32 - points
+            let now = (int.narrow(points) : u64) * 1000000000u64
+            let expected: Option[ScoreCue] = match points {
+                0i32 => Some(ScoreDeploy),
+                54i32 => Some(ScoreOvertime),
+                60i32 if team == game_rules.TEAM_A_U8 => Some(ScoreVictory),
+                60i32 => Some(ScoreDefeat),
+                _ => None,
+            }
+            require(
+                select_music(mut game, MatchMusic, vm, now, 600u64, None) == expected
+                    && select_music(mut game, MatchMusic, vm, now, 600u64, None) == None,
+                "the last six points and the winning point each get one phrase",
+            )?
+        }
+    }
+    Ok(())
+}
+
+fn law_bell_under_speech(mut engine: AudioEngine, quiet_peak: f64) -> Result[(), String] {
+    let pos = engine.dsp.listener_pos
+    let speech = synth_voice_tone_f32(220.0, 0.12, AUDIO_BLOCK_FRAMES * 2u64)
+    let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut output = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut tick = law_cue(Chime(ChimeCaptureTick(0u8)), pos, true, 0.0f32)
+    for _ in 0u64 .. category_voice_cap(MixInterface) {
+        let _ = mixer_queue_cue(mut engine.dsp, tick, clear_path())
+    }
+    let Ok(_) = engine_mix_block(mut engine, speech, silent, mut output) else {
+        return Error("prime the occupied interface slots")
+    }
+    tick.lead_s = 1.0f32
+    for _ in 0u64 .. DELAYED_CUES {
+        let _ = mixer_queue_cue(mut engine.dsp, tick, clear_path())
+    }
+    let bell = law_cue(Chime(ChimeSignalBell), pos, true, 0.65f32)
+    let Ok(_) = mixer_queue_cue(mut engine.dsp, bell, clear_path()) else {
+        return Error("a full effects queue swallowed the takeover")
+    }
+    let mut peak: f64 = 0.0
+    for block in 0u64 .. 15u64 {
+        let Ok(Ok(_)) = (
+            bound bytes 0 {
+                engine_mix_block(mut engine, speech, silent, mut output)
+            }
+        ) else {
+            return Error("mix the bell under proximity speech without allocating")
+        }
+        if block >= 10u64 {
+            peak = std.float.max(peak, law_peak(engine.dsp.bus_dry))
+        }
+    }
+    require(
+        float.gt(peak, quiet_peak * 0.19) && float.lt(peak, quiet_peak * 0.21),
+        "the second strike must stay present and step down 14 dB under speech",
+    )
+}
+
+@test
+fn law_last_call_live_mix(
+    assets: Dir,
+    opus: Foreign[opus_dnn.Opus],
+    stereo: Foreign[opus_native.Opus],
+) -> Result[(), String] waits {
+    let map = conquest_map.generate_map_for_spec(game_rules.last_call_spec(20261226u64))
+    let hud = client_core.new_hud_model(
+        1u16,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_MEDIC,
+        60u32,
+        map.layout,
+    )
+    let mut vm = hud.vm
+    law_bell_score(mut vm)?
+    vm = hud.vm
+    let flag = vm.flags[2u64]
+    let near = math3d.vec3.new(flag.pos_x, 10.0f32, flag.pos_z)
+    let far = math3d.vec3.new(flag.pos_x + 90.0f32, 10.0f32, flag.pos_z)
+    let mut live = law_live_audio(assets, opus)?
+    let Ok(take bus) = create_music_bus(stereo, read_music_fixture(assets)?) else {
+        return Error("open the shipped score")
+    }
+    engine_install_music(mut live.player.engine, take bus)
+    let mut volumes = client_core.default_mixer_volumes()
+    volumes.ambience = 0u8
+    let mut lobby_peak: f64 = 0.0
+    for block in 0u64 .. 32u64 {
+        volumes.music = if block >= 8u64 && block < 24u64 {
+            65u8
+        } else {
+            0u8
+        }
+        law_live_tick(
+            mut live.player,
+            mut live.seen,
+            mut live.output,
+            map,
+            vm,
+            near,
+            LobbyMusic,
+            volumes,
+            block,
+        )?
+        if block < 8u64 {
+            require(float.eq(law_peak(live.output), 0.0), "muted lobby leaked music")?
+        } else if block < 24u64 {
+            lobby_peak = std.float.max(lobby_peak, law_peak(live.output))
+        }
+    }
+    let Some(music) = live.player.engine.music else {
+        return Error("Last Ferry failed to decode")
+    }
+    require(
+        music.program.cursors[music.program.active].source == Loop(MusicChillLobby)
+            && music_track(Loop(MusicChillLobby)) == 6u64
+            && float.gt(lobby_peak, 0.005),
+        "the lobby must render the installed Last Ferry track",
+    )?
+    reset_audio_round(mut live.seen.game)
+    let mut moment = client_core.BellMoment(
+        actor_id: 2u16,
+        name: vm.names[2u64],
+        local: false,
+        team: game_rules.TEAM_B_U8,
+        rallied: 1u16,
+        tick: 600u32,
+    )
+    vm.bell_recent = Some(moment)
+    vm.flags[2u64].owner_team = moment.team
+    vm.capture_flag = game_rules.LAST_CALL_FLAG
+    vm.capture_team = vm.local_team
+    let mut lead: f64 = 0.0
+    for block in 0u64 .. 50u64 {
+        vm.contested = block < 6u64
+        vm.capture_progress = if block < 12u64 {
+            0.7f32
+        } else {
+            0.9f32
+        }
+        law_live_tick(
+            mut live.player,
+            mut live.seen,
+            mut live.output,
+            map,
+            vm,
+            near,
+            MatchMusic,
+            volumes,
+            block + 32u64,
+        )?
+        let peak = law_peak(live.output)
+        if block >= 12u64 && block < 16u64 {
+            lead = std.float.max(lead, peak)
+        } else {
+            require(float.lt(peak, 0.0001), "late join, contest or held progress sounded a cue")?
+        }
+    }
+    require(float.gt(lead, 0.01) && float.lt(lead, 0.06), "expected a soft local lead-in")?
+    let mut second: f64 = 0.0
+    for pass in 0u64 .. 4u64 {
+        let local = pass % 2u64 == 0u64
+        let at = if local {
+            near
+        } else {
+            far
+        }
+        moment.tick += 180u32
+        moment.team = if local {
+            game_rules.TEAM_A_U8
+        } else {
+            game_rules.TEAM_B_U8
+        }
+        moment.local = local
+        moment.actor_id = if local {
+            1u16
+        } else {
+            2u16
+        }
+        vm.flags[2u64].owner_team = moment.team
+        vm.capture_flag = if local {
+            game_rules.LAST_CALL_FLAG
+        } else {
+            client_core.NO_FLAG
+        }
+        vm.capture_progress = 1.0f32
+        volumes.interface = match pass {
+            1u64 => 50u8,
+            2u64 => 0u8,
+            _ => 100u8
+        }
+        volumes.master = if pass == 3u64 {
+            0u8
+        } else {
+            100u8
+        }
+        let mut peaks: Inline[f64, 3] = [0.0; 3]
+        let mut dot: f64 = 0.0
+        let mut energy: f64 = 0.0
+        let mut reference: f64 = 0.0
+        for block in 0u64 .. 150u64 {
+            let mut shown = moment
+            if block % 5u64 == 2u64 {
+                shown.tick -= 180u32
+            }
+            vm.bell_recent = if block % 5u64 == 1u64 {
+                None
+            } else {
+                Some(shown)
+            }
+            let mut events = client_core.new_audio_event_ring()
+            events.slots[0u64] = Some(EvFlagState(false, !local, 2u16))
+            events.slots[1u64] = Some(EvFlagState(true, local, 2u16))
+            events.count = 2u64
+            live.seen.events = events
+            let now = 82u64 + pass * 150u64 + block
+            law_live_tick(
+                mut live.player,
+                mut live.seen,
+                mut live.output,
+                map,
+                vm,
+                at,
+                MatchMusic,
+                volumes,
+                now,
+            )?
+            let peak = law_peak(live.output)
+            if pass >= 2u64 || block >= 115u64 {
+                if float.ge(peak, 0.00001) {
+                    return Error("capture leaked audio on pass \(pass), block \(block)")
+                }
+            } else if block < 110u64 {
+                if block < 5u64 {
+                    peaks[0u64] = std.float.max(peaks[0u64], peak)
+                } else if block >= 10u64 && block < 15u64 {
+                    peaks[1u64] = std.float.max(peaks[1u64], peak)
+                    if local {
+                        second = std.float.max(second, law_peak(live.player.engine.dsp.bus_dry))
+                    }
+                } else if block >= 75u64 && block < 90u64 {
+                    peaks[2u64] = std.float.max(peaks[2u64], peak)
+                }
+                for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+                    let index = CLIP_SIGNAL_BELL.offset + block * AUDIO_BLOCK_FRAMES + i
+                    let x = bank_sample(live.player.engine.dsp.bank, index)
+                    let y = float.widen(read_f32_le(live.output, i * 2u64))
+                    dot += x * y
+                    energy += y * y
+                    reference += x * x
+                }
+            }
+        }
+        if pass < 2u64 {
+            require(
+                float.gt(peaks[0u64], 0.012)
+                    && float.gt(peaks[1u64], 0.05)
+                    && float.gt(peaks[2u64], 0.0005)
+                    && float.gt(dot, 0.95 * std.float.sqrt(energy * reference)),
+                "the master must carry the original double strike and its tail on both banks",
+            )?
+            let level = std.float.sqrt(energy / reference)
+            let expected: f64 = if local {
+                0.27
+            } else {
+                0.088
+            }
+            require(
+                float.lt(std.float.abs(level - expected), 0.015),
+                "bell distance or interface gain drifted",
+            )?
+        }
+    }
+    vm.active_flags = 0u8
+    vm.match_clock_s = 0.0f32
+    volumes.master = 100u8
+    volumes.music = 65u8
+    moment.tick += 180u32
+    vm.bell_recent = Some(moment)
+    for block in 682u64 .. 712u64 {
+        law_live_tick(
+            mut live.player,
+            mut live.seen,
+            mut live.output,
+            map,
+            vm,
+            near,
+            MatchMusic,
+            volumes,
+            block,
+        )?
+        require(float.eq(law_peak(live.player.engine.dsp.bus_dry), 0.0), "takeover after the horn")?
+    }
+    let Some(result_music) = live.player.engine.music else {
+        return Error("the result failed to decode")
+    }
+    require(
+        result_music.program.cursors[result_music.program.active].source == Burst(ScoreDraw)
+            && float.gt(law_peak(live.output), 0.0001),
+        "an honest draw must resolve to the post-match phrase",
+    )?
+    law_bell_under_speech(mut live.player.engine, second)
 }
 
 /// Setting ambience: at the first spawn of each map with nothing happening, the live
