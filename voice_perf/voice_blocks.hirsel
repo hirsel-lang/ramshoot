@@ -1,6 +1,8 @@
 // Times the voice work a client does for each 20 ms audio block: one microphone encode and six
-// talkers decoded and mixed. Prints one row per block, so one slow block cannot hide in a mean.
+// talkers decoded and mixed.
 type Mode: key = Talk | Conceal | NeuralPlc | Dred
+
+type Verdict: key = Passed | MissedDeadline | InvalidWork
 
 const TALKERS: u64 = 6u64
 
@@ -18,10 +20,29 @@ const HARMONICS: u64 = 20u64
 const TWO_PI: f64 = 6.28318530717958647692
 
 type Sample: key + send {
+    played: u64,
     missing: u64,
     encode_ns: u64,
     wall_ns: u64,
     late_ns: u64,
+}
+
+type Sound: key {
+    sent: u64,
+    decoded: u64,
+    missing: u64,
+    recovered: u64,
+    digest: u64,
+    squad: u64,
+    proximity: u64,
+    talkers: u64,
+    radio: bool,
+    spatial: bool,
+}
+
+type Trial {
+    samples: List[Sample],
+    sound: Sound,
 }
 
 type Codec {
@@ -111,6 +132,29 @@ fn mix_digest(digest: u64, pcm: Bytes) -> u64 noalloc {
         d = int.wrapping_mul(d ^ list.word_le(pcm, i * 8u64), 1099511628211u64)
     }
     d
+}
+
+fn audible(pcm: Bytes) -> bool {
+    for i in 0u64 .. list.len(pcm) / 4u64 {
+        let x = float.widen(client_audio.read_f32_le(pcm, i))
+        if std.float.is_finite(x) && float.gt(std.float.abs(x), 0.00005) {
+            return true
+        }
+    }
+    false
+}
+
+fn participants(vp: client_audio.VoicePlayout) -> u64 {
+    let mut count = 0u64
+    for id in 0u64 .. TALKERS {
+        for slot in 0u64 .. TALKERS {
+            if int.widen(vp.slot_speaker_ids[slot]) == id && vp.live[slot].squad == (id < 3u64) {
+                count += 1u64
+                break
+            }
+        }
+    }
+    count
 }
 
 fn load(mut packet: Bytes, f: client_core.VoipFrame) {
@@ -228,11 +272,10 @@ fn play_forced(mut c: Codec, dred: bool) -> bool {
 fn run(
     opus: Foreign[opus_dnn.Opus],
     clk: Clock,
-    out: Stdout,
     mode: Mode,
     blocks: u64,
     paced: bool,
-) -> Result[(), String] waits {
+) -> Result[Trial, String] waits {
     let Some(take frames) = record(opus, blocks) else {
         return Error("could not record the talkers")
     }
@@ -295,6 +338,8 @@ fn run(
     let mut samples: List[Sample] = list.with_capacity(blocks)
     let mut noise = 99u64
     let mut sent = 0u64
+    let mut radio = false
+    let mut spatial = false
     let mut arrived: List[u64] = [0u64; 6]
     let start = host.mono_ns(clk)
     for block in 0u64 .. blocks {
@@ -323,6 +368,7 @@ fn run(
             }
         }
         let concealed = c.vp.plc_frames
+        let decoded = c.vp.frames_decoded
         let began = host.mono_ns(clk)
         let Ok(
             f,
@@ -357,10 +403,14 @@ fn run(
         }
         sent += int.widen(f.len)
         c.digest = mix_digest(mix_digest(c.digest, c.spatial), c.radio)
+        radio = radio || audible(c.radio)
+        spatial = spatial || audible(c.spatial)
+        let missing = c.vp.plc_frames - concealed
         list.push(
             mut samples,
             Sample(
-                missing: c.vp.plc_frames - concealed,
+                played: c.vp.frames_decoded - decoded + missing,
+                missing: missing,
                 encode_ns: encoded - began,
                 wall_ns: ended - began,
                 late_ns: if paced {
@@ -371,17 +421,285 @@ fn run(
             ),
         )
     }
+    Ok(Trial(
+        samples: take samples,
+        sound: Sound(
+            sent: sent,
+            decoded: c.vp.frames_decoded,
+            missing: c.vp.plc_frames,
+            recovered: c.recovered,
+            digest: c.digest,
+            squad: c.vp.squad_frames_mixed,
+            proximity: c.vp.proximity_frames_mixed,
+            talkers: participants(c.vp),
+            radio: radio,
+            spatial: spatial,
+        ),
+    ))
+}
+
+fn write_rows(out: Stdout, trial: Trial) -> Result[(), String] waits {
     let mut rows = string.from("columns block missing encode_ns wall_ns late_ns\n")
-    for i in 0u64 .. list.len(samples) {
-        let s = samples[i]
+    let blocks = list.len(trial.samples)
+    for i in 0u64 .. blocks {
+        let s = trial.samples[i]
         string.push(mut rows, "block \(i) \(s.missing) \(s.encode_ns) \(s.wall_ns) \(s.late_ns)\n")
     }
-    string.push(mut rows, "done blocks=\(blocks) sent_bytes=\(sent) decoded=\(c.vp.frames_decoded)")
-    string.push(
-        mut rows, " missing=\(c.vp.plc_frames) recovered=\(c.recovered) digest=\(c.digest)\n",
-    )
-    let _ = stdout.write(out, rows)
+    let s = trial.sound
+    string.push(mut rows, "done blocks=\(blocks) sent_bytes=\(s.sent) decoded=\(s.decoded)")
+    string.push(mut rows, " missing=\(s.missing) recovered=\(s.recovered) digest=\(s.digest)\n")
+    if result.is_err(stdout.write(out, rows)) {
+        return Error("could not write block rows")
+    }
     Ok(())
+}
+
+fn ms(ns: u64) -> String {
+    let hundredths = (ns + 5000u64) / 10000u64
+    let whole = hundredths / 100u64
+    let fraction = hundredths % 100u64
+    if fraction < 10u64 {
+        "\(whole).0\(fraction)"
+    } else {
+        "\(whole).\(fraction)"
+    }
+}
+
+fn percentile(sorted: List[u64], percent: u64) -> u64 {
+    if list.is_empty(sorted) {
+        return 0u64
+    }
+    sorted[(list.len(sorted) * percent - 1u64) / 100u64]
+}
+
+fn timings(mut values: List[u64]) -> String {
+    list.sort_ordered(mut values)
+    let median = ms(percentile(values, 50u64))
+    let p99 = ms(percentile(values, 99u64))
+    let worst = ms(percentile(values, 100u64))
+    "\(median)/\(p99)/\(worst)"
+}
+
+// At block 3 five streams have waited two blocks and the sixth has both its first packets.
+const PLAY_START: u64 = 3u64
+
+fn report(
+    trial: Trial,
+    mode: Mode,
+    name: String,
+    baseline: Option[Sound],
+    mut text: String,
+) -> Verdict {
+    let n = list.len(trial.samples)
+    let mut wall: List[u64] = list.with_capacity(n)
+    let mut play: List[u64] = list.with_capacity(n)
+    let mut missing: List[u64] = list.new()
+    let mut encode: List[u64] = list.with_capacity(n)
+    let mut slow = 0u64
+    let mut late = 0u64
+    let mut peak = 0u64
+    let mut incomplete = 0u64
+    let mut deadlines = string.new()
+    let mut failures = string.new()
+    for i in 0u64 .. n {
+        let b = trial.samples[i]
+        list.push(mut wall, b.wall_ns)
+        list.push(mut encode, b.encode_ns)
+        list.push(mut play, b.wall_ns - b.encode_ns)
+        if b.missing > 0u64 {
+            list.push(mut missing, b.wall_ns - b.encode_ns)
+            peak = order.max(peak, b.missing)
+        }
+        if b.wall_ns >= BLOCK_NS {
+            if slow == 0u64 {
+                string.push(
+                    mut deadlines, "FAIL \(name) block \(i) took \(b.wall_ns) ns (limit <20 ms)\n",
+                )
+            }
+            slow += 1u64
+        }
+        if b.late_ns > 0u64 {
+            if late == 0u64 {
+                string.push(
+                    mut deadlines, "FAIL \(name) block \(i) finished \(b.late_ns) ns late\n",
+                )
+            }
+            late += 1u64
+        }
+        let expected = if i < PLAY_START {
+            0u64
+        } else {
+            TALKERS
+        }
+        if b.played != expected {
+            if incomplete == 0u64 {
+                string.push(
+                    mut failures, "FAIL \(name) block \(i) played \(b.played) of \(expected) voices\n",
+                )
+            }
+            incomplete += 1u64
+        }
+    }
+    let s = trial.sound
+    let wall_ms = timings(mut wall)
+    let play_ms = timings(mut play)
+    list.sort_ordered(mut missing)
+    list.sort_ordered(mut encode)
+    let lost_ms = ms(percentile(missing, 50u64))
+    let worst_ms = ms(percentile(missing, 100u64))
+    let encode_ms = ms(percentile(encode, 50u64))
+    string.push(mut text, "\(name) wall=\(wall_ms) play=\(play_ms) missing=\(lost_ms)/\(worst_ms)")
+    string.push(
+        mut text, " encode=\(encode_ms) >=20ms=\(slow) late=\(late) incomplete=\(incomplete)\n",
+    )
+    string.push(
+        mut text, "  blocks=\(n) talkers=\(s.talkers) sent_bytes=\(s.sent) decoded=\(s.decoded)",
+    )
+    string.push(mut text, " squad=\(s.squad) proximity=\(s.proximity) missing=\(s.missing)")
+    string.push(mut text, " peak_missing=\(peak) recovered=\(s.recovered) digest=\(s.digest)\n")
+    if s.sent == 0u64
+        || s.talkers != TALKERS
+        || s.squad == 0u64
+        || s.proximity == 0u64
+        || s.squad + s.proximity != s.decoded
+        || s.decoded + s.missing != TALKERS * (n - PLAY_START) {
+        string.push(
+            mut failures, "FAIL \(name) expected mic data, three squad and three proximity talkers\n",
+        )
+    }
+    if !s.radio || !s.spatial {
+        string.push(mut failures, "FAIL \(name) audible radio=\(s.radio) spatial=\(s.spatial)\n")
+    }
+    let expected_peak = if mode == Talk {
+        0u64
+    } else {
+        TALKERS
+    }
+    if peak != expected_peak {
+        string.push(
+            mut failures, "FAIL \(name) expected \(expected_peak) simultaneous missing frames, got \(peak)\n",
+        )
+    }
+    if mode == Dred && s.recovered == 0u64 {
+        string.push(mut failures, "FAIL \(name) no DRED recovery from arrived packets")
+        if n == LOSS_PERIOD {
+            string.push(mut failures, " (use more blocks to reach the next packet)")
+        }
+        string.push(mut failures, "\n")
+    } else if (mode != Dred && s.recovered > 0u64) || s.recovered > s.missing {
+        string.push(mut failures, "FAIL \(name) unexpected recovery of \(s.recovered) frames\n")
+    }
+    if let Some(first) = baseline {
+        if first != s {
+            string.push(mut failures, "FAIL \(name) sound or workload differs from round 1")
+            string.push(
+                mut failures, " (digest=\(first.digest) sent_bytes=\(first.sent) decoded=\(first.decoded)",
+            )
+            string.push(mut failures, " missing=\(first.missing) recovered=\(first.recovered))\n")
+        }
+    }
+    string.push(mut text, deadlines)
+    string.push(mut text, failures)
+    if !string.is_empty(failures) {
+        InvalidWork
+    } else if slow > 0u64 || late > 0u64 {
+        MissedDeadline
+    } else {
+        Passed
+    }
+}
+
+type Options {
+    blocks: u64,
+    rounds: u64,
+    rows: bool,
+}
+
+fn number(argv: Args, i: u64) -> Option[u64] {
+    let raw = args.get(argv, i)?
+    let Ok(n) = (int.parse(raw) : Result[u64, ParseError]) else {
+        return None
+    }
+    Some(n)
+}
+
+fn options(argv: Args) -> Option[Options] {
+    let mut opts = Options(blocks: 500u64, rounds: 3u64, rows: false)
+    let mut i = 0u64
+    while i < args.len(argv) {
+        let flag = args.get(argv, i)?
+        i += 1u64
+        match flag {
+            "--rows" => {
+                opts.rows = true
+                continue
+            },
+            "--rounds" => {
+                opts.rounds = number(argv, i)?
+            },
+            "--blocks" => {
+                opts.blocks = number(argv, i)?
+            },
+            _ => return None,
+        }
+        i += 1u64
+    }
+    if opts.blocks < LOSS_PERIOD || opts.blocks > 60000u64 || opts.rounds == 0u64 {
+        return None
+    }
+    Some(opts)
+}
+
+fn suite(
+    opus: Foreign[opus_dnn.Opus],
+    clk: Clock,
+    out: Stdout,
+    opts: Options,
+) -> Result[Verdict, String] waits {
+    if result
+        .is_err(stdout.write(
+        out,
+        "ms  wall and play p50/p99/worst  missing play p50/worst  encode p50\n",
+    )) {
+        return Error("could not write summary header")
+    }
+    let mut verdict = Passed
+    for (
+        mode,
+        label,
+    ) in [(Talk, "talk"), (Conceal, "conceal"), (NeuralPlc, "neural-plc"), (Dred, "dred")] {
+        let mut baseline: Option[Sound] = None
+        for i in 0u64 ..= opts.rounds {
+            let paced = i == opts.rounds
+            let name = if paced {
+                "\(label) paced"
+            } else {
+                "\(label) \(i + 1u64)"
+            }
+            let trial = match run(opus, clk, mode, opts.blocks, paced) {
+                Ok(take t) => take t,
+                Error(why) => return Error("\(name) \(why)"),
+            }
+            if opts.rows {
+                if result.is_err(stdout.write(out, "run \(name)\n")) {
+                    return Error("could not write round label")
+                }
+                write_rows(out, trial)?
+            }
+            let mut text = string.new()
+            let round = report(trial, mode, name, baseline, mut text)
+            if round == InvalidWork || verdict == Passed {
+                verdict = round
+            }
+            if i == 0u64 {
+                baseline = Some(trial.sound)
+            }
+            if result.is_err(stdout.write(out, text)) {
+                return Error("could not write round summary")
+            }
+        }
+    }
+    Ok(verdict)
 }
 
 pub fn main(
@@ -397,26 +715,38 @@ pub fn main(
         Some("dred") => Some(Dred),
         _ => None,
     }
-    let blocks: Option[u64] = match args.get(argv, 1u64) {
-        Some(raw) => match (int.parse(raw) : Result[u64, ParseError]) {
-            Ok(n) => Some(n),
-            Error(_) => None,
-        },
-        None => None,
-    }
-    if let Some(m) = mode {
-        if let Some(n) = blocks {
-            if n >= LOSS_PERIOD && n <= 60000u64 {
-                if let Error(
-                    why,
-                ) = run(opus, clk, out, m, n, args.get(argv, 2u64) == Some("--paced")) {
-                    let _ = stdout.write(out, "failed: \(why)\n")
-                    return Error(Exit(status: 1u8))
-                }
-                return Ok(())
-            }
+    let result = if let Some(m) = mode {
+        let paced = args.get(argv, 2u64) == Some("--paced")
+        let blocks = option.unwrap_or(number(argv, 1u64), 0u64)
+        let argc = if paced {
+            3u64
+        } else {
+            2u64
+        }
+        if blocks < LOSS_PERIOD || blocks > 60000u64 || args.len(argv) != argc {
+            let _ = stdout.write(out, "usage: MODE BLOCKS [--paced] (10 to 60000 blocks)\n")
+            return Error(Exit(status: 2u8))
+        }
+        match run(opus, clk, m, blocks, paced) {
+            Ok(trial) => write_rows(out, trial),
+            Error(take why) => Error(take why),
+        }
+    } else {
+        let Some(opts) = options(argv) else {
+            let _ = stdout.write(out, "usage: [--rounds N] [--blocks 10..60000] [--rows]\n")
+            let _ = stdout.write(out, "   or: talk|conceal|neural-plc|dred BLOCKS [--paced]\n")
+            return Error(Exit(status: 2u8))
+        }
+        match suite(opus, clk, out, opts) {
+            Ok(Passed) => Ok(()),
+            Ok(MissedDeadline) => Error("voice deadlines missed, see FAIL rows above"),
+            Ok(InvalidWork) => Error("invalid voice workload, see FAIL rows above"),
+            Error(take why) => Error(take why),
         }
     }
-    let _ = stdout.write(out, "usage: talk|conceal|neural-plc|dred BLOCKS [--paced]\n")
-    Error(Exit(status: 2u8))
+    if let Error(why) = result {
+        let _ = stdout.write(out, "failed: \(why)\n")
+        return Error(Exit(status: 1u8))
+    }
+    Ok(())
 }

@@ -268,8 +268,14 @@ and six talkers decoded and mixed. Packets arrive 10 to 25 ms after they are sen
 only those that have arrived. Two in every ten never do.
 
 ```sh
-voice_perf/run.py --hirsel "$HIRSEL" --out /tmp/ramshoot-voice
+"$HIRSEL" build voice_perf --release --locked --package-store .store -o /tmp/voice_blocks
+/tmp/voice_blocks
 ```
+
+Each mode runs three unpaced rounds and one paced round of 500 blocks. For a short run use
+`/tmp/voice_blocks --rounds 1 --blocks 32`. Add `--rows` to include the raw nanosecond rows
+with each summary. For a single raw trace, use `/tmp/voice_blocks MODE BLOCKS [--paced]`.
+Only the full sequence compares rounds and enforces the budgets.
 
 | Mode | A lost packet is |
 |---|---|
