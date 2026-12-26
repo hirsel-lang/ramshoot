@@ -150,6 +150,21 @@ against the manifest and starts the extracted launcher. The separate system
 tar check covers first installs. The upstream `app_launcher` package tests
 interruption, rollback and restart confirmation.
 
+### Test a packaged Linux client
+
+Run `bash deploy/test-desktop-e2e.sh /path/to/ramshoot-linux-x86_64` after
+extracting the release archive. Install `weston xvfb xauth xdotool mesa-vulkan-drivers`
+alongside the Linux client dependencies. The test uses an isolated home, muted
+audio and software Vulkan. It runs Weston inside Xvfb so the Wayland client has
+a keyboard and mouse that can actually enter relative pointer mode.
+
+With the included server, the test joins Knock Pass on loopback through Quick
+Play, waits for a connected player and clicks Deploy. It also starts a separate
+Practice game, which is the only scenario for client-only bundles. Both paths
+move, aim and fire. Each run must lock the pointer, receive relative motion,
+submit 90 frames and report at least ten late pointer polls on submitted frames
+after warmup. The Linux release job runs this before uploading the archive.
+
 ## Releases
 
 1. Run **Build Ramshoot playtest artifact** at the release commit with
