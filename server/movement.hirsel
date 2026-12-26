@@ -887,17 +887,30 @@ fn step_riser(
     if !float.gt(remaining, 0.0001f32) {
         return moved
     }
-    let skin = physics.character.CHAR_PADDING
-    let mut high = pos
-    high.y = prev.position.y + SOLDIER_CONFIG.step_up + skin
-    let across = physics.math.v3_mul_add(high, remaining, into)
-    let front = physics.math.v3_mul_add(across, moved.radius, into)
-    let Some(top) = probe_top(world, front, high.y, SOLDIER_CONFIG.step_up + skin) else {
+    let goal = physics.math.v3_mul_add(pos, remaining, into)
+    let Some(landing) = clear_riser(moved, pos, prev.position.y, goal, into, world, bodies) else {
         return moved
     }
-    let rise = top.y - prev.position.y
-    if !float.gt(rise, 0.0001f32) || float.gt(rise, SOLDIER_CONFIG.step_up + skin) {
-        return moved
+    plant_step(moved, landing, velocity, landing.y - prev.position.y)
+}
+
+fn clear_riser(
+    moved: physics.character.Character,
+    pos: physics.math.Vec3,
+    floor: f32,
+    goal: physics.math.Vec3,
+    into: physics.math.Vec3,
+    world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+) -> Option[physics.math.Vec3] noalloc {
+    let reach = SOLDIER_CONFIG.step_up + physics.character.CHAR_PADDING
+    let high = physics.math.v3(pos.x, floor + reach, pos.z)
+    let across = physics.math.v3(goal.x, high.y, goal.z)
+    let front = physics.math.v3_mul_add(across, moved.radius, into)
+    let top = probe_top(world, front, high.y, reach)?
+    let rise = top.y - floor
+    if !float.gt(rise, 0.0001f32) || float.gt(rise, reach) {
+        return None
     }
     let landing = physics.math.v3(across.x, top.y, across.z)
     let tread = physics.math.v3_mul_add(landing, SOLDIER_CONFIG.step_forward_test, into)
@@ -914,9 +927,71 @@ fn step_riser(
         || !clear_segment(across, landing, moved.radius, moved.stance, 0.0001f32, world, bodies)
         || !clear_segment(landing, tread, moved.radius, moved.stance, 0.0001f32, world, bodies)
         || !top_remains(physics.math.v3_mul_add(tread, moved.radius, into), 0.0f32, world) {
+        return None
+    }
+    Some(landing)
+}
+
+// A hop can reach the same tread as a running step. Resolve a clipped
+// stride against the takeoff floor, never another step above the flying feet.
+fn jump_riser(
+    prev: physics.character.Character,
+    moved: physics.character.Character,
+    velocity: physics.math.Vec3,
+    floor: f32,
+    world: physics.shape.StaticWorld,
+    bodies: physics.body.BodyStore,
+    gravity: f32,
+    dt: f32,
+) -> physics.character.Character noalloc {
+    let ceiling = floor + SOLDIER_CONFIG.step_up + physics.character.CHAR_PADDING
+    let goal = physics.math.v3_mul_add(prev.position, dt, velocity)
+    let landed = on_foot_ground(moved)
+        && moved.ground_body_id == physics.contact.BODY_INDEX_STATIC
+        && float.gt(moved.position.y, floor + physics.character.CHAR_PADDING)
+    if float.lt(prev.position.y, floor - physics.character.CHAR_PADDING)
+        || float.gt(goal.y, ceiling)
+        || (!landed && (!matches_airborne(moved) || float.le(velocity.y, 0.0f32))) {
         return moved
     }
-    plant_step(moved, landing, velocity, rise)
+    if !landed
+        && float.le(float.abs(goal.x - moved.position.x), 0.00005f32)
+        && float.le(float.abs(goal.z - moved.position.z), 0.00005f32)
+        && float.le(float.abs(velocity.x - moved.velocity.x), 0.001f32)
+        && float.le(float.abs(velocity.z - moved.velocity.z), 0.001f32) {
+        return moved
+    }
+    let horizontal = physics.math.v3(velocity.x, 0.0f32, velocity.z)
+    let (speed, into) = physics.math.v3_get_length_and_normalize(horizontal)
+    if !float.gt(speed, 0.0f32) {
+        return moved
+    }
+    let Some(landing) = clear_riser(moved, prev.position, floor, goal, into, world, bodies) else {
+        return moved
+    }
+    if landed {
+        return plant_step(moved, landing, horizontal, 0.0f32)
+    }
+    // Spend the extra lift from this jump. Keep the jump clocks and air
+    // control until the ordinary ground probe actually finds support.
+    let lift = float.max_f32(landing.y - goal.y, 0.0f32)
+    let mut out = moved
+    out.position = goal
+    out.position.y = float.max_f32(goal.y, landing.y)
+    out.velocity = velocity
+    if float.gt(lift, 0.0f32) {
+        // Physics subtracts gravity before each displacement. Use the
+        // half-step velocity so paying for a rise preserves the same apex.
+        let half = 0.5f32 * dt * gravity
+        let vy = float.max_f32(0.0f32, velocity.y - half)
+        let remaining = vy * vy - 2.0f32 * gravity * lift
+        out.velocity.y = if float.gt(remaining, 0.0f32) {
+            float.sqrt(remaining) + half
+        } else {
+            0.0f32
+        }
+    }
+    out
 }
 
 fn plant_step(
@@ -1255,6 +1330,7 @@ pub fn step_traversal_static(
     if air_controlled(start, input) {
         next.velocity = air_steer(start.velocity, input, dt)
     }
+    let incoming = next.velocity
     physics.character.step_character(mut next, input, static_world, bodies, gravity, config, dt)
     if free
         && grounded
@@ -1266,6 +1342,23 @@ pub fn step_traversal_static(
             ground_wish(start, next.stance, input, config, dt),
             static_world,
             bodies,
+            dt,
+        )
+    } else if can_move
+        && !m.spent
+        && (takeoff || (matches_airborne(start) && start.jumped_since_grounded)) {
+        let mut flight = physics.math.v3_mul_add(incoming, dt, gravity)
+        if takeoff {
+            flight.y = config.jump_speed
+        }
+        next = jump_riser(
+            start,
+            next,
+            flight,
+            m.last_ground_y,
+            static_world,
+            bodies,
+            -gravity.y,
             dt,
         )
     }
