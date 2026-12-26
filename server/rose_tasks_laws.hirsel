@@ -284,3 +284,257 @@ fn law_rose_repair_ride_and_push_directives() -> Result[(), String] {
         Error("rose repair/ride/push law failed or allocated")
     }
 }
+
+fn rose_humans() -> MatchCore {
+    let mut core = match_core_open(default_test_server_cfg(14166u64, 0x14166a01u64, true), 0u64)
+    for i in 0u64 .. 12u64 {
+        let port: u16 = 41200u16 + int.truncate(i)
+        let resp = match_core_admit_local(
+            mut core,
+            net.localhost(port),
+            int.widen(port),
+            game_rules.TEAM_A_U8,
+            game_rules.CLASS_ASSAULT, "H\(i)",
+            1000000000u64,
+        )
+        assert(resp.accepted && int.widen(resp.client_id) == i)
+    }
+    core.srv.rules.squads = game_rules.new_squad_manager()
+    for i in 0u64 .. 12u64 {
+        core.srv.peers[i].ch0_count = 0u8
+        core.srv.rules.combatants.squad_id[i] = game_rules.UNASSIGNED_SQUAD
+        core.srv.rules.combatants.team[i] = game_rules.TEAM_A_U8
+        core.srv.rules.combatants.life_state[i] = if i == 7u64 || i >= 9u64 {
+            game_rules.LIFE_DEAD
+        } else {
+            game_rules.LIFE_ALIVE
+        }
+        let x = if i == 5u64 || i == 8u64 {
+            64.1f32
+        } else {
+            40.0f32 + float.from_int(i)
+        }
+        game_rules.set_player_position(mut core.srv.rules, i, x, 4.0f32, 40.0f32)
+        netcode.fow.vis_set(mut core.srv.fow_engine.matrix, int.truncate(i), 0u16, i != 6u64)
+    }
+    core.srv.rules.combatants.team[4] = game_rules.TEAM_B_U8
+    for i in [0u64, 1u64, 8u64, 2u64] {
+        let sid = if i == 2u64 {
+            1u8
+        } else {
+            0u8
+        }
+        assert(game_rules.squad_join(
+            mut core.srv.rules.squads,
+            mut core.srv.rules.combatants,
+            i,
+            sid,
+        ))
+    }
+    take core
+}
+
+fn rose_send(mut srv: MatchServer, kind: game_rules.RoseKind, now_ns: u64) {
+    let f = srv.rules.conquest.points[1]
+    let mark = WaveMark(
+        point: rose_law_point(f.px, f.py, f.pz),
+        target: MARK_TARGET_NONE,
+        double: false,
+        rose: Some(kind),
+    )
+    assert(encode_wave_mark(mut srv.open_plain, mark))
+    handle_squad_mark(mut srv, 0u64, now_ns)
+}
+
+fn rose_recipients(srv: MatchServer, kind: game_rules.RoseKind) -> u32 {
+    let mut recipients = 0u32
+    for pid in 0u64 .. 12u64 {
+        for j in 0u64 .. int.widen(srv.peers[pid].ch0_count) {
+            let ev = srv.peers[pid].ch0_queue[j]
+            if ev.kind != CH0_EV_SQUAD_MARK {
+                continue
+            }
+            assert(
+                ev.actor_id == 0u16 && decode_wave_rose_event(ev.flags, ev.target_id) == Some(kind),
+            )
+            if kind == game_rules.NeedMedic
+                || kind == game_rules.NeedAmmo
+                || kind == game_rules.Thanks {
+                assert(ev.param_a == (400u32 | (400u32 << 16u32)) && ev.param_b == 40u32)
+            }
+            let bit = 1u32 << int.truncate(pid)
+            assert(recipients & bit == 0u32)
+            recipients = recipients | bit
+        }
+    }
+    recipients
+}
+
+fn rose_step(mut srv: MatchServer) {
+    let mut rose = replace(mut srv.rose, list.new())
+    apply_rose_tasks_to_bots(mut srv, mut rose[0])
+    srv.rose = take rose
+}
+
+@test
+fn law_rose_support_and_tactical_audiences() -> Result[(), String] {
+    let mut core = rose_humans()
+    core.srv.rules.combatants.hp[0] = game_rules.MAX_HP - 1i32
+    core.srv.rules.weapons.primary_reserve[0] = 0u16
+    let mut now = 0u64
+    for solo in [false, true] {
+        if solo {
+            game_rules.squad_leave(mut core.srv.rules.squads, mut core.srv.rules.combatants, 0u64)
+        }
+        for kind in [game_rules.NeedMedic, game_rules.NeedAmmo, game_rules.Thanks] {
+            rose_send(mut core.srv, kind, now)
+            rose_send(mut core.srv, game_rules.Push, now + ROSE_COOLDOWN_NS - 1u64)
+            rose_step(mut core.srv)
+            let expected = if solo {
+                0x00eu32
+            } else {
+                0x10fu32
+            }
+            require(rose_recipients(core.srv, kind) == expected, "wrong local or squad audience")?
+            now += ROSE_COOLDOWN_NS
+        }
+        for kind in [game_rules.NeedRide, game_rules.Push, game_rules.NeedRepair] {
+            core.srv.battlefield.slots[0].active = true
+            core.srv.battlefield.slots[0].destroyed = false
+            core.srv.battlefield.slots[0].team = game_rules.TEAM_A_U8
+            core.srv.battlefield.slots[0].hp = 1i32
+            let pos = vehicles.vehicle_position_m(core.srv.battlefield, 0u32)
+            game_rules.set_player_position(mut core.srv.rules, 0u64, pos.x, pos.y, pos.z)
+            rose_send(mut core.srv, kind, now)
+            rose_step(mut core.srv)
+            let expected = if solo {
+                0u32
+            } else {
+                0x103u32
+            }
+            require(
+                rose_recipients(core.srv, kind) == expected,
+                "tactical audience must be squad only",
+            )?
+            now += ROSE_COOLDOWN_NS
+            game_rules.set_player_position(mut core.srv.rules, 0u64, 40.0f32, 4.0f32, 40.0f32)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_rose_nearby_cap_and_pending_cues() -> Result[(), String] {
+    let mut core = rose_humans()
+    for i in 9u64 .. 12u64 {
+        core.srv.rules.combatants.life_state[i] = game_rules.LIFE_ALIVE
+    }
+    core.srv.rules.combatants.class_id[11] = game_rules.CLASS_MEDIC
+    core.srv.rules.combatants.bleeding[0] = 1u8
+    rose_send(mut core.srv, game_rules.NeedMedic, 0u64)
+    require(
+        rose_recipients(core.srv, game_rules.NeedMedic) == 0xb0fu32,
+        "nearest three and medic plus squad",
+    )?
+    game_rules.squad_leave(mut core.srv.rules.squads, mut core.srv.rules.combatants, 1u64)
+    game_rules.squad_leave(mut core.srv.rules.squads, mut core.srv.rules.combatants, 2u64)
+    core.srv.rules.combatants.team[3] = game_rules.TEAM_B_U8
+    game_rules.set_player_position(mut core.srv.rules, 9u64, 40.0f32, 29.0f32, 40.0f32)
+    netcode.fow.vis_set(mut core.srv.fow_engine.matrix, 11u16, 0u16, false)
+    rose_step(mut core.srv)
+    require(
+        rose_recipients(core.srv, game_rules.NeedMedic) == 0x101u32,
+        "stale pending recipients",
+    )?
+    core.srv.server_tick = ROSE_EXPIRY_S * core.srv.tick_hz
+    rose_step(mut core.srv)
+    require(rose_recipients(core.srv, game_rules.NeedMedic) == 0u32, "expired rescue")?
+    core.srv.peers[1].ch0_queue = [netcode.types.empty_control_event(); 8]
+    core.srv.peers[1].ch0_count = 7u8
+    rose_send(mut core.srv, game_rules.Thanks, ROSE_COOLDOWN_NS)
+    require(
+        core.srv.peers[1].ch0_count == 7u8 && core.srv.peers[2].ch0_count == 1u8,
+        "queue reserve",
+    )?
+    game_rules.squad_leave(mut core.srv.rules.squads, mut core.srv.rules.combatants, 0u64)
+    rose_step(mut core.srv)
+    require(rose_recipients(core.srv, game_rules.Thanks) == 0u32, "sender changed squads")?
+    rose_send(mut core.srv, game_rules.Thanks, 2u64 * ROSE_COOLDOWN_NS)
+    assert(core.srv.peers[2].ch0_count == 1u8)
+    assert(release_peer_state(mut core.srv, 0u64))
+    let newcomer = match_core_admit_local(
+        mut core,
+        net.localhost(41250u16),
+        41250u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "new",
+        3000000000u64,
+    )
+    assert(newcomer.accepted && newcomer.client_id == 0u16)
+    rose_step(mut core.srv)
+    require(rose_recipients(core.srv, game_rules.Thanks) == 0u32, "old sender slot reused")
+}
+
+@test
+fn law_rose_downed_bandage_reaches_human_snapshot_once() -> Result[(), String] {
+    let mut core = rose_humans()
+    game_rules.squad_leave(mut core.srv.rules.squads, mut core.srv.rules.combatants, 0u64)
+    core.srv.rules.combatants.life_state[0] = game_rules.LIFE_DOWNED
+    core.srv.rules.combatants.downed_ticks[0] = 900u16
+    core.srv.rules.combatants.hp[0] = 0i32
+    core.srv.rules.combatants.class_id[2] = game_rules.CLASS_MEDIC
+    step_medic_call(mut core.srv, 0u64, 0u16, BTN_BANDAGE)
+    let mut client = netcode.transport.new_net_client(
+        ramshoot_net_config(core.srv.tick_hz),
+        2u16,
+        core.srv.peers[2].conn_id,
+    )
+    for t in 1u64 ..= 2u64 {
+        let now = 1000000000u64 + t * core.srv.tick_dt_ns
+        let tick = match_core_step_tick(mut core, now)
+        require(tick.report.bound_zero_ok, "rose core tick allocated")?
+        let mut received = 0u64
+        let mut snapshots = 0u64
+        for i in 0u64 .. list.len(tick.packets) {
+            if tick.packets[i].to != net.localhost(41202u16) {
+                continue
+            }
+            snapshots += 1u64
+            let wire = tick.packets[i].data
+            let hdr = result.unwrap(netcode.wire.read_outer_header(wire))
+            let mut plain: Bytes = list.new()
+            list.append(
+                mut plain,
+                list.slice(wire, netcode.types.OUTER_HEADER_BYTES, list.len(wire)),
+            )
+            assert(option.is_some(take_snapshot_wave(mut plain)))
+            let (n, _, _) = option.unwrap(read_snapshot_aim(plain, core.srv.match_epoch, 2u16))
+            list.truncate(mut plain, n)
+            let _ = result
+                .unwrap(netcode.transport.client_handle_snapshot_payload(
+                mut client,
+                hdr.pkt_seq,
+                now,
+                plain,
+                no_reconcile,
+            ))
+            while let Some(ev) = netcode.transport.client_next_control_event(mut client) {
+                if ev.kind == CH0_EV_SQUAD_MARK {
+                    assert(
+                        ev.actor_id == 0u16
+                            && decode_wave_rose_event(ev.flags, ev.target_id)
+                                == Some(game_rules.NeedMedic),
+                    )
+                    assert(ev.param_a == (400u32 | (400u32 << 16u32)) && ev.param_b == 40u32)
+                    received += 1u64
+                }
+            }
+        }
+        require(
+            snapshots == 1u64 && received == 2u64 - t,
+            "medic should see one rescue cue on the first snapshot only",
+        )?
+    }
+    Ok(())
+}

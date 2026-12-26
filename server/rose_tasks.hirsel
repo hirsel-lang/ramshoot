@@ -1,10 +1,14 @@
 // Server-authoritative Commo-Rose intent board & bot support reservations.
-// Coalesces to 1 outstanding intent per sender (6 s expiry, 1 s cooldown), keeps human Ch0 cues
-// strictly squad-scoped, and assigns at most 1 reachable idle friendly bot per request & per bot
+// Coalesces to 1 outstanding intent per sender (6 s expiry, 1 s cooldown), shares support calls
+// with nearby teammates, and assigns at most 1 reachable idle friendly bot per request & per bot
 // (squad first, then travel cost, then lowest player ID). Zero heap allocations (`bound bytes 0`).
 pub const ROSE_EXPIRY_S: u32 = 6u32
 
 pub const ROSE_COOLDOWN_NS: u64 = 1000000000u64
+
+pub const ROSE_NEARBY_M: f32 = 24.0f32
+
+const ROSE_NEARBY_LIMIT: u64 = 4u64
 
 pub const ROSE_STALL_S: f32 = 3.0f32
 
@@ -29,6 +33,10 @@ pub type RoseSubmitStatus: key + cross =
 pub type RoseIntent: cross {
     active: bool,
     seq: u32,
+    cue_seq: u16,
+    nearby: Inline[u16, 4],
+    nearby_squads: Inline[u8, 4],
+    life: u32,
     sender: u16,
     team: u8,
     squad_id: u8,
@@ -85,7 +93,8 @@ fn bot_task_anchor(srv: MatchServer, pid: u64) -> math3d.Vec3 noalloc {
 
 pub type RoseTaskBoard: cross {
     requests: Inline[RoseIntent, 254],
-    last_sent_ns: Inline[u64, 254],
+    ready_ns: Inline[u64, 254],
+    medic_called: Inline[bool, 254],
     /// Indexed by bot slot: sender ID whose request this bot has reserved, or `INVALID_PLAYER_ID`.
     bot_reservation: Inline[u16, 254],
     next_seq: u32,
@@ -95,6 +104,10 @@ pub fn empty_rose_intent() -> RoseIntent noalloc {
     RoseIntent(
         active: false,
         seq: 0u32,
+        cue_seq: 0u16,
+        nearby: [game_rules.INVALID_PLAYER_ID; 4],
+        nearby_squads: [game_rules.UNASSIGNED_SQUAD; 4],
+        life: 0u32,
         sender: game_rules.INVALID_PLAYER_ID,
         team: game_rules.TEAM_NONE_U8,
         squad_id: game_rules.UNASSIGNED_SQUAD,
@@ -113,7 +126,8 @@ pub fn empty_rose_intent() -> RoseIntent noalloc {
 pub fn new_rose_task_board() -> RoseTaskBoard noalloc {
     RoseTaskBoard(
         requests: [empty_rose_intent(); 254],
-        last_sent_ns: [0u64; 254],
+        ready_ns: [0u64; 254],
+        medic_called: [false; 254],
         bot_reservation: [game_rules.INVALID_PLAYER_ID; 254],
         next_seq: 1u32,
     )
@@ -139,7 +153,8 @@ pub fn clear_rose_for_player(mut board: RoseTaskBoard, pid: u64) noalloc {
     }
     release_request_reservation(mut board, pid)
     board.requests[pid] = empty_rose_intent()
-    board.last_sent_ns[pid] = 0u64
+    board.ready_ns[pid] = 0u64
+    board.medic_called[pid] = false
     let reserved_sender = board.bot_reservation[pid]
     let rs_u64: u64 = int.widen(reserved_sender)
     if rs_u64 < SERVER_MAX_PLAYERS && board.requests[rs_u64].assigned_bot == int.truncate(pid) {
@@ -222,10 +237,97 @@ fn resolve_ride_vehicle(srv: MatchServer, team: u8, target: u16) -> Option[u32] 
     None
 }
 
-/// Validates and ingests a Wave 4 Commo-Rose mark (`WaveMark` with `rose: Some(kind)`).
-/// Coalesces to 1 outstanding intent per sender, enforces 1 s cooldown and downed-Medic-only
-/// restriction, sets leader flag order on Push, and fans out Ch0 `CH0_EV_SQUAD_MARK` strictly to
-/// the sender's squad members.
+pub fn rose_allows_nearby(kind: game_rules.RoseKind) -> bool noalloc {
+    kind == game_rules.NeedMedic || kind == game_rules.NeedAmmo || kind == game_rules.Thanks
+}
+
+fn rose_member(srv: MatchServer, pid: u64, sid: u64, team: u8) -> bool noalloc {
+    sid < game_rules.MAX_SQUADS
+        && srv.rules.squads.squads[sid].team == team
+        && srv.rules.combatants.team[pid] == team
+        && int.widen(srv.rules.combatants.squad_id[pid]) == sid
+        && game_rules.squad_is_member(srv.rules.squads, sid, int.truncate(pid))
+}
+
+fn nearby_rose_distance(srv: MatchServer, req: RoseIntent, pid: u64) -> Option[f32] noalloc {
+    if !srv.peers[pid].active
+        || pid == int.widen(req.sender)
+        || srv.rules.combatants.team[pid] != req.team
+        || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE
+        || (
+            srv.use_fow
+                && !netcode.fow.vis_get(srv.fow_engine.matrix, int.truncate(pid), req.sender)
+        ) {
+        return None
+    }
+    let d = math3d.vec3.sub(bot_position(srv, pid), bot_position(srv, int.widen(req.sender)))
+    let d2 = d.x * d.x + d.y * d.y + d.z * d.z
+    if float.le(d2, ROSE_NEARBY_M * ROSE_NEARBY_M) {
+        Some(d2)
+    } else {
+        None
+    }
+}
+
+fn queue_rose_cues(
+    mut srv: MatchServer,
+    mut req: RoseIntent,
+    ev: netcode.types.ControlEvent,
+) noalloc {
+    let sid: u64 = int.widen(req.squad_id)
+    if sid < game_rules.MAX_SQUADS {
+        let sq = srv.rules.squads.squads[sid]
+        for k in 0u64 .. int.widen(sq.member_count) {
+            let pid: u64 = int.widen(sq.members[k])
+            if pid < SERVER_MAX_PLAYERS && rose_member(srv, pid, sid, req.team) {
+                let _ = queue_ch0_to_peer(mut srv, pid, ev, 1u8)
+            }
+        }
+    }
+    if !rose_allows_nearby(req.kind) || !intent_still_needed(srv, req) {
+        return
+    }
+    // Prefer the kit that can help, then distance and slot. Other teammates can carry or cover.
+    let mut scores = [2.0f32 * (ROSE_NEARBY_M * ROSE_NEARBY_M + 1.0f32); 4]
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.peers[pid].ch0_count >= 7u8
+            || (sid < game_rules.MAX_SQUADS && srv.rules.combatants.squad_id[pid] == req.squad_id) {
+            continue
+        }
+        let Some(d2) = nearby_rose_distance(srv, req, pid) else {
+            continue
+        }
+        let kit = srv.rules.combatants.class_id[pid]
+        let preferred = req.kind == game_rules.Thanks
+            || (req.kind == game_rules.NeedMedic && kit == game_rules.CLASS_MEDIC)
+            || (req.kind == game_rules.NeedAmmo && kit == game_rules.CLASS_ENGINEER)
+        let score = if preferred {
+            d2
+        } else {
+            d2 + ROSE_NEARBY_M * ROSE_NEARBY_M + 1.0f32
+        }
+        let mut i = ROSE_NEARBY_LIMIT
+        while i > 0u64 && float.lt(score, scores[i - 1u64]) {
+            if i < ROSE_NEARBY_LIMIT {
+                scores[i] = scores[i - 1u64]
+                req.nearby[i] = req.nearby[i - 1u64]
+            }
+            i -= 1u64
+        }
+        if i < ROSE_NEARBY_LIMIT {
+            scores[i] = score
+            req.nearby[i] = int.truncate(pid)
+        }
+    }
+    for i in 0u64 .. ROSE_NEARBY_LIMIT {
+        let pid: u64 = int.widen(req.nearby[i])
+        if pid < SERVER_MAX_PLAYERS {
+            req.nearby_squads[i] = srv.rules.combatants.squad_id[pid]
+            let _ = queue_ch0_to_peer(mut srv, pid, ev, 1u8)
+        }
+    }
+}
+
 pub fn submit_rose_mark(
     mut srv: MatchServer,
     mut board: RoseTaskBoard,
@@ -236,15 +338,23 @@ pub fn submit_rose_mark(
     let Some(kind) = mark.rose else {
         return RoseInvalidTarget
     }
-    if !wave_mark_valid(mark) || slot >= SERVER_MAX_PLAYERS || !player_present(srv, slot) {
+    if !wave_mark_valid(mark) || slot >= SERVER_MAX_PLAYERS || !srv.peers[slot].active {
+        return RoseInvalidState
+    }
+    let team = srv.rules.combatants.team[slot]
+    if team != game_rules.TEAM_A_U8 && team != game_rules.TEAM_B_U8 {
         return RoseInvalidState
     }
     let sid_u8 = srv.rules.combatants.squad_id[slot]
     let sid: u64 = int.widen(sid_u8)
-    if sid >= game_rules.MAX_SQUADS || srv.rules.squads.squads[sid].member_count == 0u8 {
+    if sid_u8 == game_rules.UNASSIGNED_SQUAD {
+        if !rose_allows_nearby(kind) {
+            return RoseNoSquad
+        }
+    } else if !rose_member(srv, slot, sid, team) {
         return RoseNoSquad
     }
-    if board.last_sent_ns[slot] != 0u64 && now_ns < board.last_sent_ns[slot] + ROSE_COOLDOWN_NS {
+    if now_ns < board.ready_ns[slot] {
         return RoseCooldown
     }
     let life = srv.rules.combatants.life_state[slot]
@@ -254,7 +364,6 @@ pub fn submit_rose_mark(
     if life == game_rules.LIFE_DOWNED && kind != game_rules.NeedMedic {
         return RoseInvalidState
     }
-    let team = srv.rules.combatants.team[slot]
     let sender_pos = bot_position(srv, slot)
     let mut anchor = sender_pos
     let mut target_vehicle = vehicles.NO_SLOT
@@ -265,6 +374,7 @@ pub fn submit_rose_mark(
         NeedMedic => {
             if life == game_rules.LIFE_DOWNED {
                 let _ = game_rules.call_medic(mut srv.rules, slot)
+                board.medic_called[slot] = true
             }
         },
         NeedAmmo => {},
@@ -323,11 +433,16 @@ pub fn submit_rose_mark(
         board.next_seq = 1u32
     }
     let ttl_ticks = ROSE_EXPIRY_S * order.max(srv.tick_hz, 1u32)
+    let ch0_seq = next_aux_ch0_seq(mut srv)
     board.requests[
         slot
     ] = RoseIntent(
         active: true,
         seq: seq,
+        cue_seq: ch0_seq,
+        nearby: [game_rules.INVALID_PLAYER_ID; 4],
+        nearby_squads: [game_rules.UNASSIGNED_SQUAD; 4],
+        life: srv.rules.combatants.life_sequence[slot],
         sender: int.truncate(slot),
         team: team,
         squad_id: sid_u8,
@@ -341,10 +456,8 @@ pub fn submit_rose_mark(
         best_dist_m: 1000000.0f32,
         progress_tick: srv.server_tick,
     )
-    board.last_sent_ns[slot] = now_ns
+    board.ready_ns[slot] = int.saturating_add(now_ns, ROSE_COOLDOWN_NS)
 
-    // Squad-only Ch0 fanout: human cues remain squad-scoped even if an allied bot accepts.
-    let ch0_seq = next_aux_ch0_seq(mut srv)
     let ev = netcode.types.ControlEvent(
         seq: ch0_seq,
         kind: CH0_EV_SQUAD_MARK,
@@ -354,13 +467,7 @@ pub fn submit_rose_mark(
         param_a: decimetres_u16(anchor.x) | (decimetres_u16(anchor.z) << 16u32),
         param_b: decimetres_u16(anchor.y),
     )
-    let sq = srv.rules.squads.squads[sid]
-    for k in 0u64 .. int.widen(sq.member_count) {
-        let member: u64 = int.widen(sq.members[k])
-        if member < SERVER_MAX_PLAYERS {
-            let _ = queue_ch0_to_peer(mut srv, member, ev, 1u8)
-        }
-    }
+    queue_rose_cues(mut srv, mut board.requests[slot], ev)
     RoseAccepted(seq)
 }
 
@@ -370,7 +477,13 @@ fn intent_still_needed(srv: MatchServer, req: RoseIntent) -> bool noalloc {
     }
     let s: u64 = int.widen(req.sender)
     if s >= SERVER_MAX_PLAYERS
-        || !player_present(srv, s)
+        || !srv.peers[s].active
+        || srv.rules.combatants.life_sequence[s] != req.life
+        || srv.rules.combatants.squad_id[s] != req.squad_id
+        || (
+            req.squad_id != game_rules.UNASSIGNED_SQUAD
+                && !rose_member(srv, s, int.widen(req.squad_id), req.team)
+        )
         || srv.rules.combatants.team[s] != req.team {
         return false
     }
@@ -671,10 +784,76 @@ pub fn rose_push_objective_for_bot(
     best_flag
 }
 
+// Bandage while downed sets a persistent call bit. Only its rising edge is a new request.
+fn take_medic_calls(mut srv: MatchServer, mut board: RoseTaskBoard) noalloc {
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        let calling = srv.peers[pid].active
+            && srv.rules.combatants.life_state[pid] == game_rules.LIFE_DOWNED
+            && srv.rules.combatants.medic_call[pid] != 0u8
+        let fresh = calling && !board.medic_called[pid]
+        board.medic_called[pid] = calling
+        if fresh {
+            let mark = WaveMark(
+                point: vec3_to_wave_point(bot_position(srv, pid)),
+                target: MARK_TARGET_NONE,
+                double: false,
+                rose: Some(game_rules.NeedMedic),
+            )
+            let now_ns = srv.peer_last_udp_ns[pid]
+            let _ = submit_rose_mark(mut srv, mut board, pid, mark, now_ns)
+        }
+    }
+}
+
+fn rose_cue_current(
+    srv: MatchServer,
+    board: RoseTaskBoard,
+    pid: u64,
+    ev: netcode.types.ControlEvent,
+) -> bool noalloc {
+    let s: u64 = int.widen(ev.actor_id)
+    if s >= SERVER_MAX_PLAYERS {
+        return false
+    }
+    let req = board.requests[s]
+    if !req.active || req.cue_seq != ev.seq || wave_mark_event(req.kind) != ev.flags {
+        return false
+    }
+    for i in 0u64 .. ROSE_NEARBY_LIMIT {
+        if int.widen(req.nearby[i]) == pid {
+            return req.nearby_squads[i] == srv.rules.combatants.squad_id[pid]
+                && option.is_some(nearby_rose_distance(srv, req, pid))
+        }
+    }
+    rose_member(srv, pid, int.widen(req.squad_id), req.team)
+}
+
+// Ch0 can back up. Drop only obsolete rose cues, preserving the order of other controls.
+fn prune_rose_cues(mut srv: MatchServer, board: RoseTaskBoard, pid: u64) noalloc {
+    let mut kept = 0u64
+    for i in 0u64 .. int.widen(srv.peers[pid].ch0_count) {
+        let ev = srv.peers[pid].ch0_queue[i]
+        if ev.kind == CH0_EV_SQUAD_MARK
+            && option.is_some(decode_wave_rose_event(ev.flags, ev.target_id))
+            && !rose_cue_current(srv, board, pid, ev) {
+            continue
+        }
+        if kept != i {
+            srv.peers[pid].ch0_queue[kept] = ev
+        }
+        kept += 1u64
+    }
+    srv.peers[pid].ch0_count = int.truncate(kept)
+}
+
 /// Steps the rose task board and pushes active directives + Push objectives onto `srv.bots`.
 pub fn apply_rose_tasks_to_bots(mut srv: MatchServer, mut board: RoseTaskBoard) noalloc {
+    take_medic_calls(mut srv, mut board)
     step_rose_tasks(srv, mut board)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.peers[pid].active && srv.peers[pid].ch0_count != 0u8 {
+            prune_rose_cues(mut srv, board, pid)
+        }
         let Some(state) = srv.bots[pid] else {
             srv.rules.combatants.bot_task_kind[pid] = BOT_ROSE_NONE
             continue
