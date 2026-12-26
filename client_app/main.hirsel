@@ -7,7 +7,7 @@ const SOLO_HZ: u32 = 60u32
 const HANDSHAKE_TIMEOUT_NS: u64 = 5000000000u64
 
 const USAGE: String =
-    "ramshoot-client [--solo | --connect LOBBY_URL] [--headless] [--frames N] [--bots 0..253] [--null-audio] [--profile-frames]\nramshoot-client --benchmark last-call [--headless] [--null-audio] [--frames 60..930]\nramshoot-client --headless --capture-hero DIR | --capture-ui DIR\n"
+    "ramshoot-client [--solo | --connect LOBBY_URL | --lobby LOBBY_URL] [--headless] [--frames N] [--bots 0..253] [--null-audio] [--profile-frames]\n  --lobby opens the desktop menu. --connect joins directly. Use HTTPS on port 443 or HTTP on literal loopback.\nramshoot-client --benchmark last-call [--headless] [--null-audio] [--frames 60..930]\nramshoot-client --headless --capture-hero DIR | --capture-ui DIR\n"
 
 type DirectEndpoint: key {
     name: String,
@@ -16,7 +16,7 @@ type DirectEndpoint: key {
 
 type Options {
     lobby: bool,
-    // The lobby origin a remote match mints its join ticket from.
+    // Both --connect and --lobby pin the origin for the lifetime of the desktop.
     remote: Option[String],
     bots: u16,
     frames: Option[u64],
@@ -53,33 +53,65 @@ fn parse_endpoint(raw: String) -> Result[DirectEndpoint, String] {
     Ok(DirectEndpoint(name: clone(name), port: port))
 }
 
-// `--connect` takes the origin of a match's lobby, such as https://ramshoot.hirsel.ai. The client
-// mints a join ticket there and plays at the UDP endpoint the lobby returns.
+fn lobby_dns_name(host: String) -> bool noalloc {
+    let b = string.as_bytes(host)
+    if list.len(b) == 0u64 || list.len(b) > 253u64 {
+        return false
+    }
+    let mut start = 0u64
+    let mut named = false
+    for i in 0u64 .. list.len(b) {
+        let c = b[i]
+        if c == b'.' {
+            if i == start || b[i - 1u64] == b'-' {
+                return false
+            }
+            start = i + 1u64
+        } else if i - start >= 63u64 || (!int.is_ascii_alnum(c) && (c != b'-' || i == start)) {
+            return false
+        }
+        named = named || int.is_ascii_alpha(c)
+    }
+    named && start < list.len(b) && b[list.len(b) - 1u64] != b'-'
+}
+
 fn parse_lobby_origin(raw: String) -> Result[String, String] {
-    let raw_bytes = string.as_bytes(raw)
-    let mut end = list.len(raw_bytes)
-    while end > 0u64 && raw_bytes[end - 1u64] == 47u8 {
-        end -= 1u64
+    let Ok(url) = std.uri.parse(raw) else {
+        return Error("Invalid lobby URL")
     }
-    let origin = string.slice(raw, 0u64, end)
-    let scheme = if std.string.starts_with(origin, "https://") {
-        8u64
-    } else if std.string.starts_with(origin, "http://") {
-        let Ok(local) = std.net.parse_addr(string.slice(origin, 7u64, end)) else {
+    if url.userinfo != None
+        || url.query != None
+        || url.fragment != None
+        || url.path.end - url.path.start > 1u64 {
+        return Error("Use a lobby origin without credentials, path, query or fragment")
+    }
+    let span = match url.host {
+        Some(Name(s)) | Some(Ip6(s)) => s,
+        None => return Error("Missing lobby host"),
+    }
+    let host = string.slice(raw, span.start, span.end)
+    let port = std.uri.port_number(raw, url)
+    if url.port != None && option.unwrap_or(port, 0u16) == 0u16 {
+        return Error("Invalid lobby port")
+    }
+    if std.string.starts_with(raw, "https://") {
+        if option.unwrap_or(port, 443u16) != 443u16 {
+            return Error("HTTPS lobbies require port 443")
+        }
+        if result.is_err(net.parse_ip(host)) && !lobby_dns_name(host) {
+            return Error("Invalid lobby host")
+        }
+    } else if std.string.starts_with(raw, "http://") {
+        let Ok(ip) = net.parse_ip(host) else {
             return Error("Remote admission requires HTTPS")
         }
-        if local.ip != net.LOCALHOST_V4 && local.ip != net.LOCALHOST_V6 {
+        if ip != net.LOCALHOST_V4 && ip != net.LOCALHOST_V6 {
             return Error("Remote admission requires HTTPS")
         }
-        7u64
     } else {
-        return Error("--connect expects a lobby URL such as https://ramshoot.hirsel.ai")
+        return Error("Use a lobby origin such as https://ramshoot.hirsel.ai")
     }
-    let host = string.slice(origin, scheme, end)
-    if host == "" || option.is_some(std.string.split_once(host, "/")) {
-        return Error("--connect expects a lobby origin with no path")
-    }
-    Ok(string.from(origin))
+    Ok(string.from(string.slice(raw, 0u64, url.path.start)))
 }
 
 const LAST_CALL_BOTS: u16 = 11u16
@@ -92,7 +124,7 @@ fn solo_spec(solo: bool, bots: u16) -> game_rules.MatchSpec noalloc {
     }
 }
 
-fn parse_options(argv: Args) -> Result[(Options, game_rules.MatchSpec), String] {
+fn parse_options(argv: List[String]) -> Result[(Options, game_rules.MatchSpec), String] {
     let mut options = Options(
         lobby: false,
         remote: None,
@@ -111,8 +143,8 @@ fn parse_options(argv: Args) -> Result[(Options, game_rules.MatchSpec), String] 
     let mut solo = false
     let mut bots_given = false
     let mut i = 0u64
-    while i < args.len(argv) {
-        let arg = option.unwrap(args.get(argv, i))
+    while i < list.len(argv) {
+        let arg = argv[i]
         i += 1u64
         match arg {
             "--solo" => {
@@ -128,28 +160,32 @@ fn parse_options(argv: Args) -> Result[(Options, game_rules.MatchSpec), String] 
                 options.profile_frames = true
             },
             "--benchmark" => {
-                if options.benchmark || args.get(argv, i) != Some("last-call") {
+                if options.benchmark || list.get(argv, i) != Some("last-call") {
                     return Error("Use --benchmark last-call once")
                 }
                 options.benchmark = true
                 i += 1u64
             },
-            "--connect" => {
-                let Some(origin) = args.get(argv, i) else {
-                    return Error("--connect requires a lobby URL")
+            "--connect" | "--lobby" => {
+                if option.is_some(options.remote) {
+                    return Error("Choose one lobby using --lobby or --connect once")
                 }
+                let Some(origin) = list.get(argv, i) else {
+                    return Error("--lobby and --connect require a lobby URL")
+                }
+                options.lobby = arg == "--lobby"
                 options.remote = Some(parse_lobby_origin(origin)?)
                 i += 1u64
             },
             "--capture-hero" => {
-                let Some(dir) = args.get(argv, i) else {
+                let Some(dir) = list.get(argv, i) else {
                     return Error("--capture-hero requires a directory")
                 }
                 options.capture_dir = Some(clone(dir))
                 i += 1u64
             },
             "--capture-ui" => {
-                let Some(dir) = args.get(argv, i) else {
+                let Some(dir) = list.get(argv, i) else {
                     return Error("--capture-ui requires a directory")
                 }
                 options.capture_dir = Some(clone(dir))
@@ -157,7 +193,7 @@ fn parse_options(argv: Args) -> Result[(Options, game_rules.MatchSpec), String] 
                 i += 1u64
             },
             "--capture-bleed" => {
-                let Some(dir) = args.get(argv, i) else {
+                let Some(dir) = list.get(argv, i) else {
                     return Error("--capture-bleed requires a directory")
                 }
                 options.capture_dir = Some(clone(dir))
@@ -165,7 +201,7 @@ fn parse_options(argv: Args) -> Result[(Options, game_rules.MatchSpec), String] 
                 i += 1u64
             },
             "--capture-voice" => {
-                let Some(dir) = args.get(argv, i) else {
+                let Some(dir) = list.get(argv, i) else {
                     return Error("--capture-voice requires a directory")
                 }
                 options.capture_dir = Some(clone(dir))
@@ -173,7 +209,7 @@ fn parse_options(argv: Args) -> Result[(Options, game_rules.MatchSpec), String] 
                 i += 1u64
             },
             "--update-channel" => {
-                let Some(token) = args.get(argv, i) else {
+                let Some(token) = list.get(argv, i) else {
                     return Error("--update-channel requires the launcher's token")
                 }
                 if !valid_update_token(token) {
@@ -183,7 +219,7 @@ fn parse_options(argv: Args) -> Result[(Options, game_rules.MatchSpec), String] 
                 i += 1u64
             },
             "--frames" => {
-                let Some(raw) = args.get(argv, i) else {
+                let Some(raw) = list.get(argv, i) else {
                     return Error("--frames requires a positive integer")
                 }
                 let Ok(count) = (int.parse(raw) : Result[u64, ParseError]) else {
@@ -196,7 +232,7 @@ fn parse_options(argv: Args) -> Result[(Options, game_rules.MatchSpec), String] 
                 i += 1u64
             },
             "--bots" => {
-                let Some(raw) = args.get(argv, i) else {
+                let Some(raw) = list.get(argv, i) else {
                     return Error("--bots requires a count in 0..253")
                 }
                 let Ok(count) = (int.parse(raw) : Result[u16, ParseError]) else {
@@ -229,12 +265,17 @@ fn parse_options(argv: Args) -> Result[(Options, game_rules.MatchSpec), String] 
         return Ok((take options, game_rules.default_match_spec(MAP_SEED)))
     }
     if solo && option.is_some(options.remote) {
-        return Error("--solo and --connect cannot be used together")
+        return Error("--solo cannot be combined with --lobby or --connect")
+    }
+    if options.lobby && options.headless {
+        return Error("--lobby requires a desktop window")
     }
     if bots_given && !solo && !options.headless {
         return Error("--bots requires --solo or --headless")
     }
-    options.lobby = !solo && !options.headless && option.is_none(options.remote)
+    if option.is_none(options.remote) {
+        options.lobby = !solo && !options.headless
+    }
     if solo && !bots_given {
         options.bots = LAST_CALL_BOTS
     }
@@ -749,7 +790,7 @@ fn open_live_match(
     practice_hz: u32,
     practice_spec: game_rules.MatchSpec,
     name: String,
-) -> Result[LiveMatch, String] waits {
+) -> Result[(LiveMatch, u64), String] waits {
     open_live_match_team(
         network,
         clk,
@@ -773,7 +814,7 @@ fn open_live_match_team(
     practice_spec: game_rules.MatchSpec,
     name: String,
     practice_team: u8,
-) -> Result[LiveMatch, String] waits {
+) -> Result[(LiveMatch, u64), String] waits {
     let (
         take connect,
         take practice_worker,
@@ -788,9 +829,16 @@ fn open_live_match_team(
         name,
         practice_team,
     )?
+    let id = if option.is_some(practice_worker) {
+        0u64
+    } else {
+        connect.grant.ticket.match_id
+    }
     let session = start_desktop_session(network, clk, tasks, take connect)
     match channel.receive(session.pictures) {
-        Ok(take picture) => Ok(new_live_match(take session, take practice_worker, take picture)),
+        Ok(
+            take picture,
+        ) => Ok((new_live_match(take session, take practice_worker, take picture), id)),
         Error(_) => Error(session_end_text(desktop_session_error(take session))),
     }
 }
@@ -2707,7 +2755,7 @@ fn start_practice_match(
         match_name(settings, rnd),
         team,
     ) {
-        Ok(take game) => {
+        Ok((take game, _)) => {
             let mut choice = client_hud.initial_deploy_choice()
             choice.class_id = game_rules.CLASS_ENGINEER
             choice.weapon_id = game_rules.class_spec(choice.class_id).primary_weapon
@@ -3433,6 +3481,32 @@ fn print_error(err: Stderr, message: String) waits {
     let _ = stderr.write(err, "\n")
 }
 
+fn desktop_lobby_origin(options: Options) -> String {
+    match options.remote {
+        Some(origin) => clone(origin),
+        None => LIVE_LOBBY_URL,
+    }
+}
+
+fn desktop_lobby_flow(options: Options, take player: String, joined: u64) -> LobbyFlow {
+    let mut flow = new_lobby_flow(take player)
+    if !options.lobby {
+        flow.screen = Playing
+        flow.last_deploy.class_id = game_rules.CLASS_ENGINEER
+        flow.last_deploy.weapon_id = game_rules.class_spec(game_rules.CLASS_ENGINEER).primary_weapon
+        if option.is_some(options.remote) {
+            flow.model.joined_match = joined
+            flow.attempt = Requested(JoinListedMatch(joined))
+        } else {
+            // After solo, wait for an explicit online action before refreshing the directory.
+            flow.next_refresh_ns = int.U64_MAX
+            flow.model.directory_offline = true
+            flow.attempt = Requested(PlayPractice)
+        }
+    }
+    take flow
+}
+
 fn run_client_mode(
     options: Options,
     spec: game_rules.MatchSpec,
@@ -3465,7 +3539,10 @@ fn run_client_mode(
         )
     }
     if options.headless {
-        let mut game = open_live_match(
+        let (
+            take initial,
+            _,
+        ) = open_live_match(
             network,
             clk,
             rnd,
@@ -3475,6 +3552,7 @@ fn run_client_mode(
             spec,
             match_name(config.values, rnd),
         )?
+        let mut game = take initial
         let result = run_match(
             mut game,
             mut gpu,
@@ -3490,23 +3568,25 @@ fn run_client_mode(
         return result
     }
     let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
-    let game = if options.lobby {
-        None
+    let (take game, joined): (Option[LiveMatch], u64) = if options.lobby {
+        (None, 0u64)
     } else {
-        Some(
-            open_live_match(
-                network,
-                clk,
-                rnd,
-                tasks,
-                options,
-                SOLO_HZ,
-                spec,
-                match_name(config.values, rnd),
-            )?,
-        )
+        let (
+            take initial,
+            id,
+        ) = open_live_match(
+            network,
+            clk,
+            rnd,
+            tasks,
+            options,
+            SOLO_HZ,
+            spec,
+            match_name(config.values, rnd),
+        )?
+        (Some(take initial), id)
     }
-    let mut flow = new_lobby_flow(new_player_id(rnd))
+    let mut flow = desktop_lobby_flow(options, new_player_id(rnd), joined)
     flow.model.audio_notice = if audio_notice == "" {
         clone(config.devices_notice)
     } else {
@@ -3521,12 +3601,14 @@ fn run_client_mode(
     flow.model.desktop_settings = config.values
     flow.model.desktop_settings_notice = clone(config.notice)
     flow.model.build_label = take build_label
-    if !options.lobby {
-        flow.screen = Playing
-        flow.last_deploy.class_id = game_rules.CLASS_ENGINEER
-        flow.last_deploy.weapon_id = game_rules.class_spec(game_rules.CLASS_ENGINEER).primary_weapon
-    }
-    let worker = start_lobby_network(network, clk, rnd, tasks, System, LIVE_LOBBY_URL)
+    let worker = start_lobby_network(
+        network,
+        clk,
+        rnd,
+        tasks,
+        System,
+        desktop_lobby_origin(options),
+    )
     let mut saver = start_desktop_settings_saver(tasks, config.dir)
     let mut career = start_profile_saver(tasks, config.dir)
     let mut stop = start_stop_watch(tasks, process)
@@ -3681,7 +3763,11 @@ pub fn main(
         let _ = stdout.write(out, USAGE)
         return Ok(())
     }
-    let (options, spec) = match parse_options(argv) {
+    let mut arguments: List[String] = list.with_capacity(args.len(argv))
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut arguments, clone(option.unwrap(args.get(argv, i))))
+    }
+    let (options, spec) = match parse_options(arguments) {
         Ok(options) => options,
         Error(message) => {
             print_error(err, message)

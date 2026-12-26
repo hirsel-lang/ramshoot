@@ -546,15 +546,14 @@ fn quick_playtest(
     )
 }
 
-@test
-fn law_last_call_quick_play_two_desktops(
+fn quick_start(
     network: Net,
     clk: Clock,
     rnd: Random,
     tasks: Tasks,
     out: Stdout,
     err: Stderr,
-) -> Result[(), String] waits {
+) -> (Task[Result[(), String]], Receiver[Addr], Sender[()]) {
     let (take ready, take address): (Sender[Addr], Receiver[Addr]) = channel.new(1u64)
     let (take stop, take shutdown): (Sender[()], Receiver[()]) = channel.new(1u64)
     let running = task.spawn(
@@ -572,6 +571,32 @@ fn law_last_call_quick_play_two_desktops(
         ),
         quick_host,
     )
+    (take running, take address, take stop)
+}
+
+fn quick_finish(
+    take running: Task[Result[(), String]],
+    stop: Sender[()],
+    take outcome: Result[(), String],
+) -> Result[(), String] waits {
+    let _ = channel.try_send(stop, ())
+    match task.join(take running) {
+        Ok(Ok(())) => take outcome,
+        Ok(Error(take why)) => Error(take why),
+        Error(_) => Error("dedicated server worker did not exit cleanly"),
+    }
+}
+
+@test
+fn law_last_call_quick_play_two_desktops(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let (take running, take address, take stop) = quick_start(network, clk, rnd, tasks, out, err)
     let outcome = if let Ok(
         local,
     ) = channel.receive_until(address, At(clk, host.mono_ns(clk) + 10000000000u64)) {
@@ -590,10 +615,226 @@ fn law_last_call_quick_play_two_desktops(
     } else {
         Error("dedicated server did not announce its loopback listener")
     }
-    let _ = channel.try_send(stop, ())
-    match task.join(take running) {
-        Ok(Ok(())) => take outcome,
-        Ok(Error(take why)) => Error(take why),
-        Error(_) => Error("dedicated server worker did not exit cleanly"),
+    quick_finish(take running, stop, take outcome)
+}
+
+fn law_lobby_options() -> Result[(), String] {
+    let (plain, _) = parse_options([])?
+    require(plain.lobby && desktop_lobby_origin(plain) == LIVE_LOBBY_URL, "default lobby changed")?
+    let (bench, _) = parse_options(["--benchmark", "last-call"])?
+    require(
+        bench.benchmark && !bench.lobby && option.is_none(bench.remote),
+        "benchmark selected a lobby",
+    )?
+    for mode in ["--connect", "--lobby"] {
+        for valid in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "https://game.example",
+            "https://game.example:443",
+            "https://[::1]",
+        ] {
+            let (opt, _) = parse_options([clone(mode), "\(valid)/"])?
+            require(
+                opt.lobby == (mode == "--lobby") && desktop_lobby_origin(opt) == valid,
+                "wrong startup mode or origin",
+            )?
+        }
+        for bad in [
+            "",
+            "ftp://games.example",
+            "http://game.example",
+            "http://localhost:80",
+            "http://127.0.0.2:80",
+            "http://127.0.0.1:0",
+            "http://[::1]:65536",
+            "http://127.0.0.1@game.example:80",
+            "https://",
+            "https://:443",
+            "https://127.0.0.999",
+            "https://bad..host",
+            "https://%61.example",
+            "https://a:b@example",
+            "https://@example",
+            "https://game.example:",
+            "https://game.example:8443",
+            "https://a/path",
+            "https://a//",
+            "https://a?",
+            "https://a#frag",
+            "https://a b",
+            "https://[::1",
+        ] {
+            if let Ok(_) = parse_options([clone(mode), clone(bad)]) {
+                return Error("accepted malformed lobby origin \(bad)")
+            }
+        }
+        let cases: List[
+            List[String],
+        ] = [
+            [clone(mode)],
+            ["--solo", clone(mode), "https://game.example"],
+            [clone(mode), "https://game.example", "--benchmark", "last-call"],
+            [clone(mode), "https://game.example", "--headless", "--capture-ui", "ui"],
+            [clone(mode), "https://game.example", "--lobby", "https://other.example"],
+            [clone(mode), "https://game.example", "--connect", "https://other.example"],
+        ]
+        for invalid in cases {
+            require(result.is_err(parse_options(invalid)), "conflicting lobby options succeeded")?
+        }
     }
+    let (headless, _) = parse_options(["--headless", "--connect", "https://game.example"])?
+    require(
+        headless.headless
+            && !headless.lobby
+            && result.is_err(parse_options(["--headless", "--lobby", "https://game.example"])),
+        "headless mode confused menu and direct join",
+    )
+}
+
+fn law_private_list(
+    mut player: QuickClient,
+    clk: Clock,
+    joined: u64,
+) -> Result[Addr, String] waits {
+    let before = player.lobby.flow.directory_id
+    let deadline = host.mono_ns(clk) + 6000000000u64
+    while host.mono_ns(clk) < deadline {
+        let _ = quick_route(mut player, LobbyIdle, clk)
+        if player.lobby.flow.directory_id != before {
+            for room in player.lobby.flow.model.servers {
+                if room.match_id == joined
+                    && option.is_some(room.rtt_ms)
+                    && room.address.ip == net.LOCALHOST_V4 {
+                    return Ok(room.address)
+                }
+            }
+        }
+        std.clock.sleep_ns(clk, 10000000u64)
+    }
+    Error("missing private directory or UDP reply")
+}
+
+fn law_private_game(
+    mut player: QuickClient,
+    mut friend: QuickClient,
+    clk: Clock,
+    joined: u64,
+) -> Result[(), String] waits {
+    let (solo, _) = parse_options(["--solo"])?
+    let mut local = desktop_lobby_flow(solo, "Solo", 0u64)
+    let choice = client_hud.initial_deploy_choice()
+    let actions: Inline[
+        client_hud.LobbyAction,
+        5,
+    ] = [LobbyIdle, PauseMatch, ResumeMatch, DisconnectMatch, LobbyIdle]
+    for action in actions {
+        let _ = tick_lobby_flow(mut local, player.worker, choice, action, host.mono_ns(clk))
+    }
+    require(
+        local.next_request == 1u64 && option.is_none(local.pending),
+        "solo sent an implicit request",
+    )?
+    let addr = law_private_list(mut player, clk, joined)?
+    let _ = quick_route(mut friend, PauseMatch, clk)
+    let _ = quick_press(mut friend.lobby, "Invite friends")?
+    let share = quick_press(mut friend.lobby, "Copy invite")?
+    let CopyText(take text) = quick_route(mut friend, share, clk) else {
+        return Error("direct join cannot invite")
+    }
+    require(!std.string.contains(text, "://"), "shared an origin in the invite")?
+    let PasteCode = quick_press(mut player.lobby, "Paste invite")? else {
+        return Error("missing paste action")
+    }
+    require(
+        paste_lobby_text(mut player.lobby, string.as_bytes(text)) == NoClipboardNote,
+        "private invite refused",
+    )?
+    let join = law_invite_input(
+        mut player.lobby,
+        law_poster_key(b'e'),
+        client_hud.empty_lobby_keys(),
+    )
+    let JoinMatchByInvite(id) = join else {
+        return Error("missing invite confirmation")
+    }
+    require(id == joined, "invite changed match")?
+    for action in [join, client_hud.NextMatch] {
+        let _ = quick_route(mut player, action, clk)
+        let deadline = host.mono_ns(clk) + 8000000000u64
+        loop {
+            if let ConnectWithTicket(take ticket) = quick_route(mut player, LobbyIdle, clk) {
+                require(
+                    ticket.address == addr && ticket.ticket.match_id == joined,
+                    "ticket left the selected lobby",
+                )?
+                lobby_flow_connected(mut player.lobby.flow, choice)
+                break
+            }
+            if let Failed(_) = player.lobby.flow.screen {
+                return Error(clone(player.lobby.flow.model.failure_detail))
+            }
+            if host.mono_ns(clk) >= deadline {
+                return Error("no private join ticket")
+            }
+            std.clock.sleep_ns(clk, 10000000u64)
+        }
+        player.lobby.flow.screen = MatchResult
+    }
+    let _ = quick_route(mut player, DisconnectMatch, clk)
+    let _ = quick_route(mut player, RefreshServerList, clk)
+    require(law_private_list(mut player, clk, joined)? == addr, "menu return changed origin")?
+    let _ = quick_route(mut friend, DisconnectMatch, clk)
+    require(law_private_list(mut friend, clk, joined)? == addr, "direct return changed origin")
+}
+
+fn law_private_launch(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    local: Addr,
+) -> Result[(), String] waits {
+    let url = law_script_origin(local.port)
+    let (menu, _) = parse_options(["--lobby", clone(url)])?
+    let (direct, spec) = parse_options(["--connect", clone(url)])?
+    let (
+        take game,
+        joined,
+    ) = open_live_match(network, clk, rnd, tasks, direct, SOLO_HZ, spec, "Moss")?
+    let mut flow = desktop_lobby_flow(menu, "Reed", 0u64)
+    client_core.type_player_name(mut flow.model.desktop_settings.name, b"Reed", false)
+    let mut player = QuickClient(
+        lobby: new_desktop_lobby(take flow, None),
+        worker: start_lobby_network(network, clk, rnd, tasks, System, desktop_lobby_origin(menu)),
+    )
+    let mut friend = QuickClient(
+        lobby: new_desktop_lobby(desktop_lobby_flow(direct, "Moss", joined), Some(take game)),
+        worker: start_lobby_network(network, clk, rnd, tasks, System, desktop_lobby_origin(direct)),
+    )
+    let result = law_private_game(mut player, mut friend, clk, joined)
+    quick_close(take player, clk)
+    quick_close(take friend, clk)
+    take result
+}
+
+@test
+fn law_desktop_lobby_origin(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), String] waits {
+    law_lobby_options()?
+    let (take running, take address, take stop) = quick_start(network, clk, rnd, tasks, out, err)
+    let outcome = match channel.receive_until(
+        address,
+        At(clk, host.mono_ns(clk) + 10000000000u64),
+    ) {
+        Ok(local) => law_private_launch(network, clk, rnd, tasks, local),
+        Error(_) => Error("missing dedicated server address"),
+    }
+    quick_finish(take running, stop, take outcome)
 }
