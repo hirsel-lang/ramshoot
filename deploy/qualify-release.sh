@@ -58,99 +58,10 @@ member_tests() {
 
 verify_workflow_matrix() {
     local workflow=${1:-.github/workflows/build-client-artifact.yml}
-    local expected_members actual_specs
+    local expected_members
     expected_members=$(workspace_members) || return 1
-    actual_specs=$(awk '
-        /^[[:space:]]*specs:[[:space:]]*"/ {
-            line = $0
-            sub(/^[[:space:]]*specs:[[:space:]]*"/, "", line)
-            sub(/"[[:space:]]*$/, "", line)
-            n = split(line, parts, /[[:space:]]+/)
-            for (i = 1; i <= n; i++) {
-                if (parts[i] != "") print parts[i]
-            }
-        }
-    ' "$workflow")
-
-    if [[ -z "$actual_specs" ]]; then
-        printf 'No qualify specs found in %s\n' "$workflow" >&2
-        return 1
-    fi
-
-    # Verify every shard family (member:idx/total) covers 1..total without duplicates
-    # or mixing whole-member and sharded specs, and that the member set equals hirsel.hdata.
-    awk -v expected="$expected_members" '
-        BEGIN {
-            n_exp = split(expected, exp_arr, "\n")
-            for (i = 1; i <= n_exp; i++) {
-                if (exp_arr[i] != "") exp_set[exp_arr[i]] = 1
-            }
-        }
-        {
-            spec = $0
-            if (spec ~ /:/) {
-                split(spec, a, ":")
-                m = a[1]
-                if (split(a[2], b, "/") != 2 || b[1] !~ /^[1-9][0-9]*$/ || b[2] !~ /^[1-9][0-9]*$/) {
-                    printf "Invalid shard spec: %s\n", spec > "/dev/stderr"
-                    bad = 1; next
-                }
-                idx = b[1] + 0; tot = b[2] + 0
-                if (idx < 1 || idx > tot) {
-                    printf "Shard index out of range: %s\n", spec > "/dev/stderr"
-                    bad = 1; next
-                }
-                if (whole[m]) {
-                    printf "Member %s listed both whole and sharded\n", m > "/dev/stderr"
-                    bad = 1; next
-                }
-                if ((m in total) && total[m] != tot) {
-                    printf "Inconsistent shard total for %s (%d vs %d)\n", m, total[m], tot > "/dev/stderr"
-                    bad = 1; next
-                }
-                total[m] = tot
-                if (seen_shard[m SUBSEP idx]++) {
-                    printf "Duplicate shard %s\n", spec > "/dev/stderr"
-                    bad = 1; next
-                }
-                seen[m] = 1
-            } else {
-                m = spec
-                if (m in total) {
-                    printf "Member %s listed both sharded and whole\n", m > "/dev/stderr"
-                    bad = 1; next
-                }
-                if (whole[m]++) {
-                    printf "Duplicate member %s\n", m > "/dev/stderr"
-                    bad = 1; next
-                }
-                seen[m] = 1
-            }
-        }
-        END {
-            for (m in total) {
-                for (i = 1; i <= total[m]; i++) {
-                    if (!seen_shard[m SUBSEP i]) {
-                        printf "Missing shard %s:%d/%d\n", m, i, total[m] > "/dev/stderr"
-                        bad = 1
-                    }
-                }
-            }
-            for (m in exp_set) {
-                if (!seen[m]) {
-                    printf "Workspace member %s missing from qualify matrix\n", m > "/dev/stderr"
-                    bad = 1
-                }
-            }
-            for (m in seen) {
-                if (!exp_set[m]) {
-                    printf "Unknown member %s in qualify matrix\n", m > "/dev/stderr"
-                    bad = 1
-                }
-            }
-            if (bad) exit 1
-        }
-    ' <<< "$actual_specs"
+    "$HIRSEL" run tools/release_matrix --locked \
+        -- --verify "$expected_members" < "$workflow" || return 1
     printf 'Verified qualify matrix covers all %d workspace members\n' \
         "$(wc -l <<< "$expected_members")"
 }

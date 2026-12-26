@@ -1,0 +1,307 @@
+fn field(node: yaml.Value, key: String) -> Option[View[yaml.Value]] in node {
+    if let Mapping(entries) = node {
+        for entry in entries {
+            if let Text(name) = entry.key {
+                if name == key {
+                    return Some(view entry.value)
+                }
+            }
+        }
+    }
+    None
+}
+
+fn axis(value: yaml.Value, macos: bool) -> Result[List[String], String] {
+    let mut choices: List[String] = []
+    match value {
+        Sequence(values) => {
+            for item in values {
+                let Text(s) = item else {
+                    return Error("expected a string matrix choice")
+                }
+                list.push(mut choices, clone(s))
+            }
+        },
+        Text(expr) => {
+            let Some(
+                rest,
+            ) = string.strip_prefix(expr, "${{ fromJSON(inputs.build_macos && '") else {
+                return Error("unsupported matrix expression \(expr)")
+            }
+            let Some(body) = string.strip_suffix(rest, "') }}") else {
+                return Error("invalid fromJSON expression")
+            }
+            let Some((yes, no)) = string.split_once(body, "' || '") else {
+                return Error("missing build_macos alternative")
+            }
+            if string.contains(yes, "'") || string.contains(no, "'") {
+                return Error("unsupported build_macos alternatives")
+            }
+            region r {
+                let json = std.json.parse(
+                    r,
+                    if macos {
+                        yes
+                    } else {
+                        no
+                    },
+                )
+                    ?=> |_| "invalid build_macos JSON"
+                let Arr(items) = json else {
+                    return Error("expected a JSON array")
+                }
+                for item in items {
+                    let Some(s) = std.json.as_text(item) else {
+                        return Error("expected a runner name")
+                    }
+                    list.push(mut choices, string.from(s))
+                }
+            }
+        },
+        _ => return Error("unsupported matrix axis"),
+    }
+    if list.is_empty(choices) {
+        return Error("empty matrix axis")
+    }
+    Ok(take choices)
+}
+
+fn combinations(matrix: yaml.Value, macos: bool) -> Result[List[Map[String, String]], String] {
+    let Mapping(axes) = matrix else {
+        return Error("expected a matrix")
+    }
+    let mut rows: List[Map[String, String]] = [map.new()]
+    for entry in axes {
+        let Text(key) = entry.key else {
+            return Error("invalid matrix key")
+        }
+        if key == "exclude" {
+            return Error("exclude is not modelled")
+        }
+        if key == "include" {
+            continue
+        }
+        let choices = axis(entry.value, macos)?
+        let mut next: List[Map[String, String]] = []
+        for row in rows {
+            for choice in choices {
+                let mut expanded = clone(row)
+                map.insert(mut expanded, clone(key), clone(choice))
+                list.push(mut next, take expanded)
+            }
+        }
+        rows = take next
+    }
+    let Some(included) = field(matrix, "include") else {
+        return Ok(take rows)
+    }
+    let Sequence(additions) = included else {
+        return Error("expected an include sequence")
+    }
+    let originals = clone(rows)
+    for addition in additions {
+        let Mapping(fields) = addition else {
+            return Error("invalid include row")
+        }
+        let mut matched = false
+        for i in 0u64 .. list.len(originals) {
+            let mut compatible = true
+            for item in fields {
+                let (Text(key), Text(value)) = (item.key, item.value) else {
+                    return Error("expected string include fields")
+                }
+                if let Some(original) = map.get(originals[i], key) {
+                    if original != value {
+                        compatible = false
+                    }
+                }
+            }
+            if compatible {
+                matched = true
+                merge(mut rows[i], fields)
+            }
+        }
+        if !matched {
+            let mut extra: Map[String, String] = map.new()
+            merge(mut extra, fields)
+            list.push(mut rows, take extra)
+        }
+    }
+    Ok(take rows)
+}
+
+fn merge(mut row: Map[String, String], fields: List[yaml.Entry]) {
+    for item in fields {
+        if let (Text(key), Text(value)) = (item.key, item.value) {
+            map.insert(mut row, clone(key), clone(value))
+        }
+    }
+}
+
+fn job_name(template: String, row: Map[String, String]) -> Result[String, String] {
+    let mut name = ""
+    let mut rest = view template
+    while let Some((prefix, expression)) = string.split_once(rest, "${{ matrix.") {
+        let Some((key, after)) = string.split_once(expression, " }}") else {
+            return Error("invalid job name \(template)")
+        }
+        let Some(value) = map.get(row, key) else {
+            return Error("missing matrix.\(key)")
+        }
+        string.push(mut name, prefix)
+        string.push(mut name, value)
+        rest = after
+    }
+    string.push(mut name, rest)
+    if string.contains(name, "${{") {
+        return Error("unsupported job name \(template)")
+    }
+    Ok(take name)
+}
+
+type Release {
+    jobs: List[String],
+    specs: List[String],
+}
+
+fn expand(source: String, macos: bool) -> Result[Release, String] {
+    let docs = yaml.parse(source) ?=> |_| "invalid workflow YAML"
+    if list.len(docs) != 1 {
+        return Error("expected one workflow document")
+    }
+    let Some(Mapping(jobs)) = field(docs[0], "jobs") else {
+        return Error("missing jobs")
+    }
+    if list.len(jobs) != 1 {
+        return Error("release jobs must share a single matrix")
+    }
+    let job = view jobs[0].value
+    if option.is_some(field(job, "continue-on-error")) {
+        return Error("continue-on-error hides failures")
+    }
+    let Some(Text(template)) = field(job, "name") else {
+        return Error("missing job name")
+    }
+    let Some(strategy) = field(job, "strategy") else {
+        return Error("missing strategy")
+    }
+    if let Some(flag) = field(strategy, "fail-fast") {
+        let Boolean(true) = flag else {
+            return Error("fail-fast is off")
+        }
+    }
+    let Some(matrix) = field(strategy, "matrix") else {
+        return Error("missing matrix")
+    }
+    let mut names: List[String] = []
+    let mut specs: List[String] = []
+    for row in combinations(matrix, macos)? {
+        let name = job_name(template, row)?
+        if list.contains(names, name) {
+            return Error("duplicate job \(name)")
+        }
+        match (map.get(row, "kind"), map.get(row, "specs")) {
+            (Some("build"), None) => (),
+            (Some("qualify"), Some(s)) => {
+                if string.trim_ascii(s) == "" {
+                    return Error("empty specs for \(name)")
+                }
+                list.push(mut specs, clone(s))
+            },
+            _ => return Error("invalid release row \(name)"),
+        }
+        list.push(mut names, take name)
+    }
+    list.sort_ordered(mut names)
+    Ok(Release(jobs: take names, specs: take specs))
+}
+
+fn verify(specs: List[String], expected: String) -> Result[(), String] {
+    let mut totals: Map[String, u64] = map.new()
+    let mut counts: Map[String, u64] = map.new()
+    let mut seen: Map[String, ()] = map.new()
+    for row in specs {
+        let mut at = 0u64
+        while let Some((spec, next)) = string.next_word(row, at, char.is_ascii_whitespace) {
+            at = next
+            if map.contains(seen, spec) {
+                return Error("duplicate spec \(spec)")
+            }
+            map.insert(mut seen, string.from(spec), ())
+            let (member, total) = if let Some((name, fraction)) = string.split_once(spec, ":") {
+                let Some((a, b)) = string.split_once(fraction, "/") else {
+                    return Error("invalid shard \(spec)")
+                }
+                let index = int.parse::[u64](a) ?=> |_| "invalid shard \(spec)"
+                let n = int.parse::[u64](b) ?=> |_| "invalid shard \(spec)"
+                if index == 0 || index > n || fraction != "\(index)/\(n)" {
+                    return Error("invalid shard \(spec)")
+                }
+                (string.from(name), n)
+            } else {
+                (string.from(spec), 0u64)
+            }
+            if map.get_or(totals, member, total) != total {
+                return Error("mixed whole or inconsistent shard totals for \(member)")
+            }
+            map.insert(mut totals, clone(member), total)
+            let count = map.get_or(counts, member, 0u64)
+            map.insert(mut counts, take member, count + 1)
+        }
+    }
+    let mut at = 0u64
+    while let Some((member, next)) = string.next_line(expected, at) {
+        at = next
+        let Some(total) = map.remove(mut totals, member) else {
+            return Error("missing workspace member \(member)")
+        }
+        if total > 0 && map.get_or(counts, member, 0u64) != total {
+            return Error("missing shard for \(member)")
+        }
+    }
+    if !map.is_empty(totals) || map.is_empty(seen) {
+        return Error("unknown or empty qualify member set")
+    }
+    Ok(())
+}
+
+fn run(argv: Args, input: Stdin) -> Result[String, String] waits {
+    let mut raw: Bytes = list.with_capacity(65536)
+    loop {
+        list.reserve(mut raw, 65536)
+        if (stdin.read(input, mut raw, Never) ?=> |_| "cannot read workflow") == 0 {
+            break
+        }
+    }
+    let source = string.from_utf8(take raw) ?=> |_| "invalid UTF-8 workflow"
+    match (args.len(argv), args.get(argv, 0), args.get(argv, 1)) {
+        (1, Some(flag), _) if flag == "true" || flag == "false" => {
+            let release = expand(source, flag == "true")?
+            let mut out = ""
+            string.join(mut out, release.jobs, "\n")
+            string.push(mut out, "\n")
+            Ok(take out)
+        },
+        (2, Some("--verify"), Some(expected)) => {
+            for macos in [false, true] {
+                let release = expand(source, macos)?
+                verify(release.specs, expected)?
+            }
+            Ok("")
+        },
+        _ => Error("expected true, false or --verify MEMBERS"),
+    }
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    match run(argv, input) {
+        Ok(text) => {
+            stdout.write(out, text) ?=> |_| Exit(status: 1)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write(err, "release matrix: \(why)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}

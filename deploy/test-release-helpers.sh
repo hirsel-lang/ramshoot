@@ -221,44 +221,7 @@ fi
 # and builds share a matrix. Expanded with GitHub's include rules for both build_macos
 # values, it must give exactly the jobs the publish gate requires, under fail-fast.
 matrix_jobs() {
-    python3 - "$1" "$2" <<'PY'
-import json, re, sys, yaml
-
-workflow = yaml.safe_load(open(sys.argv[1]))
-inputs = {"build_macos": sys.argv[2] == "true"}
-jobs = []
-for job in workflow["jobs"].values():
-    strategy = job.get("strategy", {})
-    matrix = dict(strategy.get("matrix", {}))
-    include = matrix.pop("include", [])
-    assert "exclude" not in matrix, "exclude is not modelled"
-    assert strategy.get("fail-fast", True) is True, "fail-fast is off"
-    assert "continue-on-error" not in job, "continue-on-error hides failures"
-    def value(v):
-        if isinstance(v, list):
-            return v
-        m = re.fullmatch(r"\$\{\{ fromJSON\(inputs\.(\w+) && '([^']*)' \|\| '([^']*)'\) \}\}", v)
-        assert m, f"unmodelled matrix value {v!r}"
-        return json.loads(m[2] if inputs[m[1]] else m[3])
-    combos = [{}]
-    for key, values in matrix.items():
-        combos = [dict(c, **{key: v}) for c in combos for v in value(values)]
-    originals = [dict(c) for c in combos]
-    for row in include:
-        targets = [i for i, o in enumerate(originals)
-                   if all(o.get(k, v) == v for k, v in row.items())]
-        if targets:
-            for i in targets:
-                combos[i].update(row)
-        else:
-            combos.append(dict(row))
-    for combo in combos:
-        name = re.sub(r"\$\{\{ matrix\.(\w+) \}\}", lambda m: str(combo.get(m[1], "")),
-                      job.get("name", ""))
-        assert "${{" not in name, f"unmodelled job name {name!r}"
-        jobs.append(name)
-print("\n".join(sorted(jobs)))
-PY
+    "${HIRSEL:-hirsel}" run "$root/tools/release_matrix" --locked -- "$2" < "$1"
 }
 required_jobs() {
     { list_shards "$workflow" | sed 's/.*/qualify (&)/'; printf 'build (ubuntu-latest)\n'

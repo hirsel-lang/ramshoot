@@ -99,4 +99,5 @@ with the `VERSION` file inside the installed bundle to skip a current install.
 `bash deploy/test-release-helpers.sh` uses the installed Hirsel CLI to read
 workspace members with `hirsel config export` and verify the qualify matrix.
 It checks the fail-fast matrix with and without macOS and uses stubs for
-publishing and law execution. It needs no package store or GitHub access.
+publishing and law execution. The first run may fetch the matrix tool's locked
+Hirsel YAML package from GitHub. It needs no game package store or GitHub login.
