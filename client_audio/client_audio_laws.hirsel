@@ -696,14 +696,18 @@ fn law_median_ns(mut v: Inline[u64, 24], n: u64) -> u64 {
     v[n / 2u64]
 }
 
-// A squad talker loses one frame in three, then falls silent so its encoder sends one-byte DTX
-// packets. The presenter mixes each block, so a concealed or silent block must cost no more than
-// a voiced one.
+// Lose one packet in three, then repeat with pairs of losses and a hole in the DTX stream.
+// Each pattern must independently meet the speech budget and keep lost speech audible.
 @test
 fn law_concealed_and_silent_voice_cost_no_more_than_speech(
     clock: Clock,
+    out: Stdout,
 ) -> Result[(), String] waits {
-    let g = conquest_map.generate_riverfront_map(0x14216u64)
+    law_voice_loss_cost(clock, out, 1u64)?
+    law_voice_loss_cost(clock, out, 2u64)
+}
+
+fn law_voice_loss_cost(clock: Clock, out: Stdout, burst: u64) -> Result[(), String] waits {
     let Ok(take eng0) = create_audio_engine(silent_sfx_bank()) else {
         return Error("create_audio_engine failed")
     }
@@ -721,6 +725,8 @@ fn law_concealed_and_silent_voice_cost_no_more_than_speech(
     let mut ns = 0u64
     let mut nv = 0u64
     let mut gaps = 0u64
+    let mut silent_loss = false
+    let mut previous_dtx = false
     for seq in 0u64 .. 132u64 {
         let amp = if seq < 72u64 {
             0.45f64
@@ -732,7 +738,8 @@ fn law_concealed_and_silent_voice_cost_no_more_than_speech(
             return Error("encode_voice_frame failed")
         }
         lens[seq] = frame.len
-        if seq < 12u64 || seq >= 72u64 || seq % 3u64 != 2u64 {
+        let lost = seq >= 12u64 && seq < 72u64 && seq % (3u64 * burst) >= 2u64 * burst
+        if !lost && !(burst == 2u64 && seq == 100u64) {
             require(
                 client_core.voip_ingest_inbound(mut hook, frame, int.truncate(seq + 1u64)),
                 "the hook must accept every delivered frame",
@@ -754,11 +761,19 @@ fn law_concealed_and_silent_voice_cost_no_more_than_speech(
             continue
         }
         let played: u64 = int.widen(int.wrapping_sub(vp.live[0].next, 1u16))
-        if vp.plc_frames > plc && nc < 24u64 {
-            concealed[nc] = dt
-            nc += 1u64
+        let level = stereo_rms(radio_accum, AUDIO_BLOCK_FRAMES)
+        if vp.plc_frames > plc {
+            if previous_dtx {
+                require(float.eq(level, 0.0f64), "loss after DTX must not replay old speech")?
+                silent_loss = true
+            } else if nc < 24u64 {
+                concealed[nc] = dt
+                nc += 1u64
+            }
         } else if vp.squad_frames_mixed > mixed && played < 132u64 {
-            if lens[played] <= 1u16 && ns < 24u64 {
+            previous_dtx = lens[played] <= 1u16
+            if previous_dtx && ns < 24u64 {
+                require(float.eq(level, 0.0f64), "DTX must mix silence")?
                 silent[ns] = dt
                 ns += 1u64
             } else if played < 72u64 && lens[played] > 1u16 && nv < 24u64 {
@@ -766,7 +781,7 @@ fn law_concealed_and_silent_voice_cost_no_more_than_speech(
                 nv += 1u64
             }
         }
-        if seq < 72u64 && !float.gt(stereo_rms(radio_accum, AUDIO_BLOCK_FRAMES), 0.003f64) {
+        if seq < 72u64 && !float.gt(level, 0.003f64) {
             gaps += 1u64
         }
     }
@@ -774,12 +789,16 @@ fn law_concealed_and_silent_voice_cost_no_more_than_speech(
         nc >= 16u64 && ns >= 16u64 && nv >= 16u64,
         "the talker must conceal, send DTX and play speech",
     )?
+    require(burst == 1u64 || silent_loss, "expected a lost packet during DTX")?
     require(gaps == 0u64, "every lost frame must still be covered with sound")?
     let conceal_ns = law_median_ns(mut concealed, nc)
     let silent_ns = law_median_ns(mut silent, ns)
     let voiced_ns = law_median_ns(mut voiced, nv)
     let cheap = conceal_ns <= voiced_ns && silent_ns <= voiced_ns
     let us = [conceal_ns / 1000u64, silent_ns / 1000u64, voiced_ns / 1000u64]
+    let _ = stdout.write(
+        out, "voice medians (loss burst \(burst)): \(us[0]) us concealed, \(us[1]) us DTX, \(us[2]) us speech\n",
+    )
     require(cheap, "a block costs \(us[0]) us concealed, \(us[1]) us DTX, \(us[2]) us speech")
 }
 
@@ -1431,14 +1450,16 @@ fn law_rsopus_real_stems_and_loop_crossfade(assets: Dir) -> Result[(), String] w
     let bar = bus.program.index.bar_packets
     let sources: Inline[
         MusicSource,
-        9,
+        11,
     ] = [
         Loop(MusicMenuWorks),
         Burst(ScoreDeploy),
         Burst(ScoreCapture),
+        Burst(ScoreLoss),
         Burst(ScoreOvertime),
         Burst(ScoreVictory),
         Burst(ScoreDefeat),
+        Burst(ScoreDraw),
         Loop(MusicChillLobby),
         Loop(MusicDeployOverview),
         Loop(MusicPostMatch),
@@ -1460,7 +1481,7 @@ fn law_rsopus_real_stems_and_loop_crossfade(assets: Dir) -> Result[(), String] w
         } else {
             bar * 4u64
         }
-        for _ in 0u64 .. samples {
+        for block in 0u64 .. samples {
             let Ok(Ok(())) = (
                 bound bytes 0 {
                     law_music_decode_next(mut bus, lane)
@@ -1469,6 +1490,11 @@ fn law_rsopus_real_stems_and_loop_crossfade(assets: Dir) -> Result[(), String] w
                 return Error("decode a complete 960-frame stereo Opus packet without allocation")
             }
             let rms = stereo_rms(bus.program.pcm[lane], AUDIO_BLOCK_FRAMES)
+            if let Burst(_) = source {
+                if block == 0u64 {
+                    require(float.gt(rms, 0.0), "a score cue must start on an audible packet")?
+                }
+            }
             energy += rms * rms
         }
         let total: f64 = float.from_int(samples)
@@ -1791,8 +1817,10 @@ fn law_round_score_tape(assets: Dir, report: Stdout) -> Result[(), String] waits
             || (block >= 9000u64 && block < 9300u64)
         if active {
             require(
-                float.gt(stereo_rms(eng.dsp.bus_music, AUDIO_BLOCK_FRAMES), 0.0),
-                "the selected excerpt must play through its last scheduled block",
+                float.gt(
+                    stereo_rms(eng.dsp.bus_music, AUDIO_BLOCK_FRAMES),
+                    0.0,
+                ), "score excerpt fell silent at block \(block)",
             )?
             measure_loudness(mut bursts, mixed, fx_only)
         } else if block < 9000u64 {

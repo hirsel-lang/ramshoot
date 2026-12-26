@@ -34,6 +34,7 @@ pub type LiveVoice {
     squad: bool,
     waited: u64,
     dry: u64,
+    concealed_tail: Option[f32],
     idle: u64,
     // The playback block that last placed a received frame from this talker, 0 for none.
     heard: u64,
@@ -52,6 +53,7 @@ pub fn idle_live_voice() -> LiveVoice noalloc {
         squad: false,
         waited: 0u64,
         dry: 0u64,
+        concealed_tail: None,
         idle: 0u64,
         heard: 0u64,
         window: 0u64,
@@ -105,7 +107,7 @@ pub type VoicePlayout {
     live_dropped: u64,
     live_drained: u64,
     places: Inline[Option[SpeakerPlace], 6],
-    dec_pcm_scratch: Bytes,
+    pcm: List[Bytes],
     frames_decoded: u64,
     squad_frames_mixed: u64,
     proximity_frames_mixed: u64,
@@ -126,8 +128,10 @@ pub fn create_voice_encoder() -> VoiceEncoder {
 
 pub fn create_voice_playout() -> VoicePlayout {
     let mut decoders: List[opus.Decoder] = list.with_capacity(VOIP_MAX_TALKERS)
+    let mut pcm: List[Bytes] = list.with_capacity(VOIP_MAX_TALKERS)
     for _ in 0u64 .. VOIP_MAX_TALKERS {
         list.push(mut decoders, opus.decoder(Mono))
+        list.push(mut pcm, alloc_zero_bytes(opus.VOICE_PCM_BYTES))
     }
     VoicePlayout(
         plc_frames: 0u64,
@@ -144,7 +148,7 @@ pub fn create_voice_playout() -> VoicePlayout {
         live_dropped: 0u64,
         live_drained: 0u64,
         places: [None; 6],
-        dec_pcm_scratch: alloc_zero_bytes(opus.VOICE_PCM_BYTES),
+        pcm: take pcm,
         frames_decoded: 0u64,
         squad_frames_mixed: 0u64,
         proximity_frames_mixed: 0u64,
@@ -700,6 +704,7 @@ pub fn next_live_frame(mut vp: VoicePlayout, slot: u64) -> LiveStep {
     if let Some(f) = frame {
         if !vp.live[slot].stream || f.squad != vp.live[slot].squad {
             opus.reset(mut vp.decoders[slot])
+            vp.live[slot].concealed_tail = None
             vp.live[slot].stream = true
             vp.live[slot].squad = f.squad
             vp.spatial_speaker_ids[slot] = game_rules.INVALID_PLAYER_ID
@@ -749,7 +754,7 @@ pub fn mix_voices(
                 // Only a pause the talker actually made is skipped: a DTX packet, or a frame that
                 // decodes to digital silence. A soft voiced ending, however far below the speech
                 // around it, still plays.
-                if f.len <= 1u16 || float.lt(pcm_rms(vp.dec_pcm_scratch), VOICE_SILENCE_RMS) {
+                if f.len <= 1u16 || float.lt(pcm_rms(vp.pcm[slot]), VOICE_SILENCE_RMS) {
                     let after = vp.live[slot].frames[0]
                     shift_live_frames(mut vp, slot)
                     vp.live[slot].next = int.wrapping_add(after.seq, 1u16)
@@ -798,22 +803,53 @@ fn pcm_rms(mono: Bytes) -> f32 {
     float.sqrt(power / (float.from_int(VOIP_FRAME_SAMPLES) : f32))
 }
 
+// Join a repeated block to its neighbours over the first millisecond.
+fn join_voice_block(mut pcm: Bytes, previous: f32) noalloc {
+    for i in 0u64 .. 48u64 {
+        let t = (float.from_int(i) : f32) / 48.0f32
+        let sample = read_f32_le(pcm, i)
+        write_f32_le(mut pcm, i, previous + t * (sample - previous))
+    }
+}
+
+// Hold the talker's own waveform during the jitter buffer's short wait. Leave the decoder
+// ready for a late packet and attenuate successive repeats instead of running a pitch search.
+fn conceal_voice_block(mut pcm: Bytes) -> f32 noalloc {
+    let last = read_f32_le(pcm, VOIP_FRAME_SAMPLES - 1u64)
+    for i in 0u64 .. VOIP_FRAME_SAMPLES {
+        let t = (float.from_int(i) : f32) / (float.from_int(VOIP_FRAME_SAMPLES) : f32)
+        let sample = read_f32_le(pcm, i)
+        write_f32_le(mut pcm, i, sample * (1.0f32 - 0.5f32 * t))
+    }
+    join_voice_block(mut pcm, last)
+    read_f32_le(pcm, VOIP_FRAME_SAMPLES - 1u64)
+}
+
 fn decode_live_frame(
     mut vp: VoicePlayout,
     slot: u64,
     frame: Option[client_core.VoipFrame],
 ) -> bool noalloc {
-    let decoded = if let Some(f) = frame {
-        let packet = list.slice(inline.as_list(f.payload), 0u64, int.widen(f.len))
-        opus.decode_voice(
-            mut vp.decoders[slot],
-            mut vp.work,
-            VoicePacket(packet),
-            mut vp.dec_pcm_scratch,
-        )
-    } else {
-        opus.decode_voice(mut vp.decoders[slot], mut vp.work, VoiceLost, mut vp.dec_pcm_scratch)
+    let Some(f) = frame else {
+        let tail = conceal_voice_block(mut vp.pcm[slot])
+        vp.live[slot].concealed_tail = Some(tail)
+        return true
     }
+    // Our encoder's 20 ms mono DTX packet. Clear the held audio too, so loss stays silent.
+    if f.len == 1u16 && f.payload[0] == 248u8 {
+        for i in 0u64 .. VOIP_FRAME_SAMPLES {
+            write_f32_le(mut vp.pcm[slot], i, 0.0f32)
+        }
+        vp.live[slot].concealed_tail = None
+        return true
+    }
+    let packet = list.slice(inline.as_list(f.payload), 0u64, int.widen(f.len))
+    let decoded = opus.decode_voice(
+        mut vp.decoders[slot],
+        mut vp.work,
+        VoicePacket(packet),
+        mut vp.pcm[slot],
+    )
     let whole = match decoded {
         Ok(samples) => samples == VOIP_FRAME_SAMPLES,
         Error(_) => false,
@@ -823,6 +859,10 @@ fn decode_live_frame(
         vp.live[slot].playing = false
         vp.live[slot].waited = 0u64
         return false
+    }
+    if let Some(tail) = vp.live[slot].concealed_tail {
+        join_voice_block(mut vp.pcm[slot], tail)
+        vp.live[slot].concealed_tail = None
     }
     true
 }
@@ -838,7 +878,7 @@ fn speaker_place(vp: VoicePlayout, speaker: u16) -> Option[SpeakerPlace] noalloc
     None
 }
 
-/// Mixes one block for a talker, decoding `frame` first unless `decoded` says `dec_pcm_scratch` has it.
+/// Mixes one block for a talker, decoding `frame` first unless `decoded` says the slot already holds it.
 pub fn play_live_block(
     mut vp: VoicePlayout,
     mut dsp: AudioMixer,
@@ -861,7 +901,7 @@ pub fn play_live_block(
     let spatial = mix_decoded_voice(
         mut dsp.heads[voice_id],
         dsp.listener_dir,
-        vp.dec_pcm_scratch,
+        vp.pcm[slot],
         squad,
         speaker_place(vp, speaker),
         dsp.listener_pos,
