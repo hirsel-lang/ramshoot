@@ -19,7 +19,11 @@ type Options {
 }
 
 const USAGE: String =
-    "ramshoot-server [--bind IP:PORT] [--udp-buffer-bytes N] [--http-bind IP:PORT] [--region NAME] [--public-endpoint HOST:PORT] [--tick-hz 60|120] [--mode last-call|conquest|breakthrough] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--idle-shutdown-secs N] [--seed U64] [--match-id U64] [--room-ports FIRST-LAST] [--no-fow]\nDedicated default: conquest, 64 bots. Last Call: 12 seats, --bots 0..12 (default 12).\n"
+    "ramshoot-server [--fly] [--bind IP:PORT] [--udp-buffer-bytes N] [--http-bind IP:PORT] [--region NAME] [--public-endpoint HOST:PORT] [--tick-hz 60|120] [--mode last-call|conquest|breakthrough] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--idle-shutdown-secs N] [--seed U64] [--match-id U64] [--room-ports FIRST-LAST] [--no-fow]\nDedicated default: conquest, 64 bots. Put --fly first for Last Call with rooms on Fly. Last Call: 12 seats, --bots 0..12 (default 12).\n"
+
+const FLY_ENDPOINT: String = "ramshoot.hirsel.ai:27015"
+
+const FLY_UDP_HOST: String = "fly-global-services"
 
 const PEER_IDLE_NS: u64 = 30000000000u64
 
@@ -69,6 +73,10 @@ fn cli_error(flag: String, message: String) -> String {
     take error
 }
 
+fn fly_start(argv: List[String]) -> bool noalloc {
+    list.len(argv) != 0u64 && argv[0] == "--fly"
+}
+
 fn parse_options(argv: List[String]) -> Result[Options, String] {
     let mut opts = Options(
         bind_addr: Addr(ip: net.LOCALHOST_V4, port: 27015u16),
@@ -90,6 +98,18 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
     )
     let len = list.len(argv)
     let mut i = 0u64
+    let fly = fly_start(argv)
+    if fly {
+        i = 1u64
+        opts.bind_addr.ip = net.UNSPECIFIED_V4
+        opts.udp_buffer_bytes = 212992u32
+        opts.http_bind = Some(std.net.unspecified(8080u16))
+        opts.public_endpoint = Some(FLY_ENDPOINT)
+        opts.site_region = ""
+        opts.mode = game_rules.MODE_LAST_CALL
+        opts.idle_shutdown_secs = 600u64
+        opts.room_ports = parse_room_ports("27016-27023")?
+    }
     let mut bots_set = false
     while i < len {
         let flag = argv[i]
@@ -114,6 +134,9 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
                 continue
             },
             "--bind" => {
+                if fly {
+                    return Error("--fly selects the UDP bind address and cannot take --bind")
+                }
                 opts.bind_addr = parse_endpoint(flag, raw)?
                 continue
             },
@@ -200,6 +223,58 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
         }
     }
     Ok(opts)
+}
+
+type StartupError = BadStartup(String) | FlyLookupFailed
+
+fn startup_options(
+    network: Net,
+    argv: List[String],
+    read: scoped[view] fn(String) -> Result[Option[String], StartupError],
+) -> Result[Options, StartupError] waits {
+    let mut opts = match parse_options(argv) {
+        Ok(take parsed) => take parsed,
+        Error(take why) => return Error(BadStartup(take why)),
+    }
+    if fly_start(argv) {
+        if opts.site_region == "" {
+            opts.site_region = match read("FLY_REGION")? {
+                Some(zone) if zone != "" => clone(zone),
+                _ => "fra",
+            }
+        }
+        let machine = option.unwrap_or(read("FLY_MACHINE_ID")?, "")
+        let app = option.unwrap_or(read("FLY_APP_NAME")?, "")
+        if machine != "" || app != "" {
+            let mut addrs: List[Ip] = list.new()
+            if let Error(_) = std.net.lookup(network, mut addrs, FLY_UDP_HOST, Never) {
+                return Error(FlyLookupFailed)
+            }
+            let mut bind: Option[Ip] = None
+            for ip in addrs {
+                if let V4(..) = ip {
+                    bind = Some(ip)
+                    break
+                }
+            }
+            let Some(ip) = bind else {
+                return Error(FlyLookupFailed)
+            }
+            opts.bind_addr.ip = ip
+        }
+    }
+    if let Some(take ip) = read("RAMSHOOT_UDP_IPV4")? {
+        if let Ok(V4(..)) = std.net.parse_ip(ip) {
+            opts.udp_ipv4 = take ip
+        } else {
+            return Error(BadStartup("RAMSHOOT_UDP_IPV4 requires a numeric IPv4 address"))
+        }
+    } else if let V4(..) = opts.bind_addr.ip {
+        if opts.bind_addr.ip != net.UNSPECIFIED_V4 {
+            net.push_ip(mut opts.udp_ipv4, opts.bind_addr.ip)
+        }
+    }
+    Ok(take opts)
 }
 
 fn initial_match_spec(opts: Options) -> game_rules.MatchSpec noalloc {
@@ -395,7 +470,7 @@ fn run_server(
     let http = if let Some(addr) = opts.http_bind {
         let trust_proxy: fn(
             Ip,
-        ) -> bool = if opts.public_endpoint == Some("ramshoot.hirsel.ai:27015")
+        ) -> bool = if opts.public_endpoint == Some(FLY_ENDPOINT)
             && opts.udp_ipv4 != ""
             && addr.ip == net.UNSPECIFIED_V4 {
             fly_proxy_peer
@@ -637,25 +712,29 @@ pub fn main(
     for i in 0u64 .. args.len(argv) {
         list.push(mut arguments, clone(option.unwrap(args.get(argv, i))))
     }
-    let mut opts = match parse_options(arguments) {
-        Ok(opts) => opts,
-        Error(message) => {
+    let read: scoped[view] fn(
+        String,
+    ) -> Result[
+        Option[String],
+        StartupError,
+    ] = fn(key: String) -> Result[Option[String], StartupError] {
+        match env.get(environment, key) {
+            Ok(Some(value)) => Ok(Some(clone(value))),
+            Ok(None) => Ok(None),
+            Error(_) => Error(BadStartup(cli_error(key, "could not be read"))),
+        }
+    }
+    let opts = match startup_options(network, arguments, read) {
+        Ok(take configured) => take configured,
+        Error(BadStartup(message)) => {
             print_error(err, message)
             let _ = stderr.write(err, USAGE)
             return Error(Exit(status: 2u8))
         },
-    }
-    if let Ok(Some(ip)) = env.get(environment, "RAMSHOOT_UDP_IPV4") {
-        if let Ok(V4(..)) = std.net.parse_ip(ip) {
-            opts.udp_ipv4 = clone(ip)
-        } else {
-            print_error(err, "RAMSHOOT_UDP_IPV4 requires a numeric IPv4 address")
-            return Error(Exit(status: 2u8))
-        }
-    } else if let V4(..) = opts.bind_addr.ip {
-        if opts.bind_addr.ip != result.unwrap(std.net.parse_ip("0.0.0.0")) {
-            net.push_ip(mut opts.udp_ipv4, opts.bind_addr.ip)
-        }
+        Error(FlyLookupFailed) => {
+            print_error(err, "Fly UDP address fly-global-services did not resolve")
+            return Error(Exit(status: 1u8))
+        },
     }
     let (to, take stop): (Sender[()], Receiver[()]) = channel.new(1u64)
     let mut watcher = task.spawn(tasks, bytes 4096u64, process, take to, wait_for_host_stop)

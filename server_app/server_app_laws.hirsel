@@ -52,6 +52,213 @@ fn law_server_app_rejects_malformed_options() -> Result[(), String] {
     Ok(())
 }
 
+fn law_fly_dns(take input: Served[NetOp], take addresses: Option[List[Ip]]) -> u64 waits {
+    let mut port = take input
+    let mut dns = std.sim.net.new(std.sim.net.defaults())
+    let available = option.is_some(addresses)
+    if let Some(take ips) = take addresses {
+        std.sim.net.resolve_as(mut dns, "fly-global-services", take ips)
+    }
+    let mut count = 0u64
+    while let Some(take call) = provide.next(mut port) {
+        count += 1u64
+        if available {
+            std.sim.net.answer_name(dns, mut port, take call)
+        } else {
+            let _ = provide.reply(mut port, take call, provide.net_reply(Failed(Unreachable)))
+        }
+    }
+    count
+}
+
+fn law_startup(
+    tasks: Tasks,
+    args: List[String],
+    marker: String,
+    zone: String,
+    public_ip: Option[String],
+    take addresses: Option[List[Ip]],
+    expected_lookups: u64,
+) -> Result[Options, StartupError] waits {
+    let (network, take port) = provide.net(bytes 4096u64)
+    let resolver = task.spawn(tasks, bytes 1048576u64, take port, take addresses, law_fly_dns)
+    let read: scoped[view] fn(
+        String,
+    ) -> Result[
+        Option[String],
+        StartupError,
+    ] = fn(name: String) -> Result[Option[String], StartupError] {
+        match name {
+            "FLY_MACHINE_ID" | "FLY_APP_NAME" => if marker == name {
+                Ok(Some("present"))
+            } else {
+                Ok(Some(""))
+            },
+            "FLY_REGION" => Ok(Some(clone(zone))),
+            "RAMSHOOT_UDP_IPV4" => Ok(clone(public_ip)),
+            _ => Error(BadStartup("unexpected environment key")),
+        }
+    }
+    let outcome = startup_options(network, args, read)
+    assert(result.unwrap(task.join(take resolver)) == expected_lookups)
+    take outcome
+}
+
+@test
+fn law_native_fly_startup(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let inside = V4(172u8, 19u8, 0u8, 4u8)
+    let public = "203.0.113.80"
+    let direct = result.unwrap(law_startup(tasks, [], "FLY_MACHINE_ID", "ams", None, None, 0u64))
+    assert(
+        direct.bind_addr == std.net.localhost(27015u16)
+            && direct.http_bind == None
+            && direct.udp_ipv4 == "127.0.0.1"
+            && direct.site_region == "standalone"
+            && direct.mode == game_rules.MODE_CONQUEST
+            && direct.bots == 64u16
+            && direct.idle_shutdown_secs == 0u64
+            && list.len(direct.room_ports) == 0u64,
+    )
+    let local = result.unwrap(law_startup(tasks, ["--fly"], "", "", None, None, 0u64))
+    assert(
+        local.bind_addr == std.net.unspecified(27015u16)
+            && local.udp_ipv4 == ""
+            && local.site_region == "fra"
+            && local.mode == game_rules.MODE_LAST_CALL,
+    )
+    for mode in ["conquest", "breakthrough"] {
+        let classic = result
+            .unwrap(law_startup(
+            tasks,
+            ["--fly", "--mode", clone(mode)],
+            "FLY_APP_NAME",
+            "",
+            Some(clone(public)),
+            Some([inside]),
+            1u64,
+        ))
+        assert(
+            classic.bind_addr.ip == inside
+                && classic.site_region == "fra"
+                && classic.bots == 64u16
+                && primary_seats(classic).humans == 254u16
+                && initial_match_spec(classic).mode != game_rules.MODE_LAST_CALL,
+        )
+    }
+    let failures: List[Option[List[Ip]]] = [None, Some([]), Some([net.LOCALHOST_V6])]
+    for failure in failures {
+        let Error(
+            FlyLookupFailed,
+        ) = law_startup(
+            tasks,
+            ["--fly"],
+            "FLY_MACHINE_ID",
+            "ams",
+            Some(clone(public)),
+            clone(failure),
+            1u64,
+        ) else {
+            return Error("Fly startup without an IPv4 bind address must fail")
+        }
+    }
+    for invalid in ["", "a.host", "::1", "255.0.0.300"] {
+        let Error(
+            BadStartup(_),
+        ) = law_startup(tasks, ["--fly"], "", "", Some(clone(invalid)), None, 0u64) else {
+            return Error("invalid public UDP address accepted")
+        }
+    }
+    let Ok(
+        take configured,
+    ) = law_startup(
+        tasks,
+        ["--fly"],
+        "FLY_MACHINE_ID",
+        "ams",
+        Some(clone(public)),
+        Some([net.LOCALHOST_V6, inside, net.LOCALHOST_V4]),
+        1u64,
+    ) else {
+        return Error("Fly startup refused a mixed DNS answer")
+    }
+    let mut opts = take configured
+    let config = build_primary_config(
+        opts,
+        rnd,
+        b"fly-law",
+        opts.match_id,
+        initial_match_spec(opts),
+    )
+    assert(
+        config.bind_addr == Addr(ip: inside, port: 27015u16)
+            && config.udp_buffer_bytes == 212992u32
+            && config.zone == "ams"
+            && config.shards == 8u64
+            && config.tick_hz == 120u32
+            && config.spec == game_rules.last_call_spec(opts.seed)
+            && opts.bots == 12u16
+            && primary_seats(opts).humans == 12u16
+            && opts.idle_shutdown_secs == 600u64
+            && opts.http_bind == Some(std.net.unspecified(8080u16))
+            && opts.public_endpoint == Some("ramshoot.hirsel.ai:27015")
+            && opts.udp_ipv4 == public,
+    )
+    assert(list.len(opts.room_ports) == 8u64)
+    for i in 0u64 .. 8u64 {
+        assert(opts.room_ports[i] == 27016u16 + int.narrow(i))
+    }
+    opts.bind_addr = std.net.localhost(0u16)
+    opts.room_ports = [0u16]
+    opts.shards = 1u64
+    let lobby = law_configured_lobby(
+        network,
+        clk,
+        rnd,
+        tasks,
+        err,
+        b"fly-law",
+        opts,
+        ROOM_EMPTY_GRACE_MS,
+    )?
+    let Ok(
+        take seat,
+    ) = law_room_seat(network, clk, rnd, lobby.addr, "203.0.113.51", None, "quick")? else {
+        return Error("a fresh public join did not receive a room")
+    }
+    let rows = law_quick_rows(network, clk, lobby.addr)?
+    law_stop(take lobby)
+    assert(
+        list.len(rows) == 2u64
+            && rows[0].room == None
+            && rows[0].match_id == config.match_id
+            && rows[0].udp_endpoint == "ramshoot.hirsel.ai:27015"
+            && rows[1].room == Some(clone(seat.room))
+            && rows[1].match_id == seat.ticket.match_id
+            && rows[1].udp_endpoint == room_endpoint("ramshoot.hirsel.ai", seat.port),
+    )
+    for row in rows {
+        assert(
+            row.mode == "LAST CALL"
+                && row.map == "SWISS WORKS"
+                && row.atmosphere == "Late Shift"
+                && row.region == "ams"
+                && row.udp_ipv4 == public
+                && row.tick_hz == 120u32
+                && row.max_players == 12u16
+                && row.bots == 12u16
+                && row.humans == 0u16
+                && row.accepting,
+        )
+    }
+    Ok(())
+}
+
 @test
 fn law_server_app_finite_run(
     network: Net,
@@ -1672,6 +1879,20 @@ fn law_room_lobby(
     ])?
     opts.room_ports = clone(ports)
     opts.udp_buffer_bytes = 262144u32
+    opts.public_endpoint = Some("ramshoot.hirsel.ai:27015")
+    law_configured_lobby(network, clk, rnd, tasks, err, key, opts, grace_ms)
+}
+
+fn law_configured_lobby(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    err: Stderr,
+    key: Bytes,
+    opts: Options,
+    grace_ms: u64,
+) -> Result[LawLobby, String] waits {
     let config = build_primary_config(opts, rnd, key, opts.match_id, initial_match_spec(opts))
     let spec = config.spec
     let seats = primary_seats(opts)
@@ -1700,7 +1921,7 @@ fn law_room_lobby(
         err,
         std.net.localhost(0u16),
         opts,
-        "ramshoot.hirsel.ai:27015",
+        option.unwrap(clone(opts.public_endpoint)),
         initial,
         key,
         take seat_calls,

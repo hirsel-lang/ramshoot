@@ -5,8 +5,26 @@ deploy one match Machine in Amsterdam (`ams`), and upsert the DNS-only Cloudflar
 records. The script uses `hirsel` from `PATH` (or `HIRSEL`), the package store in
 `.store` (or `PACKAGE_STORE`), an authenticated Fly CLI in the `personal`
 organization, and `~/.config/hirsel/cloudflare.env`.
-The Fly entrypoint requests 212,992-byte UDP socket buffers, the read and
-write limit on this Machine's kernel.
+
+The container starts `ramshoot-server --fly` as UID and GID 65534. The featured
+match opens on UDP 27015 with Last Call at Swiss Works, Late Shift. Its 12 seats
+start filled with bots. Humans take their places, and the round starts when a
+human deploys. The server runs at 120 Hz with eight shards and requests
+212,992-byte UDP socket buffers, the Machine's kernel limit. HTTP listens on
+`0.0.0.0:8080`.
+
+With `--fly` first, a nonempty `FLY_MACHINE_ID` or `FLY_APP_NAME` makes the server
+resolve `fly-global-services` at startup. The primary and room sockets bind to
+the first IPv4 answer. A lookup failure or no IPv4 answer exits with status 1.
+Outside Fly the same container binds UDP on `0.0.0.0`. The region comes from
+`FLY_REGION`, defaulting to `fra` when absent or empty. The deploy script sets
+`RAMSHOOT_UDP_IPV4` to the dedicated public address clients use for every port.
+
+Quick Play prefers joinable matches with people in them. When none has people,
+it requests a public Last Call room. Public and player-created rooms each use a
+port from 27016 through 27023. To start the featured match with classic rules,
+append `--mode conquest` or `--mode breakthrough` to `--fly`. Both start with
+64 bots and allow up to 254 humans. The public room default stays Last Call.
 
 The client or lobby must call `GET https://ramshoot.hirsel.ai/status.json` before
 connecting to `ramshoot.hirsel.ai:27015` over UDP. Fly Proxy can wake a stopped
