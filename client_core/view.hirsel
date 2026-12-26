@@ -483,7 +483,63 @@ pub fn project_rescue_from_rows(
     owner: Option[game_rules.WaveOwner],
     actors: Inline[Option[game_rules.VisibleActor], 254],
 ) noalloc {
+    project_rescue_frame(
+        mut vm,
+        feet,
+        grounded,
+        map,
+        iv,
+        owner,
+        actors,
+        fn(e: RemoteRender) -> Option[RemoteRender] noalloc {
+            Some(e)
+        },
+    )
+}
+
+fn rescue_sample(
+    e: RemoteRender,
+    remotes: List[netcode.predict.RemoteInterpBuffer],
+    now: u32,
+    hz: u32,
+) -> Option[RemoteRender] noalloc {
+    let id: u64 = int.widen(e.entity_id)
+    if id >= list.len(remotes) || remotes[id].count == 0u8 {
+        return None
+    }
+    let tick: u32 = int.truncate(remotes[id].ticks[0])
+    if int.wrapping_sub(now, tick) >= hz / 4u32
+        || netcode.predict.remote_tick_retired(remotes[id], tick) {
+        return None
+    }
+    let state = remotes[id].states[0]
+    let (_, _, life, team, _) = server.unpack_player_ash(state.anim_stance_health)
+    let (vehicle, seat, _) = server.unpack_soldier_seat(state.vehicle_seat)
+    let mut row = e
+    row.team = team
+    row.life_state = life
+    row.vehicle_id = vehicle
+    row.seat_idx = seat
+    row.vaulting = state.event_seq_type & server.PLAYER_EVENT_VAULTING != 0u16
+    row.grounded = state.event_seq_type & server.PLAYER_EVENT_GROUNDED != 0u16
+    row.x = mm_to_m(state.pos_x_mm)
+    row.y = mm_to_m(state.pos_y_mm)
+    row.z = mm_to_m(state.pos_z_mm)
+    Some(row)
+}
+
+fn project_rescue_frame(
+    mut vm: HudViewModel,
+    feet: math3d.Vec3,
+    grounded: bool,
+    map: conquest_map.GeneratedMap,
+    iv: InterpView,
+    owner: Option[game_rules.WaveOwner],
+    actors: Inline[Option[game_rules.VisibleActor], 254],
+    sample: scoped fn(RemoteRender) -> Option[RemoteRender] noalloc,
+) noalloc {
     vm.drag = NoDrag
+    vm.bell_rescue = None
     if vm.spec.mode != game_rules.MODE_LAST_CALL {
         return
     }
@@ -493,48 +549,51 @@ pub fn project_rescue_from_rows(
     if !hud_flag_active(vm, id)
         || last_call_seconds(vm) == 0u32
         || world_stale(vm.net)
-        || vm.local_team == game_rules.TEAM_NONE_U8
+        || (vm.local_team != game_rules.TEAM_A_U8 && vm.local_team != game_rules.TEAM_B_U8)
+        || (vm.life_state != game_rules.LIFE_ALIVE && vm.life_state != game_rules.LIFE_DOWNED)
         || vm.vehicle.embarked {
         return
     }
     let bell = map.layout.flags[id]
     let r2 = bell.radius_m * bell.radius_m
-    if vm.capture_flag == game_rules.LAST_CALL_FLAG
-        && float.gt(math3d.vec3.length_squared(math3d.vec3.sub(feet, bell.pos)), r2) {
-        vm.capture_flag = NO_FLAG
+    let here = float.le(math3d.vec3.length_squared(math3d.vec3.sub(feet, bell.pos)), r2)
+    vm.capture_flag = if here {
+        game_rules.LAST_CALL_FLAG
+    } else {
+        NO_FLAG
+    }
+    let down = vm.life_state == game_rules.LIFE_DOWNED
+    let can_take = vm.flags[id].owner_team != vm.local_team
+    let mut rescue = BellRescue(count: 0u16, single: game_rules.INVALID_PLAYER_ID)
+    if down && here && can_take && float.gt(vm.bleed_out_s, 0.0f32) {
+        rescue = BellRescue(count: 1u16, single: vm.local_id)
     }
     let mut partner = game_rules.WAVE_NONE
     if let Some(row) = owner {
         if row.partner < 254u8 && int.widen(row.partner) != vm.local_id {
-            if vm.life_state == game_rules.LIFE_DOWNED
+            if down
                 && row.flags & game_rules.ACTOR_CASUALTY != 0u8
                 && !float.gt(vm.revive_progress, 0.0f32) {
-                vm.drag = BeingDragged
-                return
-            }
-            if row.flags & game_rules.ACTOR_CARRIER != 0u8 {
                 partner = row.partner
+                vm.drag = BeingDragged(None)
+            } else if !down && row.flags & game_rules.ACTOR_CARRIER != 0u8 {
+                partner = row.partner
+                vm.drag = Dragging(DropHere)
             }
         }
     }
-    if vm.life_state != game_rules.LIFE_ALIVE {
-        return
-    }
-    if partner != game_rules.WAVE_NONE {
-        vm.drag = Dragging(false)
-    }
-    if !grounded && !medic {
-        return
-    }
+    let offer = !down && partner == game_rules.WAVE_NONE
     // Both ends can report a pair, even when neither made the six render rows.
     let mut claimed = [false; 254]
-    for i in 0u64 .. int.widen(iv.count) {
-        let player = iv.entities[i].entity_id
-        if player < 254u16 {
-            if let Some(row) = actors[player] {
-                if row.partner < 254u8 {
-                    claimed[player] = true
-                    claimed[row.partner] = true
+    if grounded && offer {
+        for i in 0u64 .. int.widen(iv.count) {
+            let player = iv.entities[i].entity_id
+            if player < 254u16 {
+                if let Some(row) = actors[player] {
+                    if row.partner < 254u8 {
+                        claimed[player] = true
+                        claimed[row.partner] = true
+                    }
                 }
             }
         }
@@ -544,28 +603,59 @@ pub fn project_rescue_from_rows(
     let mut best = 4.0f32
     let mut chosen = int.U16_MAX
     let mut casualty = math3d.vec3.zero()
+    let mut toward = false
     for i in 0u64 .. int.widen(iv.count) {
-        let e = iv.entities[i]
-        if e.entity_id >= 254u16
-            || e.entity_id == vm.local_id
-            || e.team != vm.local_team
-            || e.life_state != game_rules.LIFE_DOWNED
+        let rendered = iv.entities[i]
+        if rendered.entity_id >= 254u16 || rendered.entity_id == vm.local_id {
+            continue
+        }
+        let Some(e) = sample(rendered) else {
+            continue
+        }
+        if e.team != vm.local_team
             || e.vehicle_id != 0u16
             || e.seat_idx != server.AIR_NONE
             || e.vaulting {
             continue
         }
+        let paired = e.entity_id == int.widen(partner)
+        if down && paired && e.life_state == game_rules.LIFE_ALIVE {
+            vm.drag = BeingDragged(Some(e.entity_id))
+        }
+        if e.life_state != game_rules.LIFE_DOWNED {
+            continue
+        }
         let mate = math3d.vec3.new(e.x, e.y, e.z)
+        let inside = float.le(math3d.vec3.length_squared(math3d.vec3.sub(mate, bell.pos)), r2)
+        if inside && can_take {
+            rescue.count += 1u16
+            rescue.single = if rescue.count == 1u16 {
+                e.entity_id
+            } else {
+                game_rules.INVALID_PLAYER_ID
+            }
+        }
+        if !down && paired && can_take {
+            vm.drag = Dragging(
+                if inside {
+                    InsideBell(e.entity_id)
+                } else {
+                    PullToBell
+                },
+            )
+        }
+        if !offer || (!grounded && !medic) {
+            continue
+        }
         let d2 = math3d.vec3.length_squared(math3d.vec3.sub(mate, feet))
         let revive = medic
             && (float.lt(d2, nearest) || (float.eq(d2, nearest) && e.entity_id >= revive_id))
-        let pulling = partner != game_rules.WAVE_NONE && e.entity_id == int.widen(partner)
         let drag = grounded
             && e.grounded
             && float.le(d2, best)
             && (float.lt(d2, best) || e.entity_id < chosen)
             && float.le(float.abs(e.y - feet.y), server.SOLDIER_CONFIG.step_up + 0.02f32)
-            && (pulling || (partner == game_rules.WAVE_NONE && !claimed[e.entity_id]))
+            && !claimed[e.entity_id]
         if !revive && !drag {
             continue
         }
@@ -579,15 +669,12 @@ pub fn project_rescue_from_rows(
             best = d2
             chosen = e.entity_id
             casualty = mate
+            toward = can_take && !inside
         }
     }
-    if chosen == int.U16_MAX {
-        return
-    }
-    let toward = vm.flags[id].owner_team != vm.local_team
-        && float.gt(math3d.vec3.length_squared(math3d.vec3.sub(casualty, bell.pos)), r2)
-    if partner != game_rules.WAVE_NONE {
-        vm.drag = Dragging(toward)
+    vm.bell_rescue = Some(rescue)
+    if chosen == int.U16_MAX
+        || (!toward && bell_ringing(vm.flags[id]) && vm.flags[id].capture_team == vm.local_team) {
         return
     }
     let mut eye = feet
@@ -668,22 +755,23 @@ pub fn publish_client_view_core(
         light: session_core_light(session, now_ns),
     )
     if picture.spec.mode == game_rules.MODE_LAST_CALL {
-        let me = view session.predictor.current
-        let grounded = match me.capsule.ground_state {
-            OnGround => me.capsule.active
-                && me.air.state == server.AIR_NONE
-                && me.vehicle_id == 0u16,
-            _ => false,
+        if let Some((feet, grounded)) = session.hud.rescue_pose {
+            let now = clock_elapsed_server_tick(session.clock_est, now_ns)
+            project_rescue_frame(
+                mut picture.vm,
+                feet,
+                grounded,
+                session.replica.map,
+                session.iv,
+                picture.utilities.owner,
+                session.wave[0].actors,
+                fn(e: RemoteRender) -> Option[RemoteRender] noalloc {
+                    rescue_sample(e, session.net.remotes, now, session.tick_hz)
+                },
+            )
+        } else {
+            picture.vm.revive_prompt = false
         }
-        project_rescue_from_rows(
-            mut picture.vm,
-            me.capsule.position,
-            grounded,
-            session.replica.map,
-            session.iv,
-            picture.utilities.owner,
-            session.wave[0].actors,
-        )
     }
     session
         .voip
