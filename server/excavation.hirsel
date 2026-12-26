@@ -1,0 +1,245 @@
+pub const PICK_INTERVAL_MS: u32 = 350u32
+
+const PICK_REACH_M: f32 = 2.25f32
+
+const PICK_AUDIBLE_M: f32 = 18.0f32
+
+const PICK_TUNNEL_HEIGHT: i32 = 5i32
+
+type PickStroke {
+    armed_life: Option[u32],
+    held_ticks: u32,
+    last_action_tick: Option[u32],
+}
+
+const PICK_IDLE: PickStroke = PickStroke(armed_life: None, held_ticks: 0u32, last_action_tick: None)
+
+fn pick_material(m: u8) -> bool noalloc {
+    m == conquest_map.MAT_SHALE || m == conquest_map.MAT_SNOW
+}
+
+fn pick_hit(
+    world: voxel.World,
+    eye: math3d.Vec3,
+    direction: math3d.Vec3,
+) -> Option[physics.shape.StaticRayHit] noalloc {
+    let hit = physics.voxel_collide.raycast_voxels(
+        world,
+        conquest_map.VOXEL_SIZE_M,
+        math3d.Ray(origin: eye, dir: direction),
+        PICK_REACH_M,
+    )
+    if !hit.hit
+        || !pick_material(hit.material_id)
+        || !float.gt(hit.fraction, 0.0f32)
+        || float.gt(float.abs(hit.normal.y), 0.5f32) {
+        return None
+    }
+    Some(hit)
+}
+
+pub fn pick_face(
+    world: voxel.World,
+    eye: math3d.Vec3,
+    direction: math3d.Vec3,
+) -> Option[math3d.Vec3] noalloc {
+    let Some(hit) = pick_hit(world, eye, direction) else {
+        return None
+    }
+    Some(hit.point)
+}
+
+// Three cells into the wall, plus clearance on the leading shoulder for diagonal strokes.
+fn carve_span(cell: i32, normal: f32, heading: f32) -> (i32, i32) noalloc {
+    if float.lt(normal, -0.5f32) {
+        (cell, cell + 3i32)
+    } else if float.gt(normal, 0.5f32) {
+        (cell - 2i32, cell + 1i32)
+    } else if float.gt(heading, 0.35f32) {
+        (cell - 1i32, cell + 3i32)
+    } else if float.lt(heading, -0.35f32) {
+        (cell - 2i32, cell + 2i32)
+    } else {
+        (cell - 1i32, cell + 2i32)
+    }
+}
+
+fn pick_box(
+    world: voxel.World,
+    layout: conquest_map.ConquestMapLayout,
+    feet: math3d.Vec3,
+    direction: math3d.Vec3,
+    hit: physics.shape.StaticRayHit,
+    seq: u16,
+) -> Option[voxel.VoxelCarveCmd] noalloc {
+    let floor = conquest_map.meters_to_voxel_floor(feet.y + 0.02f32)
+    let (x0, x1) = carve_span(hit.vx, hit.normal.x, direction.x)
+    let (z0, z1) = carve_span(hit.vz, hit.normal.z, direction.z)
+    if floor < 1i32
+        || floor + PICK_TUNNEL_HEIGHT > conquest_map.MAP_SIZE_Y
+        || hit.vy < floor
+        || hit.vy >= floor + PICK_TUNNEL_HEIGHT
+        || x0 < 0i32
+        || z0 < 0i32
+        || x1 > conquest_map.MAP_SIZE_X
+        || z1 > conquest_map.MAP_SIZE_Z {
+        return None
+    }
+    let lo = conquest_map.voxel_to_meters(x0, floor, z0)
+    let hi = conquest_map.voxel_to_meters(x1, floor, z1)
+    for i in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
+        for p in [layout.team_a_spawns[i].pos, layout.team_b_spawns[i].pos] {
+            let dx = p.x - float.clamp(p.x, lo.x, hi.x)
+            let dz = p.z - float.clamp(p.z, lo.z, hi.z)
+            if float.le(dx * dx + dz * dz, 8.0f32 * 8.0f32) {
+                return None
+            }
+        }
+    }
+    for z in z0 .. z1 {
+        for x in x0 .. x1 {
+            if !voxel.world_is_solid(world, x, floor - 1i32, z) {
+                return None
+            }
+            for y in floor .. floor + PICK_TUNNEL_HEIGHT {
+                let material = voxel.world_material(world, x, y, z)
+                if material != voxel.MAT_AIR && !pick_material(material) {
+                    return None
+                }
+            }
+        }
+    }
+    Some(voxel.make_box_carve_cmd(
+        int.narrow(x0),
+        int.narrow(floor),
+        int.narrow(z0),
+        int.narrow(x1 - x0),
+        int.narrow(PICK_TUNNEL_HEIGHT),
+        int.narrow(z1 - z0),
+        seq,
+    ))
+}
+
+fn accepted_pick_cut(
+    mut srv: MatchServer,
+    pid: u64,
+    direction: math3d.Vec3,
+    hit: physics.shape.StaticRayHit,
+) -> bool {
+    if list.len(srv.deferred_explosions) != 0u64
+        || list.len(srv.carve_journal) >= list.capacity(srv.carve_journal) {
+        return false
+    }
+    let Some(
+        cmd,
+    ) = pick_box(
+        srv.map.world,
+        srv.map.layout,
+        srv.peer_chars[pid].position,
+        direction,
+        hit,
+        srv.destruction.next_seq,
+    ) else {
+        return false
+    }
+    let outcome = conquest_map.apply_terrain_edit(
+        mut srv.map.world,
+        mut srv.destruction,
+        srv.map.mats,
+        cmd,
+    )
+    if !outcome.carved {
+        return false
+    }
+    srv.destruction.next_seq = int.wrapping_add(cmd.seq, 1u16)
+    record_carve(mut srv, outcome.cmd)
+    true
+}
+
+// Only fresh commands wind up a stroke. The impact cooldown also spans quick releases.
+fn step_pick(mut srv: MatchServer, pid: u64, fresh: bool, prev: u16) -> bool {
+    if srv.spec.map_id != game_rules.MAP_KNOCK_PASS || srv.spec.mode != game_rules.MODE_LAST_CALL {
+        return false
+    }
+    let life = srv.rules.combatants.life_sequence[pid]
+    let stroke = srv.picks[pid]
+    srv.picks[pid].armed_life = None
+    srv.picks[pid].held_ticks = 0u32
+    let buttons = srv.peer_cur_buttons[pid]
+    if !fresh
+        || buttons & netcode.types.BTN_USE_SEAT == 0u16
+        || buttons & (BTN_REVIVE | netcode.types.BTN_JUMP) != 0u16
+        || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE
+        || !world_on_foot(srv, pid)
+        || !on_foot_ground(srv.peer_chars[pid])
+        || srv.wave[0].rows[pid].flags & (game_rules.WAVE_DISARM | game_rules.WAVE_ROPE) != 0u16 {
+        return false
+    }
+    if srv.wave[0].rows[pid].flags & game_rules.WAVE_DRAG != 0u16 {
+        srv.peer_cur_buttons[pid] &= ~netcode.types.BTN_USE_SEAT
+        return false
+    }
+    let (revive, _) = check_revive_prompt(srv, pid)
+    if revive {
+        srv.peer_cur_buttons[pid] |= BTN_REVIVE
+        return false
+    }
+    // A held approach can find the wall, but a seat exit, revive or previous
+    // life cannot turn into a stroke until Interact has been released.
+    let armed = stroke.armed_life == Some(life)
+    if !armed && prev & (netcode.types.BTN_USE_SEAT | BTN_REVIVE) != 0u16 {
+        return false
+    }
+    srv.picks[pid].armed_life = Some(life)
+    let start = !armed || stroke.held_ticks == 0u32
+    let interval = (PICK_INTERVAL_MS * srv.tick_hz + 999u32) / 1000u32
+    if !start && stroke.held_ticks < interval {
+        srv.picks[pid].held_ticks = stroke.held_ticks + 1u32
+        return true
+    }
+    let (x, y, z) = yaw_pitch_to_look(srv.peer_yaw[pid], srv.peer_pitch[pid])
+    let dir = math3d.vec3.new(x, y, z)
+    let Some(hit) = pick_hit(srv.map.world, world_eye(srv, pid), dir) else {
+        if start {
+            return false
+        }
+        srv.picks[pid].held_ticks = interval
+        return true
+    }
+    srv.picks[pid].held_ticks = 1u32
+    if let Some(last) = stroke.last_action_tick {
+        if int.wrapping_sub(srv.server_tick, last) < interval {
+            return true
+        }
+    }
+    if !start && !accepted_pick_cut(mut srv, pid, dir, hit) {
+        return true
+    }
+    srv.picks[pid].last_action_tick = Some(srv.server_tick)
+    let ev = pick_event(next_aux_ch0_seq(mut srv), hit.point, !start)
+    assert(list.push_within(mut srv.pick_sounds, ev))
+    true
+}
+
+// Combat, rescue and the bell get their slots before local sounds.
+fn emit_picks(mut srv: MatchServer) -> u32 noalloc {
+    let mut heard = [0u8; 254]
+    let mut sent = 0u32
+    for i in 0u64 .. list.len(srv.pick_sounds) {
+        let ev = srv.pick_sounds[i]
+        let (point, _) = option.unwrap(unpack_pick_event(ev))
+        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            if !srv.peers[pid].active || heard[pid] >= 2u8 {
+                continue
+            }
+            let delta = physics.math.v3_sub(world_eye(srv, pid), point)
+            if float.le(physics.math.v3_len_sq(delta), PICK_AUDIBLE_M * PICK_AUDIBLE_M)
+                && queue_ch0_to_peer(mut srv, pid, ev, 2u8) {
+                heard[pid] += 1u8
+                sent += 1u32
+            }
+        }
+    }
+    list.clear(mut srv.pick_sounds)
+    sent
+}
