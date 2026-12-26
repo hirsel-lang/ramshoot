@@ -1,5 +1,6 @@
 // Allocate once per round. Both ends are lifetime-bound, never raw pointers.
 pub type RescueState: cross {
+    count: u8,
     partner: Inline[u8, 254],
     generation: Inline[u64, 254],
     life: Inline[u32, 254],
@@ -8,6 +9,7 @@ pub type RescueState: cross {
 
 pub fn new_rescue_state() -> RescueState noalloc {
     RescueState(
+        count: 0u8,
         partner: [game_rules.WAVE_NONE; 254],
         generation: [0u64; 254],
         life: [0u32; 254],
@@ -67,19 +69,24 @@ fn rescue_candidate(srv: MatchServer, pid: u64, other: u64) -> Option[f32] noall
     if srv.rules.combatants.life_state[other] != game_rules.LIFE_DOWNED
         || srv.rules.combatants.downed_ticks[other] == 0u16
         || srv.rules.combatants.revive_held[other] != 0u8
-        || srv.rules.combatants.team[other] != srv.rules.combatants.team[pid]
-        || !world_on_foot(srv, other) {
+        || srv.peer_give_up_ticks[other] != 0u16
+        || srv.rules.combatants.team[other] != srv.rules.combatants.team[pid] {
         return None
     }
     let a = srv.peer_chars[pid].position
     let mut b = srv.peer_chars[other].position
     let d = physics.math.v3_sub(a, b)
     let dist = physics.math.v3_dot(d, d)
-    if !float.le(dist, 4.0f32) || float.gt(float.abs(d.y), SOLDIER_CONFIG.step_up + 0.02f32) {
+    if !float.le(dist, 4.0f32)
+        || float.gt(float.abs(d.y), SOLDIER_CONFIG.step_up + 0.02f32)
+        || !on_foot_ground(srv.peer_chars[other])
+        || !world_on_foot(srv, other) {
         return None
     }
     b.y += 0.35f32
-    if !world_sight(srv, world_eye(srv, pid), b) {
+    let mut eye = a
+    eye.y += stance_eye_height_m(game_rules.STANCE_CROUCH)
+    if !world_sight(srv, eye, b) {
         return None
     }
     Some(dist)
@@ -89,7 +96,7 @@ fn rescue_carrier(srv: MatchServer, pid: u64) -> bool noalloc {
     world_on_foot(srv, pid)
         && srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
         && srv.rules.combatants.team[pid] != game_rules.TEAM_NONE_U8
-        && character_stance_to_u8(srv.peer_chars[pid].stance) == game_rules.STANCE_CROUCH
+        && srv.peer_cur_buttons[pid] & (BTN_REVIVE | netcode.types.BTN_USE_SEAT) == 0u16
         && on_foot_ground(srv.peer_chars[pid])
 }
 
@@ -102,45 +109,86 @@ fn rescue_current(srv: MatchServer, state: RescueState, pid: u64) -> bool noallo
 // clears the pair before normal revive arbitration. Never write revive_held.
 pub fn rescue_claims(srv: MatchServer, mut state: RescueState, flags: Inline[u16, 254]) noalloc {
     let mut next = new_rescue_state()
+    let mut reviving = [false; 254]
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
-        if flags[pid] & game_rules.WAVE_DRAG == 0u16 || !rescue_carrier(srv, pid) {
-            continue
-        }
-        let mut target = game_rules.WAVE_NONE
-        if state.carrier[pid] {
-            let other: u64 = int.widen(state.partner[pid])
-            if rescue_current(srv, state, pid)
-                && rescue_current(srv, state, other)
-                && next.partner[other] == game_rules.WAVE_NONE
-                && option.is_some(rescue_candidate(srv, pid, other)) {
-                target = state.partner[pid]
+        if srv.peer_cur_buttons[pid] & BTN_REVIVE != 0u16
+            && srv.rules.combatants.class_id[pid] == game_rules.CLASS_MEDIC
+            && srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
+            && world_on_foot(srv, pid) {
+            if let Some(other) = nearest_revive_target(srv, pid) {
+                reviving[other] = true
             }
-        } else {
-            let mut best = 5.0f32
-            for other in 0u64 .. SERVER_MAX_PLAYERS {
-                if next.partner[other] != game_rules.WAVE_NONE {
-                    continue
+        }
+    }
+    for continuing in [true, false] {
+        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            if state.carrier[pid] != continuing
+                || flags[pid] & game_rules.WAVE_DRAG == 0u16
+                || !rescue_carrier(srv, pid) {
+                continue
+            }
+            let mut target = game_rules.WAVE_NONE
+            if continuing {
+                let other: u64 = int.widen(state.partner[pid])
+                if !reviving[other]
+                    && rescue_current(srv, state, pid)
+                    && rescue_current(srv, state, other)
+                    && next.partner[other] == game_rules.WAVE_NONE
+                    && option.is_some(rescue_candidate(srv, pid, other)) {
+                    target = state.partner[pid]
                 }
-                if let Some(distance) = rescue_candidate(srv, pid, other) {
-                    if float.lt(distance, best) {
-                        best = distance
-                        target = int.narrow(other)
+            } else {
+                let mut best = 5.0f32
+                for other in 0u64 .. SERVER_MAX_PLAYERS {
+                    if reviving[other] || next.partner[other] != game_rules.WAVE_NONE {
+                        continue
+                    }
+                    if let Some(distance) = rescue_candidate(srv, pid, other) {
+                        if float.lt(distance, best) {
+                            best = distance
+                            target = int.narrow(other)
+                        }
                     }
                 }
             }
-        }
-        if target == game_rules.WAVE_NONE {
-            continue
-        }
-        next.carrier[pid] = true
-        next.partner[pid] = target
-        next.partner[target] = int.narrow(pid)
-        for i in [pid, (int.widen(target) : u64)] {
-            next.generation[i] = srv.peer_session[i]
-            next.life[i] = srv.rules.combatants.life_sequence[i]
+            if target == game_rules.WAVE_NONE {
+                continue
+            }
+            next.count += 1u8
+            next.carrier[pid] = true
+            next.partner[pid] = target
+            next.partner[target] = int.narrow(pid)
+            for i in [pid, (int.widen(target) : u64)] {
+                next.generation[i] = srv.peer_session[i]
+                next.life[i] = srv.rules.combatants.life_sequence[i]
+            }
         }
     }
     state = next
+}
+
+fn prepare_rescues(mut srv: MatchServer) {
+    let mut live = replace(mut srv.wave, list.new())
+    let mut flags = [0u16; 254]
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        flags[pid] = live[0].rows[pid].flags
+    }
+    rescue_claims(srv, mut live[0].rescue, flags)
+    srv.wave = take live
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if flags[pid] & game_rules.WAVE_DRAG == 0u16 {
+            continue
+        }
+        if let Some(original) = srv.movement[pid] {
+            let mut step = original
+            if srv.wave[0].rescue.carrier[pid] {
+                step.intent.carrying = true
+                srv.movement[pid] = Some(step)
+            } else if step.intent.alive {
+                shatter_window_ahead(mut srv, step.character, step.motion, step.intent)
+            }
+        }
+    }
 }
 
 // Other players are separate from the physics body store. Conservatively
@@ -249,6 +297,14 @@ fn rescue_pull(
     Some(next)
 }
 
+fn release_rescue(mut state: RescueState, pid: u64) noalloc {
+    let other = state.partner[pid]
+    state.count -= 1u8
+    state.carrier[pid] = false
+    state.partner[pid] = game_rules.WAVE_NONE
+    state.partner[other] = game_rules.WAVE_NONE
+}
+
 // After worker merge, before combat history and snapshot publication.
 pub fn rescue_merge(mut srv: MatchServer, mut state: RescueState) {
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
@@ -259,14 +315,30 @@ pub fn rescue_merge(mut srv: MatchServer, mut state: RescueState) {
         if rescue_current(srv, state, pid)
             && rescue_current(srv, state, other)
             && rescue_carrier(srv, pid)
+            && character_stance_to_u8(srv.peer_chars[pid].stance) == game_rules.STANCE_CROUCH
             && option.is_some(rescue_candidate(srv, pid, other)) {
             if let Some(next) = rescue_pull(srv, pid, other) {
                 merge_capsule(mut srv, other, next, TRAVERSAL_ZERO)
                 continue
             }
         }
-        state.carrier[pid] = false
-        state.partner[pid] = game_rules.WAVE_NONE
-        state.partner[other] = game_rules.WAVE_NONE
+        release_rescue(mut state, pid)
+    }
+}
+
+fn finish_rescues(srv: MatchServer, mut state: RescueState) noalloc {
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if !state.carrier[pid] {
+            continue
+        }
+        let other: u64 = int.widen(state.partner[pid])
+        if wave_ended(srv)
+            || !rescue_current(srv, state, pid)
+            || !rescue_current(srv, state, other)
+            || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE
+            || srv.rules.combatants.life_state[other] != game_rules.LIFE_DOWNED
+            || float.gt(srv.rules.combatants.revive_progress[other], 0.0f32) {
+            release_rescue(mut state, pid)
+        }
     }
 }

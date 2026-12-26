@@ -177,6 +177,196 @@ fn e2e_server_light(host: server.MatchCore, id: u64) -> bool {
     host.srv.wave[0].rows[id].flags & game_rules.WAVE_FLASHLIGHT != 0u16
 }
 
+fn rescue_session(
+    network: Net,
+    clk: Clock,
+    mut srv: server.MatchServer,
+    id: u8,
+    team: u8,
+) -> Result[ClientSession, String] waits {
+    let ticket = fleet_control.grant_join_ticket(
+        b"ramshoot-wave-e2e-law-ticket-key",
+        73000006u64,
+        int.widen(id), "rescue-\(id)",
+        "Tester",
+        20000u64,
+        fleet_control.DIRECTORY_TICKET_TTL_MS,
+        law_grant_context(srv.match_epoch, id),
+    )
+    connect_session(
+        network,
+        clk,
+        mut srv,
+        take ticket,
+        0xE900u64 + int.widen(id),
+        team,
+        game_rules.CLASS_MEDIC,
+        20000u64,
+    )
+}
+
+fn drag_to_bell(
+    clk: Clock,
+    mut srv: server.MatchServer,
+    mut carrier: ClientSession,
+    mate: u64,
+) -> Result[(), String] waits {
+    let pid: u64 = int.widen(carrier.core.client_id)
+    let bell = srv.rules.conquest.points[game_rules.LAST_CALL_FLAG]
+    let edge = bell.px - bell.radius
+    let mut keys = new_controls()
+    keys.captured = true
+    let context: u32 = int.widen(action_primary_binding(default_bindings(), ACT_CONTEXT))
+    input_key(mut keys, context, true)
+    srv.rules.combatants.team[mate] = game_rules.TEAM_A_U8
+    srv.rules.combatants.life_state[mate] = game_rules.LIFE_DOWNED
+    srv.rules.combatants.hp[mate] = 0i32
+    srv.rules.combatants.downed_ticks[mate] = int.narrow(15u32 * srv.tick_hz)
+    // Opposite faces of the Rivet Field sandbag wall, then the open west entrance.
+    e2e_place(mut srv, pid, 61.4f32, bell.py, 62.0f32)
+    e2e_place(mut srv, mate, 59.6f32, bell.py, 62.0f32)
+    let mut predicted = false
+    for t in 1u32 ..= game_rules.LAST_CALL_RING_SECONDS * srv.tick_hz + 4u32 {
+        if t == 2u32 {
+            e2e_place(mut srv, pid, edge + 1.0f32, bell.py, bell.pz)
+            e2e_place(mut srv, mate, edge - 0.6f32, bell.py, bell.pz)
+            srv.rules.combatants.team[mate] = game_rules.TEAM_B_U8
+        } else if t == 3u32 {
+            srv.rules.combatants.team[mate] = game_rules.TEAM_A_U8
+        } else if t == 4u32 || t == 5u32 {
+            input_key(mut keys, context, t == 5u32)
+        } else if t == 8u32 {
+            srv.peer_session[mate] = int.wrapping_add(srv.peer_session[mate], 1u64)
+        } else if t == 10u32 {
+            let mut bundle = netcode.types.empty_input_bundle()
+            bundle.end_tick = t
+            bundle.cmd_count = 1u8
+            bundle.cmds[0] = netcode.types.empty_input_cmd(t)
+            bundle.cmds[0].buttons = netcode.types.BTN_USE_SEAT
+            let _ = result
+                .unwrap(netcode.input.ingest_bundle(
+                mut srv.peers[mate].input_ring,
+                srv.server_tick,
+                bundle,
+            ))
+        }
+        let before = srv.peer_chars[mate].position.x
+        let bleed = srv.rules.combatants.downed_ticks[mate]
+        let mut cmd = e2e_idle_cmd()
+        if t == 12u32 {
+            cmd.buttons = server.BTN_REVIVE
+        } else if t > 13u32 && float.lt(srv.peer_chars[pid].position.x, edge + 2.5f32) {
+            cmd.move_y = 127i8
+            cmd.buttons = netcode.types.BTN_SPRINT | netcode.types.BTN_JUMP
+        }
+        session_core_set_wave_controls(mut carrier.core, wave_controls(keys), NoInteract)
+        if t != 6u32 {
+            let _ = session_send_ordered_input(mut carrier, clk, cmd, None)?
+            let _ = server.server_poll_udp(mut srv, clk, 20000u64, 5000000u64, 4u64)
+            let frame = carrier.core.predictor.current
+            if t > 15u32 && cmd.move_y != 0i8 && frame.wave.flags & game_rules.WAVE_DRAG != 0u16 {
+                predicted = true
+                assert(
+                    server.character_stance_to_u8(frame.capsule.stance) == game_rules.STANCE_CROUCH,
+                )
+            }
+        }
+        let rep = server.server_step_and_send_scheduled_tick(mut srv)
+        require(rep.bound_zero_ok, "drag tick allocated")?
+        let _ = session_poll(mut carrier, clk, 5000000u64)?
+        let x = srv.peer_chars[mate].position.x
+        let paired = srv.wave[0].rescue.partner[pid] == int.narrow(mate)
+        if t == srv.tick_hz + 13u32 {
+            let distance = srv.peer_chars[pid].position.x - edge - 1.0f32
+            require(
+                float.gt(distance, 1.0f32)
+                    && float.lt(distance, 1.25f32)
+                    && float.gt(
+                        x,
+                        edge,
+                    ), "expected a crouched pull at \(srv.tick_hz) Hz, covered \(distance) m in a second",
+            )?
+        }
+        require(
+            float.eq(x, srv.rules.combatants.px[mate]) && float.eq(x, srv.peer_last_px[mate]),
+            "body, snapshot and gameplay diverged",
+        )?
+        if t <= 12u32 {
+            let pulling = t >= 3u32 && t % 2u32 == 1u32
+            require(
+                paired == pulling
+                    && (
+                        if pulling {
+                            float.gt(x, before)
+                        } else {
+                            float.eq(x, before)
+                        }
+                    ), "rescue arbitration at tick \(t), paired=\(paired), x=\(before) to \(x)",
+            )?
+            if t <= 2u32 || t == 4u32 {
+                assert(srv.rules.combatants.stance[pid] == game_rules.STANCE_STAND)
+            }
+            if t == 12u32 {
+                assert(float.gt(srv.rules.combatants.revive_progress[mate], 0.0f32))
+            }
+        }
+        if srv.rules.combatants.life_state[mate] == game_rules.LIFE_ALIVE {
+            require(predicted, "carrier never predicted a confirmed drag")?
+            require(!paired, "the ring left a live teammate attached")?
+            require(
+                float.gt(before, edge)
+                    && float.eq(
+                        before,
+                        x,
+                    ), "body at bell tick \(t) moved from \(before) to \(x), carrier at \(srv.peer_chars[pid].position.x)",
+            )?
+            return require(
+                srv.rules.combatants.hp[mate] == game_rules.REVIVE_HP
+                    && srv.rules.combatants.revives[pid] == 1u32
+                    && srv.rules.conquest.points[game_rules.LAST_CALL_FLAG].owner
+                        == game_rules
+                            .TeamA, "no in-place bell rally after the predicted drag at tick \(t), x=\(x)",
+            )
+        }
+        if t > 13u32 {
+            require(
+                paired
+                    && srv.rules.combatants.stance[pid] == game_rules.STANCE_CROUCH
+                    && srv.rules.combatants.downed_ticks[mate] + 1u16 == bleed
+                    && float.le(
+                        x - before,
+                        2.0f32 * srv.rules.dt + 0.00001f32,
+                    ), "lost drag or changed bleed-out at tick \(t), x=\(x)",
+            )?
+        }
+    }
+    Error("a teammate dragged into the bell did not rally")
+}
+
+@test
+fn law_e2e_last_call_drag_to_bell(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    for (shards, hz) in [(1u64, 60u32), (2u64, 60u32), (2u64, 120u32)] {
+        let mut cfg = e2e_cfg(73000006u64)
+        cfg.spec = game_rules.last_call_spec(LAW_SEED)
+        cfg.shards = shards
+        cfg.tick_hz = hz
+        cfg.enable_fow = false
+        let mut srv = result.unwrap(server.new_match_server(network, clk, tasks, cfg))
+        let mut carrier = rescue_session(network, clk, mut srv, 1u8, game_rules.TEAM_A_U8)?
+        let mate = rescue_session(network, clk, mut srv, 2u8, game_rules.TEAM_B_U8)?
+        let checked = drag_to_bell(clk, mut srv, mut carrier, int.widen(mate.core.client_id))
+        close_session(take carrier)
+        close_session(take mate)
+        server.close_match_server(take srv)
+        checked?
+    }
+    Ok(())
+}
+
 fn e2e_in_view(s: SessionCore, id: u64) -> bool {
     for i in 0u64 .. int.widen(s.iv.count) {
         let e: u64 = int.widen(s.iv.entities[i].entity_id)
