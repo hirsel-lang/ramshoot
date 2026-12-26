@@ -92,6 +92,7 @@ fn bot_task_anchor(srv: MatchServer, pid: u64) -> math3d.Vec3 noalloc {
 }
 
 pub type RoseTaskBoard: cross {
+    rescue_notes: Inline[Option[RescueNote], 254],
     requests: Inline[RoseIntent, 254],
     ready_ns: Inline[u64, 254],
     medic_called: Inline[bool, 254],
@@ -125,6 +126,7 @@ pub fn empty_rose_intent() -> RoseIntent noalloc {
 
 pub fn new_rose_task_board() -> RoseTaskBoard noalloc {
     RoseTaskBoard(
+        rescue_notes: [None; 254],
         requests: [empty_rose_intent(); 254],
         ready_ns: [0u64; 254],
         medic_called: [false; 254],
@@ -155,6 +157,7 @@ pub fn clear_rose_for_player(mut board: RoseTaskBoard, pid: u64) noalloc {
     board.requests[pid] = empty_rose_intent()
     board.ready_ns[pid] = 0u64
     board.medic_called[pid] = false
+    board.rescue_notes[pid] = None
     let reserved_sender = board.bot_reservation[pid]
     let rs_u64: u64 = int.widen(reserved_sender)
     if rs_u64 < SERVER_MAX_PLAYERS && board.requests[rs_u64].assigned_bot == int.truncate(pid) {
@@ -239,6 +242,233 @@ fn resolve_ride_vehicle(srv: MatchServer, team: u8, target: u16) -> Option[u32] 
 
 pub fn rose_allows_nearby(kind: game_rules.RoseKind) -> bool noalloc {
     kind == game_rules.NeedMedic || kind == game_rules.NeedAmmo || kind == game_rules.Thanks
+}
+
+// Private Ch0 records use the player-name layout, with the low 16 bits of the
+// original server tick in seq. A reply echoes the full tick, never a look ray.
+pub const RESCUE_MEDIC: u8 = 17u8
+
+pub const RESCUE_BELL: u8 = 18u8
+
+pub const RESCUE_DRAG: u8 = 19u8
+
+pub const RESCUE_THANKS: u8 = 20u8
+
+pub const RESCUE_CLEAR: u8 = 21u8
+
+pub const RESCUE_NOTE_S: u32 = 4u32
+
+pub type RescueReply: key + cross {
+    helper: u16,
+    tick: u32,
+}
+
+pub fn rescue_reply_mark(reply: RescueReply) -> WaveMark noalloc {
+    WaveMark(
+        point: game_rules.WavePoint(
+            x: int.truncate(reply.tick),
+            y: int.truncate(reply.tick >> 16u32),
+            z: 0i16,
+        ),
+        target: reply.helper,
+        double: false,
+        rose: Some(game_rules.Thanks),
+    )
+}
+
+pub type RescueNote: cross {
+    kind: u8,
+    other: u16,
+    team: u8,
+    tick: u32,
+    session: u64,
+    other_session: u64,
+    life: u32,
+    other_life: u32,
+    sent: bool,
+}
+
+fn rescue_human(srv: MatchServer, pid: u64, team: u8) -> bool noalloc {
+    pid < SERVER_MAX_PLAYERS
+        && srv.peers[pid].active
+        && option.is_none(srv.bots[pid])
+        && srv.rules.combatants.team[pid] == team
+        && srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
+        && player_name_symbol(srv.peer_name[pid], 0u64) != 0u8
+}
+
+fn rescue_pair(srv: MatchServer, a: u64, b: u64, team: u8) -> bool noalloc {
+    a != b
+        && (team == game_rules.TEAM_A_U8 || team == game_rules.TEAM_B_U8)
+        && rescue_human(srv, a, team)
+        && rescue_human(srv, b, team)
+        && float.le(
+            math3d.vec3.length_squared(math3d.vec3.sub(bot_position(srv, a), bot_position(srv, b))),
+            ROSE_NEARBY_M * ROSE_NEARBY_M,
+        )
+}
+
+fn rescue_visible(srv: MatchServer, pid: u64, other: u16) -> bool noalloc {
+    !srv.use_fow
+        || (
+            netcode.fow.vis_get(srv.fow_engine.matrix, int.truncate(pid), other)
+                && netcode.fow.vis_get(srv.fow_engine.matrix, other, int.truncate(pid))
+        )
+}
+
+fn rescue_note_current(srv: MatchServer, pid: u64, note: RescueNote) -> bool noalloc {
+    let b: u64 = int.widen(note.other)
+    !wave_ended(srv)
+        && int.wrapping_sub(srv.server_tick, note.tick) < RESCUE_NOTE_S * srv.tick_hz
+        && rescue_pair(srv, pid, b, note.team)
+        && srv.peer_session[pid] == note.session
+        && srv.peer_session[b] == note.other_session
+        && srv.rules.combatants.life_sequence[pid] == note.life
+        && srv.rules.combatants.life_sequence[b] == note.other_life
+}
+
+fn rescue_note(srv: MatchServer, pid: u64, other: u64, kind: u8) -> RescueNote noalloc {
+    RescueNote(
+        kind: kind,
+        other: int.truncate(other),
+        team: srv.rules.combatants.team[pid],
+        tick: srv.server_tick,
+        session: srv.peer_session[pid],
+        other_session: srv.peer_session[other],
+        life: srv.rules.combatants.life_sequence[pid],
+        other_life: srv.rules.combatants.life_sequence[other],
+        sent: false,
+    )
+}
+
+fn offer_rescue_thanks(mut srv: MatchServer, pid: u64, actor: u64, bell: bool) noalloc {
+    if pid >= SERVER_MAX_PLAYERS {
+        return
+    }
+    let team = srv.rules.combatants.team[pid]
+    let mut helper = actor
+    let mut kind = if bell {
+        RESCUE_BELL
+    } else {
+        RESCUE_MEDIC
+    }
+    if bell {
+        let drag = view srv.wave[0].rescue
+        let d: u64 = int.widen(drag.partner[pid])
+        if d != actor
+            && d < SERVER_MAX_PLAYERS
+            && drag.carrier[d]
+            && int.widen(drag.partner[d]) == pid
+            && rescue_current(srv, drag, d)
+            && rescue_current(srv, drag, pid)
+            && rescue_pair(srv, pid, d, team) {
+            helper = d
+            kind = RESCUE_DRAG
+        }
+    }
+    if rescue_pair(srv, pid, helper, team) {
+        let note = rescue_note(srv, pid, helper, kind)
+        srv.rose[0].rescue_notes[pid] = Some(note)
+    }
+}
+
+// rally_at_bell emits its exact batch of revives immediately before the capture.
+// A count by itself or a partial/mixed batch cannot attribute a rescue.
+fn offer_bell_thanks(mut srv: MatchServer, capture: game_rules.CombatEvent, age: u64, count: u64) {
+    let n: u64 = int.widen(capture.target_id)
+    if n == 0u64
+        || age + n >= count
+        || capture.weapon_or_flag_id != game_rules.LAST_CALL_FLAG
+        || capture.tick != srv.rules.tick {
+        return
+    }
+    let mut previous = SERVER_MAX_PLAYERS
+    for k in 1u64 ..= n {
+        let Some(ev) = game_rules.event_ring_latest(srv.rules.events, age + k) else {
+            return
+        }
+        let pid: u64 = int.widen(ev.target_id)
+        if ev.kind != game_rules.EvRevive
+            || ev.actor_id != capture.actor_id
+            || ev.tick != capture.tick
+            || ev.team != capture.team
+            || pid >= previous {
+            return
+        }
+        previous = pid
+    }
+    for k in 1u64 ..= n {
+        let Some(ev) = game_rules.event_ring_latest(srv.rules.events, age + k) else {
+            return
+        }
+        offer_rescue_thanks(mut srv, int.widen(ev.target_id), int.widen(ev.actor_id), true)
+    }
+}
+
+fn publish_rescue_note(mut srv: MatchServer, pid: u64, now_ns: u64) noalloc {
+    let Some(note) = srv.rose[0].rescue_notes[pid] else {
+        return
+    }
+    let valid = rescue_note_current(srv, pid, note)
+    // Downed viewers can be absent from FoW until the slice after their rescue.
+    // Wait inside the original four seconds. Never republish after losing sight.
+    let current = valid && rescue_visible(srv, pid, note.other)
+    if valid && !current && !note.sent {
+        return
+    }
+    if current
+        && (note.sent || (note.kind != RESCUE_THANKS && now_ns < srv.rose[0].ready_ns[pid])) {
+        return
+    }
+    if !current && !note.sent {
+        srv.rose[0].rescue_notes[pid] = None
+        return
+    }
+    let mut ev = player_name_event(
+        int.truncate(note.tick),
+        note.other,
+        if current {
+            srv.peer_name[int.widen(note.other)]
+        } else {
+            NO_NAME
+        },
+    )
+    ev.kind = if current {
+        note.kind
+    } else {
+        RESCUE_CLEAR
+    }
+    if queue_ch0_to_peer(mut srv, pid, ev, 0u8) {
+        if current {
+            let mut shown = note
+            shown.sent = true
+            srv.rose[0].rescue_notes[pid] = Some(shown)
+        } else {
+            srv.rose[0].rescue_notes[pid] = None
+        }
+    }
+}
+
+fn acknowledge_rescue(
+    srv: MatchServer,
+    mut board: RoseTaskBoard,
+    slot: u64,
+    mark: WaveMark,
+) -> bool noalloc {
+    let Some(note) = board.rescue_notes[slot] else {
+        return false
+    }
+    let helper: u64 = int.widen(note.other)
+    if !note.sent
+        || note.kind == RESCUE_THANKS
+        || !rescue_note_current(srv, slot, note)
+        || !rescue_visible(srv, slot, note.other)
+        || mark != rescue_reply_mark(RescueReply(helper: note.other, tick: note.tick)) {
+        return false
+    }
+    board.rescue_notes[slot] = None
+    board.rescue_notes[helper] = Some(rescue_note(srv, helper, slot, RESCUE_THANKS))
+    true
 }
 
 fn rose_member(srv: MatchServer, pid: u64, sid: u64, team: u8) -> bool noalloc {
@@ -422,7 +652,11 @@ pub fn submit_rose_mark(
                 )
             }
         },
-        Thanks => {},
+        Thanks => {
+            if mark.target != MARK_TARGET_NONE && !acknowledge_rescue(srv, mut board, slot, mark) {
+                return RoseInvalidTarget
+            }
+        },
     }
 
     // Coalesce: release any previous bot reservation owned by this sender's older intent.
@@ -467,7 +701,9 @@ pub fn submit_rose_mark(
         param_a: decimetres_u16(anchor.x) | (decimetres_u16(anchor.z) << 16u32),
         param_b: decimetres_u16(anchor.y),
     )
-    queue_rose_cues(mut srv, mut board.requests[slot], ev)
+    if kind != game_rules.Thanks || mark.target == MARK_TARGET_NONE {
+        queue_rose_cues(mut srv, mut board.requests[slot], ev)
+    }
     RoseAccepted(seq)
 }
 
@@ -833,6 +1069,18 @@ fn prune_rose_cues(mut srv: MatchServer, board: RoseTaskBoard, pid: u64) noalloc
     let mut kept = 0u64
     for i in 0u64 .. int.widen(srv.peers[pid].ch0_count) {
         let ev = srv.peers[pid].ch0_queue[i]
+        if ev.kind >= RESCUE_MEDIC && ev.kind <= RESCUE_THANKS {
+            let Some(note) = board.rescue_notes[pid] else {
+                continue
+            }
+            if ev.kind != note.kind
+                || ev.seq != int.truncate(note.tick)
+                || (ev.actor_id & 255u16) != note.other
+                || !rescue_note_current(srv, pid, note)
+                || !rescue_visible(srv, pid, note.other) {
+                continue
+            }
+        }
         if ev.kind == CH0_EV_SQUAD_MARK
             && option.is_some(decode_wave_rose_event(ev.flags, ev.target_id))
             && !rose_cue_current(srv, board, pid, ev) {
