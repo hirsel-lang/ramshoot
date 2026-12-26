@@ -1,0 +1,323 @@
+fn bell_step(mut core: MatchCore) -> CoreTickOutput {
+    let ns = (int.widen(core.srv.server_tick) + 1u64) * core.srv.tick_dt_ns
+    let _ = match_core_step_fow(mut core, ns / 1000000u64)
+    let out = match_core_step_tick(mut core, ns)
+    let status = match_status(core.srv)
+    assert(out.report.bound_zero_ok && out.report.max_datagram_bytes <= SERVER_MAX_DATAGRAM_BYTES)
+    assert(list.len(out.packets) == int.widen(status.humans))
+    assert(core.srv.rules.tick == status.tick && core.srv.battlefield.tick == status.tick)
+    take out
+}
+
+type BellFrame {
+    sync: netcode.types.ControlEvent,
+    ring: Option[netcode.types.ControlEvent],
+    rescue: Option[netcode.types.ControlEvent],
+    vote: Option[game_rules.VoteState],
+}
+
+fn bell_frame(
+    srv: MatchServer,
+    out: CoreTickOutput,
+    mut client: netcode.transport.NetClient,
+) -> BellFrame {
+    let peer = srv.peers[int.widen(client.client_id)].peer_addr
+    for packet in out.packets {
+        if packet.to != peer {
+            continue
+        }
+        let hdr = result.unwrap(netcode.wire.read_outer_header(packet.data))
+        assert(hdr.pkt_type == netcode.types.PKT_SNAPSHOT && hdr.conn_id == client.conn_id)
+        let mut plain: Bytes = list.new()
+        list.append(
+            mut plain,
+            list.slice(packet.data, netcode.types.OUTER_HEADER_BYTES, list.len(packet.data)),
+        )
+        let wave = option.unwrap(take_snapshot_wave(mut plain))
+        let (
+            body,
+            _,
+            _,
+        ) = option.unwrap(read_snapshot_aim(plain, srv.match_epoch, client.client_id))
+        list.truncate(mut plain, body)
+        let now = (int.widen(srv.server_tick) : u64) * srv.tick_dt_ns
+        let (
+            snap,
+            _,
+        ) = result
+            .unwrap(netcode.transport.client_handle_snapshot_payload(
+            mut client,
+            hdr.pkt_seq,
+            now,
+            plain,
+            no_reconcile,
+        ))
+        assert(snap.server_tick == srv.server_tick)
+        let mut sync: Option[netcode.types.ControlEvent] = None
+        let mut ring: Option[netcode.types.ControlEvent] = None
+        let mut rescue: Option[netcode.types.ControlEvent] = None
+        while let Some(ev) = netcode.transport.client_next_control_event(mut client) {
+            if ev.kind == CH0_EV_CONQUEST_SYNC {
+                assert(
+                    ev.flags & 7u8 == game_rules.LAST_CALL_FLAG && ev.param_b == snap.server_tick,
+                )
+                assert(option.is_none(sync))
+                sync = Some(ev)
+            } else if ev.kind == CH0_EV_FLAG_CAPTURED {
+                assert(option.is_none(ring))
+                ring = Some(ev)
+            } else if ev.kind == CH0_EV_REVIVE {
+                rescue = Some(ev)
+            }
+        }
+        return BellFrame(sync: option.unwrap(sync), ring, rescue, vote: wave.vote)
+    }
+    fail("no bridge snapshot")
+}
+
+// Follow the gaps between the warehouses and freight, then take the central ramp on foot.
+fn run_to_bell(mut core: MatchCore, pid: u64) -> Result[(), String] {
+    let c = core.srv.rules.conquest.points[2]
+    let route = [
+        (c.px, core.srv.peer_chars[pid].position.z),
+        (c.px, 32.0f32),
+        (59.5f32, 32.0f32),
+        (59.5f32, 38.0f32),
+        (c.px, 38.0f32),
+        (c.px, c.pz - c.radius + 1.5f32),
+    ]
+    let start = core.srv.server_tick
+    for (x, z) in route {
+        loop {
+            let p = core.srv.peer_chars[pid].position
+            let dx = x - p.x
+            let dz = z - p.z
+            let d = float.sqrt(dx * dx + dz * dz)
+            if float.le(d, 0.2f32) {
+                break
+            }
+            if core.srv.server_tick - start >= 20u32 * core.srv.tick_hz {
+                return Error("bridge route blocked at \(f32_to_mm(p.x)), \(f32_to_mm(p.z)) mm")
+            }
+            let mut cmd = netcode.types.empty_input_cmd(0u32)
+            cmd.yaw_q16 = rad_to_u16_angle(physics.math.b3_atan2(dz, dx))
+            cmd.move_y = bot_axis(d)
+            if float.gt(d, 1.0f32) {
+                cmd.buttons = netcode.types.BTN_SPRINT
+            }
+            let (bundle, aim) = bot_input_packet(core.srv, pid, cmd, 0u32)
+            assert(deliver_input(mut core.srv, pid, bundle, aim))
+            let _ = bell_step(mut core)
+        }
+    }
+    let idle = netcode.types.empty_input_cmd(0u32)
+    let (bundle, aim) = bot_input_packet(core.srv, pid, idle, 0u32)
+    assert(deliver_input(mut core.srv, pid, bundle, aim))
+    let _ = bell_step(mut core)
+    require(core.srv.rules.conquest.points[2].team_a_count == 1u16, "missed the circle")
+}
+
+fn bell_round(hz: u32) -> Result[(), String] {
+    let mut cfg = default_test_server_cfg(14277u64, 77u64, true)
+    cfg.spec = game_rules.last_call_spec(cfg.spec.seed)
+    cfg.tick_hz = hz
+    let mut core = match_core_open(cfg, 0u64)
+    assert(core.srv.battlefield.slot_count == 0u32 && core.srv.map.layout.spec == cfg.spec)
+    assert(float.eq(core.srv.rules.conquest.points[2].radius, 5.0f32))
+    let _ = bell_step(mut core)
+    assert(match_core_fill_bots(mut core, 2u16))
+    let _ = bell_step(mut core)
+    let select = CONNECT_DEPLOY_SELECT | game_rules.CLASS_ASSAULT
+    let a = match_core_admit_local(
+        mut core,
+        net.localhost(41001u16),
+        1u64,
+        game_rules.TEAM_A_U8,
+        select,
+        "Moss",
+        0u64,
+    )
+    let b = match_core_admit_local(
+        mut core,
+        net.localhost(41002u16),
+        2u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT,
+        "Fern",
+        0u64,
+    )
+    assert(a.accepted && b.accepted && a.spec == cfg.spec && b.spec == cfg.spec)
+    let leader: u64 = int.widen(a.client_id)
+    let enemy: u64 = int.widen(b.client_id)
+    let mut first = netcode.transport.new_net_client(
+        ramshoot_net_config(hz),
+        a.client_id,
+        a.conn_id,
+    )
+    for _ in 0u32 .. hz {
+        let _ = bell_step(mut core)
+    }
+    let waiting = bell_step(mut core)
+    assert(bell_frame(core.srv, waiting, mut first).sync.param_a >> 16u32 == 180u32)
+    assert(!first.baselines.entities[enemy].in_scope)
+    assert(core.srv.rules.conquest.round_ticks_remaining == 180u32 * hz)
+    assert(match_core_fill_bots(mut core, 0u16))
+    assert(squad_redeploy(mut core.srv, leader, SPAWN_HQ, 0u16) == LOADOUT_ACCEPTED)
+    assert(float.lt(core.srv.peer_chars[leader].position.z, core.srv.peer_chars[enemy].position.z))
+    let start = core.srv.server_tick
+    run_to_bell(mut core, leader)?
+    let mate = match_core_admit_local(
+        mut core,
+        net.localhost(41003u16),
+        3u64,
+        a.team,
+        select,
+        "Ash",
+        0u64,
+    )
+    assert(mate.accepted && mate.team == a.team)
+    let ally: u64 = int.widen(mate.client_id)
+    let mut late = netcode.transport.new_net_client(
+        ramshoot_net_config(hz),
+        mate.client_id,
+        mate.conn_id,
+    )
+    assert(
+        squad_redeploy(mut core.srv, ally, SPAWN_SQUAD_VEHICLE, 0u16)
+            == LOADOUT_VEHICLE_UNAVAILABLE,
+    )
+    assert(squad_redeploy(mut core.srv, ally, SPAWN_SQUAD_LEADER, 0u16) == LOADOUT_ACCEPTED)
+    let joining = bell_step(mut core)
+    let progress = bell_frame(core.srv, joining, mut late).sync
+    let elapsed = core.srv.server_tick - start
+    assert(progress.param_a >> 16u32 == 180u32 - elapsed / hz && progress.param_a & 65535u32 > 0u32)
+    assert(core.srv.rules.conquest.points[2].team_a_count == 2u16)
+    let take_ticks = option.unwrap(core.srv.rules.conquest.last_call).take_ticks
+    let due = core.srv.server_tick + 3u32 * hz - take_ticks
+    for _ in core.srv.server_tick .. due - 2u32 {
+        let _ = bell_step(mut core)
+    }
+    let here = core.srv.peer_chars[ally].position
+    let range = math3d.vec3.length(math3d.vec3.sub(core.srv.peer_chars[enemy].position, here))
+    for _ in 0u64 .. 10u64 {
+        let _ = game_rules.apply_damage(
+            mut core.srv.rules,
+            b.client_id,
+            mate.client_id,
+            game_rules.WPN_ASSAULT_RIFLE,
+            range,
+            game_rules.HitTorso,
+        )
+    }
+    let _ = bell_step(mut core)
+    assert(core.srv.rules.combatants.life_state[ally] == game_rules.LIFE_DOWNED)
+    assert(core.srv.rules.conquest.points[2].owner == game_rules.TeamNone)
+    for seq in 1u16 ..= 8u16 {
+        let ev = player_name_event(seq, a.client_id, core.srv.peer_name[leader])
+        assert(queue_ch0_to_active_peers(mut core.srv, ev, 0u8) == 3u32)
+    }
+    let capture = bell_step(mut core)
+    let own = bell_frame(core.srv, capture, mut first)
+    let aided = bell_frame(core.srv, capture, mut late)
+    assert(!netcode.fow.vis_get(core.srv.fow_engine.matrix, a.client_id, b.client_id))
+    assert(!first.baselines.entities[enemy].in_scope)
+    for frame in [own, aided] {
+        let ring = option.unwrap(frame.ring)
+        assert(ring.actor_id == a.client_id && ring.target_id == 1u16)
+        assert(ring.param_a == 2u32 && ring.param_b == due && ring.flags == a.team)
+        assert(
+            (frame.sync.flags >> 3u8) & 3u8 == a.team && frame.sync.param_a & 65535u32 == 25600u32,
+        )
+        assert(frame.sync.actor_id == 60u16 && frame.sync.target_id == 60u16)
+    }
+    let rescue = option.unwrap(aided.rescue)
+    assert(rescue.actor_id == a.client_id && rescue.target_id == mate.client_id)
+    assert(core.srv.rules.combatants.revives[leader] == 1u32)
+    assert(core.srv.rules.combatants.captures[leader] == 1u32)
+    assert(core.srv.rules.combatants.captures[ally] == 0u32)
+    assert(core.srv.rules.combatants.hp[ally] == game_rules.REVIVE_HP)
+    assert(float.lt(
+        math3d.vec3.length(math3d.vec3.sub(here, core.srv.peer_chars[ally].position)),
+        0.1f32,
+    ))
+    game_rules.finalize_death(mut core.srv.rules, ally)
+    assert(core.srv.rules.combatants.kills[enemy] == 0u32)
+    assert(squad_redeploy(mut core.srv, ally, SPAWN_FLAG, 2u16) == LOADOUT_FLAG_NOT_OWNED)
+    assert(squad_redeploy(mut core.srv, ally, SPAWN_HQ, 0u16) == LOADOUT_ACCEPTED)
+    let mut remaining = 60u32 * hz
+    let mut final_b = 0u16
+    if hz == 120u32 {
+        let c = core.srv.rules.conquest.points[2]
+        game_rules.set_player_position(mut core.srv.rules, enemy, c.px, c.py, c.pz)
+        core.srv.rules.conquest.round_ticks_remaining = 1u32
+        let horn = bell_step(mut core)
+        let contested = bell_frame(core.srv, horn, mut late)
+        assert(contested.sync.flags & 32u8 != 0u8 && contested.sync.param_a >> 16u32 == 0x800fu32)
+        assert(option.is_none(contested.ring))
+        game_rules.finalize_death(mut core.srv.rules, enemy)
+        assert(squad_redeploy(mut core.srv, enemy, SPAWN_HQ, 0u16) == LOADOUT_ACCEPTED)
+        remaining = 15u32 * hz
+        final_b = 45u16
+    }
+    for t in 1u32 .. remaining {
+        let step = bell_step(mut core)
+        if t == hz || t == remaining - 1u32 {
+            let update = bell_frame(core.srv, step, mut late)
+            assert(
+                update.sync.actor_id == 60u16
+                    && update.sync.target_id == 60u16 - int.narrow(t / hz),
+            )
+            assert(option.is_none(update.ring) && option.is_none(update.vote))
+            if hz == 120u32 {
+                assert(update.sync.param_a >> 16u32 == (0x8000u32 | (15u32 - t / hz)))
+            }
+        }
+    }
+    assert(!match_status(core.srv).ended)
+    // Cross the crowded-room sync threshold on the last tick, with admission events pending.
+    for port in 41004u16 ..= 41018u16 {
+        let spectator = match_core_admit_local(
+            mut core,
+            net.localhost(port),
+            int.widen(port),
+            game_rules.TEAM_NONE_U8,
+            select,
+            "Birch",
+            0u64,
+        )
+        assert(spectator.accepted)
+    }
+    let end = bell_step(mut core)
+    let result_frame = bell_frame(core.srv, end, mut late)
+    assert(result_frame.sync.param_a >> 16u32 == 0u32)
+    assert(result_frame.sync.actor_id == 60u16 && result_frame.sync.target_id == final_b)
+    let vote = option.unwrap(result_frame.vote)
+    let lock = option.unwrap(match_status(core.srv).ballot)
+    assert(vote.round_id == lock.round_id && vote.cards[0].spec == lock.fallback_card0)
+    assert(lock.winner_spec == game_rules.last_call_spec(lock.winner_spec.seed))
+    assert(lock.winner_spec.seed != cfg.spec.seed && !lock.locked)
+    assert(core.srv.round[0].awards.frozen && core.srv.round[0].awards.winner_team == a.team)
+    let deaths = core.srv.rules.total_deaths
+    assert(release_peer_state(mut core.srv, enemy))
+    let repeat = bell_step(mut core)
+    let final_sync = bell_frame(core.srv, repeat, mut first).sync
+    assert(final_sync.param_a >> 16u32 == 0u32 && final_sync.target_id == final_b)
+    assert(core.srv.rules.total_deaths == deaths && match_status(core.srv).ended)
+    Ok(())
+}
+
+@test
+fn law_last_call_server_bridge_to_ballot() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        bell_round(hz)?
+        let mut cfg = default_test_server_cfg(14278u64, 77u64, false)
+        cfg.tick_hz = hz
+        let mut classic = match_core_open(cfg, 0u64)
+        assert(classic.srv.battlefield.slot_count > 0u32)
+        assert(option.is_none(classic.srv.rules.conquest.last_call))
+        let t = classic.srv.rules.conquest.round_ticks_remaining
+        let _ = bell_step(mut classic)
+        assert(classic.srv.rules.conquest.round_ticks_remaining == t - 1u32)
+    }
+    Ok(())
+}

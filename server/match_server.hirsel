@@ -521,6 +521,9 @@ fn build_match(
     rules.conquest = conquest_map.init_match_from_layout(map.layout, hz)
     if cfg.spec.mode == game_rules.MODE_BREAKTHROUGH {
         game_rules.start_breakthrough(mut rules.conquest)
+    } else if cfg.spec.mode == game_rules.MODE_LAST_CALL {
+        game_rules.start_last_call(mut rules.conquest)
+        rules.conquest.phase = game_rules.Warmup
     }
     rules.friendly_fire = cfg.friendly_fire
     // Clear pre-populated dummy squads and mark all 254 combatant slots inactive until JoinTicket.
@@ -530,10 +533,14 @@ fn build_match(
         rules.combatants.respawn_cooldown_ticks[i] = 0u16
         rules.combatants.squad_id[i] = game_rules.UNASSIGNED_SQUAD
     }
-    // Initialize Box3D battlefield with all 6 `SWISS WORKS` (`A3`) + `RIVET FIELD` vehicle pads!
     let mut battlefield = vehicles.new_battlefield()
     let mut vehicle_pad: Inline[u8, 8] = [NO_PAD; 8]
-    for pi in 0u64 .. conquest_map.VEHICLE_PAD_COUNT {
+    let pads = if cfg.spec.mode == game_rules.MODE_LAST_CALL {
+        0u64
+    } else {
+        conquest_map.VEHICLE_PAD_COUNT
+    }
+    for pi in 0u64 .. pads {
         // Conquest map law 1 keeps every pad clear, so no pad is refused; a refused pad would
         // stay empty rather than start a hull inside another.
         if let Some(
@@ -1180,9 +1187,15 @@ fn hq_spawn(srv: MatchServer, team: u8, first: u64) -> Option[math3d.Vec3] {
         }
         return None
     }
+    // Consecutive slots alternate banks. Give each pair the same mirrored starting pad.
+    let pad = if srv.spec.mode == game_rules.MODE_LAST_CALL {
+        first / 2u64
+    } else {
+        first
+    }
     for depth in 0i32 ..= conquest_map.GROUND_TOP_Y - 1i32 {
         for offset in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
-            let i = (first + offset) % conquest_map.HQ_SPAWNS_PER_TEAM
+            let i = (pad + offset) % conquest_map.HQ_SPAWNS_PER_TEAM
             let mut p = if team == game_rules.TEAM_A_U8 {
                 srv.map.layout.team_a_spawns[i].pos
             } else {
@@ -1197,9 +1210,26 @@ fn hq_spawn(srv: MatchServer, team: u8, first: u64) -> Option[math3d.Vec3] {
     None
 }
 
+// The fog engine starts fully visible and skips inactive pairs. A new life must not inherit
+// that default or a previous sighting while waiting for its first visibility slice.
+fn reset_bridge_visibility(mut srv: MatchServer, slot: u64) noalloc {
+    if !srv.use_fow || srv.spec.mode != game_rules.MODE_LAST_CALL {
+        return
+    }
+    let id: u16 = int.truncate(slot)
+    for other in 0u64 .. SERVER_MAX_PLAYERS {
+        let ally = srv.rules.combatants.team[slot] == srv.rules.combatants.team[other]
+        netcode.fow.vis_set(mut srv.fow_engine.matrix, id, int.truncate(other), ally)
+        netcode.fow.vis_set(mut srv.fow_engine.matrix, int.truncate(other), id, ally)
+        srv.fow_engine.has_ever_vis[slot * SERVER_MAX_ENTITIES + other] = 0u8
+        srv.fow_engine.has_ever_vis[other * SERVER_MAX_ENTITIES + slot] = 0u8
+    }
+}
+
 // Stands `slot` still on a free pad of `team_u8`'s HQ, facing the field. No free pad means the
 // map itself is broken: the soldier stays dead rather than in mid-air.
 fn stand_at_hq(mut srv: MatchServer, slot: u64, team_u8: u8) {
+    reset_bridge_visibility(mut srv, slot)
     let supported = hq_spawn(srv, team_u8, slot)
     let pos = option.unwrap_or(supported, srv.map.layout.team_a_spawns[0].pos)
     srv.rules.combatants.px[slot] = pos.x
@@ -1902,7 +1932,14 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits
 // Returns false when a sharded match must also forward `Remove` to its owning shard Unit.
 fn release_peer_state(mut srv: MatchServer, slot: u64) -> bool {
     let id: u16 = int.truncate(slot)
-    let _ = game_rules.finalize_death_with_cause(mut srv.rules, slot, game_rules.DeathDisconnect)
+    if srv.spec.mode != game_rules.MODE_LAST_CALL
+        || game_rules.conquest_is_live(srv.rules.conquest) {
+        let _ = game_rules.finalize_death_with_cause(
+            mut srv.rules,
+            slot,
+            game_rules.DeathDisconnect,
+        )
+    }
     let _ = vehicles.exit_seat(mut srv.battlefield, id)
     vehicles.clear_shooter_bullets(mut srv.bullets, id)
     vehicles.clear_owner_rounds(mut srv.rounds, id)
@@ -2042,6 +2079,9 @@ fn beside_leader_spawn(world: voxel.World, leader: math3d.Vec3) -> Option[math3d
 }
 
 fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
+    if srv.spec.mode == game_rules.MODE_LAST_CALL && wave_ended(srv) {
+        return LOADOUT_SPAWN_DENIED
+    }
     if !valid_primary_loadout(req.class_id, req.primary_weapon_id, req.optic_id) {
         return LOADOUT_INVALID
     }
@@ -2138,6 +2178,7 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     let _ = game_rules.spawn_player(mut srv.rules, slot, target)
     // `spawn_player` restores the target's nominal point; keep the supported column instead.
     game_rules.set_player_position(mut srv.rules, slot, pos.x, pos.y, pos.z)
+    reset_bridge_visibility(mut srv, slot)
     if req.spawn_kind == SPAWN_SQUAD_VEHICLE {
         if let Some((vslot, seat)) = squad_vehicle_seat(srv, slot, req.spawn_target_id) {
             let _ = vehicles.enter_seat(mut srv.battlefield, vslot, int.truncate(slot), seat)
@@ -3029,6 +3070,12 @@ fn mark_carve_sent(mut cursor: CarveCursor, seq: u32) noalloc {
     cursor.last_seq = seq
 }
 
+fn last_call_priority(ev: netcode.types.ControlEvent, pid: u64) -> bool noalloc {
+    ev.kind == CH0_EV_FLAG_CAPTURED
+        || ev.kind == CH0_EV_CONQUEST_SYNC
+        || (ev.kind == CH0_EV_REVIVE && int.widen(ev.target_id) == pid)
+}
+
 fn queue_ch0_to_peer(
     mut srv: MatchServer,
     pid: u64,
@@ -3038,7 +3085,23 @@ fn queue_ch0_to_peer(
     if pid >= SERVER_MAX_PLAYERS || !srv.peers[pid].active {
         return false
     }
-    if srv.peers[pid].ch0_count + reserve_slots >= 8u8 {
+    let count = srv.peers[pid].ch0_count
+    if count + reserve_slots >= 8u8 {
+        if srv.spec.mode != game_rules.MODE_LAST_CALL || !last_call_priority(ev, pid) {
+            return false
+        }
+        // A single rally can fill the whole control queue before the capture is emitted.
+        // Keep the bell, the current status and this viewer's own rescue in the same budget.
+        let mut i: u64 = int.widen(count)
+        while i > 0u64 {
+            i -= 1u64
+            let old = srv.peers[pid].ch0_queue[i]
+            if (old.kind == ev.kind && ev.kind == CH0_EV_CONQUEST_SYNC)
+                || !last_call_priority(old, pid) {
+                srv.peers[pid].ch0_queue[i] = ev
+                return true
+            }
+        }
         return false
     }
     let index: u64 = int.widen(srv.peers[pid].ch0_count)
@@ -5143,7 +5206,41 @@ fn next_plume_update(mut srv: MatchServer) -> Option[PlumeUpdate] noalloc {
     Some(update)
 }
 
+// A human deployment starts the clock. Direct-spawn peers signal readiness with their first
+// input. Once live, the match keeps running even when everyone is down.
+fn prepare_match_tick(mut srv: MatchServer) {
+    if srv.spec.mode == game_rules.MODE_LAST_CALL {
+        if let Warmup = srv.rules.conquest.phase {
+            for pid in 0u64 .. SERVER_MAX_PLAYERS {
+                if srv.peers[pid].active
+                    && srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
+                    && (srv.peer_deploy_seq[pid] != 0u8 || srv.peers[pid].input_ring.has_received) {
+                    srv.rules.conquest.phase = game_rules.Live
+                    break
+                }
+            }
+        }
+        if !game_rules.conquest_is_live(srv.rules.conquest) {
+            // Shards still consume transport feedback with an empty set of capsule steps.
+            srv.movement = [None; 254]
+            srv.server_tick = int.wrapping_add(srv.server_tick, 1u32)
+            srv.rules.tick = srv.server_tick
+            srv.battlefield.tick = srv.server_tick
+            srv.tick_shots.count = 0u64
+            srv.peer_fired_this_tick = [false; 254]
+            srv.tick_carve_start = list.len(srv.carve_journal)
+            return
+        }
+    }
+    prepare_movement(mut srv)
+}
+
 fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
+    if srv.spec.mode == game_rules.MODE_LAST_CALL
+        && !game_rules.conquest_is_live(srv.rules.conquest) {
+        let refusals = srv.stats.carve_admission_refusals
+        return publish_gameplay(mut srv, sim_now_ns, false, 0u32, refusals)
+    }
     let tick = srv.server_tick
     settle_soldiers(mut srv)
     // 2. Step Box3D vehicles + rubble + sync seated occupant positions + record 262-slot PoseRing.
@@ -5253,7 +5350,6 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     // 4. Resolve Tank HE cannon shots + infantry explosive/ballistic shots against rewound PoseRing
     //    and `SWISS WORKS` voxels.
     let mut explosions_triggered: u32 = 0u32
-    let carve_start = srv.tick_carve_start
     let carve_refusal_start = srv.stats.carve_admission_refusals
     replay_deferred_explosions(mut srv)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
@@ -5412,10 +5508,31 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     let _ = step_placements(mut srv, mut placements[0], confirms[0])
     srv.placements = take placements
     srv.confirms = take confirms
-    let carves_emitted: u32 = int.truncate(list.len(srv.carve_journal) - carve_start)
+    publish_gameplay(mut srv, sim_now_ns, occupied, explosions_triggered, carve_refusal_start)
+}
+
+fn last_call_clock(c: game_rules.ConquestState) -> u32 noalloc {
+    match c.phase {
+        Ended(_) => 0u32,
+        Overtime(left) => 0x8000u32 | ((left + c.tick_hz - 1u32) / c.tick_hz),
+        _ => (c.round_ticks_remaining + c.tick_hz - 1u32) / c.tick_hz,
+    }
+}
+
+fn publish_gameplay(
+    mut srv: MatchServer,
+    sim_now_ns: u64,
+    occupied: bool,
+    explosions_triggered: u32,
+    carve_refusal_start: u64,
+) -> HotTickReport {
+    let tick = srv.server_tick
+    let carves_emitted: u32 = int.truncate(list.len(srv.carve_journal) - srv.tick_carve_start)
     srv.stats.carves_recorded = list.len(srv.carve_journal)
     // 6. Enqueue Ch 0 combat/flag events + Conquest ticket/flag progress + scoreboard deltas.
     let mut ch0_emitted: u32 = 0u32
+    let last_call = srv.spec.mode == game_rules.MODE_LAST_CALL
+    let mut rang = false
     if srv.rules.events.total_pushed > srv.last_event_total_pushed {
         let delta = srv.rules.events.total_pushed - srv.last_event_total_pushed
         let emit_n = order.min(delta, srv.rules.events.count)
@@ -5424,6 +5541,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             idx -= 1u64
             if let Some(cev) = game_rules.event_ring_latest(srv.rules.events, idx) {
                 let ctrl_ev = combat_event_to_control_event(cev)
+                rang = rang || ctrl_ev.kind == CH0_EV_FLAG_CAPTURED
                 if ctrl_ev.kind == CH0_EV_SQUAD_ORDER_DONE {
                     let _ = queue_ch0_to_peer(mut srv, int.widen(ctrl_ev.target_id), ctrl_ev, 0u8)
                 } else {
@@ -5469,11 +5587,17 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     } else {
         6u32
     }
+    let sync_now = last_call && (rang || wave_ended(srv))
     if srv.active_players > 0u16
-        && (tick % conquest_period) == 0u32
+        && (sync_now || (tick % conquest_period) == 0u32)
         && srv.rules.conquest.point_count > 0u8 {
-        let fid: u64 = int.widen(srv.conquest_sync_cursor % srv.rules.conquest.point_count)
-        srv.conquest_sync_cursor = (srv.conquest_sync_cursor + 1u8) % srv.rules.conquest.point_count
+        let fid: u64 = if last_call {
+            int.widen(game_rules.LAST_CALL_FLAG)
+        } else {
+            let current = srv.conquest_sync_cursor % srv.rules.conquest.point_count
+            srv.conquest_sync_cursor = (current + 1u8) % srv.rules.conquest.point_count
+            int.widen(current)
+        }
         let pt = srv.rules.conquest.points[fid]
         let owner_u8 = game_rules.team_to_u8(pt.owner)
         let cap_team = if pt.team_a_count > pt.team_b_count {
@@ -5521,7 +5645,9 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         let prog_u32: u32 = int.widen(prog_u16)
         // Breakthrough never has overtime. Send its monotonic sector revision
         // and remaining seconds with every point so late join is self-contained.
-        let clock = if let Some(state) = srv.rules.conquest.breakthrough {
+        let clock = if last_call {
+            last_call_clock(srv.rules.conquest)
+        } else if let Some(state) = srv.rules.conquest.breakthrough {
             let seconds = (srv.rules.conquest.round_ticks_remaining + srv.tick_hz - 1u32)
                 / srv.tick_hz
             state.sector_revision | (seconds << 2u32)
@@ -5538,7 +5664,12 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             param_a: prog_u32 | (clock << 16u32),
             param_b: tick,
         )
-        if queue_ch0_to_active_peers(mut srv, cq_ev, 2u8) > 0u32 {
+        let reserve = if last_call {
+            0u8
+        } else {
+            2u8
+        }
+        if queue_ch0_to_active_peers(mut srv, cq_ev, reserve) > 0u32 {
             ch0_emitted += 1u32
             srv.stats.ch0_events_broadcast += 1u64
         }
@@ -5661,8 +5792,9 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             squad: srv.rules.combatants.squad_id[i],
             vehicle_id: vid,
             active: true,
-            fired_or_damaged: srv.peer_fired_this_tick[i]
-                || srv.rules.combatants.in_combat_ticks[i] > 0u16,
+            // Netcode's combat priority flag also bypasses fog of war.
+            fired_or_damaged: !(last_call && srv.use_fow)
+                && (srv.peer_fired_this_tick[i] || srv.rules.combatants.in_combat_ticks[i] > 0u16),
             vehicle_changed: veh_changed,
         )
         let hp_u8: u8 = if srv.rules.combatants.hp[i] < 0i32 {
@@ -6139,7 +6271,7 @@ fn empty_hot_tick_report(srv: MatchServer) -> HotTickReport noalloc {
 
 // One unsharded simulation step: commands are consumed, capsules move, gameplay resolves.
 fn simulate_movement(mut srv: MatchServer) {
-    prepare_movement(mut srv)
+    prepare_match_tick(mut srv)
     let gravity = soldier_gravity()
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         if let Some(step) = srv.movement[pid] {
@@ -6260,7 +6392,7 @@ fn step_shard_movement(
     mut last_shard: Option[u64],
 ) -> bool waits {
     let prepared = bound bytes 0 {
-        prepare_movement(mut srv)
+        prepare_match_tick(mut srv)
     }
     if let Error(_) = prepared {
         return false
