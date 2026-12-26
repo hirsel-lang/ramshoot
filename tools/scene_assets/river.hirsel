@@ -1,0 +1,374 @@
+type RiverView {
+    frame: V,
+    pixel: V,
+    relative: V,
+    world: V,
+    from_eye: V,
+    light: V,
+    shadow: V
+}
+
+fn river_view(mut p: P) -> RiverView {
+    let camera = shader.push(0, mut p)
+    let frame = shader.push(1, mut p)
+    let pixel = shader.input(Position, shader.F4, mut p)
+    let relative = shader.input(Smooth(0), shader.F3, mut p)
+    let origin = shader.read_vector(frame, shader.uint(16, mut p), shader.F3, mut p)
+    let eye = shader.read_vector(camera, shader.uint(60, mut p), shader.F3, mut p)
+    RiverView(
+        frame,
+        pixel: shader.swizzle2(pixel, 0, 1, mut p),
+        relative,
+        world: add(relative, origin, mut p),
+        from_eye: sub(relative, eye, mut p),
+        light: shader.read_vector(frame, shader.uint(20, mut p), shader.F3, mut p),
+        shadow: shader.load(frame, shader.uint(32, mut p), mut p),
+    )
+}
+
+fn river_finish(scene: RiverView, color: V, alpha: V, mut p: P) {
+    let fogged = apply_aerial_fog(color, scene.from_eye, scene.frame, mut p)
+    let linear = finish_opaque_srgb(fogged, scene.pixel, mut p)
+    shader.output(Color, shader.with_w(linear, alpha, mut p), mut p)
+}
+
+fn river_smooth(lo: f32, hi: f32, x: V, mut p: P) -> V {
+    shader.ternary(Smoothstep, f(lo, mut p), f(hi, mut p), x, mut p)
+}
+
+fn river_schlick(cosine: V, base: f32, mut p: P) -> V {
+    let edge = sub(f(1.0, mut p), shader.saturate(cosine, mut p), mut p)
+    let square = mul(edge, edge, mut p)
+    let fifth = mul(mul(square, square, mut p), edge, mut p)
+    add(f(base, mut p), times(fifth, 1.0 - base, mut p), mut p)
+}
+
+fn river_sky(to_eye: V, normal: V, frame: V, mut p: P) -> V {
+    let ray = shader.binary(Reflect, shader.unary(Neg, to_eye, mut p), normal, mut p)
+    let y = shader.binary(Max, shader.lane(ray, 1, mut p), f(0.02, mut p), mut p)
+    let above = shader.vec3(shader.lane(ray, 0, mut p), y, shader.lane(ray, 2, mut p), mut p)
+    eval_sky_gradient(above, frame, mut p)
+}
+
+fn river_gloss(normal: V, half_dir: V, power: f32, mut p: P) -> V {
+    let cosine = shader.saturate(shader.binary(Dot, normal, half_dir, mut p), mut p)
+    shader.binary(Pow, cosine, f(power, mut p), mut p)
+}
+
+fn fs_glass() -> P {
+    let mut p = shader.program("fs_glass", Fragment, 8)
+    let scene = river_view(mut p)
+    let normal = shader.input(Flat(1), shader.F3, mut p)
+    let roof = shader.load(scene.frame, shader.uint(38, mut p), mut p)
+    let dist = shader.unary(Length, scene.from_eye, mut p)
+    let denom = shader.binary(Max, dist, f(0.0001, mut p), mut p)
+    let one = f(1.0, mut p)
+    let to_eye = shader.scale(
+        scene.from_eye,
+        shader.binary(Div, f(-1.0, mut p), denom, mut p),
+        mut p,
+    )
+    let facing = shader.unary(Abs, shader.binary(Dot, normal, to_eye, mut p), mut p)
+    let fresnel = river_schlick(facing, 0.04, mut p)
+    let through = sub(one, fresnel, mut p)
+    let alpha = sub(one, times(through, 0.72, mut p), mut p)
+
+    let lit = eval_sun_shadow(scene.shadow, scene.frame, scene.relative, normal, mut p)
+    let openness = eval_enclosure_openness(roof, scene.world, normal, mut p)
+    let sky = river_sky(to_eye, normal, scene.frame, mut p)
+    let light = sky_light(scene.frame, mut p)
+    let horizon = mul(sky_horizon_linear(mut p), light.tint, mut p)
+    let outside = shader.scale(sky, add(f(0.55, mut p), times(lit, 0.45, mut p), mut p), mut p)
+    let env = shader.mix(times(horizon, 0.16, mut p), outside, openness, mut p)
+
+    let diffuse = shader.saturate(shader.binary(Dot, normal, scene.light, mut p), mut p)
+    let direct = times(mul(lit, diffuse, mut p), 0.30, mut p)
+    let ambient = add(f(0.14, mut p), times(openness, 0.22, mut p), mut p)
+    let tint = lighting_srgb(158.0, 194.0, 204.0, mut p)
+    let haze = shader.scale(tint, add(ambient, direct, mut p), mut p)
+    let half_dir = shader.unary(Normalize, add(scene.light, to_eye, mut p), mut p)
+    let shine = river_gloss(normal, half_dir, 240.0, mut p)
+    let spec = shader.scale(light.color, times(mul(lit, shine, mut p), 0.9, mut p), mut p)
+
+    let body = shader.scale(haze, times(through, 0.28, mut p), mut p)
+    let reflected = add(shader.scale(env, fresnel, mut p), spec, mut p)
+    let premul = add(body, reflected, mut p)
+    let straight = shader.scale(premul, shader.binary(Div, one, alpha, mut p), mut p)
+    river_finish(scene, straight, alpha, mut p)
+    take p
+}
+
+fn river_wave(
+    xz: V,
+    t: V,
+    direction: V,
+    wavelength: f32,
+    amplitude: f32,
+    speed: f32,
+    footprint: Option[V],
+    mut p: P,
+) -> V {
+    let k = 6.2831853f32 / wavelength
+    let along = shader.binary(Dot, direction, xz, mut p)
+    let phase = times(sub(along, times(t, speed, mut p), mut p), k, mut p)
+    let slope = times(shader.unary(Cos, phase, mut p), amplitude * k, mut p)
+    let filtered = if let Some(width) = footprint {
+        let periods = shader.binary(Div, f(wavelength * 0.5, mut p), width, mut p)
+        let gain = shader.saturate(sub(periods, f(0.5, mut p), mut p), mut p)
+        mul(slope, gain, mut p)
+    } else {
+        slope
+    }
+    shader.scale(direction, filtered, mut p)
+}
+
+fn river_gradient(xz: V, t: V, footprint: Option[V], mut p: P) -> V {
+    let along = shader.vec2(f(1.0, mut p), f(0.25, mut p), mut p)
+    let across = shader.vec2(f(0.2, mut p), f(1.0, mut p), mut p)
+    let d1 = shader.unary(Normalize, along, mut p)
+    let d2 = shader.unary(Normalize, across, mut p)
+    let long = river_wave(xz, t, d1, 2.4, 0.024, 0.65, footprint, mut p)
+    let short = river_wave(xz, t, d2, 0.85, 0.010, 0.39, footprint, mut p)
+    add(long, short, mut p)
+}
+
+fn river_normal(slope: V, mut p: P) -> V {
+    let tilt = shader.unary(Neg, slope, mut p)
+    let x = shader.lane(tilt, 0, mut p)
+    let z = shader.lane(tilt, 1, mut p)
+    shader.unary(Normalize, shader.vec3(x, f(1.0, mut p), z, mut p), mut p)
+}
+
+fn river_facet_noise(x: V, z: V, upper: V, mut p: P) -> V {
+    let a = mul(x, shader.uint(0x9e3779b9, mut p), mut p)
+    let b = mul(z, shader.uint(0x85ebca6b, mut p), mut p)
+    let c = shader.ternary(
+        Choose,
+        upper,
+        shader.uint(0xc2b2ae35, mut p),
+        shader.uint(0, mut p),
+        mut p,
+    )
+    let h = shader.binary(Xor, shader.binary(Xor, a, b, mut p), c, mut p)
+    let h = shader.binary(Xor, h, shader.binary(Shr, h, shader.uint(16, mut p), mut p), mut p)
+    let h = mul(h, shader.uint(0x7feb352d, mut p), mut p)
+    let h = shader.binary(Xor, h, shader.binary(Shr, h, shader.uint(15, mut p), mut p), mut p)
+    let low = shader.cast(Float, shader.field(h, 0, 16, mut p), mut p)
+    sub(shader.binary(Div, low, f(32767.5, mut p), mut p), f(1.0, mut p), mut p)
+}
+
+fn river_facet_normal(xz: V, t: V, mut p: P) -> V {
+    let drift = shader.vec2(times(t, 0.20, mut p), times(t, 0.06, mut p), mut p)
+    let grid = times(sub(xz, drift, mut p), 16.0, mut p)
+    let cell = shader.unary(Floor, grid, mut p)
+    let indices = shader.bits(Uint, shader.cast(Sint, cell, mut p), mut p)
+    let x = shader.lane(indices, 0, mut p)
+    let z = shader.lane(indices, 1, mut p)
+    let parity = shader.field(shader.binary(Xor, x, z, mut p), 0, 1, mut p)
+    let flip = shader.binary(Ne, parity, shader.uint(0, mut p), mut p)
+    let uv = shader.unary(Fract, grid, mut p)
+    let u = shader.lane(uv, 0, mut p)
+    let one = f(1.0, mut p)
+    let diagonal = shader.ternary(Choose, flip, sub(one, u, mut p), u, mut p)
+    let upper = shader.binary(Gt, shader.lane(uv, 1, mut p), diagonal, mut p)
+    let third = f(1.0 / 3.0, mut p)
+    let two_thirds = f(2.0 / 3.0, mut p)
+    let cx = shader.ternary(Choose, upper, third, two_thirds, mut p)
+    let cz = shader.ternary(Choose, upper, two_thirds, third, mut p)
+    let center = shader.vec2(
+        shader.ternary(Choose, flip, sub(one, cx, mut p), cx, mut p),
+        cz,
+        mut p,
+    )
+    let sample = add(times(add(cell, center, mut p), 0.0625, mut p), drift, mut p)
+    let slope = river_gradient(sample, t, None, mut p)
+    let noise = river_facet_noise(x, z, upper, mut p)
+    let wave = shader.unary(Fract, times(noise, 19.17, mut p), mut p)
+    let capillary = shader.vec2(noise, sub(times(wave, 2.0, mut p), one, mut p), mut p)
+    river_normal(sub(slope, times(capillary, 0.45, mut p), mut p), mut p)
+}
+
+fn river_glint(xz: V, t: V, width: V, normal: V, half_dir: V, mut p: P) -> V {
+    let smooth = river_gloss(normal, half_dir, 96.0, mut p)
+    let result = shader.local(smooth, mut p)
+    let grid_width = times(width, 16.0, mut p)
+    shader.begin_if(shader.binary(Lt, grid_width, f(1.15, mut p), mut p), mut p)
+    let facet = river_gloss(river_facet_normal(xz, t, mut p), half_dir, 96.0, mut p)
+    let fade = river_smooth(0.35, 1.15, grid_width, mut p)
+    shader.set(result, shader.mix(facet, smooth, fade, mut p), mut p)
+    shader.end(mut p)
+    times(shader.get(result, mut p), 0.65, mut p)
+}
+
+fn river_l0_word(cells: V, x: V, z: V, mut p: P) -> V {
+    let cx = shader.field(x, 5, 3, mut p)
+    let cz = shader.field(z, 5, 3, mut p)
+    let chunk = add(cx, mul(cz, shader.uint(16, mut p), mut p), mut p)
+    let row = add(shader.uint(4 * 32, mut p), shader.field(x, 0, 5, mut p), mut p)
+    let index = add(mul(chunk, shader.uint(1024, mut p), mut p), row, mut p)
+    shader.load(cells, index, mut p)
+}
+
+fn river_contact(word: V, z: V, distance: V, nearest: V, mut p: P) -> V {
+    let bit = shader.binary(Shl, shader.uint(1, mut p), shader.field(z, 0, 5, mut p), mut p)
+    let occupied = shader.binary(BitAnd, word, bit, mut p)
+    let solid = shader.binary(Ne, occupied, shader.uint(0, mut p), mut p)
+    shader.ternary(Choose, solid, shader.binary(Min, distance, nearest, mut p), nearest, mut p)
+}
+
+fn river_side(cells: V, x: V, z: V, distance: V, nearest: shader.Local, mut p: P) {
+    let best = shader.get(nearest, mut p)
+    let in_map = shader.binary(Lt, x, shader.uint(256, mut p), mut p)
+    let closer = shader.binary(Lt, distance, best, mut p)
+    shader.begin_if(shader.binary(And, in_map, closer, mut p), mut p)
+    let word = river_l0_word(cells, x, z, mut p)
+    shader.set(nearest, river_contact(word, z, distance, best, mut p), mut p)
+    shader.end(mut p)
+}
+
+fn river_wall_distance(cells: V, xz: V, mut p: P) -> V {
+    let voxels = times(xz, 2.0, mut p)
+    let at = shader.bits(Uint, shader.cast(Sint, shader.unary(Floor, voxels, mut p), mut p), mut p)
+    let x = shader.lane(at, 0, mut p)
+    let z = shader.lane(at, 1, mut p)
+    let offset = times(shader.unary(Fract, voxels, mut p), 0.5, mut p)
+    let dx = shader.lane(offset, 0, mut p)
+    let dz = shader.lane(offset, 1, mut p)
+    let half = f(0.5, mut p)
+    let one = shader.uint(1, mut p)
+    let nearest = shader.local(f(0.32, mut p), mut p)
+
+    // Both banks (z = 113, 142) are cardinal neighbours throughout the 0.32 m foam band.
+    // At water height the two z neighbours share one L0 word except across a chunk seam.
+    shader.begin_if(shader.binary(Lt, x, shader.uint(256, mut p), mut p), mut p)
+    let north = sub(z, one, mut p)
+    let south = add(z, one, mut p)
+    let word = river_l0_word(cells, x, north, mut p)
+    let other = shader.local(word, mut p)
+    let seam = shader.binary(
+        Ne,
+        shader.field(north, 5, 3, mut p),
+        shader.field(south, 5, 3, mut p),
+        mut p,
+    )
+    shader.begin_if(seam, mut p)
+    shader.set(other, river_l0_word(cells, x, south, mut p), mut p)
+    shader.end(mut p)
+    let first = river_contact(word, north, dz, shader.get(nearest, mut p), mut p)
+    let last = river_contact(shader.get(other, mut p), south, sub(half, dz, mut p), first, mut p)
+    shader.set(nearest, last, mut p)
+    shader.end(mut p)
+    river_side(cells, sub(x, one, mut p), z, dx, nearest, mut p)
+    river_side(cells, add(x, one, mut p), z, sub(half, dx, mut p), nearest, mut p)
+    shader.get(nearest, mut p)
+}
+
+fn river_ripple(xz: V, t: V, kx: f32, kz: f32, sx: f32, sz: f32, gain: f32, mut p: P) -> V {
+    let x = times(shader.lane(xz, 0, mut p), kx, mut p)
+    let z = times(shader.lane(xz, 1, mut p), kz, mut p)
+    let a = shader.unary(Sin, add(x, times(t, sx, mut p), mut p), mut p)
+    let b = shader.unary(Sin, sub(z, times(t, sz, mut p), mut p), mut p)
+    add(a, times(b, gain, mut p), mut p)
+}
+
+fn river_foam(color: V, xz: V, t: V, width: V, body: V, frame: V, mut p: P) -> V {
+    let cells = shader.load(frame, shader.uint(37, mut p), mut p)
+    let wall = river_wall_distance(cells, xz, mut p)
+    let result = shader.local(color, mut p)
+    shader.begin_if(shader.binary(Lt, wall, f(0.32, mut p), mut p), mut p)
+    let fade = shader.saturate(shader.binary(Div, f(0.25, mut p), width, mut p), mut p)
+    let ripple = river_ripple(xz, t, 3.1, 6.7, 0.8, 1.3, 0.5, mut p)
+    let crest = river_smooth(0.15, 0.55, ripple, mut p)
+    let band = sub(f(1.0, mut p), river_smooth(0.04, 0.32, wall, mut p), mut p)
+    let foam = mul(mul(band, crest, mut p), fade, mut p)
+    let tint = shader.scale(lighting_srgb(182.0, 204.0, 194.0, mut p), body, mut p)
+    shader.set(result, shader.mix(color, tint, times(foam, 0.42, mut p), mut p), mut p)
+    shader.end(mut p)
+    shader.get(result, mut p)
+}
+
+fn river_caustics(xz: V, t: V, width: V, shallow: V, mut p: P) -> V {
+    let ripple = river_ripple(xz, t, 4.1, 5.3, 0.7, 1.1, 0.64, mut p)
+    let one = f(1.0, mut p)
+    let peak = shader.saturate(sub(one, shader.unary(Abs, ripple, mut p), mut p), mut p)
+    let caustic = shader.binary(Pow, peak, f(8.0, mut p), mut p)
+    let fade = sub(one, river_smooth(0.10, 0.30, width, mut p), mut p)
+    let amount = times(mul(caustic, mul(shallow, fade, mut p), mut p), 0.09, mut p)
+    shader.scale(rgb(0.75, 1.0, 0.82, mut p), amount, mut p)
+}
+
+fn fs_water() -> P {
+    let mut p = shader.program("fs_water", Fragment, 8)
+    let scene = river_view(mut p)
+    let xz = shader.swizzle2(scene.world, 0, 2, mut p)
+    let t = shader.bits(Float, shader.load(scene.frame, shader.uint(19, mut p), mut p), mut p)
+    let footprint = shader.unary(Length, shader.unary(Fwidth, xz, mut p), mut p)
+    let width = shader.binary(Max, footprint, f(0.0001, mut p), mut p)
+    let normal = river_normal(river_gradient(xz, t, Some(width), mut p), mut p)
+    let to_eye = shader.unary(Normalize, shader.unary(Neg, scene.from_eye, mut p), mut p)
+    let up = rgb(0.0, 1.0, 0.0, mut p)
+    let lit = eval_sun_shadow(scene.shadow, scene.frame, scene.relative, up, mut p)
+
+    let one = f(1.0, mut p)
+    let z = shader.lane(xz, 1, mut p)
+    let north = sub(z, f(57.0, mut p), mut p)
+    let south = sub(f(71.0, mut p), z, mut p)
+    let bank = shader.binary(Min, north, south, mut p)
+    let shallow = sub(one, river_smooth(0.0, 0.65, bank, mut p), mut p)
+    let deep = lighting_srgb(35.0, 89.0, 94.0, mut p)
+    let edge = lighting_srgb(86.0, 129.0, 123.0, mut p)
+    let body = add(f(0.55, mut p), times(lit, 0.45, mut p), mut p)
+    let water = shader.scale(shader.mix(deep, edge, shallow, mut p), body, mut p)
+    let fresnel = river_schlick(shader.binary(Dot, to_eye, normal, mut p), 0.02, mut p)
+    let sky = river_sky(to_eye, normal, scene.frame, mut p)
+    let reflectance = add(f(0.40, mut p), times(lit, 0.60, mut p), mut p)
+    let reflection = shader.scale(sky, reflectance, mut p)
+    let base = shader.mix(water, reflection, fresnel, mut p)
+
+    let surface = shader.local(base, mut p)
+    let zero = f(0.0, mut p)
+    shader.begin_if(shader.binary(Gt, lit, zero, mut p), mut p)
+    let half_dir = shader.unary(Normalize, add(scene.light, to_eye, mut p), mut p)
+    let glint = river_glint(xz, t, width, normal, half_dir, mut p)
+    let sun = shader.read_vector(scene.frame, shader.uint(24, mut p), shader.F3, mut p)
+    let spec = shader.scale(sun, mul(glint, lit, mut p), mut p)
+    let bright = add(base, spec, mut p)
+    shader.set(surface, bright, mut p)
+    let near_bank = shader.binary(Gt, shallow, zero, mut p)
+    let resolved = shader.binary(Lt, width, f(0.30, mut p), mut p)
+    shader.begin_if(shader.binary(And, near_bank, resolved, mut p), mut p)
+    let bed = river_caustics(xz, t, width, shallow, mut p)
+    shader.set(surface, add(bright, shader.scale(bed, lit, mut p), mut p), mut p)
+    shader.end(mut p)
+    shader.end(mut p)
+
+    let color = river_foam(shader.get(surface, mut p), xz, t, width, body, scene.frame, mut p)
+    river_finish(scene, color, one, mut p)
+    take p
+}
+
+@test
+fn river_fragments(out: Stdout) -> Result[(), WriteError] waits {
+    for (name, program) in [("fs_water", fs_water()), ("fs_glass", fs_glass())] {
+        let compiled = result.unwrap(shader.compile(program))
+        assert(compiled.stage == Fragment && compiled.entry == name)
+        assert(compiled.words[0] == 0x07230203u32 && compiled.words[1] == 0x00010600u32)
+        assert(string.find(compiled.metal, 0, "user(locn0)") != None)
+        if name == "fs_glass" {
+            assert(string.find(compiled.metal, 0, "user(locn1), flat") != None)
+        } else {
+            assert(string.find(compiled.metal, 0, "fwidth(") != None)
+        }
+        let mut gzip: Bytes = list.new()
+        std.flate.encode(
+            mut gzip,
+            Gzip,
+            shader.bytes_le(compiled),
+            option.unwrap(std.flate.checked_level(1)),
+        )
+        let mut row = "\(name) "
+        string.push_base64(mut row, gzip)
+        stdout.write_line(out, row)?
+    }
+    Ok(())
+}
