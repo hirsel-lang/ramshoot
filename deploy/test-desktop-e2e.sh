@@ -42,25 +42,33 @@ weston=$!
 window=$(timeout 10s xdotool search --sync --onlyvisible --class '[Ww]eston')
 xdotool windowfocus "$window" mousemove --window "$window" 730 260
 
-# Advance on actual Wayland frame submissions. Keep mouse down and up in
-# separate frames, including on slow software renderers.
-frames() {
-    local left=$1 line
+# Wait for the client to observe the event. Frames can queue up while the
+# driver is waiting for the server to report the join. libwayland uses @
+# for object IDs on Ubuntu 24.04 and # on 26.04.
+events() {
+    local pattern=$1 left=${2:-1} line
     while IFS= read -r line; do
-        if [[ $line == *'wl_surface@'*'.attach(wl_buffer@'* ]]; then
-            left=$((left - 1))
-            if (( left == 0 )); then return; fi
-        fi
+        # shellcheck disable=SC2254 # Callers pass globs with variable object IDs.
+        case "$line" in
+            $pattern)
+                left=$((left - 1))
+                if (( left == 0 )); then return; fi
+                ;;
+        esac
     done
-    echo "Client exited while waiting for $left more frames" >&2
+    echo "Client exited while waiting for $left more events matching $pattern" >&2
     return 1
+}
+frames() {
+    events '*wl_surface[@#]*.attach(wl_buffer[@#]*' "$1"
 }
 click() {
     echo "Click $1"
     xdotool mousemove --window "$window" "$2" "$3"
     frames 2
     xdotool mousedown 1
-    frames 2
+    events '*wl_pointer[@#]*.button(*, 272, 1)'
+    frames 1
     xdotool mouseup 1
 }
 play() {
@@ -82,9 +90,12 @@ play() {
         frames 5
         click 'Start practice' 757 492
     fi
-    # Exercise a non-empty input queue while the player has control.
-    frames 6
+    # Menu motion also produces relative events. Wait for pointer capture
+    # before moving and firing so menu events cannot satisfy the assertions.
+    events '*zwp_locked_pointer_v1[@#]*.locked()'
+    frames 3
     xdotool keydown w mousemove_relative 24 6 mousedown 1
+    events '*zwp_relative_pointer_v1[@#]*.relative_motion(*'
     frames 4
     xdotool mouseup 1 keyup w
     cat >/dev/null
@@ -114,8 +125,12 @@ for mode in "${modes[@]}"; do
     WAYLAND_DEBUG=client timeout 120s "$bundle/ramshoot-client" \
         --lobby "http://127.0.0.1:$port" --frames 90 --profile-frames --null-audio \
         2>&1 | tee "$log" | play "$mode"
-    grep -Eq 'zwp_locked_pointer_v1@[0-9]+\.locked\(' "$log"
-    grep -Eq 'zwp_relative_pointer_v1@[0-9]+\.relative_motion\(' "$log"
+    awk '
+        /zwp_locked_pointer_v1[@#][0-9]+\.locked\(/ { captured = 1 }
+        captured && /wl_keyboard[@#][0-9]+\.key\(.*, 17, 1\)/ { moved = 1 }
+        captured && /wl_pointer[@#][0-9]+\.button\(.*, 272, 1\)/ { fired = 1 }
+        END { if (!moved || !fired) { print "Missing W or fire input after capture" > "/dev/stderr"; exit 1 } }
+    ' "$log"
     grep -Fxq '90 frames submitted' "$log"
     # This counter only advances when we poll captured input and then submit.
     grep -E '^profile_frames poll_frames=.* late_pointer_frames=[1-9][0-9]+ ' "$log"
