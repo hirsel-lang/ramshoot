@@ -1,7 +1,7 @@
 # Sound effects and canal ambience
 
-The 28 tracked WAVs in this directory are the PCM16 masters. The 27 mono effects use
-48 kHz, or 24 kHz for movement (`step_*`, `landing`, `slide`). Each movement WAV stores
+The 30 tracked WAVs in this directory are the PCM16 masters. The 29 mono effects use
+48 kHz, or 24 kHz for movement and the pick. Each 24 kHz effects WAV stores
 equal-length takes in playback order. The canal recording uses stereo at 24 kHz.
 Keep these files when archiving the game. A clean checkout contains
 all the audio needed to rebuild the effects, including the four voices derived from other cuts.
@@ -35,6 +35,19 @@ BS.1770 K weighting, a 400 ms sliding window and 500 ms of trailing silence. The
 sets the common gain. The tool checks the dry centre peak of every take at 4× oversampling
 against −1 dBTP. Retuning a target changes the gain in the table and leaves the master and
 bank samples alone.
+
+## Knock Pass
+
+[Knocks](pick_knock.wav) and [excavation strikes](pick_cut.wav) come from one original
+OpenAI Sound recording for Ramshoot. The 48 kHz stereo source `Knock-Pass.wav` has SHA-256
+`423f49c786105674c42769faa04f2d1e8eb029341a2abc32a36b730a4f950f9a`.
+To reproduce the masters, put the source in the checkout root and run
+`tools/sfx_bank/target/sfx_bank --import-pick`.
+
+The [importer](../../tools/sfx_bank/pick.hirsel) folds the channels to mono and cuts
+two 220 ms taps at 250 and 1280 ms and two 380 ms breaks at 3082 and 4149 ms.
+Each take is resampled to 24 kHz, faded over the first 2 and last 30 ms with a raised
+cosine and normalized to a peak of 31000. The ordinary build uses the two masters here.
 
 ## Canal steps
 
