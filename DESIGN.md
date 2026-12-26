@@ -4,7 +4,7 @@
 
 This describes `main`. The [workspace](hirsel.hdata) separates the live game from the simulation benchmarks. Each package declares its dependencies and host permissions in `hirsel.hdata`. [Build](hirsel.lock) and [test](hirsel.test.lock) locks pin the resolved versions.
 
-## From lobby to bridge
+## From lobby to match
 
 The desktop client talks to the HTTP lobby in [server_app](server_app/http_lobby.hirsel). It keeps room and squad records in an in-memory Hirsel Store using [fleet_control](fleet_control/rooms.hirsel). The match reserves a seat before the lobby issues a join ticket. The client then connects over UDP to the endpoint in the reply. Practice starts a loopback match in the client process.
 
@@ -19,7 +19,7 @@ The [dedicated executable](server_app/main.hirsel) starts in Conquest unless giv
 
 ## The bell and the clock
 
-[Last Call](game_rules/last_call.hirsel) uses Swiss Works at Late Shift. Only point C on Rivet Field is active. Players deploy on foot at HQ or with their squad. The first human deployment starts play.
+[Last Call](game_rules/last_call.hirsel) has one active point, C. The public server and new Quick Play rooms use Knock Pass in daylight, with the bell in the freight station under the mountain. On Swiss Works at Late Shift, the bell hangs on the bridge at Rivet Field. Players deploy on foot at HQ or with their squad. The first human deployment starts play.
 
 - Three uninterrupted seconds of sole occupation change ownership. Everyone taking the bell earns capture points. The capture event names the nearest eligible player and counts the allies revived inside the circle. The [bridge lights](client_app/night_lights.hirsel) and double bell mark the takeover.
 - Each second of sole occupation by the owner spends one opposing ticket. The HUD shows each crew's points as 60 minus the other crew's tickets. Partial scoring time survives an interruption and resets on takeover. Deaths and redeploys cost no points.
