@@ -108,8 +108,9 @@ hirsel build mac --release --grant Exec=host --target aarch64-apple-darwin --fro
 
 The package grants the launcher a writable installed view one directory above
 the Linux executable and three directories above the macOS executable. It uses
-`/tmp` on Linux and `/private/tmp` on macOS because macOS `/tmp` is a link. The
-launcher and game runtime receive the same temporary-directory grant.
+`/tmp` on Linux and `/private/tmp` on macOS because macOS `/tmp` is a link.
+When building `client_app` on macOS, pass `--rebind-dir temporary=/private/tmp`
+so the game can open the same directory as the launcher at startup.
 
 The focused native consumer law is `ramshoot_bundle_contract` in each launcher
 member. It checks both layouts, executable-anchored paths, argument forwarding,
