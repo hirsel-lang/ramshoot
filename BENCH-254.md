@@ -70,11 +70,16 @@ tick, in sections (`rules`, `soldiers`, `weapons`, `squads`, `bots`, `vehicles`,
 `terrain` and `replicated`; `state` and `packets` for `bench-254`). Timed runs digest only their
 last tick, after the timing ends, and must land on the same state.
 
-The reference in `perf/reference/` was recorded from commit `186ad3e`, the last source the LLVM
-compiler `19b2b163` built, with only this driver and digest added. The current source and compiler
-must reproduce it exactly. That shows the port and the compiler change left these matches alone. It
-does not show that the old build was right, and it says nothing about what these matches never
-reach: human input, connections and rewind, fog of war, the live server's snapshots and voice.
+The `bench-254` reference in `perf/reference/` still comes from `186ad3e` with the driver and
+digest added, built by LLVM compiler `19b2b163`. The two Conquest server references include
+the medic fix in `18112f1` and the traversal change in `14541d8`. Carried momentum and the new
+climb path first change `soldiers` and `replicated` at tick 917 for 64 bots (slot 208 mantles)
+and tick 916 for 253 bots (slot 235 vaults). Restoring the previous traversal reproduced
+both prior tables exactly. One and eight shards agreed on all nine words for all 2,400 ticks
+with the new movement. Last Call drag is inactive in Conquest.
+
+The current source and compiler must reproduce each reference exactly. These matches leave
+human input, connections and rewind, fog of war, the live server's snapshots and voice untested.
 
 A change that is meant to alter gameplay needs a new reference. Record it from a compiler already
 known to be right, and commit it with the change:
