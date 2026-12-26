@@ -700,12 +700,18 @@ fn drive_bots(mut srv: MatchServer) {
         let mut bot = state
         bot_think(srv, pid, mut bot, mut los)
         bot_squad_beacon(srv, pid, mut bot)
+        let drag = srv.spec.mode == game_rules.MODE_LAST_CALL
+            && bot_pull_to_bell(srv, pid, mut bot, mut los)
         srv.bots[pid] = Some(bot)
         if let Some(req) = bot.last_deploy {
             let _ = apply_loadout(mut srv, pid, req)
         }
         let (bundle, aim) = bot_input_packet(srv, pid, bot.last_cmd, 0u32)
-        let _ = deliver_input(mut srv, pid, bundle, aim)
+        if deliver_input(mut srv, pid, bundle, aim) && drag {
+            let mut rows = [game_rules.empty_wave_input(); 16]
+            rows[0].flags = game_rules.WAVE_DRAG
+            store_wave_rows(mut srv.peer_wave_rows[pid], srv.peers[pid].input_ring, bundle, rows)
+        }
     }
 }
 
@@ -737,12 +743,21 @@ fn bot_input_packet(
     (bundle, aim)
 }
 
+fn bot_decides(srv: MatchServer, pid: u64) -> bool noalloc {
+    let period = order.max(1u32, srv.tick_hz / BOT_THINK_HZ)
+    let pid32: u32 = int.truncate(pid)
+    let phase = if srv.spec.mode == game_rules.MODE_LAST_CALL {
+        pid32 / 2u32
+    } else {
+        pid32
+    }
+    srv.server_tick % period == phase % period
+}
+
 fn bot_think(srv: MatchServer, pid: u64, mut bot: MatchBot, mut los: u32) {
     let tick = srv.server_tick
     let hz = srv.tick_hz
-    let period = order.max(1u32, hz / BOT_THINK_HZ)
-    let pid32: u32 = int.truncate(pid)
-    let think = tick % period == pid32 % period
+    let think = bot_decides(srv, pid)
     bot.last_deploy = None
     let life = srv.rules.combatants.life_state[pid]
     if life != game_rules.LIFE_ALIVE {
@@ -1764,6 +1779,13 @@ fn bot_foot_tick(
         rose_revive
     } else if !engaged && !throwing && tick >= bot.errand_rest_until {
         bot_revive_mate(srv, pid)
+    } else if bell
+        && engaged
+        && !throwing
+        && tick >= bot.errand_rest_until
+        && srv.rules.combatants.class_id[pid] == game_rules.CLASS_MEDIC
+        && tick - bot.target_seen_tick >= bot_ticks(hz, 0.6f32) {
+        nearest_revive_target(srv, pid)
     } else {
         None
     }
@@ -2026,6 +2048,9 @@ fn bot_foot_tick(
             cmd.buttons & ~(netcode.types.BTN_SPRINT | netcode.types.BTN_FIRE | BTN_FIRE_PRESS)
         )
             | BTN_REVIVE
+        if bell {
+            cmd.buttons = cmd.buttons | netcode.types.BTN_CROUCH
+        }
     } else if !engaged
         && bot.last_cmd.buttons & BTN_AMMO_BOX == 0u16
         && (rose_drop_ammo || bot_wants_ammo_box(srv, pid)) {
@@ -2415,13 +2440,18 @@ fn bot_vault_ready(
     )
 }
 
-fn bot_bell_post(bot: MatchBot, flag: math3d.Vec3, team: u8) -> math3d.Vec3 noalloc {
+fn bot_bell_route(rank: u64, life: u32) -> u64 noalloc {
+    let deployments: u64 = int.widen(int.wrapping_sub(life, 1u32))
+    (rank / 2u64 + 2u64 * deployments) % 6u64
+}
+
+fn bot_bell_post(route: u64, lateral: f32, flag: math3d.Vec3, team: u8) -> math3d.Vec3 noalloc {
     let dir = if team == game_rules.TEAM_A_U8 {
         1.0f32
     } else {
         -1.0f32
     }
-    let (side, depth) = match bot.rank / 2u64 % 6u64 {
+    let (side, depth) = match route {
         0u64 => (-0.8f32, 2.1f32),
         1u64 => (-1.9f32, -1.8f32),
         2u64 => (-3.4f32, 0.4f32),
@@ -2429,7 +2459,7 @@ fn bot_bell_post(bot: MatchBot, flag: math3d.Vec3, team: u8) -> math3d.Vec3 noal
         4u64 => (1.3f32, 1.5f32),
         _ => (0.6f32, -3.2f32),
     }
-    math3d.vec3.new(flag.x + dir * (side + bot.lateral), flag.y, flag.z + dir * depth)
+    math3d.vec3.new(flag.x + dir * (side + lateral), flag.y, flag.z + dir * depth)
 }
 
 // Decide where to walk: to an assigned vehicle, a spot inside the objective, or down the flag's
@@ -2464,8 +2494,13 @@ fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3
     let point = srv.rules.conquest.points[int.widen(bot.objective)]
     let flag = math3d.vec3.new(point.px, point.py, point.pz)
     let bell = srv.spec.mode == game_rules.MODE_LAST_CALL
+    let route = if bell {
+        bot_bell_route(bot.rank, srv.rules.combatants.life_sequence[pid])
+    } else {
+        0u64
+    }
     let field: u64 = if bell {
-        bot_bell_approach(bot, pos, flag, srv.rules.combatants.team[pid])
+        bot_bell_approach(route, pos, flag, srv.rules.combatants.team[pid])
     } else {
         int.widen(bot.objective)
     }
@@ -2508,7 +2543,7 @@ fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3
         )
     if inside {
         if bell {
-            bot.hold_point = bot_bell_post(bot, flag, srv.rules.combatants.team[pid])
+            bot.hold_point = bot_bell_post(route, bot.lateral, flag, srv.rules.combatants.team[pid])
         } else if !bot.hold || tick - bot.hold_tick > bot_ticks(hz, 4.0f32) {
             let a = bot_rand(mut bot.rng) * 6.2831855f32
             let r = point.radius * 0.55f32 * bot_rand(mut bot.rng)
@@ -2781,7 +2816,9 @@ fn bot_weapon(
             return
         }
         if on_target && tick >= bot.burst_pause_tick {
-            let shots = if float.lt(dist, 12.0f32) {
+            let shots = if srv.spec.mode == game_rules.MODE_LAST_CALL && float.lt(dist, 30.0f32) {
+                3.0f32
+            } else if float.lt(dist, 12.0f32) {
                 9.0f32
             } else if float.lt(dist, 30.0f32) {
                 5.0f32
