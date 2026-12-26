@@ -40,6 +40,18 @@ if [[ ${1:-} == --workspace ]]; then
     done
 else
 
+# The package-store action fetches every tracked lock from the checkout root.
+git -C "$root" ls-files -z -- 'hirsel.lock' '*/hirsel.lock' > "$work/locks"
+while IFS= read -r -d '' lock; do
+    manifest=${lock%.lock}.hdata
+    if (cd "$root" && "${HIRSEL:-hirsel}" config export "$manifest" --json) < /dev/null |
+        jq -e '.exit == 0 and .result.root == "pkg_v1.Workspace"' >/dev/null; then
+        pass "$lock has its own workspace"
+    else
+        fail "$lock needs a workspace at $manifest for locked fetches"
+    fi
+done < "$work/locks"
+
 # --- 1. matrix guard -------------------------------------------------------------
 workflow="$root/.github/workflows/build-client-artifact.yml"
 if (cd "$root" && bash deploy/qualify-release.sh --verify-workflow .github/workflows/build-client-artifact.yml); then
