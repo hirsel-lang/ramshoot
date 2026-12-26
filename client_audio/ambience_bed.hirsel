@@ -1,8 +1,9 @@
 /// The outdoor bed a match's setting plays under everything else: drifting air and far works
-/// machinery at Swiss Works, gritty breezes in the Quarry, broad high wind on the Alpine Viaduct
-/// and hushed night air with sparse insects in the Night Yard.
+/// machinery at Swiss Works, water along the banks in Last Call, gritty breezes in the Quarry,
+/// broad high wind on the Alpine Viaduct and hushed night air with sparse insects in the Night Yard.
 pub type AmbienceSetting: key + send + cross =
     AmbienceWorks
+    | AmbienceCanal
     | AmbienceQuarry
     | AmbienceAlpine
     | AmbienceNight
@@ -14,6 +15,8 @@ pub fn ambience_setting(spec: game_rules.MatchSpec) -> AmbienceSetting noalloc {
         AmbienceAlpine
     } else if spec.map_id == game_rules.MAP_QUARRY {
         AmbienceQuarry
+    } else if spec.map_id == game_rules.MAP_SWISS_WORKS && spec.mode == game_rules.MODE_LAST_CALL {
+        AmbienceCanal
     } else {
         AmbienceWorks
     }
@@ -36,7 +39,8 @@ type AmbienceVoice: cross {
 
 fn ambience_voice(setting: AmbienceSetting) -> AmbienceVoice noalloc {
     match setting {
-        AmbienceWorks => AmbienceVoice(
+        AmbienceWorks
+            | AmbienceCanal => AmbienceVoice(
             air: 0.0085,
             air_low_hz: 210.0,
             air_high_hz: 520.0,
@@ -177,6 +181,7 @@ type AmbienceBed: cross {
     buffet_lp: Inline[f64, 2],
     works_lp: Inline[f64, 8],
     wall: Inline[f64, 2],
+    canal: Canal,
     insects: Inline[Insect, 3],
     rng: u64,
 }
@@ -201,6 +206,7 @@ fn new_ambience_bed() -> AmbienceBed noalloc {
         buffet_lp: [0.0; 2],
         works_lp: [0.0; 8],
         wall: [0.0; 2],
+        canal: Canal(block: 0, end: 600, incoming: 53, rng: 0x7411cb9, level: 0.0),
         insects: [new_insect(96000u64), new_insect(700000u64), new_insect(1400000u64)],
         rng: 0x14200a3b1u64,
     )
@@ -226,6 +232,112 @@ fn bits_unit(bits: u64, shift: u64) -> f64 noalloc {
 
 fn span(mut rng: u64, low: u64, width: u64) -> u64 noalloc {
     low + next_bits(mut rng) % width
+}
+
+// One clock for the two recorded channels. Vary both ends of each lap independently
+// of the Works bed so the wood knocks don't keep time with the gusts or the round.
+type Canal: cross {
+    block: u64,
+    end: u64,
+    incoming: u64,
+    rng: u64,
+    level: f64,
+}
+
+const CANAL_OVERLAP: u64 = 100
+
+fn canal_falloff(distance: f64, reach: f64) -> f64 noalloc {
+    let t = std.float.clamp(distance / reach, 0.0, 1.0)
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+fn canal_level(pos: math3d.Vec3, exposure: f64, proximity: Bytes) -> f64 {
+    let scale = float.widen(conquest_map.VOXEL_SIZE_M)
+    let near: f64 = float.from_int(conquest_map.RIVER_Z_MIN)
+    let far: f64 = float.from_int(conquest_map.RIVER_Z_MAX)
+    let z = float.widen(pos.z)
+    let inland = std.float.max(near * scale - z, z - far * scale)
+    let height = float.widen(pos.y) - 2.6
+    let close = canal_falloff(inland, 12.0) * canal_falloff(height, 8.0)
+    // At this point in the mix only local speech has reached the spatial bus.
+    if float.gt(close, 0.0) && float.gt(stereo_rms(proximity, AUDIO_BLOCK_FRAMES), 0.001) {
+        return close * exposure * 0.32
+    }
+    close * exposure
+}
+
+// The 24 kHz master has 648 complete blocks. Leave one block in reserve for the
+// half-sample interpolation at the end of the outgoing cut.
+fn canal_advance(mut c: Canal) noalloc {
+    c.block += 1
+    if c.block == c.end {
+        c.block = c.incoming + CANAL_OVERLAP
+        c.end = span(mut c.rng, 540, CLIP_CANAL_LEFT.frames / (AUDIO_BLOCK_FRAMES / 2) - 540)
+        c.incoming = span(mut c.rng, 0, 125)
+    }
+}
+
+type CanalMix: cross {
+    here: u64,
+    incoming: u64,
+    a0: f64,
+    a1: f64,
+    b0: f64,
+    b1: f64,
+}
+
+// Keep the clock moving on dry land without reading any PCM, so walking back
+// never retriggers the same lap. Ramp both equal-power weights within each block.
+fn canal_block(mut c: Canal, target: f64) -> Option[CanalMix] {
+    let level = c.level
+    let rate: f64 = if float.lt(target, level) {
+        0.4
+    } else {
+        0.08
+    }
+    let next = level + (target - level) * rate
+    c.level = if float.lt(next, 0.00001) {
+        0.0
+    } else {
+        next
+    }
+    if float.eq(level, 0.0) && float.eq(c.level, 0.0) {
+        canal_advance(mut c)
+        return None
+    }
+    let mut mix = CanalMix(
+        here: c.block * AUDIO_BLOCK_FRAMES,
+        incoming: 0,
+        a0: 0.5 * CLIP_CANAL_LEFT.gain * level,
+        a1: 0.5 * CLIP_CANAL_LEFT.gain * c.level,
+        b0: 0.0,
+        b1: 0.0,
+    )
+    let start = c.end - CANAL_OVERLAP
+    if c.block >= start {
+        let overlap = c.block - start
+        mix.incoming = (c.incoming + overlap) * AUDIO_BLOCK_FRAMES
+        let blocks: f64 = float.from_int(CANAL_OVERLAP)
+        let elapsed: f64 = float.from_int(overlap)
+        let angle = std.float.PI * 0.5 / blocks
+        let theta = angle * elapsed
+        mix.b0 = mix.a0 * std.float.sin(theta)
+        mix.b1 = mix.a1 * std.float.sin(theta + angle)
+        mix.a0 *= std.float.cos(theta)
+        mix.a1 *= std.float.cos(theta + angle)
+    }
+    canal_advance(mut c)
+    Some(mix)
+}
+
+fn canal_sample(bank: SfxBank, clip: SfxClip, phase: u64) -> f64 {
+    let i = clip.offset + phase / 2
+    let a = bank_sample(bank, i)
+    if phase % 2 == 0 {
+        a
+    } else {
+        (a + bank_sample(bank, i + 1)) * 0.5
+    }
 }
 
 // Two cascaded one-pole lowpasses at `hz` pass uniform noise of RMS 0.577 at about
@@ -295,7 +407,9 @@ pub fn ambience_want(mut bed: AmbienceBed, setting: Option[AmbienceSetting]) noa
 fn ambience_render(
     mut bed: AmbienceBed,
     env: ReverbEnvironment,
-    height_m: f64,
+    listener: math3d.Vec3,
+    bank: SfxBank,
+    proximity: Bytes,
     from: f64,
     to: f64,
     mut stereo: Bytes,
@@ -322,6 +436,7 @@ fn ambience_render(
     }
     let voice = ambience_voice(bed.setting)
     bed.exposure += (float.widen(env.outdoor_openness) - bed.exposure) * 0.06
+    let height_m = float.widen(listener.y)
     let lift = 0.85 + 0.3 * std.float.clamp((height_m - 4.0) / 16.0, 0.0, 1.0)
     let outdoor = (0.3 + 0.7 * bed.exposure) * lift
     let wall = pole(700.0 + 11000.0 * bed.exposure * bed.exposure)
@@ -376,6 +491,12 @@ fn ambience_render(
         sings = true
     }
     let insect_gain = voice.insects * 14.0
+    let water = if bed.setting == AmbienceCanal {
+        let local = canal_level(listener, bed.exposure, proximity)
+        canal_block(mut bed.canal, local)
+    } else {
+        None
+    }
     let gain_step = (to * bed.fade - from * before) / 960.0
     for frame in 0u64 .. AUDIO_BLOCK_FRAMES {
         let u: f64 = float.from_int(frame + 1u64)
@@ -439,6 +560,16 @@ fn ambience_render(
                 let body = rumble * 2.4 + plant * 1.4 * (1.0 - float.widen(env.enclosure) * 0.5)
                 sample[0u64] += body * works[m * 2u64]
                 sample[1u64] += body * works[m * 2u64 + 1u64]
+            }
+        }
+        if let Some(w) = water {
+            let a = w.a0 + (w.a1 - w.a0) * t
+            sample[0] += a * canal_sample(bank, CLIP_CANAL_LEFT, w.here + frame)
+            sample[1] += a * canal_sample(bank, CLIP_CANAL_RIGHT, w.here + frame)
+            if float.gt(w.b1, 0.0) || float.gt(w.b0, 0.0) {
+                let b = w.b0 + (w.b1 - w.b0) * t
+                sample[0] += b * canal_sample(bank, CLIP_CANAL_LEFT, w.incoming + frame)
+                sample[1] += b * canal_sample(bank, CLIP_CANAL_RIGHT, w.incoming + frame)
             }
         }
         for ch in 0u64 .. 2u64 {

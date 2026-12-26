@@ -1,8 +1,9 @@
-# Recorded one-shots
+# Sound effects and canal ambience
 
-The 27 tracked WAVs in this directory are the masters. They contain mono PCM16 at 48 kHz,
-or 24 kHz for movement (`step_*`, `landing`, `slide`). Each movement WAV stores equal-length
-takes in playback order. Keep these files when archiving the game. A clean checkout contains
+The 28 tracked WAVs in this directory are the PCM16 masters. The 27 mono effects use
+48 kHz, or 24 kHz for movement (`step_*`, `landing`, `slide`). Each movement WAV stores
+equal-length takes in playback order. The canal recording uses stereo at 24 kHz.
+Keep these files when archiving the game. A clean checkout contains
 all the audio needed to rebuild the effects, including the four voices derived from other cuts.
 
 ## Build and retune
@@ -34,6 +35,23 @@ BS.1770 K weighting, a 400 ms sliding window and 500 ms of trailing silence. The
 sets the common gain. The tool checks the dry centre peak of every take at 4× oversampling
 against −1 dBTP. Retuning a target changes the gain in the table and leaves the master and
 bank samples alone.
+
+## Canal steps
+
+[`canal_steps.wav`](canal_steps.wav) is an original OpenAI Sound recording for Last Call,
+separate from the CC0 collection below. The supplied 48 kHz stereo PCM16 `Canal-Steps.wav`
+has SHA-256 `f644b090b911b747e69c2baf3ce4306bc34c7be12f570a639933e9c975e5f366`.
+To recreate the master, place the original in the checkout root and run
+`tools/sfx_bank/target/sfx_bank --import-canal`. The [importer](../../tools/sfx_bank/canal.hirsel)
+checks the hash, removes rumble with an 80 Hz second-order Butterworth high-pass and
+softens the top with a −3 dB shelf at 3800 Hz. It keeps 240–13200 ms, resamples both
+channels to 24 kHz at high quality and applies one gain to bring the peak to 31000.
+
+The regular build reads the stereo master and appends the two channels as consecutive
+mono clips. The louder channel sets the shared −40 LUFS dry-centre target. Each side
+plays at half that gain on its own channel before distance, speech and ambience controls.
+The [mixer](../../client_audio/ambience_bed.hirsel) moves the loop points between passes
+and overlaps the two cuts for two seconds with an equal-power crossfade.
 
 ## Signal bell
 
