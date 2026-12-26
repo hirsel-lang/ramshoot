@@ -465,6 +465,8 @@ fn law_rig_catalog_geometry_and_silhouettes(out: Stdout) -> Result[(), String] {
         }
         let num_joints = if i < 4u64 || held {
             16u32
+        } else if mesh_id == RIG_COCKPIT {
+            3u32
         } else if i < 16u64 {
             12u32
         } else {
@@ -530,6 +532,127 @@ fn law_rig_catalog_geometry_and_silhouettes(out: Stdout) -> Result[(), String] {
     string.push(mut msg, "\(itotal / 3u64)")
     string.push(mut msg, " triangles\n")
     let _ = stdout.write(out, msg)
+    Ok(())
+}
+
+// A side is a contiguous set of triangles outside a half-space. Check the packed
+// vertices, including the two moving needles.
+fn law_cabin_aperture(sb: SceneBuffers, mesh: u32) -> Result[(), String] {
+    let m = option.unwrap(rig_model(sb.catalog, mesh))
+    let ends = [m.cabin_cuts[0], m.cabin_cuts[1], m.cabin_cuts[2], m.first_index + m.index_count]
+    let span = option.unwrap(rig_draw_span(sb.rig, mesh))
+    let mut cmd: Bytes = list.with_capacity(48u64)
+    for mask in 0u8 .. 16u8 {
+        list.clear(mut cmd)
+        draw_cabin_sections(mut cmd, m, span, mask)
+        let mut start = m.first_index
+        for side in 0u64 .. 4u64 {
+            let mut covered = false
+            for draw in 0u64 .. list.len(cmd) / 24u64 {
+                let first: u32 = list.word_le(cmd, draw * 24u64 + 12u64)
+                let count: u32 = list.word_le(cmd, draw * 24u64 + 4u64)
+                covered = covered || (first <= start && first + count >= ends[side])
+            }
+            require(
+                covered == (mask & (1u8 << int.narrow(side)) != 0u8),
+                "wrong cabin section drawn",
+            )?
+            start = ends[side]
+        }
+    }
+    let verts = rig_vertex_bytes(sb.catalog)
+    let ids = rig_index_bytes(sb.catalog)
+    let mut start = m.first_index
+    for side in 0u64 .. 4u64 {
+        let end = ends[side]
+        require(end > start && (end - start) % 3u32 == 0u32, "invalid cabin draw range")?
+        for i in start .. end {
+            let v = law_rig_vertex(verts, law_rig_index(ids, int.widen(i)))
+            let at = (int.widen(v.tag & 255u32) : u64) * POSE_JOINT_BYTES
+            let joint = option.unwrap(unpack_pose_joint(rig_pose_bytes(sb.rig), at))
+            let p = law_pose_point(joint, v.pos)
+            let outside = match side {
+                0u64 => p.x,
+                1u64 => p.y,
+                2u64 => -p.x,
+                _ => -p.y,
+            }
+            require(float.gt(outside, 0.4f32 * p.z), "cabin invaded the central sight line")?
+            if mesh == RIG_DOOR {
+                let mask = cabin_opening(math3d.vec3.normalize(p))
+                require(mask & (1u8 << int.narrow(side)) == 0u8, "a door edge can cover a shot")?
+            }
+        }
+        start = end
+    }
+    Ok(())
+}
+
+@test
+fn law_heli_cabin_banks_with_the_seat_and_clears_the_gun() -> Result[(), String] {
+    let mut sb = new_scene_buffers()
+    let mut v = client_core.empty_vehicle_render()
+    v.rotation = math3d.quat.mul(anim_rot_x(0.38f32), anim_rot_z(0.62f32))
+    v.velocity_mps = point(24.0f32, 6.0f32, 8.0f32)
+    let mut cam = CameraParams(
+        pos_m: point(43.0f32, 27.0f32, 55.0f32),
+        yaw_rad: 0.0f32,
+        pitch_rad: -0.15f32,
+        fov_y_deg: 90.0f32,
+        aspect: 1.78f32,
+        z_near: 0.1f32,
+        z_far: 256.0f32,
+        cull_widen_rad: 0.2f32,
+    )
+    let origin = point(42.0f32, 26.0f32, 54.0f32)
+    for seat in 0u8 .. 4u8 {
+        let axis = match seat {
+            1u8 => point(-1.0f32, 0.0f32, 0.0f32),
+            2u8 => math3d.vec3.unit_x(),
+            _ => math3d.vec3.unit_z(),
+        }
+        for yaw in [0.0f32, 1.6f32, 4.1f32] {
+            cam.yaw_rad = yaw
+            begin_rig_animation(mut sb.batch)
+            let frame = bound bytes 0 {
+                result.is_ok(append_cabin(mut sb, cam, v, seat, 0.0f32, origin))
+                    && result.is_ok(pack_animated_rig_frame(mut sb.rig, sb.catalog, sb.batch))
+            }
+            let Ok(true) = frame else {
+                return Error("cabin allocated or failed to pack")
+            }
+            require(list.len(sb.batch.roots) == 1u64, "cabin must replace just one hull")?
+            let actor = sb.batch.roots[0].actor
+            let expected = math3d.vec3.add(
+                math3d.vec3.one(),
+                math3d.quat.rotate_vec3(v.rotation, axis),
+            )
+            let actual = law_pose_point(actor.root, math3d.vec3.unit_z())
+            let error_m = math3d.vec3.length(math3d.vec3.sub(actual, expected))
+            require(
+                (
+                    if seat == 0u8 {
+                        actor.mesh_id == RIG_COCKPIT
+                    } else {
+                        actor.mesh_id == RIG_DOOR
+                    }
+                )
+                    && law_near(
+                        error_m,
+                        0.0f32,
+                    ), "free look displaced cabin for seat \(seat) by \(error_m) m",
+            )?
+            law_cabin_aperture(sb, actor.mesh_id)?
+        }
+        for ads in [0.1f32, 1.0f32] {
+            begin_rig_animation(mut sb.batch)
+            require(
+                result.is_ok(append_cabin(mut sb, cam, v, seat, ads, origin))
+                    && list.len(sb.batch.roots) == 0u64,
+                "a cabin surface survived the transition into ADS",
+            )?
+        }
+    }
     Ok(())
 }
 
