@@ -33,7 +33,7 @@ pub type LobbyNetCmd: send =
     | LaunchSquad(String, LobbyCredentials, u64, u64)
     | LeaveSquad(String, LobbyCredentials)
     | MintTicket(LobbyPlayer, u64, u64, Option[LobbyCredentials])
-    // Join the room with this code, or with `Some` settings open a new room first and join it.
+    // An empty code without settings asks the host for public placement.
     | JoinRoom(LobbyPlayer, String, Option[fleet_control.RoomSettings])
 
 pub type LobbyNetEvent: send =
@@ -574,6 +574,7 @@ fn lobby_wake(
     client: std.http_client.Client,
     worker: LobbyNetWorker,
     id: u64,
+    room: bool,
 ) -> Result[LobbyNetEvent, LobbyFault] waits {
     let start = host.mono_ns(worker.clock)
     let deadline = start + 15000000000u64
@@ -596,7 +597,7 @@ fn lobby_wake(
         ) {
             let read: Option[LobbyWakeStatus] = fleet_control.read_lobby_json(status)
             if let Some(awake) = read {
-                if awake.accepting {
+                if room || awake.accepting {
                     return Ok(ServerAwake(awake.match_id))
                 }
             }
@@ -627,7 +628,7 @@ fn lobby_execute(
             let rows = lobby_decode_servers(data) ?=> lobby_fault
             Ok(ServersListed(take rows))
         },
-        WakeServer => lobby_wake(client, worker, request.id),
+        WakeServer => lobby_wake(client, worker, request.id, false),
         CreateSquad(player, zone) => lobby_enroll(client, worker, player, zone, true),
         JoinSquad(
             player,
@@ -767,7 +768,11 @@ fn lobby_create_body(settings: fleet_control.RoomSettings) -> Bytes {
 fn lobby_room_body(player: LobbyPlayer, code: String, match_id: u64, seed: Bytes) -> Bytes {
     let bound = match_id != 0u64
     lobby_body(fleet_control.RoomJoinRequest(
-        room: Some(clone(code)),
+        room: if code == "" {
+            None
+        } else {
+            Some(clone(code))
+        },
         match_id: if bound {
             Some(match_id)
         } else {
@@ -802,7 +807,7 @@ fn lobby_room_join(
     code: String,
     create: Option[fleet_control.RoomSettings],
 ) -> Result[LobbyNetEvent, LobbyFault] waits {
-    let _ = lobby_wake(client, worker, id)?
+    let _ = lobby_wake(client, worker, id, true)?
     let mut room = clone(code)
     if let Some(settings) = create {
         let (
@@ -822,7 +827,9 @@ fn lobby_room_join(
         let opened: fleet_control.RoomWaitReply = lobby_read(reply) ?=> lobby_fault
         room = lobby_room_code(opened.room) ?=> lobby_fault
     }
-    let _ = lobby_emit(worker, id, RoomStarting(clone(room)))
+    if room != "" {
+        let _ = lobby_emit(worker, id, RoomStarting(clone(room)))
+    }
     let deadline = host.mono_ns(worker.clock) + 30000000000u64
     let mut bound = 0u64
     while host.mono_ns(worker.clock) < deadline {
@@ -872,7 +879,11 @@ fn lobby_room_join(
                     "The room returned a ticket for a different player or match.",
                 ))
             }
-            return Ok(RoomJoined(take room, take entry))
+            let joined = lobby_room_code(seat.room) ?=> lobby_fault
+            if room != "" && joined != room {
+                return Error(lobby_refused_grant("The lobby seated a different room."))
+            }
+            return Ok(RoomJoined(take joined, take entry))
         }
         let waiting: fleet_control.RoomWaitReply = lobby_read(reply) ?=> lobby_fault
         if waiting.state == fleet_control.Bind {
@@ -1221,6 +1232,7 @@ pub type LobbyFlow {
     next_request: u64,
     pending: Option[u64],
     pending_read: bool,
+    reading_directory: bool,
     directory_id: u64,
     next_refresh_ns: u64,
     next_roster_ns: u64,
@@ -1252,6 +1264,7 @@ fn no_hold() -> LobbyHold {
 pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
     let mut model = client_hud.empty_lobby_model()
     model.player_id = take player_id
+    model.public_mode = Some(fleet_control.public_room_settings("").spec.mode)
     LobbyFlow(
         screen: Lobby(Servers),
         model: take model,
@@ -1260,6 +1273,7 @@ pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
         next_request: 1u64,
         pending: None,
         pending_read: false,
+        reading_directory: false,
         directory_id: 0u64,
         next_refresh_ns: 0u64,
         next_roster_ns: 0u64,
@@ -1339,6 +1353,11 @@ fn flow_fault(mut flow: LobbyFlow, take fault: LobbyFault, now: u64) {
         let quiet = order.max(until, now + BACKGROUND_BACKOFF_NS)
         flow.next_refresh_ns = order.max(flow.next_refresh_ns, quiet)
         flow.next_roster_ns = order.max(flow.next_roster_ns, quiet)
+        if flow.reading_directory {
+            flow.model.directory_offline = true
+            list.clear(mut flow.model.servers)
+            return
+        }
     } else if limited {
         // Join limits hold every request that takes a seat; any other limit holds requests of
         // the kind it refused, so what its panel suggests instead stays open.
@@ -1431,11 +1450,16 @@ fn flow_submit(
         return false
     }
     let id = flow.next_request
+    let directory = match command {
+        RefreshServers => true,
+        _ => false,
+    }
     let request = LobbyNetRequest(id: id, command: take command)
     if let Ok(()) = lobby_net_submit(worker, take request) {
         flow.next_request = int.wrapping_add(id, 1u64)
         flow.pending = Some(id)
         flow.pending_read = read
+        flow.reading_directory = directory
         flow.attempt = attempt
         return true
     }
@@ -1505,9 +1529,39 @@ fn flow_join_listed(
 ) {
     let room = flow_listed_room(flow, target)
     if room == "" {
+        if let QuickPlay = action {
+            let player = flow_player(flow, choice)
+            if flow_submit(
+                mut flow,
+                worker,
+                Requested(action),
+                MintTicket(take player, target, 0u64, None),
+            ) {
+                flow.connection_started_ns = now
+                flow.target_match = target
+                flow.model.room_code = ""
+                flow.screen = Waking(0u64, MintingJoinTicket)
+            }
+            return
+        }
         flow_live_join(mut flow, worker, action, target, now)
     } else {
         flow_room_join(mut flow, worker, choice, action, take room, None, now)
+        if let QuickPlay = action {
+            flow.target_match = target
+        }
+    }
+}
+
+fn flow_quick_play(
+    mut flow: LobbyFlow,
+    worker: LobbyNetwork,
+    choice: client_hud.DeployChoice,
+    now: u64,
+) {
+    match client_hud.quick_play_target(flow.model.servers) {
+        Some(target) => flow_join_listed(mut flow, worker, choice, QuickPlay, target, now),
+        None => flow_room_join(mut flow, worker, choice, QuickPlay, "", None, now),
     }
 }
 
@@ -1667,14 +1721,20 @@ fn flow_intent(
             flow_forget_match(mut flow)
             return StartPractice
         },
-        QuickPlay => match client_hud.quick_play_target(flow.model.servers) {
-            Some(
-                target,
-            ) => return flow_intent(mut flow, worker, choice, JoinListedMatch(target), now),
-            None => {
-                let target = flow_primary_match(flow)
-                flow_live_join(mut flow, worker, action, target, now)
-            },
+        QuickPlay => {
+            if option.is_some(flow.pending) && flow.reading_directory {
+                flow.attempt = Requested(QuickPlay)
+                flow.connection_started_ns = now
+                flow.screen = Waking(0u64, FindingMatch)
+            } else if flow.model.directory_offline
+                || (flow.directory_id == 0u64 && list.len(flow.model.servers) == 0u64) {
+                if flow_submit(mut flow, worker, Requested(QuickPlay), RefreshServers) {
+                    flow.connection_started_ns = now
+                    flow.screen = Waking(0u64, FindingMatch)
+                }
+            } else {
+                flow_quick_play(mut flow, worker, choice, now)
+            }
         },
         JoinListedMatch(target) => flow_join_listed(mut flow, worker, choice, action, target, now),
         CreateServer(form) => {
@@ -1903,9 +1963,12 @@ fn flow_reply(
     match take event {
         ServersListed(take rows) => {
             flow.model.servers = take rows
+            flow.model.directory_offline = false
             flow.quiet_reads = false
             if let Requested(JoinMatchByInvite(target)) = flow.attempt {
                 flow_invite_listed(mut flow, worker, choice, target, now)
+            } else if let Requested(QuickPlay) = flow.attempt {
+                flow_quick_play(mut flow, worker, choice, now)
             }
         },
         WakeProgress(_) => {},
@@ -1963,6 +2026,17 @@ fn flow_reply(
             }
         },
         LobbyNetFailed(take fault) => {
+            if let Requested(QuickPlay) = flow.attempt {
+                if !flow.reading_directory && flow.target_match != 0u64 {
+                    match fault.cause {
+                        ServerNotFound | MatchFull | MatchUnavailable => {
+                            flow_room_join(mut flow, worker, choice, QuickPlay, "", None, now)
+                            return NoLobbyHostAction
+                        },
+                        _ => {},
+                    }
+                }
+            }
             // A created room that failed to start or closed is gone: Retry creates another.
             if let Requested(CreateServer(_)) = flow.attempt {
                 match fault.cause {
