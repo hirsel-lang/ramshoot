@@ -180,14 +180,21 @@ run_member_laws() {
     local expected_json
     expected_json=$(printf '%s\n' "${selected_defs[@]}" | jq -R . | jq -s .)
 
+    # Desktop laws run their own concurrent UDP sessions against real 120 Hz
+    # deadlines. Keep other tests (especially software Vulkan) off that runner
+    # during each measurement. The server, client and relay still run together.
+    local jobs=$JOBS
+    if [[ $member == client_app ]]; then
+        jobs=1
+    fi
     local start_ts elapsed
     start_ts=$SECONDS
     printf '[%s] Qualifying %s (%d definitions, -j %s, --test-timeout %s)...\n' \
-        "$(date -u +%H:%M:%S)" "$spec" "${#selected_defs[@]}" "$JOBS" "$TEST_TIMEOUT"
+        "$(date -u +%H:%M:%S)" "$spec" "${#selected_defs[@]}" "$jobs" "$TEST_TIMEOUT"
 
     local report result=0
     report=$(member_tests "$member" "${exact_args[@]}" \
-        --release --fail-fast -j "$JOBS" --test-timeout "$TEST_TIMEOUT" --json) || result=$?
+        --release --fail-fast -j "$jobs" --test-timeout "$TEST_TIMEOUT" --json) || result=$?
     elapsed=$(( SECONDS - start_ts ))
 
     local summary_line

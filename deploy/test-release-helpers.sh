@@ -336,12 +336,24 @@ qualify() {
     done
     : > "$dir/calls"
     (cd "$root" && HIRSEL="$qbin/hirsel" PATH="$qbin:$PATH" STUB_CALLS="$dir/calls" \
-        STUB_REPLIES="$dir" QUALIFY_JOBS=1 bash deploy/qualify-release.sh "${specs[@]}") \
+        STUB_REPLIES="$dir" QUALIFY_JOBS=4 bash deploy/qualify-release.sh "${specs[@]}") \
         > "$dir/out" 2>&1
 }
 calls() { paste -sd' ' "$work/q-$1/calls"; }
 
 workspace='{"v":2,"exit":0,"result":{"root":"pkg_v1.Workspace","value":{"root_package":{"case":"None"},"members":["client_audio","client_app"]}}}'
+pacing_workspace=$(jq '.result.value.members = ["client_app","client_core"]' <<< "$workspace")
+if qualify pacing config "$pacing_workspace" 0 \
+    list "${listed//client_core/client_app}" 0 run "${passed//client_core/client_app}" 0 \
+    list "$listed" 0 run "$passed" 0 &&
+   [[ $(calls pacing) == 'config list run list run' ]] &&
+   grep -q '^test --member client_app .* --release --fail-fast -j 1 ' "$work/q-pacing/calls.argv" &&
+   grep -q '^test --member client_core .* --release --fail-fast -j 4 ' "$work/q-pacing/calls.argv"; then
+    pass 'desktop timing laws run alone and the next member retains its parallelism'
+else
+    fail 'desktop timing laws run alone and the next member retains its parallelism'
+    cat "$work/q-pacing/calls.argv" >&2
+fi
 if qualify discovery config "$workspace" 0 \
     list "${listed//client_core/client_audio}" 0 run "${passed//client_core/client_audio}" 0 \
     list "${listed//client_core/client_app}" 0 run "${passed//client_core/client_app}" 0 &&
