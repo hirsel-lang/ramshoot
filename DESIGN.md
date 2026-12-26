@@ -6,7 +6,7 @@
 **Synthesized Authorities:**
 - `PROSPECT-NETCODE.md` (GNS, ioq3, Yojimbo, Lightyear)
 - `PROSPECT-VOXEL-GFX.md` (Binary Greedy Meshing, Niagara, Veloren, Luanti)
-- `PROSPECT-DIRECT-METAL-VULKAN.md` (Direct Metal 3 + Direct Vulkan 1.3 + Cocoa/Wayland shims + Slang + `6379` L1/L2/L2b/FFI-5 allowlists)
+- `PROSPECT-DIRECT-METAL-VULKAN.md` (Direct Metal 3 + Direct Vulkan 1.3 + Cocoa/Wayland shims + `6379` L1/L2/L2b/FFI-5 allowlists)
 - `MOONSHOT-ALGOS.md` (2020–2026 frontier audit: `A1`–`A8` adopted, `P1`–`P9` prototype gates, `R` rejected)
 
 ---
@@ -17,7 +17,7 @@
 |---|---|---|
 | **GPU & Windowing** | **Direct Cocoa + Metal 3** (macOS Apple Silicon) and **Direct Wayland + Vulkan 1.3** (Linux) behind one **27-symbol C99 `hgfx_*` FFI-5 bridge** (zero callbacks into Hirsel, `L2` pinned main thread, `L2b` archive-owned input/audio threads). | `SDL_gpu`, `SDL3`, MoltenVK, `libdecor`, `dlopen` in foreign archives, `.note.dlopen`. |
 | **World Geometry** | **Hybrid:** `0.5 m` destructible voxel structures (`32³` chunks, `L0`/`L1`/`L2` OR-mip + `A1` AND-mip, `A3` 15-bit face-pair air connectivity, `A2` 16-bit `(brick, component)` depth-bounded Even–Shiloach support forest) + **crisp low-poly instanced meshes** for soldiers, weapons, and vehicles. | `62³` non-pow2 chunks, 6-bit `solid_sides`, voxel-only characters, HDT/Euler-tour dynamic trees, precomputed PVS. |
-| **Rendering** | **Forward shading + 4× MSAA + Metal memoryless attachments (`A5`)**, reverse-Z, compute frustum/Hi-Z cull + 8-byte `Quad8` vertex pulling in a 4 KiB page pool, **plain `nextDrawable` + in-engine empty-queue pacer + late-latched view buffer (`A6`)**, build-time **Slang (`slangc`)** shaders (`.spv` + `.metallib`). | TAA / temporal upscaling, deferred G-buffer, Mesh/Task shaders, `CAMetalDisplayLink`, Radiance Cascades, Frame Warp, runtime shader compilation. |
+| **Rendering** | **Forward shading + 4× MSAA + Metal memoryless attachments (`A5`)**, reverse-Z, compute frustum/Hi-Z cull + 8-byte `Quad8` vertex pulling in a 4 KiB page pool, **plain `nextDrawable` + in-engine empty-queue pacer + late-latched view buffer (`A6`)**, build-time **Hirsel** shaders (`.spv` + `.metallib`). | TAA / temporal upscaling, deferred G-buffer, Mesh/Task shaders, `CAMetalDisplayLink`, Radiance Cascades, Frame Warp, runtime shader compilation. |
 | **Netcode** | Pure Hirsel over `host.udp_*` + `packet.Sealer`/`Opener`, hard `≤ 1,200 B` UDP MTU, `576 kbit/s` (`72 KB/s`) steady downlink cap/client, **Fable `P3` 16-enemy per-tick duel set** + priority accumulator + per-entity schedule-derived interpolation delay, **`A7` `(symbol, model)` `bitpack`**, **`P1` 30 Hz enemy-only bit-lane Fog-of-War**, per-(viewer, entity) acked baselines, `180 ms` anti-lag-switch hitbox rewind cap. | Whole-frame delta fallback (`oldframe = NULL`), static-priority unreliable discard, adaptive cross-packet entropy coders, dictionary packet compression, sub-tick movement. |
 | **Physics** | **Kinematic swept-capsule infantry** against the voxel pyramid + hierarchical integer/deterministic DDA ballistics + **`A4` Soft Step deterministic rigid-body solver** (4 substeps, position-delta formulation) in pure Hirsel for vehicles and detached building islands. | XPBD, AVBD, external C++/Rust physics engines (Jolt/Rapier/Box2D via FFI — would destroy server replay). |
 | **Audio & VoIP** | Client-side **`A8` reverb probe rays** + exact `L0`/AND-mip acoustic occlusion + `P6` listener-centered geodesic diffraction; server forwards encrypted Opus packets unopened (preserving pure-Hirsel server replay) with Opus LACE @ 32 kb/s and a 6-talker cap. | Baked acoustics, OR-mip audio occlusion, server-side voice mixing, NoLACE. |
@@ -153,9 +153,9 @@ with `hirsel.ai/gfx`.
   - The `hirsel.ai/voxel@1` binary greedy mesher uses `Simd[u64, 4]` and outputs 8-byte `Quad8` records, with 4-byte `Quad4` records for LOD and shadows. `client_render/chunk_pool.hirsel` manages 4 KiB GPU pages with an O(1) free stack and a three-frame retire ring. The default is 2,048 pages (8 MiB), with a ceiling of 65,536 pages (256 MiB).
   - AO diagonal flip executes in the vertex shader over a single static 6 KiB `uint16_t` index buffer; camera-chunk integer subtraction eliminates crack epsilons.
   - Presentation uses plain `nextDrawable` on Metal and `IMMEDIATE` or `MAILBOX` with `VK_EXT_present_timing` on Vulkan. `A6` pairs an empty-queue pacer with a 64-byte late-latched view UBO.
-- **Shaders (`slangc` Build-Time Only):**
-  - Single Slang source compiles offline to SPIR-V 1.6 (`-fvk-use-scalar-layout`) and Metal 3.1 `.metallib`, enforcing 4 CI guardrails: `WTexture2D` (never `RWTexture2D`), `SV_VulkanInstanceID`, portable wave subset (no `WaveMulti*`/`WaveMask*`/`WaveShuffle`), and 32-bit atomics only.
-  - Zero runtime shader compiles: `MTLBinaryArchive` (`FailOnBinaryArchiveMiss` in CI) + `VK_EXT_graphics_pipeline_library` / persisted `VkPipelineCache`.
+- **Shaders**
+  - The standalone `tools/scene_assets` program links the shader pairs and generates SPIR-V 1.6 and Metal 3.1 from the same Hirsel stage builders. The renderer uses the original named entry points, scalar buffer layouts and 32-bit cull atomics.
+  - Native clients load shader binaries. The macOS build compiles a Metal library offline.
 - **Windowing & Input (Zero SDL3):**
   - `hgfx_win_macos.m` (~900 LOC): AppKit/Cocoa, `GCMouse` high-priority serial GCD queue for raw unaccelerated deltas, `NSEvent` scroll wheel, `NSWindowOcclusionStateVisible` guard.
   - `hgfx_win_wayland.c` (~1,000 LOC): `libwayland-client` + `zwp_relative_pointer_v1` + `zwp_pointer_constraints_v1` (`NULL` region) + `wp_fractional_scale_v1` + `libxkbcommon` + raw evdev scancodes (and NEVER binds `wp_tearing_control_v1` directly on a Vulkan surface).
@@ -329,30 +329,25 @@ loopback frames. Frame command encoding and late latching run under `bound bytes
 The pinned `gfx` frame-begin and input wrappers allocate scratch lists.
 
 Linux builds use the checked-in `client_app/assets.hirsel`. To regenerate it, run
-from the repository root on Linux with Slang 2026.23 on `PATH` and a checkout of
-`hirsel-lang/gfx` at `75703262f602d41276e683d9b1559cf1a2b8e784` in `.ci/gfx-shaders`.
+these commands on Linux from the repository root.
 
 ```sh
 mkdir -p target
 hirsel build tools/scene_assets --workspace-root tools/scene_assets --release \
   --locked --grant Exec=host -o target/scene_assets
-target/scene_assets .ci/gfx-shaders --slangc "${SLANGC:-slangc}"
+target/scene_assets
 ```
 
-The standalone Hirsel tool checks the pinned cull, UI and shared shader inputs,
-builds the 1024 × 256 R8 signed-distance signage atlas and embeds the assets with
-`hirsel.ai/assets` 1.5.0. Only this offline tool runs compilers. On macOS, use the
-same commands with the Xcode Metal toolchain installed before building `client_app`.
-It compiles all 22 Metal sources and links and embeds the resulting library.
-To supply a complete prebuilt library, add `--metal-library PATH` with a path
-relative to the repository root. Keep the Linux output in Git.
+The standalone tool uses `hirsel.ai/gfx/shader` to compile 22 stages and
+`hirsel.ai/assets` to embed the Vulkan binaries, their Metal entry names and the
+1024 × 256 R8 signed-distance signage atlas. The game has no build-time shader
+compiler dependency.
 
-Replacing Slang requires the gfx compiler to lower the 20 game stages and their
-shared imports to SPIR-V 1.6 with scalar layout, column-major matrices, named
-entry points and the bindless capabilities in `tools/scene_assets/shaders.hirsel`.
-Metal needs the same entry points and resource layouts, with Metal 3.1 source
-for offline `xcrun metal` and `metallib`, or a complete native library including
-`cs_voxel_cull` and `vs_ui`.
+For a Mac build, run the same commands with the Xcode Metal toolchain installed
+before building `client_app`. The tool passes the combined Metal source to
+`xcrun metal` and `xcrun metallib` and embeds the resulting binary. To supply a
+complete prebuilt library, add `--metal-library PATH` with a path relative to
+the repository root. Keep the Linux output in Git.
 
 Prototype gates cover `P1` fog-of-war cost, `P2` fixed packing versus rANS, `P3` duel-set
 rewind under burst loss, `P6` geodesic diffraction, and the `P4`, `P5`, `P7`, and `P9`
