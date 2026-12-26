@@ -1,0 +1,218 @@
+// Play the keys through the same command hand-off, snapshot transport and
+// audio queue as Practice. No injected pick events or carve packets.
+type PickHeard {
+    taps: u32,
+    cuts: u32,
+    gun: u32,
+}
+
+fn pick_listen(mut s: SessionCore, mut heard: PickHeard, tick: u32) -> Result[(), String] {
+    while let Some(sound) = session_core_next_audio_event(mut s) {
+        match sound {
+            EvPick(at, cut) => {
+                assert(float.le(float.abs(at.x - 80.0f32), 0.6f32))
+                if cut {
+                    heard.cuts += 1u32
+                } else {
+                    heard.taps += 1u32
+                }
+            },
+            EvLocalShot(_, _, _) => {
+                heard.gun += 1u32
+            },
+            EvVoxelCollapse(pos, n) => {
+                return Error(
+                    "collapse at tick \(tick) of \(s.tick_hz) Hz, \(n) cells near \(pos.x),\(pos.y),\(pos.z)",
+                )
+            },
+            _ => {},
+        }
+    }
+    Ok(())
+}
+
+fn pick_pair(hz: u32) -> Result[(), String] {
+    let mut cfg = e2e_cfg(73000017u64)
+    cfg.spec = game_rules.knock_pass_spec(cfg.spec.seed)
+    cfg.tick_hz = hz
+    let mut host = server.match_core_open(cfg, 0u64)
+    let aa = net.localhost(41811u16)
+    let bb = net.localhost(41812u16)
+    let ar = server.match_core_admit_local(
+        mut host,
+        aa,
+        1851u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Elm",
+        0u64,
+    )
+    let br = server.match_core_admit_local(
+        mut host,
+        bb,
+        1852u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_MEDIC,
+        "Ash",
+        0u64,
+    )
+    assert(ar.accepted && br.accepted)
+    let aid: u64 = int.widen(ar.client_id)
+    let bid: u64 = int.widen(br.client_id)
+    let p = conquest_map.knock_pass_face(true)
+    let q = conquest_map.knock_pass_face(false)
+    e2e_place(mut host.srv, aid, p.x, p.y, p.z)
+    e2e_place(mut host.srv, bid, q.x, q.y, q.z)
+    let mut a = new_session_core(admission_from_connect_response(ar), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(br), 0u64)?
+    let mut keys = new_controls()
+    keys.captured = true
+    keys.look.yaw = 16384i64
+    let interact: u32 = int.widen(action_primary_binding(default_bindings(), ACT_INTERACT))
+    let forward: u32 = int.widen(action_primary_binding(default_bindings(), ACT_FORWARD))
+    let mut prior = neutral_control_command()
+    let mut left = PickHeard(taps: 0u32, cuts: 0u32, gun: 0u32)
+    let mut right = left
+    let dt = 1000000000u64 / (int.widen(hz) : u64)
+    let tap = hz
+    let reply = tap + hz / 4u32
+    let dig = tap + hz / 2u32
+    let release = dig + hz * 3u32 / 2u32
+    let mut fired = false
+    for tick in 1u32 ..= release + hz / 3u32 {
+        let now = dt * int.widen(tick)
+        if tick == tap {
+            // A held Interact after a jump, death or revive must be released
+            // before it can steal the player's trigger.
+            let mut probe = e2e_idle_cmd()
+            probe.yaw_q16 = 16384u16
+            probe.buttons = netcode.types.BTN_USE_SEAT | netcode.types.BTN_JUMP
+            assert(!predict_pick(mut a, now, probe))
+            probe.buttons = netcode.types.BTN_USE_SEAT
+            assert(!predict_pick(mut a, now, probe) && a.hud.vm.pick.blocked)
+            probe.buttons = 0u16
+            assert(!predict_pick(mut a, now, probe) && !a.hud.vm.pick.blocked)
+            require(
+                a.hud.vm.pick.target == Some(true) && b.hud.vm.pick.target == Some(true),
+                "both faces must offer a tunnel",
+            )?
+            // Both edges between two datagrams must still deliver one knock.
+            input_key(mut keys, interact, true)
+            input_key(mut keys, interact, false)
+        } else if tick == dig {
+            require(
+                left.taps == 2u32 && right.taps == 2u32 && left.cuts == 0u32 && right.cuts == 0u32,
+                "knock and answer did not travel both ways",
+            )?
+            require(
+                !e2e_in_view(a, bid) && !e2e_in_view(b, aid),
+                "a sound revealed a hidden miner",
+            )?
+            input_key(mut keys, interact, true)
+            input_key(mut keys, forward, true)
+        } else if tick == release {
+            input_key(mut keys, interact, false)
+            input_key(mut keys, forward, false)
+        }
+        let mut pending = control_command(keys, true)
+        let _ = take_control_command(mut keys, mut prior, pending)
+        let (raw, _) = tick_command(mut pending, a.hud.vm, now - dt, now, now)
+        let mut cmd = raw
+        let shot = if tick == dig || tick == release {
+            cmd.buttons |= netcode.types.BTN_FIRE | netcode.types.BTN_ADS
+            Some(server.command_fire_sample(cmd, 255u8))
+        } else {
+            None
+        }
+        let mut buf: Bytes = list.new()
+        let (_, sent) = session_core_build_local_input(mut a, now, cmd, shot, mut buf)?
+        if tick == dig {
+            require(
+                sent.buttons
+                    & (netcode.types.BTN_FIRE | server.BTN_FIRE_PRESS | netcode.types.BTN_ADS)
+                    == 0u16
+                    && a.hud.vm.pick.held
+                    && option.is_none(a.predictor.current.pre_kick_aim),
+                "weapon escaped a pick stroke",
+            )?
+        } else if tick == tap + 2u32 {
+            require(
+                !a.hud.vm.pick.held && option.is_some(a.hud.vm.pick.phase),
+                "a quick knock needs a follow-through",
+            )?
+        } else if tick == dig + hz / 4u32 {
+            require(
+                a.hud.vm.pick.heavy && option.is_some(a.hud.vm.pick.phase),
+                "held dig lost the heavy stroke",
+            )?
+        } else if tick == release {
+            require(
+                !a.hud.vm.pick.held && option.is_none(a.hud.vm.pick.phase) && left.gun == 0u32,
+                "failed to restore the weapon cleanly",
+            )?
+        }
+        let _ = server.match_core_ingest_plain(mut host, aa, buf, now)
+        let mut answer = e2e_idle_cmd()
+        answer.yaw_q16 = 49152u16
+        if tick == reply {
+            answer.buttons = netcode.types.BTN_USE_SEAT
+        }
+        let _ = session_core_build_local_input(mut b, now, answer, None, mut buf)?
+        let _ = server.match_core_ingest_plain(mut host, bb, buf, now)
+        let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+        let out = server.match_core_step_tick(mut host, now)
+        assert(out.report.bound_zero_ok)
+        if host.srv.peer_fired_this_tick[aid] {
+            assert(tick >= release)
+            fired = true
+        }
+        for packet in out.packets {
+            if packet.to == aa {
+                let _ = session_core_ingest_local_datagram(mut a, packet.data, now)?
+            } else if packet.to == bb {
+                let _ = session_core_ingest_local_datagram(mut b, packet.data, now)?
+            }
+        }
+        session_core_render(mut a, now)
+        session_core_render(mut b, now)
+        pick_listen(mut a, mut left, tick)?
+        pick_listen(mut b, mut right, tick)?
+    }
+    require(
+        left.cuts == 3u32
+            && right.cuts == 3u32
+            && left.taps == 3u32
+            && right.taps
+                == 3u32, "missing or doubled sound at \(hz) Hz. Heard \(left.taps)/\(right.taps) knocks, \(left.cuts)/\(right.cuts) cuts",
+    )?
+    require(fired && left.gun == 1u32, "the release shot must fire once on client and server")?
+    require(float.gt(host.srv.peer_chars[aid].position.z, 66.0f32), "miner did not cross the seam")?
+    for z in 124i32 .. 132i32 {
+        assert(!voxel.world_is_solid(a.replica.map.world, 160i32, 9i32, z))
+        assert(!voxel.world_is_solid(b.replica.map.world, 160i32, 9i32, z))
+    }
+    assert(a.stats.bound_refusals == 0u64 && b.stats.bound_refusals == 0u64)
+    Ok(())
+}
+
+@test
+fn law_knock_pass_two_miners() -> Result[(), String] {
+    pick_pair(60u32)?
+    pick_pair(120u32)
+}
+
+@test
+fn law_collapse_sounds_at_the_falling_brick() -> Result[(), String] {
+    let mut cmd = law_box_carve(2i32, 1i32, 3i32, 83u8, 1u8, 0u8)
+    let cell = collapse_origin(cmd)
+    assert(float.eq(cell.x, 1.0f32) && float.eq(cell.y, 0.5f32) && float.eq(cell.z, 1.5f32))
+    // Brick 339 = (3, 2, 5), within chunk (2,1,3).
+    cmd.op = voxel.CMD_BRICK_CLEAR
+    let at = collapse_origin(cmd)
+    assert(float.eq(at.x, 39.0f32) && float.eq(at.y, 21.0f32) && float.eq(at.z, 59.0f32))
+    cmd.op = voxel.CMD_BRICK_MASK_CLEAR
+    cmd.flags = 339u16
+    let mask = collapse_origin(cmd)
+    assert(float.eq(at.x, mask.x) && float.eq(at.y, mask.y) && float.eq(at.z, mask.z))
+    Ok(())
+}
