@@ -5356,6 +5356,252 @@ fn law_lobby_invite_copy_preview_confirm(tasks: Tasks) -> Result[(), String] wai
     Ok(())
 }
 
+fn law_bank_refusal(
+    mut lobby: DesktopLobby,
+    worker: LobbyNetwork,
+    clk: Clock,
+    action: client_hud.LobbyAction,
+) -> Result[(), String] waits {
+    let choice = client_hud.initial_deploy_choice()
+    let before = lobby.flow.next_request
+    let _ = tick_lobby_flow(mut lobby.flow, worker, choice, action, host.mono_ns(clk))
+    let deadline = host.mono_ns(clk) + 6000000000u64
+    while host.mono_ns(clk) < deadline {
+        let _ = tick_lobby_flow(mut lobby.flow, worker, choice, LobbyIdle, host.mono_ns(clk))
+        if let Failed(_) = lobby.flow.screen {
+            break
+        }
+        std.clock.sleep_ns(clk, 5000000u64)
+    }
+    let Failed(MatchFull) = lobby.flow.screen else {
+        return Error("expected a full room refusal, got \(lobby.flow.model.failure_detail)")
+    }
+    let _ = tick_lobby_flow(mut lobby.flow, worker, choice, LobbyIdle, deadline)
+    let attempts = if let QuickPlay = action {
+        2u64
+    } else {
+        1u64
+    }
+    require(
+        lobby.flow.next_request == before + attempts
+            && option.is_none(lobby.flow.pending)
+            && !lobby.flow.model.keep_bank,
+        "bank preference persisted or retried a full room",
+    )
+}
+
+fn law_bank_round(mut lobby: DesktopLobby, team: u8) {
+    lobby.flow.screen = MatchResult
+    let spec = game_rules.last_call_spec(42u64)
+    lobby.flow.model.room_code = "KQX-7PM"
+    lobby.flow.model.joined_match = 9u64
+    lobby.flow.model.match_result.valid = true
+    lobby.flow.model.match_result.spec = spec
+    lobby.flow.model.match_result.next_spec = game_rules.last_call_spec(43u64)
+    lobby.flow.model.match_result.local_team = team
+    let state = game_rules.start_practice_ballot(spec, 7u64, 9u64, 1000u32, 60u32, 3u8, 1u32)
+    lobby.flow.model.ballot_tick_hz = 60u32
+    lobby
+        .flow
+        .model
+        .ballot = Some(client_core.BallotView(
+        tick: 1240u32,
+        vote: game_rules.ballot_vote_state_for(state, 3u8, 1u32),
+        eligible: true,
+        pending_choice: None,
+    ))
+}
+
+fn law_bank_actions(
+    worker: LobbyNetwork,
+    clk: Clock,
+    team: u8,
+    bank: String,
+) -> Result[(), String] waits {
+    let mut sender = law_invite_receiver()?
+    sender.flow.screen = Pause
+    sender.flow.model.deploy_mode = game_rules.MODE_LAST_CALL
+    sender.flow.model.team = team
+    sender.flow.model.room_code = "KQX-7PM"
+    sender.flow.model.joined_match = 9u64
+    let _ = quick_press(mut sender, "Invite friends")?
+    let share = quick_press(mut sender, "Copy invite")?
+    let Some(text) = copied_text(sender.flow.model, true, share) else {
+        return Error("room invitation missing")
+    }
+    require(
+        text
+            == "Join my Ramshoot server. Ask for \(bank). Paste in the lobby and press Enter.\nServer code: KQX-7PM"
+            && copied_text(sender.flow.model, true, CopyCode) == Some("KQX-7PM"),
+        "room invite must contain only the bank, instructions and code",
+    )?
+    let mut keys = client_hud.empty_lobby_keys()
+    keys.paste = true
+    let idle = client_hud.empty_lobby_keys()
+    let mut receiver = law_invite_receiver()?
+    law_invite_clip(mut receiver, keys, string.as_bytes(text), true)?
+    let _ = law_poster_find(
+        mut receiver.overlay,
+        mut receiver.flow.screen,
+        receiver.flow.model, "Ask for \(bank) if open",
+        800.0f32,
+        600.0f32,
+    )?
+    let join = law_invite_input(mut receiver, law_poster_key(b'e'), idle)
+    law_bank_refusal(mut receiver, worker, clk, join)?
+    let choice = client_hud.initial_deploy_choice()
+    let stay = "Stay \(bank) if open"
+    for changed in [false, true] {
+        let mut next = law_invite_receiver()?
+        law_bank_round(mut next, team)
+        let pick = quick_press(mut next, stay)?
+        let _ = tick_lobby_flow(mut next.flow, worker, choice, pick, host.mono_ns(clk))
+        require(
+            next.flow.model.keep_bank
+                && option.is_none(client_hud.take_lobby_vote(mut next.overlay))
+                && option.is_none(next.flow.pending)
+                && next.overlay.clipped == 0u64,
+            "preference voted or joined early",
+        )?
+        let undo = quick_press(mut next, "\(bank) requested · Undo")?
+        let _ = tick_lobby_flow(mut next.flow, worker, choice, undo, host.mono_ns(clk))
+        require(!next.flow.model.keep_bank, "undo failed")?
+        let _ = tick_lobby_flow(mut next.flow, worker, choice, pick, host.mono_ns(clk))
+        let LobbyIdle = law_invite_input(mut next, law_poster_key(b'e'), idle) else {
+            return Error("Enter skipped voting")
+        }
+        require(
+            client_hud.take_lobby_vote(mut next.overlay) == Some(0u8),
+            "Enter no longer votes for Last Call",
+        )?
+        if changed {
+            next.flow.model.match_result.next_spec = game_rules.default_match_spec(44u64)
+            next.flow.model.ballot = None
+            require(
+                result.is_err(quick_press(mut next, "\(bank) requested · Undo")),
+                "offered a bank after rotation to classic",
+            )?
+        }
+        law_bank_refusal(mut next, worker, clk, NextMatch)?
+    }
+    let mut automatic = law_invite_receiver()?
+    law_bank_round(mut automatic, team)
+    law_bank_refusal(mut automatic, worker, clk, NextMatch)?
+    for ordinary in [b"KQX-7PM", b"Join my Ramshoot server.\nServer code: KQX-7PM"] {
+        let mut plain = law_invite_receiver()?
+        let _ = quick_press(mut plain, "CODE FIELD")?
+        law_invite_clip(mut plain, keys, ordinary, true)?
+        let confirm = law_invite_input(mut plain, law_poster_key(b'e'), idle)
+        law_bank_refusal(mut plain, worker, clk, confirm)?
+    }
+    let mut auto = law_invite_receiver()?
+    auto.flow.model.servers[1].room = "KQX-7PM"
+    law_invite_clip(mut auto, keys, string.as_bytes(text), true)?
+    let JoinServerByCode(_) = law_invite_input(mut auto, law_poster_key(b'e'), idle) else {
+        return Error("listed room no longer plays Last Call")
+    }
+    let quick = quick_press(mut auto, "Quick Play")?
+    law_bank_refusal(mut auto, worker, clk, quick)?
+    let mut leave = law_invite_receiver()?
+    law_bank_round(mut leave, team)
+    let _ = tick_lobby_flow(mut leave.flow, worker, choice, ToggleRematchBank, host.mono_ns(clk))
+    let _ = tick_lobby_flow(mut leave.flow, worker, choice, DisconnectMatch, host.mono_ns(clk))
+    require(!leave.flow.model.keep_bank, "bank persisted after leaving")?
+    law_bank_round(mut leave, team)
+    leave.flow.model.match_result.is_practice = true
+    require(result.is_err(quick_press(mut leave, stay)), "offered bank in practice")?
+    leave.flow.model.match_result.is_practice = false
+    leave.flow.model.room_code = ""
+    require(result.is_err(quick_press(mut leave, stay)), "offered bank without a room")?
+    sender.flow.model.deploy_mode = game_rules.MODE_CONQUEST
+    let Some(
+        (ServerInvite, _),
+    ) = law_invite_read(copied_text(sender.flow.model, true, CopyInvite)) else {
+        return Error("classic invite requested a bank")
+    }
+    Ok(())
+}
+
+@test
+fn law_last_call_invite_bank(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    for (team, bank) in [(game_rules.TEAM_A_U8, "North"), (game_rules.TEAM_B_U8, "South")] {
+        let Ok((take listener, local)) = host.listen(network, net.localhost(0u16), 8u16) else {
+            return Error("could not listen for room requests")
+        }
+        let mut answers: List[(String, String)] = list.new()
+        // Invite, rematch, mode change, automatic rematch, raw code, plain invite,
+        // Quick Play's chosen room and its single public placement fallback.
+        for _ in 0u64 .. 8u64 {
+            list.push(
+                mut answers,
+                ("202 Accepted", "{\"room\":\"KQX-7PM\",\"match_id\":9,\"state\":\"bind\"}"),
+            )
+            list.push(mut answers, ("409 Conflict", "{\"error\":\"RoomFull\"}"))
+        }
+        let stub = task.spawn(
+            tasks,
+            bytes 4194304u64,
+            LawScriptStub(
+                listener: take listener,
+                clock: clk,
+                answers: take answers,
+                idle_ns: 150000000u64,
+            ),
+            law_script_stub,
+        )
+        let worker = start_lobby_network(
+            network,
+            clk,
+            rnd,
+            tasks,
+            System,
+            law_script_origin(local.port),
+        )
+        let result = law_bank_actions(worker, clk, team, bank)
+        stop_lobby_network(take worker)
+        if let Error(take why) = take result {
+            let _ = std.task.cancel_join(take stub)
+            return Error(take why)
+        }
+        let Ok(posts) = task.join(take stub) else {
+            return Error("room fixture stopped")
+        }
+        require(
+            list.len(posts) == 16u64,
+            "each placement should send only its two binding requests",
+        )?
+        for i in 0u64 .. list.len(posts) {
+            let (line, body) = posts[i]
+            let req: fleet_control.RoomJoinRequest = lobby_read(body)?
+            let expected = if i < 4u64 {
+                team
+            } else {
+                game_rules.TEAM_NONE_U8
+            }
+            require(
+                std.string.starts_with(line, "POST /api/v1/rooms ")
+                    && req.team == expected
+                    && (
+                        if i < 14u64 {
+                            req.room == Some("KQX-7PM")
+                        } else {
+                            option.is_none(req.room)
+                        }
+                    )
+                    && option.is_some(req.recipient_hex) == (i % 2u64 == 1u64)
+                    && option.unwrap_or(req.match_id, 0u64) == (i % 2u64) * 9u64,
+                "room request lost its preference, binding or automatic balance",
+            )?
+        }
+    }
+    Ok(())
+}
+
 /// What `text` reads back as, for comparing a copied invite with its paste.
 fn law_invite_read(text: Option[String]) -> Option[(client_hud.InviteSource, String)] {
     let Some(copied) = text else {
