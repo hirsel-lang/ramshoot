@@ -98,6 +98,7 @@ type Gpu {
     eye_delta_m: f32,
     uploaded_pages: u64,
     display: GpuDisplay,
+    profile: Option[Box[FrameProfile]],
     // Fields drop in reverse order. Closing the context drains submitted frames before
     // their pipelines, buffers and textures drop their retained device handles.
     ctx: gfx.Context,
@@ -799,6 +800,7 @@ fn new_gpu_with_validation(
         frame_in_flight: false,
         eye_delta_m: 0.0f32,
         uploaded_pages: 0u64,
+        profile: None,
         display: GpuDisplay(
             vsync: false,
             placed: opened,
@@ -815,11 +817,22 @@ fn new_gpu_with_validation(
     ))
 }
 
+fn gpu_profiled_idle(mut gpu: Gpu) -> Result[(), gfx.GfxError] waits {
+    if let Some(mut p) = gpu.profile {
+        let resume = p.stage
+        profile_mark(mut p, FRAME_IDLE)
+        let result = gfx.wait_idle(mut gpu.ctx)
+        profile_mark(mut p, resume)
+        return result
+    }
+    gfx.wait_idle(mut gpu.ctx)
+}
+
 // World uploads and the single Metal slot need all readers to retire before a CPU write.
 // Vulkan frame-local uploads use the fence for their own slot.
 fn gpu_wait_for_shared_uploads(mut gpu: Gpu) -> Result[(), gfx.GfxError] waits {
     if gpu.frame_in_flight {
-        gfx.wait_idle(mut gpu.ctx)?
+        gpu_profiled_idle(mut gpu)?
         gpu.frame_in_flight = false
     }
     Ok(())
@@ -829,6 +842,7 @@ fn gpu_upload_pages(
     mut gpu: Gpu,
     mut pool: client_render.ChunkPagePool,
 ) -> Result[(), gfx.GfxError] waits {
+    profile_stage(mut gpu.profile, FRAME_UPLOAD)
     if list.len(pool.upload_spans) != 0u64 || pool.cosmetic_dirty {
         gpu_wait_for_shared_uploads(mut gpu)?
     }
@@ -879,6 +893,7 @@ fn gpu_upload_pages(
 }
 
 fn gpu_begin(mut gpu: Gpu) -> Result[bool, gfx.GfxError] waits {
+    profile_stage(mut gpu.profile, FRAME_BEGIN)
     let begin = if gpu.headless {
         gfx.frame_begin(mut gpu.ctx)?
     } else {
@@ -897,6 +912,7 @@ fn gpu_begin(mut gpu: Gpu) -> Result[bool, gfx.GfxError] waits {
         },
         Occluded => Ok(false),
         Resized => {
+            profile_stage(mut gpu.profile, FRAME_OTHER)
             gpu_wait_for_shared_uploads(mut gpu)?
             gpu.surface = gfx.get_surface_info(mut gpu.ctx)?
             if !gpu.headless {
@@ -968,10 +984,7 @@ fn apply_video_passes(
         && float.eq(old.brightness, v.brightness) {
         return Ok(())
     }
-    if gpu.frame_in_flight {
-        gfx.wait_idle(mut gpu.ctx)?
-        gpu.frame_in_flight = false
-    }
+    gpu_wait_for_shared_uploads(mut gpu)?
     if old.samples != v.samples {
         gpu
             .passes = new_scene_pipelines(
@@ -1013,7 +1026,7 @@ fn restore_video_passes(
     mut gpu: Gpu,
     v: client_render.VideoPasses,
 ) -> Result[(), gfx.GfxError] waits {
-    gfx.wait_idle(mut gpu.ctx)?
+    gpu_profiled_idle(mut gpu)?
     gpu.frame_in_flight = false
     gpu
         .passes = new_scene_pipelines(
@@ -1037,6 +1050,7 @@ fn gpu_finish_encoded_frame(
     layout: conquest_map.ConquestMapLayout,
     hud: ui_im.DrawList,
 ) -> Result[(), gfx.GfxError] waits {
+    profile_stage(mut gpu.profile, FRAME_UPLOAD)
     let rw = gpu.targets.width
     let rh = gpu.targets.height
     if let Some(readback) = gpu.frames[gpu.frame_slot].targets.readback {
@@ -1089,6 +1103,7 @@ fn gpu_encode(
     layout: conquest_map.ConquestMapLayout,
     hud: ui_im.DrawList,
 ) -> Result[(), gfx.GfxError] waits {
+    profile_stage(mut gpu.profile, FRAME_DRAW)
     gpu.eye_delta_m = 0.0f32
     if let Some(body) = gpu.encoder.local_body {
         if body.vehicle_id == 0u16 {
@@ -1121,6 +1136,7 @@ fn gpu_encode(
         gpu.encoder.fx_solid_count = gpu.fx.solid_count
         gpu.encoder.fx_alpha_count = gpu.fx.alpha_count
         gpu.encoder.light_count = gpu.fx.light_count
+        profile_stage(mut gpu.profile, FRAME_COMMANDS)
         if let Ok(()) = prepared {
             client_render.encode_prepared_frame(
                 mut gpu.encoder,
@@ -1173,6 +1189,7 @@ fn upload_frame(mut gpu: Gpu, hud: ui_im.DrawList) -> Result[(), gfx.GfxError] w
     gfx.upload_u8(mut gpu.ctx, f.decals, 0u64, gpu.scene.decal_bytes)?
     gfx.upload_u8(mut gpu.ctx, f.ui_vertex, 0u64, hud.vertices)?
     gfx.upload_u8(mut gpu.ctx, f.ui_index, 0u64, hud.indices)?
+    profile_stage(mut gpu.profile, FRAME_ENCODE)
     gfx.frame_encode(mut gpu.ctx, gpu.encoder.cmd_buf)
 }
 
@@ -1184,6 +1201,7 @@ fn gpu_submit(
     pos: math3d.Vec3,
     _begin_ns: u64,
 ) -> Result[(), gfx.GfxError] waits {
+    profile_stage(mut gpu.profile, FRAME_COMMANDS)
     let computed = bound bytes 0 {
         let eye = math3d.vec3.new(pos.x, pos.y + gpu.eye_delta_m, pos.z)
         client_render.latch_late_view(mut gpu.encoder, yaw, pitch, eye)
@@ -1194,16 +1212,26 @@ fn gpu_submit(
     if let Error(_) = computed {
         return Error(gfx.error_for_code(gfx.ERR_OOM))
     }
+    profile_stage(mut gpu.profile, FRAME_SUBMIT)
     gfx.frame_latch_and_submit(mut gpu.ctx, gpu.frames[gpu.frame_slot].camera, 0u64, gpu.latch)?
     gpu.frame_in_flight = true
-    pace_frame_cap(mut gpu.display, clk)
+    let submitted_ns = pace_frame_cap(mut gpu.display, clk)
+    if let Some(mut profile) = gpu.profile {
+        profile_finish(
+            mut profile,
+            submitted_ns,
+            gpu.display.last_frame_ns,
+            profile_target(gpu.targets, gpu.video, gpu.display.vsync, gpu.display.frame_cap_hz),
+        )
+    }
     Ok(())
 }
 
 /// Holds the frame loop to the player's frame cap after a submit and records the frame interval.
 /// A frame that ran late restarts the cadence from now rather than bunching frames to catch up.
-fn pace_frame_cap(mut d: GpuDisplay, clk: Clock) waits {
-    let mut t = host.mono_ns(clk)
+fn pace_frame_cap(mut d: GpuDisplay, clk: Clock) -> u64 waits {
+    let submitted_ns = host.mono_ns(clk)
+    let mut t = submitted_ns
     if d.frame_cap_hz != 0u16 {
         let period = NS_PER_SECOND / (int.widen(d.frame_cap_hz) : u64)
         if d.next_frame_ns > t {
@@ -1220,6 +1248,7 @@ fn pace_frame_cap(mut d: GpuDisplay, clk: Clock) waits {
         d.frame_interval_ns = t - d.last_frame_ns
     }
     d.last_frame_ns = t
+    submitted_ns
 }
 
 /// Where the window goes: the kind, the display, and the logical size for Windowed or the mode's

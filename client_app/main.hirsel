@@ -7,7 +7,7 @@ const SOLO_HZ: u32 = 60u32
 const HANDSHAKE_TIMEOUT_NS: u64 = 5000000000u64
 
 const USAGE: String =
-    "ramshoot-client [--solo | --connect LOBBY_URL] [--headless] [--frames N] [--bots 0..253] [--null-audio]\nramshoot-client --headless --capture-hero DIR | --capture-ui DIR\n"
+    "ramshoot-client [--solo | --connect LOBBY_URL] [--headless] [--frames N] [--bots 0..253] [--null-audio] [--profile-frames]\nramshoot-client --headless --capture-hero DIR | --capture-ui DIR\n"
 
 type DirectEndpoint: key {
     name: String,
@@ -22,6 +22,7 @@ type Options {
     frames: Option[u64],
     headless: bool,
     null_audio: bool,
+    profile_frames: bool,
     capture_dir: Option[String],
     capture_ui: bool,
     capture_bleed: bool,
@@ -88,6 +89,7 @@ fn parse_options(argv: Args) -> Result[Options, String] {
         frames: None,
         headless: false,
         null_audio: false,
+        profile_frames: false,
         capture_dir: None,
         capture_ui: false,
         capture_bleed: false,
@@ -109,6 +111,9 @@ fn parse_options(argv: Args) -> Result[Options, String] {
             },
             "--null-audio" => {
                 options.null_audio = true
+            },
+            "--profile-frames" => {
+                options.profile_frames = true
             },
             "--connect" => {
                 let Some(origin) = args.get(argv, i) else {
@@ -189,6 +194,9 @@ fn parse_options(argv: Args) -> Result[Options, String] {
         }
     }
     if option.is_some(options.capture_dir) {
+        if options.profile_frames {
+            return Error("--profile-frames requires normal play without a capture")
+        }
         if !options.headless
             || solo
             || option.is_some(options.remote)
@@ -535,6 +543,7 @@ fn present_match(
 }
 
 fn step_desktop_match_frame(
+    mut profile: Option[Box[FrameProfile]],
     mut encoder: client_render.FrameEncoderState,
     mut scene: client_render.SceneBuffers,
     mut fx: Effects,
@@ -568,6 +577,12 @@ fn step_desktop_match_frame(
         cam,
         width,
         height,
+        scoped fn(phase: client_render.MatchFramePhase) {
+            match phase {
+                PrepareDraw => profile_stage(mut profile, FRAME_DRAW),
+                EncodeCommands => profile_stage(mut profile, FRAME_COMMANDS),
+            }
+        },
         scoped fn(
             p: client_render.ChunkPagePool,
             encode_cam: client_render.CameraParams,
@@ -609,6 +624,7 @@ fn render_match_frame(
     gpu.scene.utilities = lights.utilities.objects
     let layout = replica.map.layout
     let step = step_desktop_match_frame(
+        mut gpu.profile,
         mut gpu.encoder,
         mut gpu.scene,
         mut gpu.fx,
@@ -630,6 +646,7 @@ fn render_match_frame(
     gpu.eye_delta_m = step.eye_delta_m
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     gfx_result(gpu_finish_encoded_frame(mut gpu, replica.map.layout, draw))?
+    profile_stage(mut gpu.profile, FRAME_INPUT)
     let (yaw, pitch) = option.unwrap_or(late(mut gpu.ctx)?, (cam.yaw_rad, cam.pitch_rad))
     gfx_result(gpu_submit(mut gpu, clk, yaw, pitch, step.base_cam.pos_m, begin_ns))
 }
@@ -1200,6 +1217,7 @@ fn render_live_match(
     begin_ns: u64,
     late: scoped fn(mut gfx.Context) -> Result[Option[(f32, f32)], String] waits,
 ) -> Result[(), String] waits {
+    profile_stage(mut gpu.profile, FRAME_TERRAIN)
     client_core.schedule_pending_chunks(mut shown.presented)
     present_match(
         mut gpu,
@@ -1245,9 +1263,12 @@ fn run_match(
     gpu.scene.timing = client_render.new_held_reload_timing(game.shown.view.tick_hz)
     let mut submitted = 0u64
     loop {
+        profile_stage(mut gpu.profile, FRAME_SESSION)
         refresh_live_match(mut game, mut gpu)?
+        profile_stage(mut gpu.profile, FRAME_INPUT)
         let now = host.mono_ns(clk)
         let _ = client_core.track_seat_look(mut input, game.shown.view.own, game.shown.view.iv, now)
+        profile_stage(mut gpu.profile, FRAME_AUDIO)
         sync_live_voice_listening(mut game, input.settings.voice)
         let sound = if let Some(mut bridge) = audio {
             let camera = live_camera(mut game.shown, input, gpu, now)
@@ -1283,6 +1304,7 @@ fn run_match(
             None => false,
         }
         if gfx_result(gpu_begin(mut gpu))? {
+            profile_stage(mut gpu.profile, FRAME_UI)
             let camera = live_camera(mut game.shown, input, gpu, now)
             game.shown.view.vm.eye = hud_eye(camera)
             game.shown.view.vm.aim_mark = chase_aim_mark(game.shown, input)
@@ -1311,6 +1333,7 @@ fn run_match(
                 break
             }
         }
+        profile_stage(mut gpu.profile, FRAME_LOOP_SLEEP)
         std.clock.sleep_ns(clk, 2000000u64)
     }
     Ok(submitted)
@@ -2250,7 +2273,8 @@ fn prepare_lobby_match(
     mut pool: client_render.ChunkPagePool,
     game: LiveMatch,
 ) -> Result[(), String] waits {
-    gfx_result(gfx.wait_idle(mut gpu.ctx))?
+    gfx_result(gpu_profiled_idle(mut gpu))?
+    profile_stage(mut gpu.profile, FRAME_TERRAIN)
     pool = client_render.new_chunk_page_pool(
         client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED,
@@ -2259,6 +2283,7 @@ fn prepare_lobby_match(
     gpu.has_initial_occupancy = false
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     prepare_scene_map(mut gpu, game.shown.presented.replica.map.layout)?
+    profile_stage(mut gpu.profile, FRAME_SESSION)
     gpu.fx = new_effects()
     gpu.scene = client_render.new_scene_buffers()
     gpu.scene.tick_hz = game.shown.view.tick_hz
@@ -2518,6 +2543,7 @@ fn start_practice_match(
         frames: None,
         headless: false,
         null_audio: false,
+        profile_frames: false,
         capture_dir: None,
         capture_ui: false,
         capture_bleed: false,
@@ -2780,6 +2806,7 @@ fn run_desktop_lobby(
     let menu_weapon = client_core
         .weapon_predictor_row(client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, SOLO_HZ))
     loop {
+        profile_stage(mut gpu.profile, FRAME_INPUT)
         if let Some(take notice) = desktop_settings_save_notice(mut saver) {
             lobby.flow.model.desktop_settings_notice = take notice
         }
@@ -2845,6 +2872,7 @@ fn run_desktop_lobby(
             locked = false
         }
         let now = host.mono_ns(clk)
+        profile_stage(mut gpu.profile, FRAME_SESSION)
         let mut auto_next_match = false
         if let Error(take message) = tick_lobby_match(mut lobby, mut gpu, now) {
             if let MatchResult = lobby.flow.screen {
@@ -2862,6 +2890,7 @@ fn run_desktop_lobby(
             }
         }
         tick_career(mut lobby, mut career, now)
+        profile_stage(mut gpu.profile, FRAME_INPUT)
         if locked && !client_hud.lobby_pointer_locked(lobby.flow.screen) {
             let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
             reset_desktop_pointer(mut input)
@@ -2896,7 +2925,10 @@ fn run_desktop_lobby(
                 input.game.throw_rollback_ticks,
             )
             queue_live_controls(mut game, mut input, locked)
+            profile_stage(mut gpu.profile, FRAME_AUDIO)
             sync_live_voice_listening(mut game, input.game.settings.voice)
+        } else {
+            profile_stage(mut gpu.profile, FRAME_AUDIO)
         }
         let mode = lobby_audio_mode(lobby.flow.screen)
         let sound = if let Some(mut bridge) = audio {
@@ -2964,6 +2996,7 @@ fn run_desktop_lobby(
         }
         let mut action: client_hud.LobbyAction = LobbyIdle
         if gfx_result(gpu_begin(mut gpu))? {
+            profile_stage(mut gpu.profile, FRAME_UI)
             input.ui.pointer = desktop_ui_pointer(input.logical_pointer, gpu.surface.scale_x120)
             let squad_sheet = client_hud.squad_sheet_showing(lobby.overlay, lobby.flow.screen)
             action = match lobby.game {
@@ -3133,8 +3166,10 @@ fn run_desktop_lobby(
                 break
             }
         } else {
+            profile_stage(mut gpu.profile, FRAME_RETRY_SLEEP)
             std.clock.sleep_ns(clk, 2000000u64)
         }
+        profile_stage(mut gpu.profile, FRAME_OTHER)
         tick_display_trial(mut lobby, mut gpu, mut input.game, now)
         expire_clipboard_note(mut lobby, now)
         sync_display_menu(mut lobby, mut gpu, input.game.settings)
@@ -3146,6 +3181,7 @@ fn run_desktop_lobby(
             }
         }
         update_action(mut updates, lobby.flow.model.update, action, now)
+        profile_stage(mut gpu.profile, FRAME_SESSION)
         let routed = tick_lobby_flow(
             mut lobby.flow,
             worker,
@@ -3153,6 +3189,7 @@ fn run_desktop_lobby(
             action,
             now,
         )
+        profile_stage(mut gpu.profile, FRAME_AUDIO)
         let host_action = desktop_audio_action(
             mut lobby.flow.model,
             mut audio,
@@ -3161,6 +3198,7 @@ fn run_desktop_lobby(
             config_dir,
             take routed,
         )
+        profile_stage(mut gpu.profile, FRAME_SESSION)
         lobby_host_action(
             mut lobby,
             mut gpu,
@@ -3380,6 +3418,9 @@ fn start_client(
         clone_audio_choices(config.devices),
     )
     let mut audio = take opened
+    if options.profile_frames {
+        gpu.profile = Some(new_frame_profile(clk))
+    }
     if audio_notice != "" {
         let _ = stdout.write(out, audio_notice)
         let _ = stdout.write(out, "\n")
@@ -3403,6 +3444,12 @@ fn start_client(
     )
     let idle = gfx_result(gfx.wait_idle(mut gpu.ctx))
     disable_audio(mut audio)
+    if let Some(profile) = gpu.profile {
+        let _ = stdout.write(
+            out,
+            frame_profile_report(profile, gpu.surface.backend_id, gpu.headless),
+        )
+    }
     if !options.headless && gpu.display.window != config.window {
         if let Error(take notice) = save_window_size(config.dir, gpu.display.window) {
             let _ = stdout.write(out, notice)

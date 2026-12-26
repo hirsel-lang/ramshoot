@@ -101,3 +101,18 @@ Run the tests of one or more workspace members, or of all of them when none is n
 ```sh
 bash deploy/qualify-release.sh game_rules vehicles
 ```
+
+### Profile client frames
+
+Run a release build from the repository root. Replace `--solo --bots 11` with your usual launch options to profile desktop play. Omit `--frames` to collect until you quit.
+
+```sh
+hirsel launcher run target/ramshoot-client -- --solo --bots 11 --frames 3600 --profile-frames
+hirsel launcher run target/ramshoot-client -- --headless --solo --frames 150 --bots 11 --null-audio --profile-frames
+```
+
+The client writes one timing report to stdout on exit. Profiling leaves VSync, the frame cap and render settings alone. Compare runs with matching backend, output and scene sizes, scale, MSAA, shadows and presentation settings. A nonzero `target_changes` means settings or dimensions changed during measurement. Software Vulkan is useful for diagnosis only.
+
+All times are monotonic wall nanoseconds on the client thread. `cadence` spans consecutive frame ends after the cap wait, including retries. `unpaced` removes cap, headless and retry sleeps. `active` also excludes frame acquisition, explicit GPU idle waits and CPU submission. Acquisition and submission can block on presentation. Gfx exposes neither isolated VSync wait nor hardware GPU execution time. Audio and session rows cover work on this thread only.
+
+The first 30 submits warm up the client. Nearest-rank p50, p95 and p99 use the latest 32,768 measured intervals at most. Maxima and counts over the 200, 120 and 60 Hz budgets (5, 8.333… and 16.666… ms) cover every measured interval. Read the `worst_frame_ns` column down the stage rows to account for the slowest interval. Fewer than 100 samples make p99 the window maximum.
