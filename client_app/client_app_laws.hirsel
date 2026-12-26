@@ -49,6 +49,10 @@ type LawMatch {
     camera: client_core.ViewCamera,
     revisions: List[u32],
     shown: client_core.ShownMatch,
+    timeline: Clock,
+    hand: ClockHand,
+    start_ns: u64,
+    start_ms: u64,
 }
 
 fn open_law_match(
@@ -136,14 +140,30 @@ fn law_match_from(
     let mut session = take connected
     let camera = client_core.new_view_camera()
     let mut revisions = client_core.published_revisions(session)
-    let first = client_core.publish_client_view(mut session, camera, mut revisions, clk)
+    let start_ns = host.mono_ns(clk)
+    let start_ms = host.wall_ms(clk)
+    let (timeline, take hand) = provide.clock(start_ns, start_ms)
+    let first = client_core.publish_client_view(mut session, camera, mut revisions, timeline)
     LawMatch(
         solo: Some(take srv),
         session: take session,
         camera: camera,
         revisions: take revisions,
         shown: client_core.new_shown_match(take first),
+        timeline,
+        hand: take hand,
+        start_ns,
+        start_ms,
     )
+}
+
+// Each rendered frame in this driver steps the whole match once. Shader compilation and
+// readback time must not look like a network hitch to either side of the loopback connection.
+fn begin_law_tick(mut game: LawMatch) -> Clock {
+    let dt_ns = 1000000000u64 / int.widen(game.session.core.tick_hz)
+    let at = host.mono_ns(game.timeline) + dt_ns
+    advance_law_hand(mut game.hand, at, game.start_ns, game.start_ms)
+    game.timeline
 }
 
 /// Sends one input, steps the solo server one tick, takes its snapshot and returns the view the
@@ -153,21 +173,48 @@ fn advance_law_match(
     clk: Clock,
     cmd: netcode.types.InputCmd,
 ) -> Result[client_core.ClientView, String] waits {
-    let _ = client_core.session_send_input(mut game.session, clk, cmd)?
-    let wait = if let Some(mut srv) = game.solo {
-        let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 5000000u64, 4u64)
-        let _ = server.server_step_fow(mut srv, host.wall_ms(clk))
-        let report = server.server_step_and_send_tick(mut srv, clk)
+    let tick = begin_law_tick(mut game)
+    let _ = client_core.session_send_input(mut game.session, tick, cmd)?
+    finish_law_tick(mut game, clk)
+}
+
+fn finish_law_tick(
+    mut game: LawMatch,
+    real: Clock,
+) -> Result[client_core.ClientView, String] waits {
+    let tick = game.timeline
+    let server_tick = if let Some(mut srv) = game.solo {
+        let deadline = host.mono_ns(real) + 5000000u64
+        while server.server_poll_udp(mut srv, tick, host.wall_ms(tick), 0u64, 4u64) == 0u64 {
+            if host.mono_ns(real) >= deadline {
+                return Error("loopback input did not arrive")
+            }
+            std.clock.sleep_ns(real, 100000u64)
+        }
+        let _ = server.server_step_fow(mut srv, host.wall_ms(tick))
+        let report = server.server_step_and_send_tick(mut srv, tick)
         if !report.bound_zero_ok {
             return Error("solo server tick refused its allocation bound")
         }
-        50000000u64
+        srv.server_tick
     } else {
-        0u64
+        return Error("missing solo match")
     }
-    let _ = client_core.poll_session_view(mut game.session, mut game.camera, clk, wait)?
-    client_core.session_render(mut game.session, clk)
-    Ok(client_core.publish_client_view(mut game.session, game.camera, mut game.revisions, clk))
+    let receive_by = host.mono_ns(real) + 50000000u64
+    while client_core.poll_session_view(mut game.session, mut game.camera, tick, 0u64)? == 0u64 {
+        if host.mono_ns(real) >= receive_by {
+            return Error("loopback snapshot did not arrive")
+        }
+        std.clock.sleep_ns(real, 100000u64)
+    }
+    require(
+        game.session.core.net.last_sent_ns == host.mono_ns(tick)
+            && game.session.core.clock_est.newest_recv_ns == host.mono_ns(tick)
+            && game.session.core.clock_est.newest_tick == server_tick,
+        "each loopback input and its server snapshot must share the scripted tick",
+    )?
+    client_core.session_render(mut game.session, tick)
+    Ok(client_core.publish_client_view(mut game.session, game.camera, mut game.revisions, tick))
 }
 
 /// `advance_law_match` with the published view adopted at once, as a frame that observes no
@@ -561,31 +608,20 @@ fn law_headless_live_udp_solo_60_frames(
     require(saw_flinch, "the live wall blast must briefly narrow the projection")?
     law_await_output(mut audio, clk, Playing)?
     close_audio_bridge(take audio)
-    // Snapshots stop while the client keeps polling and rendering: the stale-world notice comes on
-    // once the newest snapshot is STALE_WORLD_MS old and goes off with the first snapshot after.
-    // Each render reads the host clock between `before` and `after`, so a render begun at the
-    // threshold must show the notice and one that shows it must end past the threshold, however
-    // long the frame teardown above took.
+    // Keep polling with the server paused, including the last nanosecond before the threshold.
     let last = game.session.core.clock_est.newest_recv_ns
     require(
         !client_core.world_stale(game.session.core.hud.vm.net),
         "a live match must not show the stale-world notice",
     )?
     let threshold_ns = client_core.STALE_WORLD_MS * 1000000u64
-    let mut stale = false
-    while !stale {
-        let _ = client_core.session_poll(mut game.session, clk, 5000000u64)?
-        let before = host.mono_ns(clk)
-        client_core.session_render(mut game.session, clk)
-        let after = host.mono_ns(clk)
-        stale = client_core.world_stale(game.session.core.hud.vm.net)
+    for age in [0u64, threshold_ns - 1u64, threshold_ns, threshold_ns + 1u64] {
+        advance_law_hand(mut game.hand, last + age, game.start_ns, game.start_ms)
+        let _ = client_core.session_poll(mut game.session, game.timeline, 0u64)?
+        client_core.session_render(mut game.session, game.timeline)
         require(
-            stale || before - last < threshold_ns,
-            "the stale-world notice must come on once the newest snapshot reaches its threshold",
-        )?
-        require(
-            !stale || after - last >= threshold_ns,
-            "the stale-world notice must stay off until the newest snapshot reaches its threshold",
+            client_core.world_stale(game.session.core.hud.vm.net) == (age >= threshold_ns),
+            "the stale-world notice must appear exactly at the snapshot age threshold",
         )?
     }
     require(
@@ -6429,6 +6465,11 @@ fn measure_wobble_run(
         let steady = frame % 96u64 >= 48u64
         while now >= next_tick_ns {
             let published = advance_law_match(mut game, clk, client_core.input_command(input))?
+            require(
+                published.ack_tick == published.clock_est.newest_tick
+                    && published.input_tick == published.ack_tick + 2u32,
+                "lossless loopback must acknowledge each tick and hold its two-tick input lead",
+            )?
             client_core.adopt_client_view(mut game.shown, take published)
             next_tick_ns += tick_ns
             ticks += 1u64
@@ -6770,26 +6811,9 @@ fn step_desktop_input_tick(
     }
     let dt_ns = 16666666u64
     let (cmd, press) = client_core.tick_command(mut pending, game.shown.view.vm, 0u64, dt_ns, dt_ns)
-    let _ = client_core.session_send_ordered_input(mut game.session, clk, cmd, press)?
-    let wait = if let Some(mut srv) = game.solo {
-        let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 5000000u64, 4u64)
-        let _ = server.server_step_fow(mut srv, host.wall_ms(clk))
-        let report = server.server_step_and_send_tick(mut srv, clk)
-        if !report.bound_zero_ok {
-            return Error("solo server tick refused its allocation bound")
-        }
-        50000000u64
-    } else {
-        0u64
-    }
-    let _ = client_core.poll_session_view(mut game.session, mut game.camera, clk, wait)?
-    client_core.session_render(mut game.session, clk)
-    let published = client_core.publish_client_view(
-        mut game.session,
-        game.camera,
-        mut game.revisions,
-        clk,
-    )
+    let tick = begin_law_tick(mut game)
+    let _ = client_core.session_send_ordered_input(mut game.session, tick, cmd, press)?
+    let published = finish_law_tick(mut game, clk)?
     client_core.adopt_client_view(mut game.shown, take published)
     Ok(())
 }
