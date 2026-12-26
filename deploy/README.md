@@ -89,11 +89,11 @@ The approval digest is tied to the manifest and target.
 
 ```sh
 cd deploy/launcher
-hirsel lock .
-hirsel build linux --grant Exec=host --target x86_64-unknown-linux-gnu --frozen \
+hirsel fetch . --locked
+hirsel build linux --release --grant Exec=host --target x86_64-unknown-linux-gnu --frozen \
   -o /tmp/ramshoot-client \
   --approve sha256:06c4bf125a3ef302b63a8793c1b993d8e5662763d3b5c5e2f4706ead46718a58
-hirsel build mac --grant Exec=host --target aarch64-apple-darwin --frozen \
+hirsel build mac --release --grant Exec=host --target aarch64-apple-darwin --frozen \
   -o /tmp/Ramshoot \
   --approve sha256:01316f6e808c3ae3fd97f611b7cc424b8136d056de397b679ade4dae91f011a5
 ```
