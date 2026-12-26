@@ -290,7 +290,7 @@ refusals and delivered all 30,480 inputs and 30,480 snapshots, with a maximum da
 
 | Budget | Target | Enforcement / Verification |
 |---|---|---|
-| **Server tick wall time** | `≤ 8.33 ms` at 120 Hz and `≤ 16.67 ms` at 60 Hz | `perf/run.py` and the live UDP soak, on request; no CI job times the server |
+| **Server tick wall time** | `≤ 8.33 ms` at 120 Hz and `≤ 16.67 ms` at 60 Hz | `tools/replay` and the live UDP soak run on request. CI tests the comparison logic without timing the server. |
 | **Hot-Tick Heap Allocations** | **`0 B`** per tick (sim + DDA + carve + Soft Step + packet pack) | Enforced by Hirsel `bound bytes 0 { ... }` |
 | **Max UDP datagram** | `≤ 1,200 B` (derived worst-case payload of 1,168 B) | `server` and `client_core` laws check `SERVER_MAX_DATAGRAM_BYTES` |
 | **Client Downlink Cap** | **`576 kbit/s` (`72,000 B/s`)** steady (`2,400 B` burst) | Token bucket + `P3` duel set + priority accumulator |

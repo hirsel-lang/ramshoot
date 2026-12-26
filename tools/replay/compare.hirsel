@@ -1,0 +1,340 @@
+const PAIRS: u64 = 5
+
+const BUSY: f64 = 0.25f64
+
+type Verdict {
+    lines: String,
+    failures: List[String],
+    uncertain: List[String],
+}
+
+fn verdict() -> Verdict {
+    Verdict(lines: "", failures: [], uncertain: [])
+}
+
+fn json_text(x: std.json.Json) -> String {
+    let mut out = ""
+    std.json.push_json(mut out, x)
+    take out
+}
+
+fn member(x: std.json.Json, key: String) -> Result[View[std.json.Json], String] in x {
+    let Some(value) = std.json.field(x, key) else {
+        return Error("missing \(key)")
+    }
+    Ok(value)
+}
+
+fn field_text(x: std.json.Json, key: String) -> Result[String, String] {
+    Ok(std.json.text_field(x, key) ?=> |_| "invalid \(key)")
+}
+
+fn values(
+    x: std.json.Json,
+    group: String,
+    name: String,
+    metric: String,
+) -> Result[List[f64], String] {
+    let item = member(member(x, group)?, name)?
+    let Arr(rounds) = member(item, "rounds")? else {
+        return Error("invalid rounds for \(name)")
+    }
+    let mut data: List[f64] = []
+    for row in rounds {
+        let n = std.json.f64_field(row, metric) ?=> |_| "invalid \(name) \(metric)"
+        if !float.gt(n, 0.0f64) || !std.float.is_finite(n) {
+            return Error("invalid \(name) \(metric)")
+        }
+        list.push(mut data, n)
+    }
+    if list.is_empty(data) {
+        return Error("no rounds for \(name)")
+    }
+    Ok(take data)
+}
+
+fn median(data: List[f64]) -> f64 {
+    let mut ordered = clone(data)
+    list.sort_stable(mut ordered, float.total_order)
+    let n = list.len(ordered)
+    (ordered[n / 2] + ordered[(n - 1) / 2]) * 0.5f64
+}
+
+fn measure(
+    mut v: Verdict,
+    label: String,
+    old: List[f64],
+    new_values: List[f64],
+    limit: f64,
+    paired: bool,
+) -> Result[(), String] {
+    let before = median(old)
+    let after = median(new_values)
+    let mut line = "\(label) \(fixed(before / 1e6f64)) -> \(fixed(after / 1e6f64))"
+    if paired {
+        let n = list.len(old)
+        if n != list.len(new_values) {
+            return Error("\(label): unequal pair counts")
+        }
+        let mut ratios: List[f64] = []
+        for i in 0u64 .. n {
+            list.push(mut ratios, new_values[i] / old[i])
+        }
+        list.sort_stable(mut ratios, float.total_order)
+        let lo = ratios[0]
+        let hi = ratios[n - 1]
+        string.push(
+            mut line, " (\(fixed(median(ratios)))x, \(n) pairs from \(fixed(lo))x to \(fixed(hi))x, limit \(fixed(limit))x)",
+        )
+        if n < PAIRS {
+            list.push(mut v.uncertain, "\(label) has \(n) pairs and needs \(PAIRS)")
+        } else if float.gt(lo, limit) {
+            list.push(mut v.failures, "timing \(line)")
+        } else if float.gt(hi, limit) {
+            list.push(mut v.uncertain, "\(label) pairs fall on both sides of the limit")
+        }
+    } else {
+        let ratio = after / before
+        string.push(mut line, " (\(fixed(ratio))x, limit \(fixed(limit))x)")
+        if float.gt(ratio, limit) {
+            list.push(mut v.failures, "timing \(line)")
+        }
+    }
+    string.push(mut v.lines, "\(line)\n")
+    Ok(())
+}
+
+fn inspect_run(x: std.json.Json, side: String, paired: bool) -> Result[(), String] {
+    let counters = member(x, "counters")?
+    if let Some(reason) = std.json.field(counters, "unavailable") {
+        return Error("the \(side) has no clock or cycles: \(json_text(reason))")
+    }
+    for group in ["counters", "workloads"] {
+        let Obj(entries) = member(x, group)? else {
+            return Error("invalid \(group)")
+        }
+        if seq.len(entries) == 0 {
+            return Error("no \(group) in \(side)")
+        }
+        for item in entries {
+            let name = text.as_string(item.key)
+            if group == "workloads" {
+                let sim = field_text(item.value, "simulation")?
+                let _ = member(counters, sim)?
+            }
+            let Arr(rows) = member(item.value, "rounds")? else {
+                return Error("invalid rounds")
+            }
+            let mut i = 0u64
+            for row in rows {
+                i += 1
+                let busy = std.json.f64_field(row, "other_cpus")
+                    ?=> |_| "missing CPU accounting for \(name)"
+                if !float.ge(busy, 0.0f64) {
+                    return Error("invalid CPU accounting for \(name)")
+                }
+                if !paired && float.gt(busy, BUSY) {
+                    return Error(
+                        "the \(side) is invalid: \(name) round \(i) ran beside \(fixed(busy)) busy CPUs",
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compare_timing(
+    mut v: Verdict,
+    old: std.json.Json,
+    candidate: std.json.Json,
+    paired: bool,
+) -> Result[(), String] {
+    for key in ["host", "cpu", "cpus", "kernel", "governor", "turbo"] {
+        let was = field_text(member(old, "machine")?, key)?
+        let now = field_text(member(candidate, "machine")?, key)?
+        if now != was {
+            return Error("\(key) is \(now), the baseline's is \(was)")
+        }
+    }
+    inspect_run(old, "baseline", paired)?
+    inspect_run(candidate, "candidate", paired)?
+    for group in ["counters", "workloads"] {
+        let Obj(a) = member(old, group)? else {
+            return Error("invalid \(group)")
+        }
+        let Obj(b) = member(candidate, group)? else {
+            return Error("invalid \(group)")
+        }
+        if seq.len(a) != seq.len(b) {
+            return Error("builds cover different \(group)")
+        }
+    }
+    let Obj(sims) = member(candidate, "counters")? else {
+        return Error("invalid counters")
+    }
+    let Obj(workloads) = member(candidate, "workloads")? else {
+        return Error("invalid workloads")
+    }
+    for item in sims {
+        let sim = text.as_string(item.key)
+        let was = median(values(old, "counters", sim, "clock_mhz")?)
+        let now = median(values(candidate, "counters", sim, "clock_mhz")?)
+        let comparable = paired || float.le(float.abs(now - was), was * 0.03f64)
+        if paired {
+            string.push(mut v.lines, "\(sim) clock \(fixed(was)) -> \(fixed(now)) MHz\n")
+        } else if !comparable {
+            list.push(
+                mut v
+                    .uncertain, "\(sim) ran at \(fixed(now)) MHz, baseline \(fixed(was)) MHz, run both with --beside",
+            )
+        }
+        measure(
+            mut v, "\(sim) cycles (million/tick)",
+            values(old, "counters", sim, "cycles")?,
+            values(candidate, "counters", sim, "cycles")?,
+            1.02f64,
+            paired,
+        )?
+        for w in workloads {
+            let key = text.as_string(w.key)
+            if field_text(w.value, "simulation")? != sim {
+                continue
+            }
+            let previous = member(member(old, "workloads")?, key)?
+            if field_text(previous, "simulation")? != sim {
+                return Error("\(key) changed simulation")
+            }
+            if comparable {
+                for (metric, limit) in [("p50", 1.05f64), ("p99", 1.10f64)] {
+                    let field = "\(metric)_ns"
+                    measure(
+                        mut v, "\(key) \(metric) (ms)",
+                        values(old, "workloads", key, field)?,
+                        values(candidate, "workloads", key, field)?,
+                        limit,
+                        paired,
+                    )?
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compare_history(before: String, after: String, paired: bool) -> Result[Verdict, String] {
+    let mut v = verdict()
+    region r {
+        let candidate = std.json.parse(r, after) ?=> |_| "invalid candidate run.json"
+        let Arr(failures) = member(candidate, "simulation_failures")? else {
+            return Error("invalid simulation failures")
+        }
+        for failure in failures {
+            let Some(message) = std.json.as_text(failure) else {
+                return Error("invalid failure")
+            }
+            list.push(mut v.failures, string.from(message))
+        }
+        let judged = std.json.bool_field(candidate, "simulation_judged")
+            ?=> |_| "missing simulation verdict"
+        if !judged {
+            string.push(mut v.lines, "digests recorded, not judged\n")
+        } else if list.is_empty(v.failures) {
+            string.push(mut v.lines, "simulation matches the reference on every tick\n")
+        }
+        if string.is_empty(before) {
+            string.push(mut v.lines, "no baseline run given: timing reported, not judged\n")
+        } else {
+            let old = std.json.parse(r, before) ?=> |_| "invalid baseline run.json"
+            if paired {
+                let Arr(other) = member(old, "simulation_failures")? else {
+                    return Error("invalid paired run")
+                }
+                for failure in other {
+                    list.push(mut v.failures, "beside: \(json_text(failure))")
+                }
+            }
+            if let Error(take why) = compare_timing(mut v, old, candidate, paired) {
+                list.push(mut v.uncertain, take why)
+            }
+        }
+    }
+    Ok(take v)
+}
+
+fn report_workload(out: Stdout, name: String, data: std.json.Json) waits {
+    let Some(Arr(rounds)) = std.json.field(data, "rounds") else {
+        return
+    }
+    let mut index = 0u64
+    for row in rounds {
+        index += 1
+        let mut line = "\(name) round \(index)"
+        for metric in ["p50", "p95", "p99", "worst"] {
+            if let Ok(ns) = std.json.f64_field(row, "\(metric)_ns") {
+                string.push(mut line, " \(metric)=\(fixed(ns / 1e6f64))ms")
+            }
+        }
+        for key in [
+            "worst_tick",
+            "ticks_over_budget",
+            "deadline_misses",
+            "worst_lateness_ns",
+            "ticks_per_second",
+            "peak_rss_kib",
+            "other_cpus",
+        ] {
+            if let Some(value) = std.json.field(row, key) {
+                string.push(mut line, " \(key)=\(json_text(value))")
+            }
+        }
+        let _ = stdout.write(out, "\(line)\n")
+        if index == seq.len(rounds) {
+            if let Some(phases) = std.json.field(row, "phase_mean_ns") {
+                let _ = stdout.write(out, "  mean phase times (ns) \(json_text(phases))\n")
+            }
+        }
+    }
+}
+
+fn report(out: Stdout, run: String) -> Result[(), String] waits {
+    region r {
+        let doc = std.json.parse(r, run) ?=> |_| "invalid run.json"
+        for key in ["build", "machine", "workloads", "counters", "attribution"] {
+            if let Some(item) = std.json.field(doc, key) {
+                if let Obj(groups) = item {
+                    for group in groups {
+                        let name = text.as_string(group.key)
+                        if key == "workloads" {
+                            report_workload(out, name, group.value)
+                        } else if name == "unavailable" {
+                            let _ = stdout.write(
+                                out, "\(key) UNAVAILABLE \(json_text(group.value))\n",
+                            )
+                        } else {
+                            let _ = stdout.write(out, "\(key) \(name) \(json_text(group.value))\n")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finish(out: Stdout, v: Verdict) -> u8 waits {
+    let _ = stdout.write(out, v.lines)
+    for reason in v.failures {
+        let _ = stdout.write(out, "FAIL \(reason)\n")
+    }
+    for reason in v.uncertain {
+        let _ = stdout.write(out, "INCONCLUSIVE timing: \(reason)\n")
+    }
+    if !list.is_empty(v.failures) {
+        1
+    } else if !list.is_empty(v.uncertain) {
+        2
+    } else {
+        0
+    }
+}

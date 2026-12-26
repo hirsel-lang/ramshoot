@@ -1,18 +1,43 @@
 # Server performance
 
-`perf/run.py` builds the release programs, runs the workload, checks the simulation against a
-recorded reference, reports the timings and compares them with an earlier run. Run it from the
-repository root on Linux:
+Build the standalone Hirsel driver and a workload from the repository root. Set `HIRSEL` to
+the absolute path of the compiler. One replay checks every state and packet digest without
+running timing rounds, Git, Linux counters or the profiler.
 
 ```sh
-perf/run.py check --hirsel "$HIRSEL" --out /tmp/ramshoot-perf
+(cd tools/replay && "$HIRSEL" build . --frozen --release --grant Exec=host -o /tmp/ramshoot-perf)
+"$HIRSEL" build bench_254 --release --locked -o /tmp/bench-254
+/tmp/ramshoot-perf replay bench-254 --binary /tmp/bench-254
+```
+
+For the live server, build `perf` in place of `bench_254` and pass its executable to
+`replay server-64` or `replay server-253`. The driver supplies the workload's fixed arguments.
+With `--out DIR` it keeps the raw output and digest table in a new directory. Pass
+`--input DIR/bench-254.raw` instead of `--binary` to check a capture again. Plain replay
+and `compare BASELINE CANDIDATE` take data paths relative to the current directory.
+The comparison reads a run directory or its `run.json`, including earlier runs.
+
+The optional Linux experiments read `/proc` and `/sys`. Start the driver in `/` as your usual
+user and supply the checkout with `--repo`. This also enables absolute data paths.
+The driver can run host commands and write to the directories you can access. Run only
+trusted programs and bundles. For `check` and `bundle`, first build `perf` interactively
+and review its loopback UDP grants. The compiler needs remembered approval in that checkout
+for subsequent noninteractive builds. Supply `--package-store DIR` if the store differs from
+`.store`.
+
+```sh
+"$HIRSEL" build perf --release --locked --package-store .store -o /tmp/server-ticks
+repo=$PWD
+(cd / && /tmp/ramshoot-perf check --repo "$repo" --hirsel "$HIRSEL" --out /tmp/ramshoot-check)
 ```
 
 It exits 1 and prints a `FAIL` line for a simulation that differs from the reference, naming
 the first tick and the part of the state, and for a timing slower than the build it is compared
 with. When nothing failed but the timings could not be judged, it exits 2 and says `INCONCLUSIVE`
 and why. That counts neither for a build nor against it. The output directory keeps every tick's
-timing, every tick's digests and `run.json`.
+timing, every tick's digests and `run.json` under `run/` for `check` or directly in `--out`
+for `run`. Hirsel's child wait API reports termination only, so new runs mark
+`peak_rss_kib` as `null`.
 
 ## What runs
 
@@ -55,7 +80,8 @@ A change that is meant to alter gameplay needs a new reference. Record it from a
 known to be right, and commit it with the change:
 
 ```sh
-perf/run.py check --hirsel "$HIRSEL" --out /tmp/ramshoot-reference --record
+repo=$PWD
+(cd / && /tmp/ramshoot-perf check --repo "$repo" --hirsel "$HIRSEL" --out /tmp/ramshoot-reference --record)
 cp /tmp/ramshoot-reference/run/*.digests perf/reference/
 ```
 
@@ -63,13 +89,15 @@ cp /tmp/ramshoot-reference/run/*.digests perf/reference/
 
 Compare builds by running them in turn. `--beside` alternates two bundles round by round and
 changes which goes first, so other work and a drifting clock reach both. The machine need not be
-quiet. Build the bundles here and copy them to the machine; they need Python 3 and nothing else
-from this repository:
+quiet. Each bundle includes the native driver, both executables, their identities and the
+references. Copy both bundles to the measurement host.
 
 ```sh
-perf/run.py bundle /tmp/new --hirsel "$HIRSEL"
+repo=$PWD
+(cd / && /tmp/ramshoot-perf bundle /tmp/new --repo "$repo" --hirsel "$HIRSEL")
 # On the machine, with a bundle of the older build in old:
-./new/run.py run --bundle new --beside old --out run --cpus 0-15 --sudo-perf
+here=$PWD
+(cd / && "$here/new/replay" run --repo "$here" --bundle new --beside old --out run --cpus 0-15)
 ```
 
 Each round gives one ratio, new over old, for every measure. A measure fails when all the pairs are
@@ -79,8 +107,8 @@ time in 16, so repeat a failure that rests on one measure alone. The report prin
 clock, because a build that leaves the CPU idle for longer can run its paced ticks at a lower one.
 
 `--against` compares with a finished run instead, by the median round. It accepts only a run from
-the same machine, CPUs, kernel and frequency settings, and it needs a quiet machine. `run.py` takes
-the CPUs other processes kept busy during every round from the kernel's cgroup accounting, so work
+the same machine, CPUs, kernel and frequency settings, and it needs a quiet machine. The driver
+subtracts reaped child CPU time in `/proc/self/stat` from the change in cgroup CPU usage, so work
 that starts and ends inside a round counts. The load average cannot show this: it lags, and it
 includes the workload itself. A run of one bundle repeats a round with more than 0.25 busy CPUs, up
 to six times in all. If one still shared the machine, the timing is inconclusive.
@@ -90,8 +118,11 @@ newer versions of the QUIC packages, and the build then refuses a stale `hirsel.
 with that compiler's `hirsel lock .` in a separate clone and bundle there, so the two sources differ
 in the lock alone.
 
-`--sudo-perf` counts DRAM bytes, which Linux reports for the whole machine, so other work adds to
-them. The memory counts subtract a run of zero ticks, which only opens the match.
+`--cpus` pins the child with `taskset`. The timing commands try `perf stat` for DRAM bytes
+and process counters. Linux reports DRAM traffic for the whole machine, so other work adds to
+it. The counts subtract a run of zero ticks, which only opens the match. `--sudo-perf` requests
+`sudo -n perf`. Hirsel starts Linux children with no new privileges, so a host that requires
+privilege elevation reports unavailable counters. Timing comparisons then exit inconclusive.
 
 `check` also profiles each simulation with `hirsel prof` after the timed rounds and reports the
 functions with the most self time. Self time needs only the sampled instruction, so a capture with
@@ -225,7 +256,8 @@ the full sort's order, including ties. On Hirsel `7b7de3c893` (`--release`, eigh
 600 state and packet digest pairs matched the unchanged reference, with 152,400 packets and
 zero allocation refusals. The timings and profile above predate this change.
 
-To reproduce the profile, run from the root of a scratch checkout of `bd5f447` with Hirsel
+To reproduce the profile, build the standalone driver above in the current checkout first.
+Run the following from the root of a scratch checkout of `bd5f447` with Hirsel
 `62bf3efcb4`. Both kits update only the workspace's unrelated `s3` lock entry from 2.0.6
 to 2.0.7. Subtract the zero-tick counters
 from the 300-tick counters and divide by 300. Time the eight-shard run separately from the
@@ -236,25 +268,8 @@ digest check and profile.
 for n in 0 300; do
   taskset -c 0 perf stat -e instructions:u,cycles:u -- ./bench.rel --shards 1 --ticks "$n" >/dev/null
 done
-PYTHONPATH=perf python3 -B - <<'PY'
-from pathlib import Path
-import run
-cmd = ["./bench.rel", "--shards", "8", "--ticks", "600"]
-cpus = run.parse_cpus("0-15")
-spare = iter(range(run.REPEATS))
-ref = run.read_digests(Path("perf/reference/bench-254.digests"))
-for i in range(3):
-    log = Path(f"wall-{i}.log")
-    peak, busy = run.undisturbed("bench-254", lambda: run.execute(cmd, cpus, log), spare)
-    rows, last, totals = run.parse_output(log.read_text(), 600)
-    assert last[600]["state"] == ref[600]["state"]
-    print(run.summarize(rows, totals, peak, busy))
-run.execute([*cmd, "--digest"], cpus, Path("digest.log"))
-_, got, totals = run.parse_output(Path("digest.log").read_text(), 600)
-run.compare_digests("bench-254", ref, got)
-assert totals["packets"] == 152400 and totals["refusals"] == 0
-print(totals)
-PY
+repo=$PWD
+(cd / && /tmp/ramshoot-perf replay bench-254 --repo "$repo" --binary ./bench.rel --cpus 0-15 --rounds 3 --out wall)
 taskset -c 0-15 "$HIRSEL" prof run bench_254 --release --tasks --out bench.hprof -- --shards 8 --ticks 600
 "$HIRSEL" prof top bench.hprof --limit 1024
 "$HIRSEL" prof callees bench.hprof hirsel.ai/netcode@2/priority/sort_ranked --depth 4

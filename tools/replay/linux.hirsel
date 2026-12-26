@@ -1,0 +1,366 @@
+fn line_value(raw: String, key: String) -> Result[String, String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if let Some((k, v)) = string.split_once(line, ":") {
+            if string.trim_ascii(k) == key {
+                return Ok(string.from(string.trim_ascii(v)))
+            }
+        }
+    }
+    Error("missing \(key)")
+}
+
+fn kernel(h: Host, path: String) -> String waits {
+    match load(h, path) {
+        Ok(v) => string.from(string.trim_ascii(v)),
+        Error(_) => "unknown",
+    }
+}
+
+fn cpu_list(s: String) -> Result[String, String] {
+    let mut cpus: List[u64] = []
+    for part in split(s, ",") {
+        let (lo, hi) = if let Some((a, b)) = string.split_once(part, "-") {
+            (decimal(a)?, decimal(b)?)
+        } else {
+            (decimal(part)?, decimal(part)?)
+        }
+        if hi < lo || hi > 65535 {
+            return Error("invalid CPU list \(s)")
+        }
+        for i in lo ..= hi {
+            list.push(mut cpus, i)
+        }
+    }
+    list.sort_ordered(mut cpus)
+    let mut out = ""
+    for i in 0u64 .. list.len(cpus) {
+        if i != 0 && cpus[i] == cpus[i - 1] {
+            continue
+        }
+        if i != 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\(cpus[i])")
+    }
+    Ok(take out)
+}
+
+fn load_average(h: Host) -> Result[f64, String] waits {
+    let raw = load(h, "/proc/loadavg")?
+    Ok(std.float.parse64(split(raw, " ")[0]) ?=> |_| "cannot read load average")
+}
+
+fn link_at(dir: Dir, name: String) -> Result[String, String] waits {
+    let mut raw: Bytes = list.with_capacity(4096)
+    let leaf = std.dir.component(clone(string.as_bytes(name))) ?=> |_| "invalid link name"
+    let _ = std.dir.read_link(dir, leaf, mut raw) ?=> |_| "cannot read \(name)"
+    Ok(string.from_utf8(take raw) ?=> |_| "invalid link target")
+}
+
+fn self_dir(h: Host) -> Result[Dir, String] waits {
+    let base = std.dir.narrow(h.root, "proc")
+        ?=> |_| "host measurements need /proc, run from / with --repo"
+    let pid = link_at(base, "self")?
+    Ok(std.dir.narrow(base, pid) ?=> |_| "cannot read /proc/self")
+}
+
+fn machine(h: Host, opt: Options) -> Result[String, String] waits {
+    let allowed = cpu_list(line_value(read(self_dir(h)?, "status")?, "Cpus_allowed_list")?)?
+    let cpus = if opt.cpus == "" {
+        clone(allowed)
+    } else {
+        cpu_list(opt.cpus)?
+    }
+    for cpu in split(cpus, ",") {
+        if !string.contains(",\(allowed),", ",\(cpu),") {
+            return Error("CPU \(cpu) outside \(allowed)")
+        }
+    }
+    let first = clone(split(cpus, ",")[0])
+    let prefix = "/sys/devices/system/cpu"
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    std.json.builder_field_str(mut j, "host", kernel(h, "/proc/sys/kernel/hostname"))
+    std.json.builder_field_str(mut j, "cpu", line_value(load(h, "/proc/cpuinfo")?, "model name")?)
+    std.json.builder_field_str(mut j, "cpus", cpus)
+    std.json.builder_field_str(mut j, "kernel", kernel(h, "/proc/sys/kernel/osrelease"))
+    std.json.builder_field_str(
+        mut j,
+        "governor",
+        kernel(h, "\(prefix)/cpufreq/policy\(first)/scaling_governor"),
+    )
+    let turbo = match kernel(h, "\(prefix)/intel_pstate/no_turbo") {
+        "0" => "on",
+        "1" => "off",
+        _ => "unknown",
+    }
+    std.json.builder_field_str(mut j, "turbo", turbo)
+    std.json.builder_field_f64(mut j, "load1_at_start", load_average(h)?)
+    std.json.end_object(mut j)
+    Ok(std.json.finish_builder(take j))
+}
+
+fn other_seconds(h: Host) -> Result[f64, String] waits {
+    let base = "sys/fs/cgroup"
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(h.root, mut entries, Some(clone(base))) ?=> |_| "no cgroup v2 CPU accounting"
+    let mut count = 0u64
+    let mut total = 0u64
+    for entry in entries {
+        let Directory = entry.kind else {
+            continue
+        }
+        let stat = read(h.root, "\(base)/\(entry.name)/cpu.stat")?
+        let Some((line, _)) = string.next_line(stat, 0) else {
+            return Error("empty cpu.stat")
+        }
+        let Some(value) = string.strip_prefix(line, "usage_usec ") else {
+            return Error("missing usage_usec")
+        }
+        total += decimal(value)?
+        count += 1
+    }
+    if count == 0 {
+        return Error("no cgroup v2 CPU accounting")
+    }
+    // Linux exposes reaped children in USER_HZ (100 Hz on x86-64), fields 16 and 17.
+    let own = read(self_dir(h)?, "stat")?
+    let Some((_, rest)) = string.rsplit_once(own, ") ") else {
+        return Error("malformed /proc/self/stat")
+    }
+    let fields = split(rest, " ")
+    if list.len(fields) < 15 {
+        return Error("short /proc/self/stat")
+    }
+    let child_ticks = decimal(fields[13])? + decimal(fields[14])?
+    Ok(real(total) / 1e6f64 - real(child_ticks) / 100.0f64)
+}
+
+fn pinned(h: Host, cpus: String, argv: List[String]) -> Result[String, String] waits {
+    let mut args1: List[String] = []
+    if cpus != "" {
+        args1 = ["-c", clone(cpus), clone(argv[0])]
+    }
+    for i in 1u64 .. list.len(argv) {
+        list.push(mut args1, clone(argv[i]))
+    }
+    if cpus == "" {
+        command(h, argv[0], args1)
+    } else {
+        command(h, "taskset", args1)
+    }
+}
+
+fn repeat_busy(busy: f64, mut spare: u64) -> bool {
+    if !float.gt(busy, BUSY) || spare == 0 {
+        return false
+    }
+    spare -= 1
+    true
+}
+
+type Events = List[(String, f64)]
+
+fn event_value(counts: Events, name: String) -> Result[f64, String] {
+    for (key, n) in counts {
+        if key == name {
+            return Ok(n)
+        }
+    }
+    Error("perf counted no \(name)")
+}
+
+fn add_events(mut counts: Events, raw: String) -> Result[(), String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if string.starts_with(line, "#") || line == "" {
+            continue
+        }
+        let fields = split(line, ",")
+        if list.len(fields) < 3 {
+            continue
+        }
+        let event = view fields[2]
+        let value = if fields[0] == "<not counted>" {
+            0.0f64
+        } else {
+            std.float.parse64(fields[0]) ?=> |_| "perf did not count \(event): \(fields[0])"
+        }
+        let amount = if fields[1] == "MiB" {
+            value * 1048576.0f64
+        } else {
+            value
+        }
+        let parts = split(event, "/")
+        let name = if list.len(parts) > 1 {
+            clone(parts[1])
+        } else {
+            clone(event)
+        }
+        let mut found = false
+        for i in 0u64 .. list.len(counts) {
+            if counts[i].0 == name {
+                counts[i].1 += amount
+                found = true
+                break
+            }
+        }
+        if !found {
+            list.push(mut counts, (take name, amount))
+        }
+    }
+    Ok(())
+}
+
+fn count_events(
+    h: Host,
+    opt: Options,
+    file: String,
+    sim: Simulation,
+    ticks: u64,
+    base: String,
+) -> Result[Events, String] waits {
+    let mut argv: List[String] = []
+    if opt.sudo_perf {
+        argv = ["sudo", "-n"]
+    }
+    for arg in [
+        "perf",
+        "stat",
+        "-a",
+        "-x,",
+        "-o", "\(base).dram.csv",
+        "-e",
+        "uncore_imc_free_running/data_read/,uncore_imc_free_running/data_write/",
+        "--",
+        "perf",
+        "stat",
+        "-x,",
+        "-o", "\(base).process.csv",
+        "-e",
+        "task-clock,instructions,cycles,cache-misses,page-faults,context-switches",
+        "--",
+        clone(file),
+    ] {
+        list.push(mut argv, clone(arg))
+    }
+    for arg in program_args(sim, ticks, "") {
+        list.push(mut argv, clone(arg))
+    }
+    let output = pinned(h, opt.cpus, argv)?
+    save(h, "\(base).txt", output)?
+    let mut counts: Events = []
+    for suffix in ["dram", "process"] {
+        add_events(mut counts, load(h, "\(base).\(suffix).csv")?)?
+    }
+    for key in ["instructions", "data_read"] {
+        if !float.gt(event_value(counts, key)?, 0.0f64) {
+            return Error("perf counted no \(key)")
+        }
+    }
+    Ok(take counts)
+}
+
+fn per_tick(setup: Events, full: Events, ticks: u64, busy: f64) -> Result[String, String] {
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    let ms = event_value(full, "task-clock")? - event_value(setup, "task-clock")?
+    let cycles = event_value(full, "cycles")? - event_value(setup, "cycles")?
+    if !float.gt(ms, 0.0f64) || !float.gt(cycles, 0.0f64) {
+        return Error("invalid task-clock or cycles")
+    }
+    for (name, amount) in full {
+        if name == "task-clock" {
+            continue
+        }
+        let value = (amount - event_value(setup, name)?) / real(ticks)
+        std.json.builder_field_f64(mut j, name, float.round_even(value))
+    }
+    std.json.builder_field_f64(mut j, "clock_mhz", float.round_even(cycles / (ms * 1000.0f64)))
+    std.json.builder_field_f64(mut j, "other_cpus", busy)
+    std.json.end_object(mut j)
+    Ok(std.json.finish_builder(take j))
+}
+
+fn self_time(raw: String) -> Result[String, String] {
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid hirsel prof report"
+        let q = member(doc, "quality")?
+        let samples = std.json.u64_field(q, "samples_total") ?=> |_| "missing samples_total"
+        let lost = std.json.f64_field(q, "lost_fraction") ?=> |_| "missing lost_fraction"
+        let unresolved = std.json.f64_field(q, "unresolved_fraction")
+            ?=> |_| "missing unresolved_fraction"
+        if samples == 0 || float.gt(lost, 0.01f64) || float.gt(unresolved, 0.01f64) {
+            return Error("\(samples) samples, lost \(fixed(lost)), unresolved \(fixed(unresolved))")
+        }
+        let Arr(rows) = member(member(doc, "result")?, "rows")? else {
+            return Error("missing profile rows")
+        }
+        let mut counts: Events = []
+        let mut total = 0.0f64
+        for row in rows {
+            let amount = member(row, "self_total")?
+            let n = if let Some(s) = std.json.as_text(amount) {
+                decimal(s)?
+            } else {
+                std.json.u64_field(row, "self_total") ?=> |_| "invalid self_total"
+            }
+            total += real(n)
+            if list.len(counts) < 15 {
+                list.push(mut counts, (field_text(row, "function")?, real(n)))
+            }
+        }
+        if !float.gt(total, 0.0f64) {
+            return Error("no CPU samples")
+        }
+        std.json.builder_field_u64(mut j, "samples", samples)
+        result
+            .unwrap(std.json.builder_field_raw(
+            mut j,
+            "warnings",
+            json_text(member(q, "warnings")?),
+        ))
+        std.json.builder_field_object(mut j, "self_time")
+        for (name, n) in counts {
+            std.json.builder_field_f64(mut j, name, n / total)
+        }
+        std.json.end_object(mut j)
+    }
+    std.json.end_object(mut j)
+    Ok(std.json.finish_builder(take j))
+}
+
+fn attribution(h: Host, opt: Options) -> Result[String, String] waits {
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    for sim in simulations() {
+        let path = "\(opt.out)/\(sim.name).hprof"
+        let mut argv: List[
+            String,
+        ] = [
+            "prof",
+            "run",
+            clone(sim.member),
+            "--package-store",
+            clone(opt.store),
+            "--release",
+            "--out",
+            clone(path),
+            "--",
+        ]
+        for arg in program_args(sim, sim.ticks, "") {
+            list.push(mut argv, clone(arg))
+        }
+        let _ = command(h, opt.hirsel, argv) ?=> |why| "\(sim.name): \(why)"
+        let data = command(h, opt.hirsel, ["prof", "top", clone(path), "--limit", "1024"])?
+        let costs = self_time(data) ?=> |why| "\(sim.name): \(why)"
+        result.unwrap(std.json.builder_field_raw(mut j, sim.name, costs))
+    }
+    std.json.end_object(mut j)
+    Ok(std.json.finish_builder(take j))
+}

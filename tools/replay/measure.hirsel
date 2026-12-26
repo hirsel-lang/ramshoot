@@ -1,0 +1,397 @@
+fn digest_file(h: Host, path: String) -> Result[String, String] waits {
+    let (d, p) = path_at(h, path)
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, p) ?=> |_| "cannot read \(path)"
+    Ok(std.sha256.hex(raw))
+}
+
+fn copy_runner(h: Host, path: String) -> Result[(), String] waits {
+    let source = link_at(self_dir(h)?, "exe")?
+    let (src, program) = path_at(h, source)
+    let mut image: Bytes = []
+    std.file.read(src, mut image, program) ?=> |_| "cannot read \(source)"
+    let (d, p) = path_at(h, path)
+    let dest = std.dir.narrow(d, p) ?=> |_| "cannot open \(path)"
+    let name = std.dir.component(string.into_bytes("replay")) ?=> |_| "invalid runner name"
+    let mut file = std.dir.create_executable(dest, name) ?=> |_| "cannot create \(path)/replay"
+    std.file.write_all(mut file, image) ?=> |_| "cannot copy \(source)"
+    std.file.close(take file) ?=> |_| "cannot close \(path)/replay"
+    Ok(())
+}
+
+fn bundle(h: Host, opt: Options, path: String) -> Result[(), String] waits {
+    fresh_dir(h, path)?
+    copy_runner(h, path)?
+    fresh_dir(h, "\(path)/bin")?
+    fresh_dir(h, "\(path)/reference")?
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    let source = command(h, "git", ["rev-parse", "HEAD"])?
+    let modified = command(
+        h,
+        "git",
+        ["status", "--porcelain", "--", "*.hirsel", "*.hdata", "hirsel.lock"],
+    )?
+    std.json.builder_field_str(mut j, "source", string.trim_ascii(source))
+    std.json.builder_field_bool(mut j, "source_modified", modified != "")
+    let version = command(h, opt.hirsel, ["--version"])?
+    let mut compiler = "unknown"
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(version, at) {
+        at = next
+        if let Some(id) = string.strip_prefix(line, "compiler ") {
+            compiler = string.from(id)
+        }
+    }
+    let revision = if let Some((dir, _)) = string.rsplit_once(opt.hirsel, "/") {
+        kernel(h, "\(dir)/revision")
+    } else {
+        "unknown"
+    }
+    std.json.builder_field_str(mut j, "compiler_revision", revision)
+    std.json.builder_field_str(mut j, "compiler", compiler)
+    std.json.builder_field_str(mut j, "version", string.trim_ascii(version))
+    std.json.builder_field_object(mut j, "build")
+    for (name, pkg) in [("server_ticks", "perf"), ("bench_254", "bench_254")] {
+        let mut args1: List[
+            String,
+        ] = ["build", clone(pkg), "--release", "--locked", "--package-store", clone(opt.store)]
+        let mut line = "hirsel "
+        string.join(mut line, args1, " ")
+        std.json.builder_field_str(mut j, name, line)
+        list.push(mut args1, "-o")
+        list.push(mut args1, "\(path)/bin/\(name)")
+        let _ = command(h, opt.hirsel, args1)?
+    }
+    std.json.end_object(mut j)
+    std.json.builder_field_object(mut j, "programs")
+    for name in ["server_ticks", "bench_254"] {
+        std.json.builder_field_str(mut j, name, digest_file(h, "\(path)/bin/\(name)")?)
+    }
+    std.json.end_object(mut j)
+    std.json.end_object(mut j)
+    for sim in simulations() {
+        let name = "\(sim.name).digests"
+        save(h, "\(path)/reference/\(name)", load(h, "perf/reference/\(name)")?)?
+    }
+    save(h, "\(path)/identity.json", std.json.finish_builder(take j))
+}
+
+type Workload {
+    name: String,
+    sim: Simulation,
+    mode: String,
+    rounds: List[String],
+    finals: List[List[String]],
+    totals: List[(String, u64)],
+}
+
+fn workload(sim: Simulation, mode: String, suffix: String) -> Workload {
+    Workload(
+        name: "\(sim.name)-\(suffix)",
+        sim: clone(sim),
+        mode: clone(mode),
+        rounds: [],
+        finals: [],
+        totals: [],
+    )
+}
+
+type Side {
+    bundle: String,
+    out: String,
+    build: String,
+    machine: String,
+    started: String,
+    workloads: List[Workload],
+    counters: List[List[String]],
+    unavailable: String,
+    failures: List[String],
+}
+
+fn open_side(h: Host, opt: Options, path: String, out: String) -> Result[Side, String] waits {
+    let build = load(h, "\(path)/identity.json")?
+    region r {
+        let identity = std.json.parse(r, build) ?=> |_| "invalid \(path)/identity.json"
+        let programs = member(identity, "programs")?
+        for name in ["server_ticks", "bench_254"] {
+            if field_text(programs, name)? != digest_file(h, "\(path)/bin/\(name)")? {
+                return Error("\(name) is not the program the bundle's identity names")
+            }
+        }
+    }
+    fresh_dir(h, out)?
+    let mut workloads: List[Workload] = []
+    let mut counters: List[List[String]] = []
+    for sim in simulations() {
+        if sim.member == "perf" {
+            list.push(mut workloads, workload(sim, "--paced", "paced"))
+        }
+        list.push(mut workloads, workload(sim, "", "unpaced"))
+        list.push(mut counters, [])
+    }
+    let mut stamp = ""
+    let Some(t) = std.time.from_unix_ms(host.wall_ms(h.clock)) else {
+        return Error("invalid wall clock")
+    }
+    std.time.push_rfc3339(mut stamp, t, 0, 0) ?=> |_| "invalid wall clock"
+    Ok(Side(
+        bundle: clone(path),
+        out: clone(out),
+        build: take build,
+        machine: machine(h, opt)?,
+        started: take stamp,
+        workloads: take workloads,
+        counters: take counters,
+        unavailable: "",
+        failures: [],
+    ))
+}
+
+fn cpu_interference(h: Host, before: f64, start: u64) -> Result[f64, String] waits {
+    let after = other_seconds(h)?
+    let elapsed = real(host.mono_ns(h.clock) - start) / 1e9f64
+    let busy = (after - before) / elapsed
+    Ok(
+        if float.gt(busy, 0.0f64) {
+            busy
+        } else {
+            0.0f64
+        },
+    )
+}
+
+fn timed_round(
+    h: Host,
+    opt: Options,
+    mut w: Workload,
+    file: String,
+    out: String,
+    number: u64,
+    mut spare: u64,
+) -> Result[(), String] waits {
+    let name = clone(w.name)
+    let sim = clone(w.sim)
+    let mut argv: List[String] = [clone(file)]
+    for arg in program_args(sim, sim.ticks, w.mode) {
+        list.push(mut argv, clone(arg))
+    }
+    loop {
+        let before = other_seconds(h)?
+        let start = host.mono_ns(h.clock)
+        let raw = pinned(h, opt.cpus, argv)?
+        let busy = cpu_interference(h, before, start)?
+        let path = "\(out)/\(name).\(number)"
+        if repeat_busy(busy, mut spare) {
+            save(h, "\(path).busy-\(spare).txt", raw)?
+            let _ = stdout.write(
+                h.out, "\(name) round \(number) ran beside \(fixed(busy)) busy CPUs, repeating\n",
+            )
+            continue
+        }
+        save(h, "\(path).txt", raw)?
+        let rows = parse_output(sim, raw, false)?
+        let result1 = summary(rows, busy)
+        list.push(mut w.rounds, take result1)
+        list.push(mut w.finals, clone(rows.last))
+        w.totals = clone(rows.totals)
+        return Ok(())
+    }
+}
+
+fn counted_round(
+    h: Host,
+    opt: Options,
+    side: Side,
+    sim: Simulation,
+    number: u64,
+    mut spare: u64,
+) -> Result[String, String] waits {
+    let file = "\(side.bundle)/bin/\(sim.program)"
+    loop {
+        let base = "\(side.out)/\(sim.name).\(number).\(spare)"
+        let before = other_seconds(h)?
+        let start = host.mono_ns(h.clock)
+        let setup = count_events(h, opt, file, sim, 0, "\(base).setup")?
+        let full = count_events(h, opt, file, sim, sim.ticks, "\(base).full")?
+        let busy = cpu_interference(h, before, start)?
+        if repeat_busy(busy, mut spare) {
+            let _ = stdout.write(
+                h
+                    .out, "\(sim.name) counters round \(number) ran beside \(fixed(busy)) busy CPUs, repeating\n",
+            )
+            continue
+        }
+        return per_tick(setup, full, sim.ticks, busy)
+    }
+}
+
+fn check_finals(w: Workload, rows: Samples, mut failures: List[String]) {
+    let sections = split(w.sim.sections, " ")
+    for n in 0u64 .. list.len(w.finals) {
+        let diff = differences(sections, rows.last, w.finals[n], 0, true)
+        if diff != "" {
+            list.push(
+                mut failures, "simulation \(w.name): timed round \(n+1) differs at tick \(w.sim.ticks) in \(diff)",
+            )
+        }
+    }
+}
+
+fn check_simulations(h: Host, opt: Options, mut side: Side) -> Result[(), String] waits {
+    for sim in simulations() {
+        let mut argv: List[String] = ["\(side.bundle)/bin/\(sim.program)"]
+        for arg in program_args(sim, sim.ticks, "--digest") {
+            list.push(mut argv, clone(arg))
+        }
+        let raw = pinned(h, opt.cpus, argv)?
+        save(h, "\(side.out)/\(sim.name).raw", raw)?
+        let rows = parse_output(sim, raw, true)?
+        save(h, "\(side.out)/\(sim.name).digests", rows.digests)?
+        for w in side.workloads {
+            if w.sim.name == sim.name {
+                check_finals(w, rows, mut side.failures)
+            }
+        }
+        if !opt.record {
+            let reference = load(h, "\(side.bundle)/reference/\(sim.name).digests")?
+            if let Error(take why) = compare_digests(sim, reference, rows.digests) {
+                list.push(mut side.failures, take why)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_rounds(mut j: std.json.Builder, rounds: List[String]) {
+    std.json.builder_field_array(mut j, "rounds")
+    for row in rounds {
+        result.unwrap(std.json.builder_raw(mut j, row))
+    }
+    std.json.end_array(mut j)
+}
+
+fn save_run(h: Host, opt: Options, side: Side) -> Result[String, String] waits {
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    result.unwrap(std.json.builder_field_raw(mut j, "build", side.build))
+    result.unwrap(std.json.builder_field_raw(mut j, "machine", side.machine))
+    std.json.builder_field_str(mut j, "started", side.started)
+    std.json.builder_field_f64(mut j, "load1_at_end", load_average(h)?)
+    std.json.builder_field_object(mut j, "workloads")
+    for w in side.workloads {
+        std.json.builder_field_object(mut j, w.name)
+        std.json.builder_field_str(mut j, "simulation", w.sim.name)
+        write_rounds(mut j, w.rounds)
+        std.json.builder_field_object(mut j, "totals")
+        for (k, v) in w.totals {
+            std.json.builder_field_u64(mut j, k, v)
+        }
+        std.json.end_object(mut j)
+        std.json.end_object(mut j)
+    }
+    std.json.end_object(mut j)
+    std.json.builder_field_object(mut j, "counters")
+    if side.unavailable != "" {
+        std.json.builder_field_str(mut j, "unavailable", side.unavailable)
+    }
+    let sims = simulations()
+    for i in 0u64 .. list.len(sims) {
+        std.json.builder_field_object(mut j, sims[i].name)
+        write_rounds(mut j, side.counters[i])
+        std.json.end_object(mut j)
+    }
+    std.json.end_object(mut j)
+    std.json.builder_field_bool(mut j, "simulation_judged", !opt.record)
+    std.json.builder_field_array(mut j, "simulation_failures")
+    for failure in side.failures {
+        std.json.builder_string(mut j, failure)
+    }
+    std.json.end_array(mut j)
+    if opt.action == "check" {
+        match attribution(h, opt) {
+            Ok(raw) => {
+                result.unwrap(std.json.builder_field_raw(mut j, "attribution", raw))
+            },
+            Error(why) => {
+                std.json.builder_field_object(mut j, "attribution")
+                std.json.builder_field_str(mut j, "unavailable", why)
+                std.json.end_object(mut j)
+            },
+        }
+    }
+    std.json.end_object(mut j)
+    let raw = std.json.finish_builder(take j)
+    save(h, "\(side.out)/run.json", raw)?
+    Ok(take raw)
+}
+
+fn experiment(h: Host, opt: Options) -> Result[u8, String] waits {
+    let mut baseline = if opt.against == "" {
+        ""
+    } else {
+        load_run(h, opt.against)?
+    }
+    let mut sides: List[Side] = []
+    if opt.action == "check" {
+        let path = "\(opt.out)/bundle"
+        bundle(h, opt, path)?
+        list.push(mut sides, open_side(h, opt, path, "\(opt.out)/run")?)
+    } else {
+        list.push(mut sides, open_side(h, opt, opt.bundle, opt.out)?)
+    }
+    let paired = opt.beside != ""
+    if paired {
+        list.push(mut sides, open_side(h, opt, opt.beside, "\(opt.out)/beside")?)
+    }
+    let mut spare = if paired {
+        0u64
+    } else {
+        6u64
+    }
+    let sims = simulations()
+    let count = list.len(sides)
+    let workloads = list.len(sides[0].workloads)
+    for round in 0u64 .. opt.rounds {
+        for index in 0u64 .. workloads {
+            for turn in 0u64 .. count {
+                let side = (turn + round) % count
+                let file = "\(sides[side].bundle)/bin/\(sides[side].workloads[index].sim.program)"
+                let out = clone(sides[side].out)
+                timed_round(
+                    h,
+                    opt,
+                    mut sides[side].workloads[index],
+                    file,
+                    out,
+                    round + 1,
+                    mut spare,
+                )?
+            }
+        }
+        for index in 0u64 .. list.len(sims) {
+            for turn in 0u64 .. count {
+                let side = (turn + round) % count
+                if sides[side].unavailable != "" {
+                    continue
+                }
+                match counted_round(h, opt, sides[side], sims[index], round + 1, mut spare) {
+                    Ok(take row) => list.push(mut sides[side].counters[index], take row),
+                    Error(why) => {
+                        sides[side].unavailable = "\(sims[index].name): \(why)"
+                    },
+                }
+            }
+        }
+    }
+    for i in 0u64 .. count {
+        check_simulations(h, opt, mut sides[i])?
+    }
+    if paired {
+        baseline = save_run(h, opt, sides[1])?
+        report(h.out, baseline)?
+    }
+    let after = save_run(h, opt, sides[0])?
+    report(h.out, after)?
+    Ok(finish(h.out, compare_history(baseline, after, paired)?))
+}
