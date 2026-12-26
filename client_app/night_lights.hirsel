@@ -187,7 +187,15 @@ fn night_lights_sync(
             fx.candidates[slot].life = 0.0f32
         }
     }
-    // 2. Local switchable flashlight cone (slot FX_LIGHT_FLASHLIGHT_BASE), clipped to first world surface.
+    night_lights_flashlight(mut fx, pool, cam, t)
+}
+
+fn night_lights_flashlight(
+    mut fx: Effects,
+    pool: client_render.ChunkPagePool,
+    cam: client_render.CameraParams,
+    t: f32,
+) noalloc {
     if fx.flashlight_on {
         let dir = night_cam_forward(cam.yaw_rad, cam.pitch_rad)
         let clipped = flashlight_clip_range_m(pool, cam.pos_m, dir, FLASHLIGHT_MAX_RANGE_M)
@@ -206,6 +214,376 @@ fn night_lights_sync(
     } else {
         fx.candidates[FX_LIGHT_FLASHLIGHT_BASE].life = 0.0f32
     }
+}
+
+type BellSignal {
+    through_tick: Option[u32],
+    started_ns: Option[u64],
+}
+
+fn new_bell_signal() -> BellSignal noalloc {
+    BellSignal(through_tick: None, started_ns: None)
+}
+
+// The first live picture and any ring seen during replay are history. Date new
+// captures on the server clock, then let both strikes finish even on a held picture.
+fn bell_signal_age(
+    mut signal: BellSignal,
+    vm: client_core.HudViewModel,
+    clock: client_core.ServerClockEstimate,
+    now_ns: u64,
+) -> Option[f32] noalloc {
+    let tick = if let Some(moment) = vm.bell_recent {
+        moment.tick
+    } else {
+        0u32
+    }
+    if !clock.valid {
+        signal = new_bell_signal()
+        return None
+    }
+    let previous = signal.through_tick
+    let seen = option.unwrap_or(previous, tick)
+    let live = option.is_none(vm.replay)
+        && client_core.hud_flag_active(vm, int.widen(game_rules.LAST_CALL_FLAG))
+        && !client_core.match_round_ended(vm, clock.newest_tick)
+    if !live || option.is_none(previous) {
+        signal.through_tick = Some(order.max(seen, order.max(tick, clock.newest_tick)))
+        signal.started_ns = None
+        return None
+    }
+    if tick > seen {
+        signal.through_tick = Some(tick)
+        let current = client_core.clock_elapsed_server_tick(clock, now_ns)
+        let lag = int.saturating_sub(current, tick)
+        if tick <= current && (int.widen(lag) : u64) * clock.tick_dt_ns <= 150000000u64 {
+            signal.started_ns = Some(now_ns)
+        }
+    }
+    let Some(start) = signal.started_ns else {
+        return None
+    }
+    let elapsed = int.saturating_sub(now_ns, start)
+    if elapsed >= 1040000000u64 {
+        signal.started_ns = None
+        return None
+    }
+    Some((float.from_int(elapsed) : f32) * 1.0e-9f32)
+}
+
+fn bell_pulse(t: f32, attack: f32, decay: f32) -> f32 noalloc {
+    if float.le(t, 0.0f32) || float.ge(t, attack + decay) {
+        return 0.0f32
+    }
+    let u = if float.lt(t, attack) {
+        t / attack
+    } else {
+        1.0f32 - (t - attack) / decay
+    }
+    u * u * (3.0f32 - 2.0f32 * u)
+}
+
+fn bell_light(
+    mut fx: Effects,
+    slot: u64,
+    pos: math3d.Vec3,
+    t: f32,
+    radius: f32,
+    peak: f32,
+) noalloc {
+    fx.candidates[
+        FX_LIGHT_LAMP_BASE + slot
+    ] = FxLight(
+        pos,
+        vel: math3d.vec3.zero(),
+        birth: t,
+        life: 1.0f32,
+        color: math3d.vec3.new(1.0f32, 0.54f32, 0.17f32),
+        radius,
+        peak,
+        key: 100u32 + int.narrow(slot),
+    )
+}
+
+fn stage_bell_signal(
+    mut signal: BellSignal,
+    mut fx: Effects,
+    shown: client_core.ShownMatch,
+    now_ns: u64,
+) noalloc {
+    if shown.view.vm.spec.mode != game_rules.MODE_LAST_CALL {
+        return
+    }
+    if option.is_some(signal.started_ns) {
+        for i in FX_LIGHT_LAMP_BASE .. FX_LIGHT_FLARE_BASE {
+            fx.candidates[i].life = 0.0f32
+        }
+    }
+    let Some(age) = bell_signal_age(mut signal, shown.view.vm, shown.view.clock_est, now_ns) else {
+        return
+    }
+    let map = view shown.presented.replica.map
+    let bell = map.layout.flags[int.widen(game_rules.LAST_CALL_FLAG)].pos
+    let t = float.narrow(shown.view.iv.server_est_tick) / (float.from_int(shown.view.tick_hz) : f32)
+    // The sample's second attack is 220 ms after the first. Graze the rolled lip from
+    // underneath on both faces so the shadowed side reads above the containers at HQ.
+    let strike = bell_pulse(age, 0.045f32, 0.20f32)
+        + 0.83f32 * bell_pulse(age - 0.22f32, 0.04f32, 0.22f32)
+    if float.gt(strike, 0.0f32) {
+        for (i, dz, z) in [(0u64, -4.7f32, 120i32), (1u64, 4.7f32, 135i32)] {
+            if voxel.world_material(map.world, 128i32, 26i32, z) == conquest_map.MAT_SAFETY_OCHRE {
+                let pos = math3d.vec3.new(bell.x, 12.25f32, bell.z + dz)
+                bell_light(mut fx, i, pos, t, 4.2f32, 4.6f32 * strike)
+            }
+        }
+    }
+    // Rivet Field's headstock, inner posts and bridge ends. Only intact fixtures
+    // contribute. Each row shares the same envelope on both banks and both rails.
+    for (
+        base,
+        y,
+        z,
+        delay,
+    ) in [
+        (2u64, 40i32, 120i32, 0.22f32),
+        (6u64, 21i32, 122i32, 0.48f32),
+        (10u64, 21i32, 114i32, 0.70f32),
+    ] {
+        let gain = bell_pulse(age - delay, 0.105f32, 0.235f32)
+        if float.le(gain, 0.0f32) {
+            continue
+        }
+        let high = y == 40i32
+        let dz = (float.from_int(128i32 - z) : f32) * conquest_map.VOXEL_SIZE_M + 0.45f32
+        let height = (float.from_int(y) : f32) * conquest_map.VOXEL_SIZE_M
+        let mirror = conquest_map.MAP_SIZE_Z - z - 1i32
+        for (side, vz, offset) in [(0u64, z, -dz), (2u64, mirror, dz)] {
+            for (rail, vx, dx) in [(0u64, 117i32, -4.6f32), (1u64, 138i32, 4.6f32)] {
+                if voxel.world_material(map.world, vx, y, vz) == conquest_map.MAT_LAMP_WARM {
+                    let pos = math3d.vec3.new(bell.x + dx, height, bell.z + offset)
+                    let peak = if high {
+                        3.2f32
+                    } else {
+                        2.6f32
+                    }
+                    bell_light(mut fx, base + side + rail, pos, t, 2.8f32, gain * peak)
+                }
+            }
+        }
+    }
+}
+
+fn bell_signal_fixture(
+    hz: u32,
+) -> Result[(client_core.ShownMatch, netcode.types.ControlEvent), String] {
+    let spec = game_rules.last_call_spec(MAP_SEED ^ 2u64)
+    let before = game_rules.LAST_CALL_RING_SECONDS * hz - 1u32
+    let admission = client_core.SessionAdmission(
+        match_epoch: 1u64,
+        tick_hz: hz,
+        life_sequence: 1u32,
+        client_id: 0u16,
+        conn_id: 1u16,
+        server_tick: before,
+        spec,
+        team: game_rules.TEAM_A_U8,
+        class_id: game_rules.CLASS_ASSAULT,
+    )
+    let mut session = client_core.new_session_core(admission, 0u64)?
+    let mut m = game_rules.new_conquest_match(spec.seed, hz, 0u32, 0u32)
+    m.conquest = conquest_map.init_match_from_layout(session.replica.map.layout, hz)
+    game_rules.start_last_call(mut m.conquest)
+    let point = m.conquest.points[game_rules.LAST_CALL_FLAG]
+    game_rules.set_player_position(mut m, 2u64, point.px, point.py, point.pz)
+    for _ in 0u32 .. before + 1u32 {
+        game_rules.step_conquest_tick(mut m)
+    }
+    let event = option.unwrap(game_rules.event_ring_latest(m.events, 0u64))
+    let ring = server.combat_event_to_control_event(event)
+    assert(ring.kind == server.CH0_EV_FLAG_CAPTURED && ring.param_b == before + 1u32)
+    client_core.clock_estimate_on_snapshot(mut session.clock_est, before, 0u64)
+    session.iv.server_est_tick = float.from_int(before)
+    let mut revisions = client_core.published_revisions_core(session)
+    let view0 = client_core.publish_client_view_core(
+        mut session,
+        client_core.new_view_camera(),
+        mut revisions,
+        0u64,
+    )
+    Ok((client_core.new_shown_match(take view0), ring))
+}
+
+@test
+fn law_last_call_bridge_signal_once_per_live_take() -> Result[(), String] {
+    let ui = client_hud.new_hud_renderer()
+    let cam = client_render.CameraParams(
+        pos_m: math3d.vec3.new(64.0f32, 8.0f32, 75.25f32),
+        yaw_rad: -math3d.FRAC_PI_2,
+        pitch_rad: 0.42f32,
+        fov_y_deg: 65.0f32,
+        aspect: 1.5f32,
+        z_near: 0.1f32,
+        z_far: 256.0f32,
+        cull_widen_rad: 0.2f32,
+    )
+    for hz in [60u32, 120u32] {
+        let (take first, ring) = bell_signal_fixture(hz)?
+        let mut shown = take first
+        let mut pool = client_render.new_chunk_page_pool(
+            client_render.DEFAULT_PAGE_CAPACITY,
+            client_render.MAX_CHUNKS_TRACKED,
+        )
+        seed_pages(mut pool, shown.presented.replica.map)?
+        let mut scene = client_render.new_scene_buffers()
+        scene.tick_hz = hz
+        let mut encoder = client_render.new_frame_encoder(client_render.default_resource_ids())
+        let mut profile: Option[Box[FrameProfile]] = None
+        let layout = shown.presented.replica.map.layout
+        let mut hud = client_core.new_hud_model(
+            0u16,
+            game_rules.TEAM_A_U8,
+            game_rules.CLASS_ASSAULT,
+            hz,
+            layout,
+        )
+        let mut fx = new_effects()
+        let mut signal = new_bell_signal()
+        let start = 3000000000u64
+        let mut sync = netcode.types.ControlEvent(
+            seq: 2u16,
+            kind: server.CH0_EV_CONQUEST_SYNC,
+            flags: 2u8 | (game_rules.TEAM_A_U8 << 3u8) | (game_rules.TEAM_A_U8 << 6u8),
+            actor_id: 60u16,
+            target_id: 60u16,
+            param_a: (177u32 << 16u32) | 25600u32,
+            param_b: ring.param_b,
+        )
+        let proof = bound bytes 0 {
+            stage_bell_signal(mut signal, mut fx, shown, 0u64)
+            client_core.clock_estimate_on_snapshot(mut shown.view.clock_est, ring.param_b, start)
+            if hz == 120u32 {
+                client_core.hud_apply_control_event(mut hud, sync)
+                client_core.hud_apply_control_event(mut hud, sync)
+                shown.view.vm = hud.vm
+                stage_bell_signal(mut signal, mut fx, shown, start)
+                assert(option.is_none(signal.started_ns))
+            }
+            client_core.hud_apply_control_event(mut hud, ring)
+            shown.view.vm = hud.vm
+            let mut joined = new_bell_signal()
+            stage_bell_signal(mut joined, mut fx, shown, start)
+            stage_bell_signal(mut joined, mut fx, shown, start + 45000000u64)
+            assert(option.is_none(joined.started_ns))
+            stage_bell_signal(mut signal, mut fx, shown, start)
+            let mut first_peak = 0.0f32
+            for (
+                ms,
+                count,
+            ) in [
+                (45u64, 2u32),
+                (190u64, 2u32),
+                (260u64, 6u32),
+                (325u64, 6u32),
+                (585u64, 4u32),
+                (750u64, 8u32),
+                (835u64, 4u32),
+                (1050u64, 0u32),
+            ] {
+                client_core.hud_apply_control_event(mut hud, ring)
+                shown.view.vm = hud.vm
+                stage_bell_signal(mut signal, mut fx, shown, start + ms * 1000000u64)
+                let step = step_desktop_match_frame(
+                    mut profile,
+                    mut encoder,
+                    mut scene,
+                    mut fx,
+                    mut pool,
+                    mut shown.presented.replica,
+                    shown.view.own,
+                    shown.view.vm,
+                    shown.view.iv,
+                    shown.view.client_id,
+                    hz,
+                    layout,
+                    match_lights(shown.view),
+                    ui.ctx.draw_list,
+                    false,
+                    cam,
+                    1440u16,
+                    960u16,
+                )
+                assert(result.is_ok(step) && encoder.light_count == count)
+                let stream = result.unwrap(client_render.validate_hgfx_stream(encoder.cmd_buf))
+                assert(stream.render_passes == 2u32)
+                let first_light = fx.candidates[FX_LIGHT_LAMP_BASE]
+                if ms == 45u64 {
+                    first_peak = first_light.peak
+                    assert(float.gt(first_peak, 0.0f32) && float.lt(first_light.pos.y, 13.0f32))
+                } else if ms == 190u64 {
+                    assert(float.lt(first_light.peak, 0.25f32 * first_peak))
+                } else if ms == 260u64 {
+                    assert(float.gt(first_light.peak, 0.7f32 * first_peak))
+                    night_lights_sync(mut fx, pool, cam, layout, encoder.scene_time)
+                    fx_prepare_view(mut fx, pool, cam, scene, shown.view.iv, encoder.scene_time)
+                    assert(fx.light_count == 0u32)
+                } else if count == 4u32 {
+                    // Outboard faces of the inner and end lamps are at z = 61 and 57 m.
+                    let face = if ms == 585u64 {
+                        61.0f32
+                    } else {
+                        57.0f32
+                    }
+                    let mut north = 0u32
+                    for i in 0u64 .. 4u64 {
+                        let z = float.from_bits32(list.word_le(fx.lights, 32u64 * i + 8u64))
+                            + encoder.cam_chunk_origin_m.z -
+                            64.0f32
+                        assert(float.lt(
+                            float.abs(64.0f32 - float.abs(z) - face + 0.45f32),
+                            0.01f32,
+                        ))
+                        if float.lt(z, 0.0f32) {
+                            north += 1u32
+                        }
+                    }
+                    assert(north == 2u32)
+                }
+            }
+            sync.param_b -= 1u32
+            client_core.hud_apply_control_event(mut hud, sync)
+            shown.view.vm = hud.vm
+            stage_bell_signal(mut signal, mut fx, shown, start + 1100000000u64)
+            assert(option.is_none(signal.started_ns))
+            let mut next = ring
+            next.param_b += hz * 3u32
+            client_core.hud_apply_control_event(mut hud, next)
+            shown.view.vm = hud.vm
+            client_core.clock_estimate_on_snapshot(
+                mut shown.view.clock_est,
+                next.param_b,
+                start * 2u64,
+            )
+            let mut stale = signal
+            stage_bell_signal(mut stale, mut fx, shown, start * 2u64 + 500000000u64)
+            assert(option.is_none(stale.started_ns))
+            shown
+                .view
+                .vm
+                .replay = Some(client_core.ReplayCamera(
+                pose: client_core.ReplayPose(x_mm: 0i32, y_mm: 0i32, z_mm: 0i32, orientation: 0u32),
+                follow: false,
+                death_tick: next.param_b,
+            ))
+            stage_bell_signal(mut signal, mut fx, shown, start * 2u64)
+            shown.view.vm.replay = None
+            stage_bell_signal(mut signal, mut fx, shown, start * 2u64 + 45000000u64)
+            assert(option.is_none(signal.started_ns))
+        }
+        if let Error(_) = proof {
+            return Error("the bridge signal allocated in a match frame")
+        }
+    }
+    Ok(())
 }
 
 // The flare slots mirror `utilities` exactly: a flare the server stops sending, or one past its
