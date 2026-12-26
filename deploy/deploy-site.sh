@@ -14,5 +14,8 @@ chmod -R a+rX,go-w "$site/srv"
 "$HIRSEL" build site_server --locked --package-store "$PACKAGE_STORE" --release --target x86_64-unknown-linux-gnu \
     --approve sha256:5e47f316d9329fa73db63bdd519b48928daf1e2a4c99a063b2cee298d2df09f6 -o "$site/ramshoot-site"
 install -m644 deploy/site/Dockerfile deploy/site/fly.toml "$site/"
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    bash deploy/site/test-image.sh "$site"
+fi
 cd "$site"
 flyctl deploy --config fly.toml --regions ams --remote-only --ha=false --yes

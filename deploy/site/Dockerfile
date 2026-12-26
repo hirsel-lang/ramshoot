@@ -1,7 +1,5 @@
-# The landing page, icons, and install.sh, served by the static
-# site_server Hirsel binary. The game server owns ramshoot.hirsel.ai and replays
-# every page path here with fly-replay, so this app answers on any Host.
-FROM scratch
+# The Hirsel executable needs the same dynamic loader and glibc as the game server.
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 COPY --chmod=755 ramshoot-site /ramshoot-site
 COPY srv /srv

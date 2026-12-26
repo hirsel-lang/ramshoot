@@ -53,8 +53,10 @@ its dedicated IPv4 allocation.
 
 The landing page and icons are a separate Fly app, `hirsel-ramshoot-site`
 (`deploy/site`). `site_build` assembles the page, icons and `install.sh` into
-`target/site/srv`, and `site_server` serves that tree from a `scratch` image: it
-reads the tree once at startup and answers only exact paths from it, sends the
+`target/site/srv`. The `site_server` image uses the game server's pinned Ubuntu
+base for its dynamic loader and glibc. Before deployment, CI runs the container
+and compares its page and installer with the built files. The server reads
+the tree once at startup and answers only exact paths from it, sends the
 page with `no-store` and its Content-Security-Policy, answers everything else
 with `must-revalidate` and an ETag, gzips text when the client accepts it, and
 redirects `/play` and everything below it to `/`. The game server answers every
