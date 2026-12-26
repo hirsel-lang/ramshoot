@@ -1192,25 +1192,112 @@ type SoakServiceSample {
     service_ns: u64,
     movement_shard: u64,
     snapshot_shard: u64,
+    ingress_ns: u64,
+    report: HotTickReport,
+    pacing_ns: u64,
+    send_ns: u64,
+    receive_ns: u64,
+    decode_ns: u64,
+    bookkeeping_ns: u64,
+    wall_ns: u64,
+    late_ns: u64,
+    uplink_bytes: u64,
+    downlink_bytes: u64,
 }
 
-fn append_soak_service_tail(
+fn append_soak_tail(
     mut line: String,
     rank: String,
     samples: List[SoakServiceSample],
-    service_ns: u64,
+    duration: u64,
+    wall: bool,
 ) -> Result[(), String] {
-    for i in 0u64 .. list.len(samples) {
-        let sample = samples[i]
-        if sample.service_ns == service_ns {
-            string.push(mut line, "SOAK_254_SERVICE_TAIL \(rank) tick=\(sample.tick)")
-            string.push(mut line, " service_ns=\(sample.service_ns)")
-            string.push(mut line, " movement_last_shard=\(sample.movement_shard)")
-            string.push(mut line, " snapshot_last_shard=\(sample.snapshot_shard)\n")
+    let metric = if wall {
+        "WALL"
+    } else {
+        "SERVICE"
+    }
+    for s in samples {
+        let value = if wall {
+            s.wall_ns
+        } else {
+            s.service_ns
+        }
+        if value == duration {
+            string.push(mut line, "SOAK_254_\(metric)_TAIL \(rank) tick=\(s.tick)")
+            string.push(mut line, " service_ns=\(s.service_ns)")
+            string.push(mut line, " movement_last_shard=\(s.movement_shard)")
+            string.push(mut line, " snapshot_last_shard=\(s.snapshot_shard)")
+            string.push(mut line, " wall_ns=\(s.wall_ns) pacing_ns=\(s.pacing_ns)")
+            string.push(mut line, " send_ns=\(s.send_ns) receive_ns=\(s.receive_ns)")
+            string.push(mut line, " decode_ns=\(s.decode_ns) bookkeeping_ns=\(s.bookkeeping_ns)")
+            string.push(mut line, " late_ns=\(s.late_ns) ingress_ns=\(s.ingress_ns)")
+            string.push(
+                mut line, " movement_ns=\(s.report.movement_ns) gameplay_ns=\(s.report.gameplay_ns)",
+            )
+            string.push(mut line, " snapshot_ns=\(s.report.snapshots_ns) udp_ns=\(s.report.udp_ns)")
+            string.push(mut line, " movement_worker_ns=\(s.report.movement_worker_ns)")
+            string.push(mut line, " snapshot_worker_ns=\(s.report.snapshot_worker_ns)")
+            string.push(
+                mut line, " uplink_bytes=\(s.uplink_bytes) downlink_bytes=\(s.downlink_bytes)\n",
+            )
             return Ok(())
         }
     }
-    Error("missing soak service tail sample")
+    Error("missing soak tail sample")
+}
+
+fn append_soak_wall(
+    mut line: String,
+    samples: List[SoakServiceSample],
+    elapsed_ns: u64,
+) -> Result[(), String] {
+    let mut values: List[u64] = list.with_capacity(list.len(samples))
+    let mut accounted = 0u64
+    let mut uplink = 0u64
+    let mut downlink = 0u64
+    for s in samples {
+        uplink += s.uplink_bytes
+        downlink += s.downlink_bytes
+    }
+    string.push(mut line, "SOAK_254_WIRE uplink_bytes=\(uplink) downlink_bytes=\(downlink)\n")
+    for stage in [
+        "pacing",
+        "client_send",
+        "server",
+        "client_receive",
+        "client_decode",
+        "bookkeeping",
+        "wall",
+    ] {
+        list.clear(mut values)
+        let mut sum = 0u64
+        for s in samples {
+            let value = match stage {
+                "pacing" => s.pacing_ns,
+                "client_send" => s.send_ns,
+                "server" => s.service_ns,
+                "client_receive" => s.receive_ns,
+                "client_decode" => s.decode_ns,
+                "bookkeeping" => s.bookkeeping_ns,
+                "wall" => s.wall_ns,
+                _ => fail("unknown soak interval"),
+            }
+            list.push(mut values, value)
+            sum += value
+        }
+        let p = soak_percentiles(mut values)?
+        string.push(mut line, "SOAK_254_WALL_NS \(stage) sum=\(sum) p50=\(p.p50) p95=\(p.p95)")
+        string.push(mut line, " p99=\(p.p99) max=\(p.maximum)\n")
+        if stage == "wall" {
+            require(sum == elapsed_ns && accounted == sum, "incomplete soak wall measurements")?
+            append_soak_tail(mut line, "p99", samples, p.p99, true)?
+            append_soak_tail(mut line, "max", samples, p.maximum, true)?
+        } else {
+            accounted += sum
+        }
+    }
+    Ok(())
 }
 
 // Law 3: One dedicated loopback UDP socket per authenticated bot. Each 120 Hz tick
@@ -1246,6 +1333,7 @@ fn run_254_socket_soak(
     out: Stdout,
     strict: bool,
 ) -> Result[(), String] waits {
+    let setup_start = host.mono_ns(clk)
     let bot_count = SERVER_MAX_PLAYERS
     let soak_ticks: u32 = 120u32
     let now_ms: u64 = 30000u64
@@ -1327,12 +1415,15 @@ fn run_254_socket_soak(
     let mut deadline_lateness: List[u64] = list.with_capacity(soak_ticks_u64)
     let mut deadline_misses = 0u64
     let start = host.mono_ns(clk)
+    let mut previous = start
     for tick in 1u32 ..= soak_ticks {
         let tick_u64: u64 = int.widen(tick)
         let elapsed = tick_u64 * srv.tick_dt_ns
         let scheduled = start + elapsed
+        let pace_start = host.mono_ns(clk)
         host.sleep_until(clk, scheduled)
         let send_now = host.mono_ns(clk)
+        let mut uplink_bytes = 0u64
         for bi in 0u64 .. bot_count {
             let yaw: u16 = int.truncate(((tick_u64 * 257u64) + bi * 131u64) & 65535u64)
             let cmd = netcode.types.InputCmd(
@@ -1352,6 +1443,7 @@ fn run_254_socket_soak(
                 cmd,
                 mut tx_meta,
             )?
+            uplink_bytes += list.len(bots[bi].net_cli.scratch.sealed)
         }
         let tick_start = host.mono_ns(clk)
         let tick_ms = now_ms + elapsed / 1000000u64
@@ -1374,7 +1466,8 @@ fn run_254_socket_soak(
             got == bot_count && srv.stats.inputs_ingested == total_uplink_sent,
             "server dropped one or more uplink InputCmd datagrams",
         )?
-        list.push(mut ingress, host.mono_ns(clk) - tick_start)
+        let ingress_ns = host.mono_ns(clk) - tick_start
+        list.push(mut ingress, ingress_ns)
         let rep = server_step_and_send_tick(mut srv, clk)
         let recv_now = host.mono_ns(clk)
         list.push(mut movement, rep.movement_ns)
@@ -1400,23 +1493,19 @@ fn run_254_socket_soak(
             movement_shard < list.len(srv.shards) && snapshot_shard < list.len(srv.shards),
             "soak reported a completion outside the active shards",
         )?
-        list.push(
-            mut service_samples,
-            SoakServiceSample(
-                tick: rep.server_tick,
-                service_ns: service_ns,
-                movement_shard: movement_shard,
-                snapshot_shard: snapshot_shard,
-            ),
-        )
         require(rep.bound_zero_ok, "254-bot soak hot tick tripped bound bytes 0")?
         require(rep.snapshots_built == 254u32, "expected 254 sealed snapshots built per tick")?
         require(
             rep.max_datagram_bytes > 0u64 && rep.max_datagram_bytes <= SERVER_MAX_DATAGRAM_BYTES,
             "254-bot soak snapshot exceeded 1,200 B MTU",
         )?
+        let mut receive_ns = 0u64
+        let mut decode_ns = 0u64
+        let mut downlink_bytes = 0u64
         for bi in 0u64 .. bot_count {
+            let read_start = host.mono_ns(clk)
             let pkt = recv_one_udp(mut bots[bi].sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+            let decode_start = host.mono_ns(clk)
             let wlen = soak_decode_snapshot(
                 mut bots[bi],
                 pkt,
@@ -1425,9 +1514,39 @@ fn run_254_socket_soak(
                 mut open_plain,
                 empty_extra,
             )?
+            decode_ns += host.mono_ns(clk) - decode_start
+            receive_ns += decode_start - read_start
+            downlink_bytes += wlen
             max_wire_bytes = order.max(max_wire_bytes, wlen)
             total_downlink_decoded += 1u64
         }
+        let finished = host.mono_ns(clk)
+        let wall_ns = finished - previous
+        let pacing_ns = send_now - pace_start
+        let send_ns = tick_start - send_now
+        let measured = pacing_ns + send_ns + service_ns + receive_ns + decode_ns
+        require(measured <= wall_ns, "overlapping soak wall measurements")?
+        list.push(
+            mut service_samples,
+            SoakServiceSample(
+                tick: rep.server_tick,
+                service_ns: service_ns,
+                movement_shard: movement_shard,
+                snapshot_shard: snapshot_shard,
+                ingress_ns: ingress_ns,
+                report: rep,
+                pacing_ns: pacing_ns,
+                send_ns: send_ns,
+                receive_ns: receive_ns,
+                decode_ns: decode_ns,
+                bookkeeping_ns: wall_ns - measured,
+                wall_ns: wall_ns,
+                late_ns: late_ns,
+                uplink_bytes: uplink_bytes,
+                downlink_bytes: downlink_bytes,
+            ),
+        )
+        previous = finished
     }
     require(
         list.len(bots) == 254u64 && list.len(service_samples) == 120u64,
@@ -1450,7 +1569,7 @@ fn run_254_socket_soak(
         "invalid soak wire MTU or mismatch with the server's largest datagram",
     )?
     let total_ns = soak_percentiles(mut total)?
-    let mut line = string.with_capacity(2048u64)
+    let mut line = string.with_capacity(8192u64)
     string.push(mut line, "SOAK_254_UDP: sockets=\(list.len(bots)) hz=\(srv.tick_hz)")
     string.push(mut line, " shards=\(list.len(srv.shards)) ticks=\(soak_ticks_u64)")
     string.push(mut line, " uplink=\(total_uplink_sent) downlink=\(total_downlink_decoded)")
@@ -1477,12 +1596,17 @@ fn run_254_socket_soak(
         string.push(mut line, " p99=\(p.p99) max=\(p.maximum)\n")
     }
     require(list.len(stages) == 9u64 && list.contains(stages, "total"), "missing soak timing")?
-    append_soak_service_tail(mut line, "p99", service_samples, total_ns.p99)?
-    append_soak_service_tail(mut line, "max", service_samples, total_ns.maximum)?
+    append_soak_tail(mut line, "p99", service_samples, total_ns.p99, false)?
+    append_soak_tail(mut line, "max", service_samples, total_ns.maximum, false)?
+    append_soak_wall(mut line, service_samples, previous - start)?
     string.push(mut line, "SOAK_254_DEADLINES misses=\(deadline_misses)\n")
     verify_soak_actor_rotation(mut srv.snapshot)
     let _ = take bots
     close_match_server(take srv)
+    let finish_ns = host.mono_ns(clk) - previous
+    string.push(
+        mut line, "SOAK_254_RUN_NS setup=\(start - setup_start) ticks=\(previous - start) finish=\(finish_ns)\n",
+    )
     require(result.is_ok(stdout.write(out, line)), "could not write soak measurements")?
     check_soak_total(total_ns, strict)
 }

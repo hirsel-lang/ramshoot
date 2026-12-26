@@ -356,6 +356,17 @@ finishing shards and deadline misses. It exits unsuccessfully if the server tota
 6,465,000 ns at p50, 8,330,000 ns at p99 or 7,460,000 ns at max. Deadline lateness includes
 client input sends and is reported separately from the server total.
 
+`SOAK_254_WALL_NS` gives sums and per-tick percentiles for the entire loop. Each
+tick starts at the end of the preceding receive batch and ends after decoding
+the last snapshot. Pacing measures the sleep call, including the first wait.
+Client send includes command preparation, sealing and UDP sends. Receive includes
+copying datagrams out of the socket buffer. Decode covers authentication, snapshot
+processing and validation. Bookkeeping is the remaining time between these
+intervals and server service, including counters and sample recording. The probe
+checks that all six intervals account for the full loop. Setup and final checks
+are timed separately. Wire totals count sealed UDP payload bytes in each direction.
+The service and wall tail rows show the stages on the actual p99 and maximum ticks.
+
 ## Last Call on the bridge
 
 This separate probe runs the featured Swiss Works match at 120 Hz with fog of war
