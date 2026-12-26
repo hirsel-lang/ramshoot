@@ -102,6 +102,21 @@ Run the tests of one or more workspace members, or of all of them when none is n
 bash deploy/qualify-release.sh game_rules vehicles
 ```
 
+### Benchmark Last Call
+
+From the repository root, start the release client directly through Hirsel to bypass the packaged desktop updater. The first command opens a window. Press Esc to abort. The second runs a short headless check.
+
+```sh
+hirsel launcher run target/ramshoot-client -- --benchmark last-call
+hirsel launcher run target/ramshoot-client -- --benchmark last-call --headless --null-audio --frames 90
+```
+
+The scripted engineer fires an RPG at the freight, sprints up the ramp and trades bursts at the bridge. The socket-free match runs 11 bots, visibility, physics and snapshots at a fixed 60 simulation ticks per game second. The client presents the resulting views with the regular HUD, renderer and available game audio. No lobby, microphone or settings writes. Both modes use the saved window size, quality and frame cap. Desktop also applies display placement and VSync. Headless skips music and display sync. Both omit the headless loop sleep.
+
+The run exits after 930 submits, including 30 warmup frames. `--frames 60..930` samples the whole route with fewer pictures and more ticks per frame. Use short runs for functional checks. Compare matching frame counts, input hashes, scenario versions, audio and actual `profile_frames` targets with zero target changes. Check the reported waypoints, visibility, shots and terrain edits for gameplay changes between builds.
+
+The benchmark enables `--profile-frames` and adds per-phase wall times and counts strictly above 5 and 8.33 ms. The local simulation and session run synchronously. Their cost is in `cadence` and `active`. The phase metric `client_active` subtracts `simulation` from `active` to isolate client-side work. These are elapsed times, including any scheduling delays. Software Vulkan runs cannot establish hardware frame rates.
+
 ### Profile client frames
 
 Run a release build from the repository root. Replace `--solo --bots 11` with your usual launch options to profile desktop play. Omit `--frames` to collect until you quit.
