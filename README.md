@@ -1,108 +1,89 @@
 <img src="assets/brand/horizontal-red.svg" alt="Ramshoot" width="520">
 
-Ramshoot is a 254-player first-person shooter built around 120 Hz conquest and a destructible voxel battlefield. The game and simulation are written entirely in Hirsel.
+Ramshoot is a first-person shooter on a destructible waterfront. In **Last Call**, two crews of six race to the ferry bell on the red bridge. Drag a downed teammate into the circle before your crew takes it and the bell rings them back to their feet.
 
-Install or update on Linux x86-64 or macOS Apple Silicon:
+**Try 6v6 Last Call on `main`.** [Play with 11 bots](#try-last-call-on-main) or [run two clients on one machine](#play-on-one-machine). The [published v0.9.0-alpha](#install-the-published-alpha) predates Last Call.
 
-```sh
-curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh
-```
+## Your first crossing
 
-[Downloads](https://github.com/hirsel-lang/ramshoot/releases/latest) · [ramshoot.hirsel.ai](https://ramshoot.hirsel.ai/)
+Follow the red truss to the middle of Rivet Field on Swiss Works. One player can take the bell. Leave someone in the circle while the others cover the approaches.
 
-| Component | Specs |
+- **Take it.** Stay inside with no living enemy for **three straight seconds**. More teammates won't speed it up. An empty or contested circle resets the take.
+- **Hold it.** The ring revives your downed teammates inside. From then on, each second your crew occupies the circle alone earns **one point**. Empty or contested time earns nothing. Kills don't score for the team.
+- **Steal it back.** Stepping in stops the other crew scoring. Clear them out and hold for three seconds to change ownership and ring your own crew back. Walking out and back into a circle you already own won't revive anyone.
+
+First to **60 points** wins. After three minutes, the trailing crew gets one 15-second extension if they're in the circle and can still tie, including time to take it. A tie with someone inside also goes to overtime. Higher score wins at the final horn. A tie stands.
+
+### Keyboard and mouse
+
+| Action | Default controls |
 | --- | --- |
-| Linux desktop | Vulkan 1.3, Wayland and PipeWire |
-| macOS backend | Metal 3, Cocoa and CoreAudio (Apple Silicon, macOS 26+) |
-| Windowing and audio | Zero SDL3 dependencies |
+| Move | **WASD** and mouse look. Hold **Shift** to sprint, **Ctrl** or **C** to crouch, **Z** to lie prone. Press **Space** to jump or vault a low obstacle. |
+| Shoot | Hold **right mouse** to aim, **left mouse** to fire. **R** reloads, **1** and **2** select primary and sidearm. Tap **middle mouse** to ping. |
+| Rescue | Within 2 m of a downed teammate, hold **F** and move to drag them. Release to let go. As a Medic, hold **E** at the revive prompt for 2.5 seconds. |
+| Get help | Hold **H** to bandage. When down, tap **H** to call a medic. Hold **E** to give up. |
+| Look up controls | Hold **F1** for controls or **Tab** for scores. **Esc** opens the menu. Online play continues. |
 
-See the [254-player benchmark](BENCH-254.md) for tick measurements and the [architecture](DESIGN.md) for implementation details.
+### Talk and listen
 
-## Install and update
+Hold **B** or **Caps Lock** for squad radio. Hold **V** to talk nearby. While you're alive, opponents within 35 m can hear you. When down, hold **V** to call only living teammates nearby, even with open mic selected.
 
-The install command downloads the latest release, checks it against the release's `SHA256SUMS.txt` and installs it without `sudo`. Run it again, or run `ramshoot --update`, to update in place; it reports the old and new version and downloads nothing when you already have the latest. `ramshoot --version` prints the installed release.
+In **Settings → Microphone**, choose push to talk or open mic and its channel. Set **Mic level** to zero to mute yourself. Switch **Hear squad voice** and **Hear nearby voice** independently, or turn **Audio → Voice chat** down to zero to silence both. You can play without a mic.
 
-| | Linux x86-64 | macOS Apple Silicon |
-| --- | --- | --- |
-| Requires | Wayland, a Vulkan 1.3 driver, PipeWire | macOS 26 (Tahoe) or newer |
-| Game | `~/.local/share/ramshoot` | `/Applications/Ramshoot.app`, or `~/Applications` when `/Applications` is not writable |
-| Launch | App launcher (XDG desktop entry and icon) or `ramshoot` | Spotlight, Launchpad or `ramshoot` |
+## Try Last Call on main
 
-`ramshoot` lands in `~/.local/bin` (on macOS, `/usr/local/bin` when that is on your `PATH` and writable). Pass options through `sh -s --`: `--version v0.5.8-alpha` installs a specific release, `--force` reinstalls and `--uninstall` removes the game, the command and the launcher entry.
+Use Linux x86-64 with Wayland, Vulkan 1.3 and PipeWire. On Debian or Ubuntu, install `libvulkan-dev libwayland-dev libxkbcommon-dev libpipewire-0.3-dev`. CI uses [Hirsel](https://hirsel.ai/) `bootstrap-c68e2bf5` with `s3` 2.0.7 in both locks.
 
-```sh
-curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall
-```
-
-Run `ramshoot` to open the lobby, or `ramshoot --solo` for a local match with bots. Voice capture stays closed until you press Push-to-Talk or switch to Open Mic, keeping Bluetooth headphones in stereo audio mode until you talk.
-
-### Manual downloads
-
-The [latest release](https://github.com/hirsel-lang/ramshoot/releases/latest) has `ramshoot-linux-x86_64.tar.gz`, `ramshoot-macos-arm64.dmg`, `ramshoot-macos-arm64.tar.gz` and `SHA256SUMS.txt`.
-
-- **Linux:** extract the tarball and run `./play-ramshoot.sh` inside it.
-- **macOS:** open the `.dmg` and drag `Ramshoot.app` onto `Applications`. The alpha is ad-hoc signed, not notarized, so clear the download quarantine once before the first launch: `xattr -dr com.apple.quarantine /Applications/Ramshoot.app`. The install command needs no such step, because `curl` does not quarantine what it downloads.
-
-## Play with friends
-
-Press Esc in an online match to open the match menu (the match keeps running) and choose **Invite friends**. **Copy invite** copies a short message that names what it joins and where to paste it. What the invite joins depends on how you got into the match:
-
-- **Your own server** (created with Create server, listed or private): friends join that server. **Copy code** copies the server code alone, which friends can also type into **Join with invite** on the **Servers** tab.
-- **A squad** you launched into this match: friends join your squad, which takes them into the match. **Copy code** copies the squad code alone; friends type it on the **Squad** tab, not the Servers tab.
-- **A public match**: friends join the same match while it is listed. A public match has no code to type, so only **Copy invite** is offered.
-
-To join, open the **Servers** tab, click the field under **Join with invite** and paste the whole invite with Ctrl+V (Cmd+V on macOS). The button shows whether the invite is for a server, a squad or a match; press it or Enter. A match invite checks a fresh server list first and joins only that match, and only while it has room. If you are already in a squad, leave it before joining another squad. Practice runs on your own computer, so friends cannot join it. To group up before a match, create a squad on the Squad tab and share its invite the same way.
-
-The server puts each new player on a team. To play on the other side, choose **Switch to Team A** or **Switch to Team B** in the match menu or on the Deploy screen, then confirm. You leave your squad and redeploy on the new side, and your score and stats come with you. Switching while you are in play counts as a death, as a redeploy does, so it can cost your old team a ticket. If the switch would make the teams uneven, a bot on the other side swaps with you; it is not counted as a death. When the teams are even and the other side has no bot, you stay. A squad that came in as a party keeps its side, and you cannot switch while you are down.
-
-## Build from source
-
-Install the [Hirsel toolchain](https://hirsel.ai/) and run these commands from the repository root on Linux x86-64. The client needs a Wayland session and a Vulkan 1.3 driver.
-
-Game CI and playtest builds use Hirsel `bootstrap-c68e2bf5`. Its runner depends on `s3` 2.0.7, as recorded in `hirsel.lock` and `hirsel.test.lock`. If Hirsel reports a stale lock for a toolchain dependency, check the installed toolchain version before retrying.
-
-To fill the package store used below, run `hirsel fetch . --locked --package-store .store`. Hirsel fetches Git dependencies at their locked commits.
-
-`--locked` holds the build to `hirsel.lock` and, on a machine whose toolchain has a remote cache set up, lets release builds reuse its signed binaries. CI uses the shared `hirsel-package-store` action and checks the workspace with `--frozen`, which requires the full locked dependency closure to be available offline.
+Run from the repository root so the game finds `assets/`. The launcher supplies the network resolver.
 
 ```sh
-HIRSEL=${HIRSEL:-hirsel}
 mkdir -p target
-"$HIRSEL" build client_app --locked --package-store .store --release --target x86_64-unknown-linux-gnu -o target/ramshoot-client
-"$HIRSEL" build server_app --locked --package-store .store --release --target x86_64-unknown-linux-gnu -o target/ramshoot-server
-"$HIRSEL" launcher run target/ramshoot-client -- --solo
+hirsel fetch . --locked --package-store .store
+hirsel build client_app --release --frozen --package-store .store -o target/ramshoot-client
+hirsel launcher run target/ramshoot-client -- --solo
 ```
 
-Start the client through `hirsel launcher run`, as the installed game does: its network grant needs the launcher's resolver, so the bare executable refuses to start. Arguments after `--` go to the game. Run it from the repository root, which the client's `Dir(".")` grant resolves to and where it finds `assets/`.
+**Solo** starts you on Assault with 11 bots. Use `--solo --bots 0` to learn the bridge alone. Counts from 12 to 253 select classic Conquest.
 
-To run a dedicated match and the local interactive homepage, start the server and open `http://127.0.0.1:8080/`. The server runs directly, without the launcher.
+### Play on one machine
+
+After building the client above, exit practice. Build the matching server and leave it running in the first terminal.
 
 ```sh
-./target/ramshoot-server --bind 127.0.0.1:27015 --http-bind 127.0.0.1:8080
+hirsel build server_app --release --frozen --package-store .store -o target/ramshoot-server
+./target/ramshoot-server --mode last-call --tick-hz 60 \
+  --bind 127.0.0.1:27015 --http-bind 127.0.0.1:8080 --room-ports 27016-27017
 ```
 
-Join the match with the client from another terminal at the repository root; `--connect` takes the lobby URL, mints a join ticket there and plays at the UDP endpoint the lobby returns.
+From the repository root in another terminal, open the local lobby. Run the same command again in a third terminal for a second player.
 
 ```sh
-HIRSEL=${HIRSEL:-hirsel}
-"$HIRSEL" launcher run target/ramshoot-client -- --connect http://127.0.0.1:8080
+hirsel launcher run target/ramshoot-client -- --lobby http://127.0.0.1:8080
 ```
 
-Build the landing page and icons into `target/site/srv`, then serve that directory on port 8080:
+- **Quick Play** prefers matches with people. In an empty lobby it requests a Last Call room. Choose a kit and **Deploy**. The first deployment starts the clock. A second player can join mid-round and replace a bot.
+- **Practice vs bots** stays offline. **Setup** also offers Conquest and Breakthrough. For a shared game with your own rules, choose **Create server**. To start the primary match in a classic mode, use `--mode conquest` or `--mode breakthrough`.
+- **Direct join** skips the menu. Replace `--lobby` with `--connect` at the same HTTP address to enter the primary match on UDP 27015. Quick Play rooms and custom servers use one extra UDP port each. Both clients must use the same lobby. Plain HTTP requires a literal loopback address.
+
+### Invite a friend and play again
+
+In a match, choose **Esc → Invite friends → Copy invite**. Paste the whole message in the other client's lobby and press **Enter**. In a custom Last Call room the invite requests your bank if there's space. **Copy code** leaves the side to the server. A squad invite joins the squad. A match invite works while that match is listed and has room.
+
+At the results screen, **Play again** or **Enter** starts another practice round or votes for another Last Call online. The winning vote decides the next round. In a room, choose **Stay North if open** or **Stay South if open** to request your bank for a rematch.
+
+## Install the published alpha
+
+[Download v0.9.0-alpha](https://github.com/hirsel-lang/ramshoot/releases/tag/v0.9.0-alpha) for Linux x86-64 or Apple Silicon on macOS 26 or newer. This command installs that version without `sudo`.
 
 ```sh
-hirsel run site_build --locked --package-store .store
-hirsel build site_server --locked --package-store .store -o target/site/ramshoot-site
-(cd target/site/srv && ../ramshoot-site --http-bind 127.0.0.1:8080)
+curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --version v0.9.0-alpha
 ```
 
-Each push to `main` that touches the site deploys it with `.github/workflows/site.yml`; see `deploy/README.md`.
+Launch `ramshoot` from your app launcher or terminal. The installer checks `SHA256SUMS.txt`. Use `ramshoot --version` to check the installed version and `ramshoot --update` for the latest release. Replace `--version v0.9.0-alpha` in the installer command with `--uninstall` to remove it.
 
-Run the tests of one or more workspace members, or of all of them when none is named:
+## Benchmarks
 
-```sh
-bash deploy/qualify-release.sh game_rules vehicles
-```
+See the [design](DESIGN.md), [Last Call server probe](BENCH-254.md#last-call-on-the-bridge) and [254-player measurements](BENCH-254.md). For desktop performance, start with the [scripted crossing](#benchmark-last-call).
 
 ### Benchmark Last Call
 
