@@ -115,10 +115,6 @@ fn zeros(n: u64) -> Bytes {
     take buf
 }
 
-fn codec_error(e: opus_native.Error) -> String {
-    "Opus error \(opus_native.error_code(e))"
-}
-
 fn packet_bytes(pack: Bytes, blob: u64, index: u64) -> View[Bytes] in pack {
     let at = INDEX + index * 8u64
     let start = blob + word32(pack, at)
@@ -141,27 +137,23 @@ fn check_unchanged(base: Bytes, output: Bytes, track: Track) -> Result[(), Strin
 }
 
 fn replace_loop(
-    opus: Foreign[opus_native.Opus],
     pack: Bytes,
     track: Track,
     wav: Bytes,
     cut: Cut,
     gain: f64,
-    bitrate: i32,
 ) -> Result[Bytes, String] {
-    let mut enc = match opus_native.encoder(opus, Stereo) {
-        Ok(take encoder) => take encoder,
-        Error(e) => return Error(codec_error(e)),
+    let Ok(take encoder) = opus.stream_encoder(Audio, Stereo, 64000) else {
+        return Error("unsupported stereo Opus audio profile")
     }
-    if let Error(e) = opus_native.set_bitrate(mut enc, bitrate) {
-        return Error(codec_error(e))
-    }
-    let skip = match opus_native.lookahead(mut enc) {
-        Ok(delay) if delay < BLOCK => delay,
-        _ => return Error("expected sub-packet Opus lookahead"),
+    let mut enc = take encoder
+    let mut scratch = opus.encode_scratch()
+    let skip = opus.lookahead(enc)
+    if skip != 120u64 {
+        return Error("expected 120 samples of Opus lookahead per channel")
     }
     let mut pcm = zeros(BLOCK * 8u64)
-    let mut packet = zeros(LIMIT)
+    let mut packet = zeros(opus.STEREO_ENCODE_BYTES)
     let mut output: Bytes = list.with_capacity(MAX_PACK)
     list.append(mut output, list.slice(pack, 0u64, track.blob))
     list.set_word_le(mut output, track.row + 4u64, (int.narrow(skip) : u16))
@@ -179,13 +171,11 @@ fn replace_loop(
                 list.set_word_le(mut pcm, j * 8u64, float.to_bits32(float.narrow(gain * l)))
                 list.set_word_le(mut pcm, j * 8u64 + 4u64, float.to_bits32(float.narrow(gain * r)))
             }
-            let n = match opus_native.encode_f32(mut enc, pcm, mut packet) {
-                Ok(size) if size > 0u64 && size <= LIMIT => size,
-                Ok(_) => return Error("invalid Opus packet length"),
-                Error(e) => return Error(codec_error(e)),
+            let Ok(160u64) = opus.encode_f32(mut enc, mut scratch, pcm, mut packet) else {
+                return Error("could not encode 160-byte stereo Opus packet \(i)")
             }
-            list.set_word_le(mut output, at + 4u64, (int.narrow(n) : u16))
-            list.append(mut output, list.slice(packet, 0u64, n))
+            list.set_word_le(mut output, at + 4u64, 160u16)
+            list.append(mut output, packet)
         }
         if list.len(output) > MAX_PACK {
             return Error("RSOP must stay under 4 MB")
@@ -198,15 +188,9 @@ fn sample(pcm: Bytes, frame: u64, channel: u64) -> f64 {
     float.widen(float.from_bits32(list.word_le(pcm, frame * 8u64 + channel * 4u64)))
 }
 
-fn decode_loop(
-    opus: Foreign[opus_native.Opus],
-    pack: Bytes,
-    track: Track,
-) -> Result[(Meter, f64), String] {
-    let mut decoder = match opus_native.decoder(opus, Stereo) {
-        Ok(take handle) => take handle,
-        Error(e) => return Error(codec_error(e)),
-    }
+fn decode_loop(pack: Bytes, track: Track, mut preview: Bytes) -> Result[(Meter, f64), String] {
+    let mut decoder = opus.decoder(Stereo)
+    let mut scratch = opus.scratch()
     let mut pcm = zeros(BLOCK * 8u64)
     let mut head = zeros(BLOCK * 8u64)
     let mut next: Inline[f64, 2] = [0.0; 2]
@@ -215,7 +199,9 @@ fn decode_loop(
     let mut step = 0.0f64
     for i in track.start - 2u64 .. track.count {
         let packet = packet_bytes(pack, track.blob, track.first + i)
-        let Ok(frames) = opus_native.decode_view_f32(mut decoder, Some(packet), mut pcm) else {
+        let Ok(
+            frames,
+        ) = opus.decode_view_f32(mut decoder, mut scratch, Some(packet), mut pcm) else {
             return Error("cannot decode packet \(i)")
         }
         if frames != BLOCK {
@@ -224,34 +210,34 @@ fn decode_loop(
         if i == track.start {
             head = clone(pcm)
         }
-        if i > track.start && i < track.end {
-            for j in 0u64 .. BLOCK {
-                for ch in 0u64 .. 2u64 {
-                    measure(mut levels, ch, sample(pcm, j, ch))
+        if i <= track.start || i > track.end {
+            continue
+        }
+        let offset = (i - track.start) * BLOCK % track.frames
+        for j in 0u64 .. BLOCK {
+            let (s, c) = if i == track.end {
+                std.float.sin_cos(HALF_PI * (float.from_int(j) : f64) / 960.0)
+            } else {
+                (0.0f64, 1.0f64)
+            }
+            for ch in 0u64 .. 2u64 {
+                let x = c * sample(pcm, j, ch) + s * sample(head, j, ch)
+                if i == track.start + 1u64 && j == 0u64 {
+                    next[ch] = x
+                }
+                if i == track.end && j == 0u64 {
+                    step = std.float.max(step, float.abs(last[ch] - x))
+                }
+                last[ch] = x
+                measure(mut levels, ch, x)
+                if !list.is_empty(preview) {
+                    write_sample(mut preview, offset + j, ch, x)?
                 }
             }
         }
-        for ch in 0u64 .. 2u64 {
-            if i == track.start + 1u64 {
-                next[ch] = sample(pcm, 0u64, ch)
-            }
-            if i == track.end - 1u64 {
-                last[ch] = sample(pcm, BLOCK - 1u64, ch)
-            }
-            if i == track.end {
-                let mut end = last[ch]
-                for j in 0u64 .. BLOCK {
-                    let (s, c) = std.float.sin_cos(HALF_PI * (float.from_int(j) : f64) / 960.0)
-                    let x = c * sample(pcm, j, ch) + s * sample(head, j, ch)
-                    measure(mut levels, ch, x)
-                    if j == 0u64 {
-                        step = std.float.max(step, float.abs(end - x))
-                    }
-                    end = x
-                }
-                step = std.float.max(step, float.abs(end - next[ch]))
-            }
-        }
+    }
+    for ch in 0u64 .. 2u64 {
+        step = std.float.max(step, float.abs(last[ch] - next[ch]))
     }
     if !float.lt(step * 0.5, 0.08) {
         return Error("discontinuity at loop boundary")
