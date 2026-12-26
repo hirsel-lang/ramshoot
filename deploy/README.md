@@ -65,6 +65,50 @@ tag from the `/releases/latest` redirect, which is not a rate-limited API call,
 checks the tarball against the release's `SHA256SUMS.txt`, and compares the tag
 with the `VERSION` file inside the installed bundle to skip a current install.
 
+## Native desktop launcher
+
+The desktop entry point is a standalone Hirsel program in `deploy/launcher`.
+It uses the pinned `hirsel.ai/app_launcher@1` package at revision
+`179eeec613c0262f6894a724cf8260be6bb08d26`. Linux builds
+`ramshoot-client` beside `libexec/ramshoot-game`. Apple silicon builds
+`Ramshoot.app/Contents/MacOS/Ramshoot` beside the same runtime and keeps the
+outer app layout used by the bundle.
+
+The launcher finds its install parent from its own executable on every start, so
+an unpacked or renamed bundle remains portable and a PATH symlink does not
+change the selected install. Interactive launches preserve every argument,
+working directory and lobby override. `--version`, `--solo`, help, headless and
+capture launches keep their existing behavior. Interactive launches receive an
+update channel and the native package handles checks, verified downloads,
+atomic replacement, rollback and restart confirmation. Managed Linux installs
+live under `XDG_DATA_HOME` or `HOME/.local/share`. Managed macOS installs live
+under `/Applications` or `HOME/Applications`.
+
+Build the standalone members with the shared Hirsel kit and the pinned lock.
+The approval digest is tied to the manifest and target.
+
+```sh
+cd deploy/launcher
+hirsel lock .
+hirsel build linux --grant Exec=host --target x86_64-unknown-linux-gnu --frozen \
+  -o /tmp/ramshoot-client \
+  --approve sha256:06c4bf125a3ef302b63a8793c1b993d8e5662763d3b5c5e2f4706ead46718a58
+hirsel build mac --grant Exec=host --target aarch64-apple-darwin --frozen \
+  -o /tmp/Ramshoot \
+  --approve sha256:01316f6e808c3ae3fd97f611b7cc424b8136d056de397b679ade4dae91f011a5
+```
+
+The package grants the launcher a writable installed view one directory above
+the Linux executable and three directories above the macOS executable. It uses
+`/tmp` on Linux and `/private/tmp` on macOS because macOS `/tmp` is a link. The
+launcher and game runtime receive the same temporary-directory grant.
+
+The focused native consumer law is `ramshoot_bundle_contract` in each launcher
+member. It checks both layouts, executable-anchored paths, argument forwarding,
+Finder argument filtering and managed-install selection. The upstream
+`app_launcher` package supplies the recovery and exchange laws for update
+interruption, rollback and confirmation.
+
 ## Releases
 
 1. Run **Build Ramshoot playtest artifact** at the release commit with
