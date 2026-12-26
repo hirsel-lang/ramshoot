@@ -122,21 +122,34 @@ fn bell_opening(srv: MatchServer) -> Result[(), String] {
 }
 
 fn bell_started_server(seed: u64, hz: u32) -> Result[Box[MatchServer], String] {
-    let mut cfg = default_test_server_cfg(261226u64, seed, true)
-    cfg.spec = game_rules.last_call_spec(seed)
+    start_bot_match(game_rules.last_call_spec(seed), hz, false)
+}
+
+fn start_bot_match(
+    spec: game_rules.MatchSpec,
+    hz: u32,
+    solo: bool,
+) -> Result[Box[MatchServer], String] {
+    let mut cfg = default_test_server_cfg(261226u64, spec.seed, true)
+    cfg.spec = spec
     cfg.tick_hz = hz
     let mut srv = result.unwrap(new_match_core(cfg, 0u64))
     require(
         option.is_some(srv.rules.conquest.last_call) && srv.battlefield.slot_count == 0u32,
         "server did not start an infantry Last Call match",
     )?
-    // Last Call waits for a deployed local player. Start through normal input, then
-    // give the room to the bots before the first movement of either crew.
+    if solo {
+        let _ = result.unwrap(fill_bots(mut srv, 11u16))
+    }
     let starter = admit_local_viewer(
         mut srv,
         net.localhost(41001u16),
         1u64,
-        game_rules.TEAM_A_U8,
+        if solo {
+            game_rules.TEAM_B_U8
+        } else {
+            game_rules.TEAM_A_U8
+        },
         game_rules.CLASS_ASSAULT,
         "Starter",
         0u64,
@@ -149,7 +162,7 @@ fn bell_started_server(seed: u64, hz: u32) -> Result[Box[MatchServer], String] {
     require(
         first.bound_zero_ok
             && game_rules.conquest_is_live(srv.rules.conquest)
-            && release_peer_state(mut srv, slot),
+            && (solo || release_peer_state(mut srv, slot)),
         "match did not leave warmup",
     )?
     Ok(take srv)
@@ -420,4 +433,285 @@ fn law_last_call_bots_fight_from_both_banks(tasks: Tasks, out: Stdout) -> Result
             && crosses[1] >= 2u32,
         "Last Call bots failed to cross and retake from both banks",
     )
+}
+
+type PassCrew: cross {
+    rail: u32,
+    summit: u32,
+    mine: u32,
+    held: u32,
+    knocks: u32,
+    captures: u32,
+    crossed: u32,
+    entered: u32,
+    first: u32,
+    downs: u32,
+}
+
+type PassRun: cross {
+    line: String,
+    crews: Inline[PassCrew, 2],
+    cuts: u32,
+    overlap: u32,
+    interval: u32,
+    scored: bool,
+}
+
+fn pass_match(take fixture: BellFixture) -> Result[PassRun, String] {
+    let BellFixture(seed, hz) = take fixture
+    let solo = hz == 60u32
+    let mut srv = start_bot_match(game_rules.knock_pass_spec(seed), hz, solo)?
+    if !solo {
+        let _ = result.unwrap(fill_bots(mut srv, 12u16))
+    }
+    let count = srv.bot_count
+    let first = SERVER_MAX_PLAYERS - (int.widen(count) : u64)
+    let mut crews = [
+        PassCrew(
+            rail: 0u32,
+            summit: 0u32,
+            mine: 0u32,
+            held: 0u32,
+            knocks: 0u32,
+            captures: 0u32,
+            crossed: 0u32,
+            entered: 0u32,
+            first: 0u32,
+            downs: 0u32,
+        ); 2
+    ]
+    let mut entered = [false; 254]
+    let mut climbed = [false; 254]
+    let mut under = [false; 254]
+    let mut mined = [false; 254]
+    let mut crossed = [false; 254]
+    let mut in_seam = [false; 254]
+    let mut previous = [math3d.vec3.zero(); 254]
+    let mut lives = [0u32; 254]
+    let mut seats = [0u32; 2]
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if !player_present(srv, pid) {
+            continue
+        }
+        let pos = bot_position(srv, pid)
+        previous[pid] = pos
+        lives[pid] = srv.rules.combatants.life_sequence[pid]
+        seats[bell_bank(srv.rules.combatants.team[pid])] += 1u32
+        require(
+            srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
+                && on_foot_ground(srv.peer_chars[pid])
+                && float.eq(pos.y, 4.0f32)
+                && option.is_some(supported_spawn(srv.map.world, pos)),
+            "Knock Pass did not ground every opening player",
+        )?
+    }
+    require(
+        seats == [6u32, 6u32]
+            && count
+                == (
+                    if solo {
+                        11u16
+                    } else {
+                        12u16
+                    }
+                ),
+        "unbalanced Knock Pass opening",
+    )?
+    let mut overlap = 0u32
+    let mut line = "KNOCK_PASS bots=\(count) hz=\(hz) seed=\(seed)"
+    let limit = (game_rules.LAST_CALL_SECONDS + game_rules.OVERTIME_SECONDS) * hz
+    let bell: u64 = int.widen(game_rules.LAST_CALL_FLAG)
+    let point = srv.rules.conquest.points[bell]
+    require(float.eq(point.py, 4.0f32), "the bell moved off the station floor")?
+    while game_rules.conquest_is_live(srv.rules.conquest) {
+        let tick = srv.server_tick + 1u32
+        require(tick <= limit, "Knock Pass exceeded its clock")?
+        let before = srv.rules.events.total_pushed
+        let now_ns = (int.widen(tick) : u64) * srv.tick_dt_ns
+        let report = step_core_tick_plain(mut srv, now_ns)
+        require(
+            report.bound_zero_ok && srv.server_tick == tick,
+            "Knock Pass missed a clocked tick",
+        )?
+        let mut working = [false; 2]
+        for pid in first .. SERVER_MAX_PLAYERS {
+            let Some(bot) = srv.bots[pid] else {
+                return Error("bot left during the round")
+            }
+            let life = srv.rules.combatants.life_sequence[pid]
+            let pos = bot_position(srv, pid)
+            if life == lives[pid] {
+                require(
+                    float.le(
+                        physics.math.v3_len_sq(physics.math.v3_sub(pos, previous[pid])),
+                        2.25f32,
+                    ),
+                    "Knock Pass bot moved farther than a real tick allows",
+                )?
+            }
+            if lives[pid] != life {
+                in_seam[pid] = false
+            }
+            previous[pid] = pos
+            lives[pid] = life
+            if srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE {
+                continue
+            }
+            let bank = bell_bank(srv.rules.combatants.team[pid])
+            let north = bank == 0u64
+            let rail = conquest_map.knock_pass_rail(north, 3u64)
+            let summit = conquest_map.knock_pass_saddle(north, 3u64)
+            let face = conquest_map.knock_pass_face(north)
+            if !under[pid]
+                && float.le(horizontal_distance_sq(pos, rail), 6.25f32)
+                && float.lt(float.abs(pos.y - rail.y), 0.6f32) {
+                under[pid] = true
+                crews[bank].rail += 1u32
+            }
+            if !climbed[pid]
+                && float.le(horizontal_distance_sq(pos, summit), 9.0f32)
+                && float.ge(pos.y, summit.y - 0.5f32)
+                && on_foot_ground(srv.peer_chars[pid]) {
+                climbed[pid] = true
+                crews[bank].summit += 1u32
+            }
+            let stroke = srv.picks[pid]
+            if stroke.held_ticks > 0u32 {
+                if bot.last_cmd.buttons != netcode.types.BTN_USE_SEAT
+                    || bot.target != BOT_NO_TARGET
+                    || srv.peer_fired_this_tick[pid]
+                    || float.gt(float.abs(pos.x - face.x), 1.5f32)
+                    || float.gt(float.abs(pos.z - point.pz), 5.0f32) {
+                    return Error(
+                        "bot used pick outside seam or during combat at hz=\(hz) tick=\(tick) rank=\(bot.rank) x=\(f32_to_mm(pos.x)) z=\(f32_to_mm(pos.z)) fired=\(srv.peer_fired_this_tick[pid]) target=\(bot.target) buttons=\(bot.last_cmd.buttons)",
+                    )
+                }
+                working[bank] = true
+                if !mined[pid] {
+                    crews[bank].mine += 1u32
+                    mined[pid] = true
+                }
+                crews[bank].held = order.max(crews[bank].held, stroke.held_ticks)
+                if stroke.last_action_tick == Some(tick) {
+                    crews[bank].knocks += 1u32
+                }
+            }
+            if float.lt(float.abs(pos.x - face.x), 1.5f32)
+                && float.lt(float.abs(pos.z - point.pz), 0.5f32)
+                && float.lt(float.abs(pos.y - face.y), 0.5f32) {
+                in_seam[pid] = true
+            }
+            if !crossed[pid]
+                && in_seam[pid]
+                && float.lt(float.abs(pos.x - face.x), 1.5f32)
+                && float.lt(float.abs(pos.y - face.y), 0.5f32)
+                && (
+                    if north {
+                        float.gt(pos.z, point.pz + 2.0f32)
+                    } else {
+                        float.lt(pos.z, point.pz - 2.0f32)
+                    }
+                ) {
+                crossed[pid] = true
+                crews[bank].crossed += 1u32
+            }
+            if !entered[pid]
+                && bell_contains(point, pos)
+                && float.lt(float.abs(pos.y - point.py), 1.0f32) {
+                entered[pid] = true
+                crews[bank].entered += 1u32
+                if crews[bank].first == 0u32 {
+                    crews[bank].first = tick
+                }
+            }
+        }
+        if working[0] && working[1] {
+            overlap += 1u32
+        }
+        let delta = srv.rules.events.total_pushed - before
+        for i in 0u64 .. delta {
+            let ev = option.unwrap(game_rules.event_ring_latest(srv.rules.events, delta - i - 1u64))
+            if ev.kind == game_rules.EvDowned && !ev.teamkill && ev.actor_id != ev.target_id {
+                crews[bell_bank(ev.team)].downs += 1u32
+            } else if ev.kind == game_rules.EvFlagCaptured {
+                let actor: u64 = int.widen(ev.actor_id)
+                require(
+                    ev.weapon_or_flag_id == game_rules.LAST_CALL_FLAG
+                        && actor < SERVER_MAX_PLAYERS
+                        && option.is_some(srv.bots[actor])
+                        && bell_contains(point, bot_position(srv, actor)),
+                    "bot was credited away from the bell",
+                )?
+                crews[bell_bank(ev.team)].captures += 1u32
+            }
+        }
+    }
+    let mut cuts = 0u32
+    for cmd in srv.carve_journal {
+        if pick_clearance(cmd) && cmd.y == 8i16 {
+            cuts += 1u32
+        }
+    }
+    let a = game_rules.LAST_CALL_GOAL - srv.rules.conquest.tickets_b
+    let b = game_rules.LAST_CALL_GOAL - srv.rules.conquest.tickets_a
+    string.push(
+        mut line, " end=\(srv.server_tick) overlap=\(overlap) score=\(a)-\(b) cuts=\(cuts) revives=\(srv.rules.total_revives)\n",
+    )
+    for c in crews {
+        string.push(
+            mut line, " rail=\(c.rail) summit=\(c.summit) miners=\(c.mine) held=\(c.held) impacts=\(c.knocks) crossed=\(c.crossed) entered=\(c.entered) first=\(c.first) downs=\(c.downs) captures=\(c.captures)\n",
+        )
+    }
+    Ok(PassRun(
+        line: take line,
+        crews: crews,
+        cuts: cuts,
+        overlap: overlap,
+        interval: (PICK_INTERVAL_MS * hz + 999u32) / 1000u32,
+        scored: a > 0i32 && b > 0i32,
+    ))
+}
+
+@test
+fn law_knock_pass_bots_take_over_under_and_through(
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut jobs: List[Task[Result[PassRun, String]]] = list.with_capacity(2u64)
+    for fixture in [
+        BellFixture(seed: 261229u64, hz: 60u32),
+        BellFixture(seed: 261230u64, hz: 120u32),
+    ] {
+        let Ok(
+            take job,
+        ) = task.try_spawn_unit(tasks, bytes BOT_MATCH_TASK_BYTES, take fixture, pass_match) else {
+            return Error("no task capacity for a Knock Pass match")
+        }
+        list.push(mut jobs, take job)
+    }
+    let mut ok = true
+    while let Some(take job) = list.pop(mut jobs) {
+        let Ok(take run) = task.join(take job) else {
+            return Error("Knock Pass match task failed")
+        }
+        let result = run?
+        let _ = stdout.write(out, result.line)
+        for c in result.crews {
+            ok = ok
+                && c.rail > 0u32
+                && c.summit > 0u32
+                && c.entered >= 3u32
+                && c.mine > 0u32
+                && c.knocks >= 2u32
+                && c.held >= result.interval
+                && c.captures > 0u32
+                && c.downs > 0u32
+        }
+        ok = ok
+            && result.overlap > 0u32
+            && result.scored
+            && result.cuts >= 3u32
+            && result.crews[0].crossed + result.crews[1].crossed > 0u32
+    }
+    require(ok, "Knock Pass crews did not traverse, mine, fight and score")
 }
