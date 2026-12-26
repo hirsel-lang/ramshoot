@@ -164,13 +164,14 @@ type SessionRequest: send =
     /// The side the player confirmed switching to; the transport resends it until answered.
     | SwitchToSide(u8)
 
+type SessionEntry: cross = DirectSpawn(u8) | LobbySpawn(u8) | PracticeSpawn(client_hud.DeployChoice)
+
 type SessionConnect: send {
     endpoint: Addr,
     grant: fleet_control.ClientGrant,
     nonce: u64,
     team: u8,
-    class_id: u8,
-    choose_deploy: bool,
+    entry: SessionEntry,
 }
 
 type SessionJob: send {
@@ -239,19 +240,64 @@ fn session_end_failure(take end: SessionEnd) -> (client_hud.JoinFailure, String)
     }
 }
 
+fn practice_loadout(choice: client_hud.DeployChoice) -> Option[server.LoadoutRequest] noalloc {
+    let optic = client_hud.deploy_optic(choice)
+    if choice.weapon_id == game_rules.class_spec(choice.class_id).primary_weapon
+        && optic == game_rules.OPTIC_STOCK {
+        return None
+    }
+    Some(server.LoadoutRequest(
+        class_id: choice.class_id,
+        primary_weapon_id: choice.weapon_id,
+        optic_id: optic,
+        spawn_kind: server.SPAWN_HQ,
+        spawn_target_id: 0u16,
+        flags: 0u8,
+    ))
+}
+
+fn equip_practice_player(
+    mut session: client_core.ClientSession,
+    clock: Clock,
+    loadout: Option[server.LoadoutRequest],
+) -> Result[(), String] waits {
+    if let Some(request) = loadout {
+        client_core.session_send_loadout(mut session, request)?
+    }
+    let deadline = host.mono_ns(clock) + HANDSHAKE_TIMEOUT_NS
+    while !session.core.clock_est.valid
+        || (option.is_some(loadout) && session.core.deploy_seq == 0u8) {
+        if let Some(result) = session.core.loadout_result {
+            if result.status != server.LOADOUT_ACCEPTED {
+                return Error("Practice loadout refused")
+            }
+        }
+        if host.mono_ns(clock) >= deadline {
+            return Error("Practice spawn timed out")
+        }
+        let _ = client_core.session_poll(mut session, clock, 50000000u64)?
+    }
+    Ok(())
+}
+
 fn connect_desktop_session(
     network: Net,
     clock: Clock,
     take connect: SessionConnect,
 ) -> Result[client_core.ClientSession, SessionEnd] waits {
-    let SessionConnect(
-        endpoint,
-        grant: take grant,
-        nonce,
-        team,
+    let SessionConnect(endpoint, grant: take grant, nonce, team, entry) = take connect
+    let (
         class_id,
         choose_deploy,
-    ) = take connect
+        loadout,
+    ): (u8, bool, Option[server.LoadoutRequest]) = match entry {
+        DirectSpawn(id) => (id, false, None),
+        LobbySpawn(id) => (id, true, None),
+        PracticeSpawn(choice) => {
+            let request = practice_loadout(choice)
+            (choice.class_id, option.is_some(request), request)
+        },
+    }
     let mut pending = if choose_deploy {
         client_core.begin_deploy_connection(network, endpoint, take grant, nonce, team, class_id)
             ?=> session_lost
@@ -262,7 +308,18 @@ fn connect_desktop_session(
     let deadline = host.mono_ns(clock) + HANDSHAKE_TIMEOUT_NS
     while host.mono_ns(clock) < deadline {
         match client_core.pending_poll(mut pending, clock, 50000000u64) ?=> session_lost {
-            Connected => return Ok(client_core.finish_connection(take pending) ?=> session_lost),
+            Connected => {
+                let mut session = client_core.finish_connection(take pending) ?=> session_lost
+                if let PracticeSpawn(_) = entry {
+                    if let Error(
+                        take message,
+                    ) = equip_practice_player(mut session, clock, loadout) {
+                        client_core.close_session(take session)
+                        return Error(Lost(take message))
+                    }
+                }
+                return Ok(take session)
+            },
             Rejected(reason) => return Error(Refused(reason)),
             RevisionRefused(revision) => return Error(OtherRevision(revision)),
             _ => {},
