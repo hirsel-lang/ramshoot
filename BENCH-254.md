@@ -326,15 +326,21 @@ server, measured at 120 ticks on the same `03a1faa1` toolchain and shielded core
 6.439 / 7.362 / 7.801 ms p50/p99/max. This run passed the 8.33 ms p99 gate and improved on both
 historical thresholds. The 5.5 ms p50 and 6.5 ms max targets remain open.
 
+The ordinary `law_3_254_bot_loopback_udp_soak` checks the real round trips, MTU, shard
+completions, zero refusals and all 120 measurements for each stage on every run. To enforce
+the wall-time limits too, build the benchmark entry from the same server test sources.
+Run the resulting executable on a quiet host with CPUs reserved for the measurement.
+
 ```sh
-HIRSEL=/workspace/code/ramshoot-toolchain/03a1faa1/hirsel
-export TMPDIR=/dev/shm/hirsel-14005a HIRSEL_JOBS=2 HIRSEL_MEMORY_LIMIT=2G
-mkdir -p "$TMPDIR"
-timing=/workspace/code/hirsellang/core/tools/timing_shield.py
-python3 "$timing" run --also 4-7,12,20-23,28 -- \
-  python3 "$timing" scope 2147483648 -- taskset -c 16-23,28 \
-  python3 server/check_live_soak.py --hirsel "$HIRSEL"
+loopback='127.0.0.1/32 0-65535'
+"$HIRSEL" test server --release --frozen --package-store "${PACKAGE_STORE:-.store}" \
+  --entry ramshoot.ai/server@0/server/benchmark_254_socket_soak \
+  --set build.root_limit=1610612736 --grant Clock --grant Tasks --grant Stdout \
+  --grant "Net=UdpBind $loopback;UdpSend $loopback" -o ./soak-254 && \
+  ./soak-254
 ```
 
-The check runs the exact `law_3_254_bot_loopback_udp_soak` selector with `--release --frozen
---rerun` and reads the executed law's counters and timings.
+Each invocation of `./soak-254` runs the full match and prints the counters, stage percentiles,
+finishing shards and deadline misses. It exits unsuccessfully if the server total reaches
+6,465,000 ns at p50, 8,330,000 ns at p99 or 7,460,000 ns at max. Deadline lateness includes
+client input sends and is reported separately from the server total.
