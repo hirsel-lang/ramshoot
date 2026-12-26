@@ -2,6 +2,14 @@ const PROFILE_WARMUP: u64 = 30u64
 
 const PROFILE_WINDOW: u64 = 32768u64
 
+const PROFILE_SLOWEST: u64 = 4u64
+
+const POLL_FIRST: u64 = 0u64
+
+const POLL_LATEST: u64 = 1u64
+
+const POLL_LATE: u64 = 2u64
+
 const FRAME_CADENCE: u64 = 0u64
 
 const FRAME_UNPACED: u64 = 1u64
@@ -71,6 +79,21 @@ fn profile_target(
     )
 }
 
+type ProfileStages = Inline[u64, 20]
+
+type PollTimes = Inline[Option[u64], 3]
+
+type SlowFrame {
+    rank_ns: u64,
+    frame: u64,
+    target: ProfileTarget,
+    stages: ProfileStages,
+    polls: u64,
+    times: PollTimes,
+    before_first: ProfileStages,
+    before_latest: ProfileStages,
+}
+
 type FrameProfile {
     clock: Clock,
     submitted: u64,
@@ -78,15 +101,22 @@ type FrameProfile {
     last_end: u64,
     stamp: u64,
     stage: u64,
-    current: Inline[u64, 20],
-    history: List[Inline[u64, 20]],
-    peak: Inline[u64, 20],
+    current: ProfileStages,
+    history: List[ProfileStages],
+    peak: ProfileStages,
     over_200: Inline[u64, 3],
     over_120: Inline[u64, 3],
     over_60: Inline[u64, 3],
-    worst: Inline[u64, 20],
-    worst_frame: u64,
-    worst_target: Option[ProfileTarget],
+    polls: u64,
+    first_ns: u64,
+    latest_ns: u64,
+    late: bool,
+    before_first: ProfileStages,
+    before_latest: ProfileStages,
+    poll_history: List[PollTimes],
+    poll_samples: Inline[u64, 3],
+    poll_peak: Inline[u64, 3],
+    slow: List[List[SlowFrame]],
     last_target: Option[ProfileTarget],
     target_changes: u64,
 }
@@ -106,9 +136,21 @@ fn new_frame_profile(clock: Clock) -> Box[FrameProfile] {
         over_200: [0u64; 3],
         over_120: [0u64; 3],
         over_60: [0u64; 3],
-        worst: [0u64; 20],
-        worst_frame: 0u64,
-        worst_target: None,
+        polls: 0u64,
+        first_ns: 0u64,
+        latest_ns: 0u64,
+        late: false,
+        before_first: [0u64; 20],
+        before_latest: [0u64; 20],
+        poll_history: list.with_capacity(PROFILE_WINDOW),
+        poll_samples: [0u64; 3],
+        poll_peak: [0u64; 3],
+        slow: [
+            list.with_capacity(PROFILE_SLOWEST),
+            list.with_capacity(PROFILE_SLOWEST),
+            list.with_capacity(PROFILE_SLOWEST),
+            list.with_capacity(PROFILE_SLOWEST),
+        ],
         last_target: None,
         target_changes: 0u64,
     ))
@@ -130,6 +172,63 @@ fn profile_mark(mut p: FrameProfile, next: u64) noalloc {
 fn profile_stage(mut profile: Option[Box[FrameProfile]], next: u64) noalloc {
     if let Some(mut p) = profile {
         profile_mark(mut p, next)
+    }
+}
+
+fn profile_poll_at(mut p: FrameProfile, late: bool, now: u64) noalloc {
+    let stage = p.stage
+    profile_at(mut p, stage, now)
+    if p.polls == 0u64 {
+        p.first_ns = now
+        p.before_first = p.current
+    }
+    p.polls += 1u64
+    p.latest_ns = now
+    p.before_latest = p.current
+    p.late = late
+}
+
+fn profile_poll(mut profile: Option[Box[FrameProfile]], late: bool) noalloc {
+    if let Some(mut p) = profile {
+        if p.submitted >= PROFILE_WARMUP {
+            let now = host.mono_ns(p.clock)
+            profile_poll_at(mut p, late, now)
+        }
+    }
+}
+
+/// Bucket zero ranks paced intervals. Each following bucket ranks one poll-to-submit span.
+fn profile_keep_slow(
+    mut p: FrameProfile,
+    bucket: u64,
+    rank_ns: u64,
+    target: ProfileTarget,
+    times: PollTimes,
+) noalloc {
+    let n = list.len(p.slow[bucket])
+    if n == PROFILE_SLOWEST && rank_ns <= p.slow[bucket][n - 1u64].rank_ns {
+        return
+    }
+    let row = SlowFrame(
+        rank_ns: rank_ns,
+        frame: p.submitted,
+        target: target,
+        stages: p.current,
+        polls: p.polls,
+        times: times,
+        before_first: p.before_first,
+        before_latest: p.before_latest,
+    )
+    let mut at = n
+    if n == PROFILE_SLOWEST {
+        at -= 1u64
+        p.slow[bucket][at] = row
+    } else {
+        assert(list.push_within(mut p.slow[bucket], row))
+    }
+    while at > 0u64 && p.slow[bucket][at - 1u64].rank_ns < rank_ns {
+        list.swap(mut p.slow[bucket], at, at - 1u64)
+        at -= 1u64
     }
 }
 
@@ -167,20 +266,35 @@ fn profile_finish(
                 p.peak[i] = p.current[i]
             }
         }
-        if p.samples == 0u64 || p.current[FRAME_CADENCE] > p.worst[FRAME_CADENCE] {
-            p.worst = p.current
-            p.worst_frame = p.submitted
-            p.worst_target = Some(target)
+        let mut times: PollTimes = [None; 3]
+        if p.polls > 0u64 {
+            times[POLL_FIRST] = Some(submitted_ns - p.first_ns)
+            times[POLL_LATEST] = Some(submitted_ns - p.latest_ns)
+            if p.late {
+                times[POLL_LATE] = times[POLL_LATEST]
+            }
+            for i in 0u64 .. 3u64 {
+                if let Some(ns) = times[i] {
+                    p.poll_samples[i] += 1u64
+                    p.poll_peak[i] = order.max(p.poll_peak[i], ns)
+                    profile_keep_slow(mut p, i + 1u64, ns, target, times)
+                }
+            }
         }
+        let cadence = p.current[FRAME_CADENCE]
+        profile_keep_slow(mut p, 0u64, cadence, target, times)
         if p.last_target != Some(target) {
             p.target_changes += 1u64
         }
         if p.samples < PROFILE_WINDOW {
             assert(list.push_within(mut p.history, p.current))
+            assert(list.push_within(mut p.poll_history, times))
         } else {
             p.history[p.samples % PROFILE_WINDOW] = p.current
+            p.poll_history[p.samples % PROFILE_WINDOW] = times
         }
         p.samples += 1u64
+        p.polls = 0u64
         p.current = [0u64; 20]
     }
     p.last_target = Some(target)
@@ -196,6 +310,80 @@ fn profile_target_text(t: ProfileTarget) -> String {
 
 fn profile_rank(sorted: List[u64], percent: u64) -> u64 {
     sorted[(list.len(sorted) * percent - 1u64) / 100u64]
+}
+
+fn profile_slow_stages(
+    mut report: String,
+    row: SlowFrame,
+    metrics: Inline[(u64, String), 20],
+    span: String,
+    before: Option[ProfileStages],
+) {
+    string.push(mut report, "profile_frames frame=\(row.frame) span=\(span)")
+    for (i, label) in metrics {
+        if i < FRAME_INPUT {
+            continue
+        }
+        let mut ns = row.stages[i]
+        if let Some(prefix) = before {
+            if i == FRAME_CAP {
+                continue
+            }
+            ns -= prefix[i]
+        }
+        if ns > 0u64 {
+            string.push(mut report, " \(label)_ns=\(ns)")
+        }
+    }
+    string.push(mut report, "\n")
+}
+
+fn profile_slow_report(
+    mut report: String,
+    p: FrameProfile,
+    metrics: Inline[(u64, String), 20],
+    poll_labels: Inline[String, 3],
+) {
+    let mut printed: List[u64] = []
+    for bucket in 0u64 .. list.len(p.slow) {
+        let label = if bucket == 0u64 {
+            "cadence"
+        } else {
+            poll_labels[bucket - 1u64]
+        }
+        for row in p.slow[bucket] {
+            if list.contains(printed, row.frame) {
+                continue
+            }
+            list.push(mut printed, row.frame)
+            string.push(
+                mut report, "profile_frames slow_frame=\(row.frame) ranked_by=\(label) cadence_ns=\(row.stages[FRAME_CADENCE]) polls=\(row.polls)",
+            )
+            for i in 0u64 .. 3u64 {
+                if let Some(ns) = row.times[i] {
+                    string.push(mut report, " \(poll_labels[i])_ns=\(ns)")
+                }
+            }
+            string.push(mut report, " \(profile_target_text(row.target))\n")
+            profile_slow_stages(mut report, row, metrics, "cadence", None)
+            if row.polls > 0u64 {
+                profile_slow_stages(
+                    mut report,
+                    row,
+                    metrics,
+                    poll_labels[POLL_FIRST],
+                    Some(row.before_first),
+                )
+                profile_slow_stages(
+                    mut report,
+                    row,
+                    metrics,
+                    poll_labels[POLL_LATEST],
+                    Some(row.before_latest),
+                )
+            }
+        }
+    }
 }
 
 fn frame_profile_report(p: FrameProfile, backend: u32, headless: bool) -> String {
@@ -218,6 +406,14 @@ fn frame_profile_report(p: FrameProfile, backend: u32, headless: bool) -> String
     if let Some(t) = p.last_target {
         string.push(mut report, "profile_frames last \(profile_target_text(t))\n")
     }
+    let polled = p.poll_samples[POLL_FIRST]
+    let missing = p.samples - polled
+    string.push(
+        mut report, "profile_frames poll_frames=\(polled) no_poll_frames=\(missing) late_pointer_frames=\(p.poll_samples[POLL_LATE]) poll_span=gfx_poll_return_to_host_submit_return physical_latency=unavailable display_latency=unavailable\n",
+    )
+    if polled == 0u64 {
+        string.push(mut report, "profile_frames poll_to_submit=unavailable\n")
+    }
     if kept == 0u64 {
         string.push(
             mut report, "profile_frames cadence=unavailable need_more_than=\(PROFILE_WARMUP)\n",
@@ -227,16 +423,12 @@ fn frame_profile_report(p: FrameProfile, backend: u32, headless: bool) -> String
     if kept < 100u64 {
         string.push(mut report, "profile_frames short_sample=true p99_is_window_max=true\n")
     }
-    if let Some(t) = p.worst_target {
-        string.push(
-            mut report, "profile_frames worst_frame=\(p.worst_frame) \(profile_target_text(t))\n",
-        )
-    }
+    let worst = view p.slow[0u64][0u64]
+    string.push(
+        mut report, "profile_frames worst_frame=\(worst.frame) \(profile_target_text(worst.target))\n",
+    )
     let mut sorted: List[u64] = list.with_capacity(kept)
-    for (
-        i,
-        label,
-    ) in [
+    let metrics = [
         (FRAME_CADENCE, "cadence"),
         (FRAME_UNPACED, "unpaced"),
         (FRAME_ACTIVE, "active"),
@@ -257,7 +449,8 @@ fn frame_profile_report(p: FrameProfile, backend: u32, headless: bool) -> String
         (FRAME_RETRY_SLEEP, "retry_sleep"),
         (FRAME_OTHER, "other"),
         (FRAME_SIMULATION, "benchmark_simulation"),
-    ] {
+    ]
+    for (i, label) in metrics {
         if i == FRAME_SIMULATION && p.peak[i] == 0u64 {
             continue
         }
@@ -270,7 +463,7 @@ fn frame_profile_report(p: FrameProfile, backend: u32, headless: bool) -> String
         let p95 = profile_rank(sorted, 95u64)
         let p99 = profile_rank(sorted, 99u64)
         string.push(
-            mut report, "profile_frames metric=\(label) p50_ns=\(p50) p95_ns=\(p95) p99_ns=\(p99) max_ns=\(p.peak[i]) worst_frame_ns=\(p.worst[i])",
+            mut report, "profile_frames metric=\(label) p50_ns=\(p50) p95_ns=\(p95) p99_ns=\(p99) max_ns=\(p.peak[i]) worst_frame_ns=\(worst.stages[i])",
         )
         if i < 3u64 {
             string.push(
@@ -279,5 +472,32 @@ fn frame_profile_report(p: FrameProfile, backend: u32, headless: bool) -> String
         }
         string.push(mut report, "\n")
     }
+    let poll_labels = ["first_poll_to_submit", "latest_poll_to_submit", "late_pointer_to_submit"]
+    for i in 0u64 .. 3u64 {
+        if p.poll_samples[i] == 0u64 {
+            continue
+        }
+        list.clear(mut sorted)
+        for times in p.poll_history {
+            if let Some(ns) = times[i] {
+                list.push(mut sorted, ns)
+            }
+        }
+        let count = list.len(sorted)
+        string.push(
+            mut report, "profile_frames metric=\(poll_labels[i]) samples=\(p.poll_samples[i]) percentile_samples=\(count) max_ns=\(p.poll_peak[i])",
+        )
+        if count > 0u64 {
+            list.sort_ordered(mut sorted)
+            let p50 = profile_rank(sorted, 50u64)
+            let p95 = profile_rank(sorted, 95u64)
+            let p99 = profile_rank(sorted, 99u64)
+            string.push(mut report, " p50_ns=\(p50) p95_ns=\(p95) p99_ns=\(p99)")
+        } else {
+            string.push(mut report, " percentiles=unavailable")
+        }
+        string.push(mut report, "\n")
+    }
+    profile_slow_report(mut report, p, metrics, poll_labels)
     take report
 }
