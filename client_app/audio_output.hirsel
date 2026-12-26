@@ -5,7 +5,7 @@
 pub type OutputOrder: send =
     Play(client_audio.AudioCommand)
     // The device by host ID, or None for the system's own choice.
-    | Open(device: Option[String], generation: u32)
+    | Open(context: miniaudio.Context, device: Option[String], generation: u32)
 
 pub type OutputState: key + send + cross =
 // Open, and waiting for its first scene.
@@ -36,6 +36,7 @@ pub type OutputReport: key + send + cross {
 
 /// Everything the sound task starts from.
 pub type OutputJob: send {
+    context: miniaudio.Context,
     bank: client_audio.SfxBank,
     // None plays no music and is not a failure.
     music: Option[client_audio.MusicPack],
@@ -56,12 +57,12 @@ const OUTPUT_TASK_BYTES: u64 = 67108864u64
 /// The most the task sleeps between looks at the device.
 const OUTPUT_POLL_NS: u64 = 2000000u64
 
+const DEVICE_CHECK_NS: u64 = 500000000u64
+
 const DEVICE_RING_FRAMES: u64 = 8192u64
 
 /// The period assumed until the device's own is seen.
 const DEVICE_PERIOD_FRAMES: u64 = 480u64
-
-const DEVICE_STATS_BYTES: u64 = 40u64
 
 /// The most quanta one service queues: a full ring.
 const REFILL_QUANTA: u64 = DEVICE_RING_FRAMES / 240u64
@@ -72,8 +73,8 @@ type Speaker {
     producer: sound.Producer,
     // The mix, one block played and one ahead: a quantum may straddle them.
     windows: List[sound.Ready],
-    stats: Bytes,
     pcm: Bytes,
+    check_at: u64,
     period_seen: u64,
     period_repeats: u64,
     started: bool,
@@ -134,16 +135,15 @@ fn mix_producer(now: u64) -> Result[sound.Producer, sound.Error] {
 }
 
 fn open_speaker(
-    audio: Foreign[miniaudio.Audio],
-    clock: Clock,
+    context: miniaudio.Context,
     take chosen: Option[String],
     null_audio: bool,
 ) -> Option[Speaker] waits {
-    let Ok(take producer) = mix_producer(host.mono_ns(clock)) else {
+    let Ok(take producer) = mix_producer(host.mono_ns(context.clock)) else {
         return None
     }
     let Ok(take device) = miniaudio.open_device_on(
-        audio,
+        context,
         Playback,
         match take chosen {
             Some(take id) => Id(take id),
@@ -159,8 +159,8 @@ fn open_speaker(
         device: take device,
         producer: take producer,
         windows: [mix_window(0u64), mix_window(client_audio.AUDIO_BLOCK_FRAMES)],
-        stats: client_audio.alloc_zero_bytes(DEVICE_STATS_BYTES),
         pcm: client_audio.alloc_zero_bytes(sound.QUANTUM * 8u64),
+        check_at: host.mono_ns(context.clock) + DEVICE_CHECK_NS,
         period_seen: 0u64,
         period_repeats: 0u64,
         started: false,
@@ -187,10 +187,10 @@ fn close_speaker(mut speaker: Option[Speaker]) waits {
 
 /// Tells the producer how far the device has played, and what its period looks like.
 fn watch_device(mut s: Speaker, clock: Clock) -> Result[(), OutputState] {
-    if miniaudio.device_state(s.device) == miniaudio.Lost {
+    if miniaudio.device_state(mut s.device) == miniaudio.Lost {
         return Error(Lost)
     }
-    let Ok(stats) = miniaudio.device_stats_into(s.device, mut s.stats) else {
+    let Ok(stats) = miniaudio.device_stats(mut s.device) else {
         return Error(Broken)
     }
     let mut tick = sound.device_clock(s.producer)
@@ -296,7 +296,14 @@ fn service_speaker(
     mut s: Speaker,
     mut player: client_audio.AudioPlayer,
     clock: Clock,
-) -> Result[(), OutputState] {
+) -> Result[(), OutputState] waits {
+    let now = host.mono_ns(clock)
+    if now >= s.check_at {
+        s.check_at = now + DEVICE_CHECK_NS
+        if miniaudio.refresh_device(mut s.device) == miniaudio.Lost {
+            return Error(Lost)
+        }
+    }
     let work = bound bytes 0 {
         match watch_device(mut s, clock) {
             Ok(()) => refill_speaker(mut s, mut player, clock, REFILL_QUANTA),
@@ -336,8 +343,10 @@ fn next_order(
 }
 
 /// Runs the sound output until its orders close or its mix fails.
-fn run_sound_output(audio: Foreign[miniaudio.Audio], clock: Clock, take job: OutputJob) waits {
+fn run_sound_output(take job: OutputJob) waits {
+    let clock = job.context.clock
     let OutputJob(
+        context: take context,
         bank: take bank,
         music: take music,
         device: take device,
@@ -357,10 +366,10 @@ fn run_sound_output(audio: Foreign[miniaudio.Audio], clock: Clock, take job: Out
             client_audio.create_music_bus(take pack),
         )
     }
-    let mut speaker = open_speaker(audio, clock, take device, null_audio)
+    let mut speaker = open_speaker(context, take device, null_audio)
     now.state = opened_state(speaker)
     if result.is_ok(channel.try_send(reports, now)) {
-        follow_orders(mut speaker, mut player, now, audio, clock, null_audio, orders, reports)
+        follow_orders(mut speaker, mut player, now, clock, null_audio, orders, reports)
     }
     close_speaker(mut speaker)
 }
@@ -370,7 +379,6 @@ fn follow_orders(
     mut speaker: Option[Speaker],
     mut player: client_audio.AudioPlayer,
     first: OutputReport,
-    audio: Foreign[miniaudio.Audio],
     clock: Clock,
     null_audio: bool,
     orders: Receiver[OutputOrder],
@@ -394,10 +402,10 @@ fn follow_orders(
                 }
                 scene_seen = scene_seen || scene
             },
-            Some(Open(device: take next, generation: generation)) => {
+            Some(Open(context: take context, device: take next, generation: generation)) => {
                 close_speaker(mut speaker)
                 client_audio.reset_live_voices(mut player.voice)
-                speaker = open_speaker(audio, clock, take next, null_audio)
+                speaker = open_speaker(context, take next, null_audio)
                 now = silent_report(generation, opened_state(speaker), now.music_lost)
             },
             None => {},
@@ -458,8 +466,7 @@ pub type SoundOutput {
 /// task is gone.
 fn open_sound_output(
     tasks: Tasks,
-    clock: Clock,
-    audio: Foreign[miniaudio.Audio],
+    context: miniaudio.Context,
     take bank: client_audio.SfxBank,
     take music: Option[client_audio.MusicPack],
     take device: Option[String],
@@ -476,9 +483,8 @@ fn open_sound_output(
     let take worker = task.spawn(
         tasks,
         bytes OUTPUT_TASK_BYTES,
-        audio,
-        clock,
         OutputJob(
+            context: clone(context),
             bank: take bank,
             music: take music,
             device: take device,
@@ -517,11 +523,18 @@ fn play_sound(orders: Sender[OutputOrder], command: client_audio.AudioCommand) -
 }
 
 /// Moves the mix to a device opened afresh.
-fn reopen_sound_output(mut output: SoundOutput, take device: Option[String]) waits {
+fn reopen_sound_output(
+    mut output: SoundOutput,
+    context: miniaudio.Context,
+    take device: Option[String],
+) waits {
     let generation = output.report.generation + 1u32
     output.report = silent_report(generation, Opening, output.report.music_lost)
     // A closed queue shows as a broken output at the next poll.
-    let _ = channel.send(output.orders, Open(device: take device, generation: generation))
+    let _ = channel.send(
+        output.orders,
+        Open(context: clone(context), device: take device, generation: generation),
+    )
 }
 
 /// Takes the sound task's newest report about the device open now.

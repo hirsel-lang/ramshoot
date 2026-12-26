@@ -1,16 +1,54 @@
 @test
+fn law_headless_benchmark_size_is_explicit() -> Result[(), String] {
+    let (
+        a,
+        spec,
+    ) = parse_options(["--benchmark-size", "2880x1920", "--benchmark", "last-call", "--headless"])?
+    assert(a.benchmark_size == Some(WindowSize(width: 2880u32, height: 1920u32)))
+    assert(
+        a.headless && a.profile_frames && spec == game_rules.last_call_spec(BRIDGE_BENCHMARK_SEED),
+    )
+    let (b, _) = parse_options(["--benchmark", "last-call", "--headless"])?
+    assert(option.is_none(b.benchmark_size))
+    for bad in ["720", "1280x", "0x0", "319x1080", "1920x16385", "640x480x2", "4294967296x768"] {
+        assert(result
+            .is_err(parse_options([
+            "--benchmark",
+            "last-call",
+            "--headless",
+            "--benchmark-size",
+            clone(bad),
+        ])))
+    }
+    assert(result.is_err(parse_options(["--solo", "--headless", "--benchmark-size", "640x480"])))
+    assert(result
+        .is_err(parse_options(["--benchmark", "last-call", "--benchmark-size", "640x480"])))
+    assert(result
+        .is_err(parse_options([
+        "--benchmark",
+        "last-call",
+        "--headless",
+        "--benchmark-size",
+        "640x480",
+        "--benchmark-size",
+        "640x480",
+    ])))
+    Ok(())
+}
+
+@test
 fn law_benchmark_samples_the_same_match_without_external_players(
     out: Stdout,
 ) -> Result[(), String] {
     let mut remote = law_options()
     remote.benchmark = true
     remote.remote = Some("https://example.invalid")
-    assert(result.is_err(benchmark_options(take remote, false, false)))
+    assert(result.is_err(benchmark_options(take remote, false, false, false)))
     let mut short = law_options()
     short.benchmark = true
-    let (options, spec) = benchmark_options(take short, false, false)?
+    let (options, spec) = benchmark_options(take short, false, false, false)?
     assert(options.profile_frames && !options.lobby && options.bots == 11u16)
-    assert(spec == game_rules.last_call_spec(MAP_SEED))
+    assert(spec == game_rules.last_call_spec(BRIDGE_BENCHMARK_SEED))
     for limit in 60u64 ..= BENCHMARK_TICKS {
         let mut tick = 0u64
         for frame in 1u64 ..= limit {
@@ -68,7 +106,8 @@ fn law_benchmark_samples_the_same_match_without_external_players(
         )
         assert(game.host.srv.bot_count == 11u16 && stats.inputs_sent == BENCHMARK_TICKS)
         assert(stats.snapshots > 0u64 && stats.carved_voxels > 0u64 && min_count < max_count)
-        assert(game.waypoint == 6u64 && game.session.shot_receipts_seen > 0u64)
+        assert(game.waypoint == 6u64 && game.session.shot_receipts_seen == 43u64)
+        assert(game.fingerprint == 7702289793406802907u64)
         assert(rockets == 1u64 && game.session.shot_receipts_seen == rockets + rounds)
         let outcome = (game.fingerprint, take shots, stats.carved_voxels)
         if let Some(previous) = expected {
@@ -77,6 +116,93 @@ fn law_benchmark_samples_the_same_match_without_external_players(
         expected = Some(take outcome)
     }
     Ok(())
+}
+
+@test
+fn law_gpu_profile_tracks_submits_across_delayed_reads_and_rollover(
+    clock: Clock,
+) -> Result[(), String] {
+    let mut p = new_frame_profile(clock)
+    let target = profile_target(
+        TargetSize(width: 1280u16, height: 720u16),
+        client_render.default_video_passes(),
+        false,
+        0u16,
+    )
+    let queries = [0u32, 1u32, 2u32, 3u32, 3u32, 4u32]
+    let mut t = 0u64
+    for _ in 0u64 .. PROFILE_WARMUP {
+        t += 1u64
+        profile_finish(mut p, t, t, target)
+        profile_gpu_queue(mut p, queries)
+    }
+    assert(option.is_none(p.gpu.pending[0]) && option.is_none(p.gpu.pending[1]))
+    let samples = bound bytes 0 {
+        for i in 0u64 .. 6u64 {
+            let slot = i % 2u64
+            if let Some(ticket) = p.gpu.pending[slot] {
+                assert(ticket.frame == PROFILE_WARMUP + i - 1u64)
+                assert(ticket.device_frame == 100u64 + (i - 2u64) * 3u64)
+                assert(ticket.queries == queries)
+                p.gpu.pending[slot] = None
+                if i != 3u64 {
+                    let mut spans: GpuSpans = [None; 6]
+                    spans[0] = Some((i - 1u64) * 5000000u64)
+                    spans[client_render.GPU_SCENE] = Some(0u64)
+                    profile_gpu_record(mut p, ticket.frame, spans)
+                }
+            }
+            p.gpu.device_frame = 100u64 + i * 3u64
+            t += 1000u64 - i
+            profile_finish(mut p, t, t, target)
+            profile_gpu_queue(mut p, queries)
+        }
+        // The last two result slots need not drain in submission order.
+        for slot in [1u64, 0u64] {
+            let ticket = option.unwrap(p.gpu.pending[slot])
+            let mut spans: GpuSpans = [None; 6]
+            spans[0] = Some(5u64 + slot)
+            profile_gpu_record(mut p, ticket.frame, spans)
+            p.gpu.pending[slot] = None
+        }
+    }
+    require(result.is_ok(samples), "tracking pending GPU frames must not allocate")?
+    let report = frame_profile_report(p, gfx.BACKEND_VULKAN, true)
+    let phases = benchmark_timing_report(p, false)
+    let mountain = benchmark_timing_report(p, true)
+    assert(
+        string.contains(mountain, "phase=village ") && !string.contains(mountain, "phase=freight "),
+    )
+    require(
+        string.contains(report, "gpu_execution=timestamps")
+            && string.contains(report, "gpu_samples=5 missing=1")
+            && string.contains(
+                report,
+                "metric=gpu_frame samples=5 percentile_samples=5 max_ns=20000000 p50_ns=5000000 p95_ns=20000000 p99_ns=20000000 window_over_200hz=2 window_over_120hz=2 worst_frame_ns=5000000",
+            )
+            && string.contains(report, "frame=31 span=gpu gpu_frame_ns=5000000 gpu_scene_ns=0")
+            && !string.contains(report, "metric=gpu_post")
+            && string.contains(phases, "phase=freight metric=gpu_frame samples=1 total_ns=5000000")
+            && string.contains(phases, "phase=ramp metric=gpu_frame samples=2 total_ns=35000000")
+            && string.contains(phases, "phase=bridge metric=gpu_frame samples=2 total_ns=11"),
+        "only real device readings count, attributed to the submitted frame and route phase",
+    )?
+    assert(profile_gpu_ns(-1.0f64) == None && profile_gpu_ns(1.0e30f64) == None)
+    assert(profile_gpu_ns(0.0f64) == Some(0u64) && profile_gpu_ns(2.9f64) == Some(3u64))
+    for _ in 0u64 .. PROFILE_WINDOW {
+        t += 1u64
+        profile_finish(mut p, t, t, target)
+    }
+    profile_gpu_record(mut p, 31u64, [Some(9u64); 6])
+    let tail = frame_profile_report(p, gfx.BACKEND_VULKAN, true)
+    require(
+        string.contains(
+            tail,
+            "metric=gpu_frame samples=5 percentile_samples=0 max_ns=20000000 percentiles=unavailable worst_frame_ns=5000000",
+        )
+            && string.contains(tail, "frame=31 span=gpu gpu_frame_ns=5000000 gpu_scene_ns=0"),
+        "expired samples must not overwrite the window or the stored hitch",
+    )
 }
 
 @test

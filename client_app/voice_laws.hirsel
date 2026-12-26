@@ -484,7 +484,14 @@ fn open_law_audio(
     audio: Foreign[miniaudio.Audio],
     take bank: client_audio.SfxBank,
 ) -> Result[AudioBridge, String] waits {
-    open_audio(tasks, clk, audio, take bank, None, true, system_audio_choices())
+    open_audio(
+        tasks,
+        miniaudio.Context(audio: audio, clock: clk, registry: None),
+        take bank,
+        None,
+        true,
+        system_audio_choices(),
+    )
 }
 
 /// Waits up to two seconds for the sound task to report `state`.
@@ -999,5 +1006,102 @@ fn law_live_opus_voice_and_stereo_pack(assets: Dir) -> Result[(), String] waits 
         require(play_sound(ear.orders, Score(cue)), "queue score change")?
         law_hear_stereo_phrase(mut ear)?
     }
+    Ok(())
+}
+
+@test
+fn law_pipewire_virtual_playback_and_push_to_talk(
+    tasks: Tasks,
+    clock: Clock,
+    audio: Foreign[miniaudio.Audio],
+) -> Result[(), String] waits {
+    let mut devices = miniaudio.Context(audio: audio, clock: clock, registry: None)
+    refresh_audio_context(mut devices, false)?
+    let mut desk = new_audio_desk(system_audio_choices(), false)
+    let inv = probe_audio_devices(devices, mut desk)
+    require(
+        inv.backend_name == "PipeWire"
+            && desk.playback_ids == ["law.out"]
+            && desk.capture_ids == ["law.in"]
+            && inv.playback.names == ["Virtual speakers"]
+            && inv.capture.names == ["Virtual microphone"],
+        "Refusing to open anything except the isolated virtual pair",
+    )?
+    let mut bridge = open_audio(
+        tasks,
+        devices,
+        silent_sfx_bank(),
+        None,
+        false,
+        AudioChoices(
+            output: NamedDevice("law.out", "Virtual speakers"),
+            input: NamedDevice("law.in", "Virtual microphone"),
+        ),
+    )?
+    tick_menu_audio_bridge(
+        mut bridge,
+        LobbyMusic,
+        client_core.default_mixer_volumes(),
+        host.mono_ns(clock),
+    )?
+    law_await_output(mut bridge, clock, Playing)?
+    require(option.is_none(bridge.mic), "starting the speakers must leave the microphone closed")?
+    let mut controls = client_core.new_controls()
+    for cycle in 0u64 .. 2u64 {
+        let (
+            take tx,
+            take rx,
+        ): (Sender[SessionRequest], Receiver[SessionRequest]) = channel.new(16u64)
+        if cycle == 1u64 {
+            choose_bridge_device(mut bridge, OutputSide, NamedDevice("absent", "Disconnected"))?
+            law_await_output(mut bridge, clock, Missing)?
+            require(!bridge_output_live(bridge), "must not substitute the default output")?
+            choose_bridge_device(
+                mut bridge,
+                OutputSide,
+                NamedDevice("law.out", "Virtual speakers"),
+            )?
+            law_await_output(mut bridge, clock, Playing)?
+            choose_bridge_device(mut bridge, InputSide, NamedDevice("absent", "Disconnected"))?
+            client_core.input_key(mut controls, 58u32, true)
+            tick_bridge_voice(mut bridge, tx, controls, true, true, host.mono_ns(clock))
+            require(
+                bridge.mic_failed
+                    && option.is_none(bridge.mic)
+                    && result.is_err(channel.try_receive(rx)),
+                "must not substitute the default microphone",
+            )?
+            client_core.input_key(mut controls, 58u32, false)
+            tick_bridge_voice(mut bridge, tx, controls, true, true, host.mono_ns(clock))
+            choose_bridge_device(
+                mut bridge,
+                InputSide,
+                NamedDevice("law.in", "Virtual microphone"),
+            )?
+        }
+        client_core.input_key(mut controls, 58u32, true)
+        tick_bridge_voice(mut bridge, tx, controls, true, true, host.mono_ns(clock))
+        require(bridge.mic_started && !bridge.mic_failed, "virtual microphone did not start")?
+        let end = host.mono_ns(clock) + 1000000000u64
+        while bridge.capture.samples < client_audio.VOIP_FRAME_SAMPLES
+            && host.mono_ns(clock) < end {
+            std.clock.sleep_ns(clock, 5000000u64)
+            tick_bridge_voice(mut bridge, tx, controls, true, true, host.mono_ns(clock))
+        }
+        require(bridge.capture.samples >= client_audio.VOIP_FRAME_SAMPLES, "capture stalled")?
+        let Ok(Voice(packet)) = channel.try_receive(rx) else {
+            return Error("push-to-talk did not publish an Opus packet")
+        }
+        require(packet.squad, "wrong voice audience")?
+        let mut decoder = opus.decoder(Mono)
+        let mut scratch = opus.scratch()
+        let _ = voice_law_decode_rms(mut decoder, mut scratch, packet)?
+        client_core.input_key(mut controls, 58u32, false)
+        tick_bridge_voice(mut bridge, tx, controls, true, true, host.mono_ns(clock))
+        require(option.is_none(bridge.mic) && !bridge.mic_started, "release must close capture")?
+        poll_bridge_output(mut bridge)?
+        require(bridge.output.report.state == Playing, "capture interrupted playback")?
+    }
+    close_audio_bridge(take bridge)
     Ok(())
 }

@@ -50,6 +50,8 @@ const FRAME_OTHER: u64 = 18u64
 
 const FRAME_SIMULATION: u64 = 19u64
 
+const FRAME_TIMESTAMPS: u64 = 20u64
+
 type ProfileTarget: key + cross {
     width: u16,
     height: u16,
@@ -79,9 +81,31 @@ fn profile_target(
     )
 }
 
-type ProfileStages = Inline[u64, 20]
+type ProfileStages = Inline[u64, 21]
 
 type PollTimes = Inline[Option[u64], 3]
+
+/// Elapsed device times are independent of the host clock. Slot zero is the
+/// whole command stream, slots 1..5 are the passes in client_render.GpuQueries.
+type GpuSpans = Inline[Option[u64], 6]
+
+type GpuTicket {
+    frame: u64,
+    device_frame: u64,
+    queries: client_render.GpuQueries,
+}
+
+type GpuProfile {
+    device_frame: u64,
+    pending: Inline[Option[GpuTicket], 2],
+    history: List[GpuSpans],
+    counts: Inline[u64, 6],
+    peak: Inline[u64, 6],
+    unsupported: u64,
+    expired: u64,
+    not_ready: u64,
+    failed: u64,
+}
 
 type SlowFrame {
     rank_ns: u64,
@@ -92,6 +116,7 @@ type SlowFrame {
     times: PollTimes,
     before_first: ProfileStages,
     before_latest: ProfileStages,
+    gpu: GpuSpans,
 }
 
 type FrameProfile {
@@ -117,6 +142,7 @@ type FrameProfile {
     poll_samples: Inline[u64, 3],
     poll_peak: Inline[u64, 3],
     slow: List[List[SlowFrame]],
+    gpu: GpuProfile,
     last_target: Option[ProfileTarget],
     target_changes: u64,
 }
@@ -130,9 +156,9 @@ fn new_frame_profile(clock: Clock) -> Box[FrameProfile] {
         last_end: 0u64,
         stamp: 0u64,
         stage: FRAME_OTHER,
-        current: [0u64; 20],
+        current: [0u64; 21],
         history: list.with_capacity(PROFILE_WINDOW),
-        peak: [0u64; 20],
+        peak: [0u64; 21],
         over_200: [0u64; 3],
         over_120: [0u64; 3],
         over_60: [0u64; 3],
@@ -140,8 +166,8 @@ fn new_frame_profile(clock: Clock) -> Box[FrameProfile] {
         first_ns: 0u64,
         latest_ns: 0u64,
         late: false,
-        before_first: [0u64; 20],
-        before_latest: [0u64; 20],
+        before_first: [0u64; 21],
+        before_latest: [0u64; 21],
         poll_history: list.with_capacity(PROFILE_WINDOW),
         poll_samples: [0u64; 3],
         poll_peak: [0u64; 3],
@@ -151,6 +177,17 @@ fn new_frame_profile(clock: Clock) -> Box[FrameProfile] {
             list.with_capacity(PROFILE_SLOWEST),
             list.with_capacity(PROFILE_SLOWEST),
         ],
+        gpu: GpuProfile(
+            device_frame: 0u64,
+            pending: [None; 2],
+            history: list.with_capacity(PROFILE_WINDOW),
+            counts: [0u64; 6],
+            peak: [0u64; 6],
+            unsupported: 0u64,
+            expired: 0u64,
+            not_ready: 0u64,
+            failed: 0u64,
+        ),
         last_target: None,
         target_changes: 0u64,
     ))
@@ -218,6 +255,7 @@ fn profile_keep_slow(
         times: times,
         before_first: p.before_first,
         before_latest: p.before_latest,
+        gpu: [None; 6],
     )
     let mut at = n
     if n == PROFILE_SLOWEST {
@@ -261,7 +299,7 @@ fn profile_finish(
                 p.over_60[i] += 1u64
             }
         }
-        for i in 0u64 .. 20u64 {
+        for i in 0u64 .. 21u64 {
             if p.current[i] > p.peak[i] {
                 p.peak[i] = p.current[i]
             }
@@ -289,17 +327,117 @@ fn profile_finish(
         if p.samples < PROFILE_WINDOW {
             assert(list.push_within(mut p.history, p.current))
             assert(list.push_within(mut p.poll_history, times))
+            assert(list.push_within(mut p.gpu.history, [None; 6]))
         } else {
             p.history[p.samples % PROFILE_WINDOW] = p.current
             p.poll_history[p.samples % PROFILE_WINDOW] = times
+            p.gpu.history[p.samples % PROFILE_WINDOW] = [None; 6]
         }
         p.samples += 1u64
         p.polls = 0u64
-        p.current = [0u64; 20]
+        p.current = [0u64; 21]
     }
     p.last_target = Some(target)
     p.last_end = end_ns
     p.stamp = end_ns
+}
+
+/// Queue only successful measured submits. Backend IDs can differ from our
+/// submit count after a resize or an abandoned frame.
+fn profile_gpu_queue(mut p: FrameProfile, queries: client_render.GpuQueries) noalloc {
+    if p.samples > 0u64 {
+        let slot = (p.samples - 1u64) % 2u64
+        p.gpu.pending[
+            slot
+        ] = Some(GpuTicket(frame: p.submitted, device_frame: p.gpu.device_frame, queries: queries))
+    }
+}
+
+fn profile_gpu_record(mut p: FrameProfile, frame: u64, spans: GpuSpans) noalloc {
+    if frame <= PROFILE_WARMUP || frame > p.submitted || p.submitted - frame >= PROFILE_WINDOW {
+        return
+    }
+    let slot = (frame - PROFILE_WARMUP - 1u64) % PROFILE_WINDOW
+    p.gpu.history[slot] = spans
+    for i in 0u64 .. 6u64 {
+        if let Some(ns) = spans[i] {
+            p.gpu.counts[i] += 1u64
+            p.gpu.peak[i] = order.max(p.gpu.peak[i], ns)
+        }
+    }
+    // Slow rows survive eviction from the rolling window.
+    for b in 0u64 .. list.len(p.slow) {
+        for i in 0u64 .. list.len(p.slow[b]) {
+            if p.slow[b][i].frame == frame {
+                p.slow[b][i].gpu = spans
+            }
+        }
+    }
+}
+
+fn profile_gpu_ns(ns: f64) -> Option[u64] noalloc {
+    // Exclude invalid readings and keep even a full window's sum in u64.
+    if !float.ge(ns, 0.0f64) || !float.lt(ns, 281474976710656.0f64) {
+        return None
+    }
+    result.ok(float.to_int(float.round(ns)))
+}
+
+/// Poll once after the frame slot retires. The final two tickets use the
+/// normal shutdown drain. Never wait on a fence for the profiler.
+fn profile_gpu_read(mut p: FrameProfile, mut ctx: gfx.Context, slot: u64) waits {
+    let Some(ticket) = p.gpu.pending[slot] else {
+        return
+    }
+    p.gpu.pending[slot] = None
+    let q = ticket.queries
+    let mut spans: GpuSpans = [None; 6]
+    match gfx.gpu_time(mut ctx, ticket.device_frame, 0u32, q[client_render.GPU_HUD]) {
+        Ok(Nanoseconds(ns)) => {
+            spans[0] = profile_gpu_ns(ns)
+            if option.is_none(spans[0]) {
+                p.gpu.failed += 1u64
+                return
+            }
+        },
+        Ok(Unsupported) => {
+            p.gpu.unsupported += 1u64
+            return
+        },
+        Ok(Expired) => {
+            p.gpu.expired += 1u64
+            return
+        },
+        Ok(NotReady) => {
+            p.gpu.not_ready += 1u64
+            return
+        },
+        Error(_) => {
+            p.gpu.failed += 1u64
+            return
+        },
+    }
+    for i in 1u64 .. 6u64 {
+        let first = q[i - 1u64]
+        if first != q[i] {
+            if let Ok(Nanoseconds(ns)) = gfx.gpu_time(mut ctx, ticket.device_frame, first, q[i]) {
+                spans[i] = profile_gpu_ns(ns)
+            }
+        }
+    }
+    profile_gpu_record(mut p, ticket.frame, spans)
+}
+
+fn profile_gpu_source(p: FrameProfile) -> String noalloc {
+    if p.gpu.counts[0] > 0u64 {
+        "timestamps"
+    } else {
+        "unavailable"
+    }
+}
+
+fn gpu_labels() -> Inline[String, 6] {
+    ["gpu_frame", "gpu_cull", "gpu_shadow", "gpu_scene", "gpu_post", "gpu_hud"]
 }
 
 fn profile_target_text(t: ProfileTarget) -> String {
@@ -351,20 +489,20 @@ fn profile_window_rates(mut report: String, sorted: List[u64]) {
 fn profile_budget_report(
     mut report: String,
     history: List[ProfileStages],
-    metrics: Inline[(u64, String), 20],
+    metrics: Inline[(u64, String), 21],
     hz: u64,
 ) {
     let mut misses = 0u64
-    let mut late: ProfileStages = [0u64; 20]
-    let mut on_time: ProfileStages = [0u64; 20]
+    let mut late: ProfileStages = [0u64; 21]
+    let mut on_time: ProfileStages = [0u64; 21]
     for row in history {
         if row[FRAME_CADENCE] > NS_PER_SECOND / hz {
             misses += 1u64
-            for i in FRAME_INPUT .. 20u64 {
+            for i in FRAME_INPUT .. 21u64 {
                 late[i] += row[i]
             }
         } else {
-            for i in FRAME_INPUT .. 20u64 {
+            for i in FRAME_INPUT .. 21u64 {
                 on_time[i] += row[i]
             }
         }
@@ -380,7 +518,7 @@ fn profile_budget_report(
     let mut largest = FRAME_INPUT
     let mut increased = FRAME_INPUT
     let mut delta = 0u64
-    for i in FRAME_INPUT .. 20u64 {
+    for i in FRAME_INPUT .. 21u64 {
         if late[i] > late[largest] {
             largest = i
         }
@@ -407,7 +545,7 @@ fn profile_budget_report(
 fn profile_slow_stages(
     mut report: String,
     row: SlowFrame,
-    metrics: Inline[(u64, String), 20],
+    metrics: Inline[(u64, String), 21],
     span: String,
     before: Option[ProfileStages],
 ) {
@@ -433,10 +571,11 @@ fn profile_slow_stages(
 fn profile_slow_report(
     mut report: String,
     p: FrameProfile,
-    metrics: Inline[(u64, String), 20],
+    metrics: Inline[(u64, String), 21],
     poll_labels: Inline[String, 3],
 ) {
     let mut printed: List[u64] = []
+    let labels = gpu_labels()
     for bucket in 0u64 .. list.len(p.slow) {
         let label = if bucket == 0u64 {
             "cadence"
@@ -457,6 +596,15 @@ fn profile_slow_report(
                 }
             }
             string.push(mut report, " \(profile_target_text(row.target))\n")
+            if option.is_some(row.gpu[0]) {
+                string.push(mut report, "profile_frames frame=\(row.frame) span=gpu")
+                for i in 0u64 .. 6u64 {
+                    if let Some(ns) = row.gpu[i] {
+                        string.push(mut report, " \(labels[i])_ns=\(ns)")
+                    }
+                }
+                string.push(mut report, "\n")
+            }
             profile_slow_stages(mut report, row, metrics, "cadence", None)
             if row.polls > 0u64 {
                 profile_slow_stages(
@@ -478,6 +626,52 @@ fn profile_slow_report(
     }
 }
 
+fn profile_gpu_report(mut report: String, p: FrameProfile, mut sorted: List[u64]) {
+    let g = view p.gpu
+    string.push(
+        mut report, "profile_frames gpu_samples=\(g.counts[0]) missing=\(p.samples - g.counts[0]) unsupported=\(g.unsupported) expired=\(g.expired) not_ready=\(g.not_ready) failed=\(g.failed)\n",
+    )
+    let labels = gpu_labels()
+    for i in 0u64 .. 6u64 {
+        if g.counts[i] == 0u64 {
+            continue
+        }
+        list.clear(mut sorted)
+        let mut over_200 = 0u64
+        let mut over_120 = 0u64
+        for row in g.history {
+            if let Some(ns) = row[i] {
+                list.push(mut sorted, ns)
+                if ns > NS_PER_SECOND / 200u64 {
+                    over_200 += 1u64
+                }
+                if ns > NS_PER_SECOND / 120u64 {
+                    over_120 += 1u64
+                }
+            }
+        }
+        let count = list.len(sorted)
+        string.push(
+            mut report, "profile_frames metric=\(labels[i]) samples=\(g.counts[i]) percentile_samples=\(count) max_ns=\(g.peak[i])",
+        )
+        if count > 0u64 {
+            list.sort_ordered(mut sorted)
+            let p50 = profile_rank(sorted, 50u64)
+            let p95 = profile_rank(sorted, 95u64)
+            let p99 = profile_rank(sorted, 99u64)
+            string.push(
+                mut report, " p50_ns=\(p50) p95_ns=\(p95) p99_ns=\(p99) window_over_200hz=\(over_200) window_over_120hz=\(over_120)",
+            )
+        } else {
+            string.push(mut report, " percentiles=unavailable")
+        }
+        if let Some(ns) = p.slow[0][0].gpu[i] {
+            string.push(mut report, " worst_frame_ns=\(ns)")
+        }
+        string.push(mut report, "\n")
+    }
+}
+
 fn frame_profile_report(p: FrameProfile, backend: u32, headless: bool) -> String {
     let api = if backend == gfx.BACKEND_METAL {
         "metal"
@@ -490,7 +684,7 @@ fn frame_profile_report(p: FrameProfile, backend: u32, headless: bool) -> String
     let kept = list.len(p.history)
     let mut report = string.with_capacity(4096u64)
     string.push(
-        mut report, "profile_frames backend=\(api) headless=\(headless) clock=monotonic_wall_ns gpu_execution=unavailable vsync_wait=unavailable\n",
+        mut report, "profile_frames backend=\(api) headless=\(headless) clock=monotonic_wall_ns gpu_execution=\(profile_gpu_source(p)) vsync_wait=unavailable\n",
     )
     string.push(
         mut report, "profile_frames submitted=\(p.submitted) warmup=\(warmup) samples=\(p.samples) percentile_samples=\(kept) target_changes=\(p.target_changes)\n",
@@ -541,9 +735,10 @@ fn frame_profile_report(p: FrameProfile, backend: u32, headless: bool) -> String
         (FRAME_RETRY_SLEEP, "retry_sleep"),
         (FRAME_OTHER, "other"),
         (FRAME_SIMULATION, "benchmark_simulation"),
+        (FRAME_TIMESTAMPS, "timestamp_read"),
     ]
     for (i, label) in metrics {
-        if i == FRAME_SIMULATION && p.peak[i] == 0u64 {
+        if (i == FRAME_SIMULATION || i == FRAME_TIMESTAMPS) && p.peak[i] == 0u64 {
             continue
         }
         list.clear(mut sorted)
@@ -596,6 +791,7 @@ fn frame_profile_report(p: FrameProfile, backend: u32, headless: bool) -> String
         }
         string.push(mut report, "\n")
     }
+    profile_gpu_report(mut report, p, mut sorted)
     profile_slow_report(mut report, p, metrics, poll_labels)
     take report
 }

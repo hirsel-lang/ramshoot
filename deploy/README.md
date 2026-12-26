@@ -15,7 +15,7 @@ IPv4 address. It leaves the site and DNS alone. Publishing a release never
 starts this job.
 
 The container starts `ramshoot-server --fly` as UID and GID 65534. The featured
-match opens on UDP 27015 with Last Call at Swiss Works, Late Shift. Its 12 seats
+match opens on UDP 27015 with Last Call at Knock Pass in daylight. Its 12 seats
 start filled with bots. Humans take their places, and the round starts when a
 human deploys. Last Call runs at 120 Hz on the lead unit. Classic modes default
 to eight shards. Use `--shards 1..8` to override either default. The server requests
@@ -30,7 +30,8 @@ Outside Fly the same container binds UDP on `0.0.0.0`. The region comes from
 `RAMSHOOT_UDP_IPV4` to the dedicated public address clients use for every port.
 
 Quick Play prefers joinable matches with people in them. When none has people,
-it requests a public Last Call room. Public and player-created rooms each use a
+it requests a public Last Call room on the featured map. Use `--fly --map swiss-works`
+to feature the bridge again. Public and player-created rooms each use a
 port from 27016 through 27023. To start the featured match with classic rules,
 append `--mode conquest` or `--mode breakthrough` to `--fly`. Both start with
 64 bots and allow up to 254 humans. The public room default stays Last Call.

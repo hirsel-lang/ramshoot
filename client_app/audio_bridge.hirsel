@@ -1,4 +1,19 @@
+fn refresh_audio_context(
+    mut context: miniaudio.Context,
+    null_audio: bool,
+) -> Result[(), String] waits {
+    if !null_audio {
+        let Ok(take next) = miniaudio.discover(context.audio, context.clock) else {
+            return Error("AUDIO DEVICE DISCOVERY FAILED")
+        }
+        context = take next
+    }
+    Ok(())
+}
+
 pub type AudioBridge {
+    context: miniaudio.Context,
+    mic_check_at: u64,
     output: SoundOutput,
     game: client_audio.GameAudio,
     voice: client_audio.VoiceEncoder,
@@ -184,30 +199,34 @@ pub fn clone_audio_devices(
 /// Lists the backend and its playback and capture endpoints with `miniaudio`, keeps their IDs in
 /// `desk` and marks the chosen devices. Safe in headless and no-audio-device environments.
 pub fn probe_audio_devices(
-    grant: Foreign[miniaudio.Audio],
+    context: miniaudio.Context,
     mut desk: AudioDesk,
 ) -> client_hud.AudioDeviceInventory waits {
     let mut inv = client_hud.empty_audio_devices()
     inv.probed = true
     inv.null_fallback = desk.null_audio
-    if let Ok(avail) = miniaudio.backend_availability(grant) {
-        inv.backend_name = if avail.host_available {
-            audio_backend_label(avail.host_backend)
-        } else {
-            audio_backend_label(avail.active_backend)
-        }
-        inv.host_available = avail.host_available
-        inv.null_fallback = desk.null_audio || !avail.host_available
-        inv.playback.count = avail.playback_devices
-        inv.capture.count = avail.capture_devices
-    }
     desk.playback_ids = list.new()
     desk.capture_ids = list.new()
-    if let Ok(take playback) = miniaudio.list_playback_devices(grant, miniaudio.MAX_DEVICES) {
-        inv.playback = listed_endpoints(playback, mut desk.playback_ids)
-    }
-    if let Ok(take capture) = miniaudio.list_capture_devices(grant, miniaudio.MAX_DEVICES) {
-        inv.capture = listed_endpoints(capture, mut desk.capture_ids)
+    if desk.null_audio {
+        inv.backend_name = audio_backend_label(miniaudio.Null)
+    } else {
+        if let Ok(avail) = miniaudio.backend_availability(context) {
+            inv.backend_name = if avail.host_available {
+                audio_backend_label(avail.host_backend)
+            } else {
+                audio_backend_label(avail.active_backend)
+            }
+            inv.host_available = avail.host_available
+            inv.null_fallback = !avail.host_available
+            inv.playback.count = avail.playback_devices
+            inv.capture.count = avail.capture_devices
+        }
+        if let Ok(take playback) = miniaudio.list_playback_devices(context, miniaudio.MAX_DEVICES) {
+            inv.playback = listed_endpoints(playback, mut desk.playback_ids)
+        }
+        if let Ok(take capture) = miniaudio.list_capture_devices(context, miniaudio.MAX_DEVICES) {
+            inv.capture = listed_endpoints(capture, mut desk.capture_ids)
+        }
     }
     mark_chosen(mut inv.playback, desk.playback_ids, desk.choices.output, desk.null_audio)
     mark_chosen(mut inv.capture, desk.capture_ids, desk.choices.input, desk.null_audio)
@@ -267,21 +286,19 @@ fn device_id(choice: DeviceChoice, null_audio: bool) -> Option[String] {
 
 fn open_audio(
     tasks: Tasks,
-    clock: Clock,
-    grant: Foreign[miniaudio.Audio],
+    context: miniaudio.Context,
     take bank: client_audio.SfxBank,
     take music: Option[client_audio.MusicPack],
     null_audio: bool,
     take choices: AudioChoices,
 ) -> Result[AudioBridge, String] waits {
     let mut desk = new_audio_desk(take choices, null_audio)
-    let devices = probe_audio_devices(grant, mut desk)
+    let inventory = probe_audio_devices(context, mut desk)
     let Ok(
         take output,
     ) = open_sound_output(
         tasks,
-        clock,
-        grant,
+        context,
         take bank,
         take music,
         device_id(desk.choices.output, null_audio),
@@ -296,7 +313,9 @@ fn open_audio(
         voice: client_audio.create_voice_encoder(),
         mic: None,
         capture: client_audio.new_voice_capture(),
-        devices: take devices,
+        context: clone(context),
+        mic_check_at: 0u64,
+        devices: take inventory,
         desk: take desk,
         null_audio: null_audio,
         mic_started: false,
@@ -343,7 +362,7 @@ pub fn audio_devices_moved(
 /// Opens the chosen output afresh, after the choice changed or the chosen device came back.
 fn reopen_bridge_output(mut bridge: AudioBridge) waits {
     let device = device_id(bridge.desk.choices.output, bridge.null_audio)
-    reopen_sound_output(mut bridge.output, take device)
+    reopen_sound_output(mut bridge.output, bridge.context, take device)
 }
 
 /// Whether two choices name the same device: both the system default, or one host ID.
@@ -365,17 +384,14 @@ fn same_device(a: DeviceChoice, b: DeviceChoice) -> bool {
 /// open and is listed again; one still gone stays unplugged. `reset_input` closes the microphone
 /// so it opens on the next press; otherwise a chosen microphone that is listed again after it
 /// failed may open on the next press. A side that needs neither keeps running as it is.
-fn reprobe_bridge_devices(
-    mut bridge: AudioBridge,
-    grant: Foreign[miniaudio.Audio],
-    reopen_output: bool,
-    reset_input: bool,
-) waits {
+fn reprobe_bridge_devices(mut bridge: AudioBridge, reopen_output: bool, reset_input: bool) waits {
     let was_out = bridge.devices.playback.status
     let was_in = bridge.devices.capture.status
-    bridge.devices = probe_audio_devices(grant, mut bridge.desk)
+    bridge.devices = probe_audio_devices(bridge.context, mut bridge.desk)
     let now_out = bridge.devices.playback.status
-    if reopen_output || (now_out == EndpointReady && was_out != EndpointReady) {
+    if reopen_output
+        || (now_out == EndpointReady && was_out != EndpointReady)
+        || (now_out == EndpointSystem && was_out == EndpointLost) {
         reopen_bridge_output(mut bridge)
     } else if was_out == EndpointLost && now_out == EndpointNotConnected {
         bridge.devices.playback.status = EndpointLost
@@ -392,8 +408,10 @@ fn reprobe_bridge_devices(
 }
 
 /// The picker's Refresh: lists the devices again and recovers a chosen device that came back.
-pub fn refresh_bridge_devices(mut bridge: AudioBridge, grant: Foreign[miniaudio.Audio]) waits {
-    reprobe_bridge_devices(mut bridge, grant, false, false)
+pub fn refresh_bridge_devices(mut bridge: AudioBridge) -> Result[(), String] waits {
+    refresh_audio_context(mut bridge.context, bridge.null_audio)?
+    reprobe_bridge_devices(mut bridge, false, false)
+    Ok(())
 }
 
 /// Applies a picked output or microphone: the output reopens on it now, the microphone opens on
@@ -401,23 +419,24 @@ pub fn refresh_bridge_devices(mut bridge: AudioBridge, grant: Foreign[miniaudio.
 /// not working and leaves it alone when it is. The other side is recovered as Refresh would.
 pub fn choose_bridge_device(
     mut bridge: AudioBridge,
-    grant: Foreign[miniaudio.Audio],
     side: client_hud.AudioSide,
     take choice: DeviceChoice,
-) waits {
+) -> Result[(), String] waits {
+    refresh_audio_context(mut bridge.context, bridge.null_audio)?
     match side {
         OutputSide => {
             let reopen = !same_device(bridge.desk.choices.output, choice)
                 || !bridge_output_mixing(bridge)
             bridge.desk.choices.output = take choice
-            reprobe_bridge_devices(mut bridge, grant, reopen, false)
+            reprobe_bridge_devices(mut bridge, reopen, false)
         },
         InputSide => {
             let keep = same_device(bridge.desk.choices.input, choice) && bridge.mic_started
             bridge.desk.choices.input = take choice
-            reprobe_bridge_devices(mut bridge, grant, false, !keep)
+            reprobe_bridge_devices(mut bridge, false, !keep)
         },
     }
+    Ok(())
 }
 
 /// The recorded sounds under the repository or installed game directory `root`.
@@ -484,7 +503,7 @@ fn poll_bridge_output(mut bridge: AudioBridge) -> Result[(), String] {
         Failed if named => {
             bridge.devices.playback.status = EndpointUnavailable
         },
-        Lost if named => {
+        Lost => {
             bridge.devices.playback.status = EndpointLost
         },
         Missing | Failed => return Error("MUTED (DEVICE ERROR)"),
@@ -501,10 +520,9 @@ fn bridge_music_failed(mut bridge: AudioBridge) -> bool noalloc {
 }
 
 pub fn close_audio_bridge(take bridge: AudioBridge) waits {
-    let AudioBridge(output: take output, mic: take mic, ..) = take bridge
-    if let Some(take device) = take mic {
-        miniaudio.close_device(take device)
-    }
+    let mut closing = take bridge
+    close_bridge_mic(mut closing)
+    let AudioBridge(output: take output, ..) = take closing
     close_sound_output(take output)
 }
 
@@ -550,9 +568,9 @@ fn settle_mic_notice(mut notice: String, bridge: AudioBridge) noalloc {
     }
 }
 
-fn open_bridge_mic(mut bridge: AudioBridge, audio: Foreign[miniaudio.Audio]) waits {
+fn open_bridge_mic(mut bridge: AudioBridge) waits {
     match miniaudio.open_device_on(
-        audio,
+        bridge.context,
         Capture,
         match device_id(bridge.desk.choices.input, bridge.null_audio) {
             Some(take id) => Id(take id),
@@ -574,7 +592,8 @@ fn open_bridge_mic(mut bridge: AudioBridge, audio: Foreign[miniaudio.Audio]) wai
 fn close_bridge_mic(mut bridge: AudioBridge) waits {
     if let Some(take device) = replace(mut bridge.mic, None) {
         let mut dev = take device
-        if bridge.devices.capture.status == EndpointReady && miniaudio.device_state(dev) == Lost {
+        if bridge.devices.capture.status == EndpointReady
+            && miniaudio.device_state(mut dev) == Lost {
             bridge.devices.capture.status = EndpointLost
         }
         if bridge.mic_started {
@@ -601,7 +620,7 @@ fn voice_capture_wanted(
 
 /// Opens and starts the system microphone or the chosen one, by its ID only. A chosen microphone
 /// that is missing or was unplugged is tried again by that ID; no other one opens in its place.
-fn ensure_bridge_mic_started(mut bridge: AudioBridge, audio: Foreign[miniaudio.Audio]) waits {
+fn ensure_bridge_mic_started(mut bridge: AudioBridge) waits {
     if bridge.mic_started || bridge.mic_failed {
         return
     }
@@ -611,7 +630,7 @@ fn ensure_bridge_mic_started(mut bridge: AudioBridge, audio: Foreign[miniaudio.A
         return
     }
     if option.is_none(bridge.mic) {
-        open_bridge_mic(mut bridge, audio)
+        open_bridge_mic(mut bridge)
     }
     if let Some(mut device) = bridge.mic {
         match miniaudio.start_device(mut device) {
@@ -631,7 +650,7 @@ fn ensure_bridge_mic_started(mut bridge: AudioBridge, audio: Foreign[miniaudio.A
     }
     if bridge.mic_started && (status == EndpointNotConnected || status == EndpointLost) {
         // The chosen microphone came back: list again so the menu shows it in use.
-        refresh_bridge_devices(mut bridge, audio)
+        reprobe_bridge_devices(mut bridge, false, false)
     }
     if bridge.mic_failed {
         close_bridge_mic(mut bridge)
@@ -722,7 +741,6 @@ fn pump_bridge_voice(
 
 fn tick_bridge_voice(
     mut bridge: AudioBridge,
-    audio: Foreign[miniaudio.Audio],
     requests: Sender[SessionRequest],
     input: client_core.ControlState,
     active: bool,
@@ -732,10 +750,11 @@ fn tick_bridge_voice(
     // A failed microphone is tried again only when the player asks for voice afresh, and at most
     // once per backoff, so a missing device is never polled.
     let wanted = voice_capture_wanted(input, active, false)
-    if bridge.mic_failed
+    let retry = bridge.mic_failed
         && wanted
         && !bridge.mic_wanted
-        && now >= bridge.mic_tried_at + MIC_RETRY_NS {
+        && now >= bridge.mic_tried_at + MIC_RETRY_NS
+    if retry {
         bridge.mic_failed = false
     }
     bridge.mic_wanted = wanted
@@ -750,12 +769,26 @@ fn tick_bridge_voice(
     }
     if option.is_none(bridge.mic) {
         bridge.mic_tried_at = now
+        let status = bridge.devices.capture.status
+        if retry || status == EndpointNotConnected || status == EndpointLost {
+            if result.is_err(refresh_bridge_devices(mut bridge)) {
+                bridge.mic_failed = true
+                return
+            }
+        }
+        bridge.mic_check_at = now + DEVICE_CHECK_NS
     }
-    ensure_bridge_mic_started(mut bridge, audio)
+    ensure_bridge_mic_started(mut bridge)
     if !bridge.mic_started {
         return
     }
     if let Some(mut device) = bridge.mic {
+        if now >= bridge.mic_check_at {
+            bridge.mic_check_at = now + DEVICE_CHECK_NS
+            if miniaudio.refresh_device(mut device) == Lost {
+                bridge.mic_failed = true
+            }
+        }
         pump_bridge_voice(
             mut bridge.capture,
             mut bridge.voice,

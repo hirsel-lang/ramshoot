@@ -1,8 +1,16 @@
 <img src="assets/brand/horizontal-red.svg" alt="Ramshoot" width="520">
 
-Ramshoot is a first-person shooter on a destructible waterfront. In **Last Call**, two crews of six race to the ferry bell on the red bridge. Drag a downed teammate into the circle before your crew takes it and the bell rings them back to their feet.
+Ramshoot is a first-person shooter in a destructible alpine valley. In **Last Call**, two crews of six race to a bell. Drag a downed teammate into the circle before your crew takes it and the bell rings them back to their feet.
 
 **[Install the latest alpha](#install-the-published-alpha)** · [Build from source](#try-last-call-on-main) · [Play on one machine](#play-on-one-machine)
+
+## Knock Pass
+
+Choose **Knock Pass** in Practice or run `ramshoot --solo --map knock-pass`. Two crews start in villages on opposite sides of the mountain. The bell hangs in the freight station under the ridge.
+
+Climb over the saddle for a view of the approaches, take the blue railway underground, or follow the amber lamps into the mine. Face the gold seam. Tap **E** (Interact) to knock and listen for a reply. Hold **E** and walk forward to cut a passage. Anyone can use the hole you leave behind.
+
+For multiplayer, choose **Create Server → Last Call → Knock Pass** or add `--map knock-pass` to the Last Call server command below. Use matching clients and servers from the same release.
 
 ## Your first crossing
 
@@ -95,16 +103,17 @@ See the [design](DESIGN.md), [Last Call server probe](BENCH-254.md#last-call-on-
 
 ### Benchmark Last Call
 
-With the installed game, run `ramshoot --benchmark last-call` for the same crossing on every run. To profile your own round instead, run `ramshoot --solo --profile-frames` and quit normally.
+Run `ramshoot --benchmark knock-pass` to cross the village, dig through the seam and reach the station under fire. Run `ramshoot --benchmark last-call` for the bridge crossing. For a profile of your own round, run `ramshoot --solo --map knock-pass --profile-frames` and quit normally.
 
-From the repository root, start the release client directly through Hirsel to bypass the packaged desktop updater. The first command opens a window. Press Esc to abort. The second runs a short headless check.
+From the repository root, start the release client directly through Hirsel to bypass the packaged desktop updater. The first command opens a window. Press Esc to abort. The second runs a short headless check. The third uses an explicit render size for a full mountain run.
 
 ```sh
 hirsel launcher run target/ramshoot-client -- --benchmark last-call
 hirsel launcher run target/ramshoot-client -- --benchmark last-call --headless --null-audio --frames 90
+hirsel launcher run target/ramshoot-client -- --benchmark knock-pass --headless --benchmark-size 1280x720 --null-audio
 ```
 
-The scripted engineer fires an RPG at the freight, sprints up the ramp and trades bursts at the bridge. The socket-free match runs 11 bots, visibility, physics and snapshots at a fixed 60 simulation ticks per game second. The client presents the resulting views with the regular HUD, renderer and available game audio. No lobby, microphone or settings writes. Both modes use the saved window size, quality and frame cap. Desktop also applies display placement and VSync. Headless skips music and display sync. Both omit the headless loop sleep.
+On the bridge route, the scripted engineer fires an RPG at the freight, sprints up the ramp and trades bursts at the bridge. The socket-free match runs 11 bots, visibility, physics and snapshots at a fixed 60 simulation ticks per game second. The client presents the resulting views with the regular HUD, renderer and available game audio. No lobby, microphone or settings writes. Both modes use the saved window size, quality and frame cap. Desktop also applies display placement and VSync. Headless skips music and display sync. Both omit the headless loop sleep.
 
 The run exits after 930 submits, including 30 warmup frames. `--frames 60..930` samples the whole route with fewer pictures and more ticks per frame. Use short runs for functional checks. Compare matching frame counts, input hashes, scenario versions, audio and actual `profile_frames` targets with zero target changes. Check the reported waypoints, visibility, shots and terrain edits for gameplay changes between builds.
 
@@ -121,7 +130,9 @@ hirsel launcher run target/ramshoot-client -- --headless --solo --frames 150 --b
 
 The client writes one timing report to stdout on exit. Profiling leaves VSync, the frame cap and render settings alone. Compare runs with matching backend, output and scene sizes, scale, MSAA, shadows and presentation settings. A nonzero `target_changes` means settings or dimensions changed during measurement. Software Vulkan is useful for diagnosis only.
 
-All times are monotonic wall nanoseconds on the client thread. `cadence` spans consecutive frame ends after the cap wait, including retries. `unpaced` removes cap, headless and retry sleeps. `active` also excludes frame acquisition, explicit GPU idle waits and CPU submission. Acquisition and submission can block on presentation. Gfx exposes neither isolated VSync wait nor hardware GPU execution time. Audio and session rows cover work on this thread only.
+CPU times are monotonic wall nanoseconds on the client thread. `cadence` spans consecutive frame ends after the cap wait, including retries. `unpaced` removes cap, headless and retry sleeps. `active` also excludes frame acquisition, explicit GPU idle waits and CPU submission. Acquisition and submission can block on presentation. Audio and session rows cover work on this thread only.
+
+When `gpu_execution=timestamps`, the GPU rows measure the frame and individual passes on the device. Check `gpu_samples` and `missing` before comparing them. CPU and GPU work can overlap. Adding their durations double-counts that time. The profiler cannot isolate VSync wait or display latency.
 
 The first 30 submits warm up the client. Nearest-rank p50, p95 and p99 use the latest 32,768 measured intervals at most. Maxima and counts over the 200, 120 and 60 Hz budgets (5, 8.333… and 16.666… ms) cover every measured interval. Read the `worst_frame_ns` column down the stage rows to account for the slowest interval. Fewer than 100 samples make p99 the window maximum.
 
