@@ -4650,6 +4650,322 @@ fn law_match_result_next_match_routes_practice_room_and_official(
     require(official.target_match == 0u64, "Official NextMatch must accept the rotated match_id")
 }
 
+fn law_invite_receiver() -> Result[DesktopLobby, String] {
+    let mut flow = new_lobby_flow("P-ALPHA")
+    flow.model = law_poster_model(false)?
+    flow.model.desktop_settings.mic.level = 0u8
+    flow.model.desktop_settings.volumes.voice = 0u8
+    flow.model.desktop_settings.interface_scale = 2.0f32
+    flow.next_refresh_ns = int.U64_MAX
+    flow.next_roster_ns = int.U64_MAX
+    Ok(new_desktop_lobby(take flow, None))
+}
+
+fn law_invite_input(
+    mut lobby: DesktopLobby,
+    input: ui_im.InputState,
+    keys: client_hud.LobbyTabKeys,
+) -> client_hud.LobbyAction {
+    client_hud.render_overlay(
+        mut lobby.overlay,
+        mut lobby.flow.screen,
+        lobby.flow.model,
+        input,
+        keys,
+        800.0f32,
+        600.0f32,
+    )
+}
+
+fn law_invite_clip(
+    mut lobby: DesktopLobby,
+    keys: client_hud.LobbyTabKeys,
+    text: Bytes,
+    accepted: bool,
+) -> Result[(), String] {
+    let press = if client_core.player_name_unset(lobby.flow.model.desktop_settings.name) {
+        ui_im.empty_input()
+    } else {
+        law_poster_key(b'e')
+    }
+    let PasteCode = law_invite_input(mut lobby, press, keys) else {
+        return Error("the shortcut did not request exactly one paste")
+    }
+    let note = paste_lobby_text(mut lobby, text)
+    require((note == NoClipboardNote) == accepted, "unexpected clipboard disposition")?
+    show_clipboard_note(mut lobby, note, 1u64)
+    require(
+        !client_hud.paste_clipboard(mut lobby.overlay, b"ABC-DEF"),
+        "a consumed paste was reused",
+    )?
+    let LobbyIdle = law_invite_input(
+        mut lobby,
+        ui_im.empty_input(),
+        client_hud.empty_lobby_keys(),
+    ) else {
+        return Error("pasting must wait for a separate confirmation")
+    }
+    require(lobby.overlay.clipped == 0u64, "clipped invite at narrow scale")
+}
+
+fn law_invite_route(
+    worker: LobbyNetwork,
+    inbox: Receiver[LobbyNetRequest],
+    answers: Sender[LobbyNetReply],
+    keys: client_hud.LobbyTabKeys,
+    kind: client_hud.ShareKind,
+) -> Result[(), String] {
+    let mut sender = law_poster_model(true)?
+    sender.joined_match = int.U64_MAX
+    if kind == ShareSquad {
+        sender.joined_squad = 1u64
+    } else if kind == ShareServer {
+        sender.room_code = "KQX-7PM"
+    }
+    let mut share = client_hud.new_lobby_overlay()
+    let mut paused: client_hud.LobbyScreen = Pause
+    let _ = law_poster_press(mut share, mut paused, sender, "Invite friends", 800.0f32, 600.0f32)?
+    let action = law_poster_press(mut share, mut paused, sender, "Copy invite", 800.0f32, 600.0f32)?
+    let Some(text) = copied_text(sender, true, action) else {
+        return Error("missing invite")
+    }
+    require(string.byte_len(text) <= 100u64, "invite should fit in a short chat message")?
+    let mut lobby = law_invite_receiver()?
+    let me = lobby.flow.model.desktop_settings.name
+    if kind == ShareMatch {
+        lobby.flow.model.servers[0].match_id = int.U64_MAX
+        lobby.flow.screen = Lobby(Career)
+    }
+    let idle = client_hud.empty_lobby_keys()
+    let LobbyIdle = law_invite_input(mut lobby, ui_im.empty_input(), idle) else {
+        return Error("opening the lobby must not read the clipboard")
+    }
+    law_invite_clip(mut lobby, keys, string.as_bytes(text), true)?
+    let label = match kind {
+        ShareServer => "Join server",
+        ShareSquad => "Join squad",
+        _ => "Join match",
+    }
+    for probe in [label, "Enter to join"] {
+        let _ = law_poster_find(
+            mut lobby.overlay,
+            mut lobby.flow.screen,
+            lobby.flow.model,
+            probe,
+            800.0f32,
+            600.0f32,
+        )?
+    }
+    require(
+        client_core.player_name_same(me, lobby.flow.model.desktop_settings.name)
+            && lobby.flow.model.desktop_settings.mic.level == 0u8
+            && lobby.flow.model.desktop_settings.volumes.voice == 0u8
+            && lobby.overlay.editing_code
+            && option.is_none(lobby.flow.pending)
+            && result.is_err(channel.try_receive(inbox)),
+        "preview changed identity, audio or sent a request",
+    )?
+    let join = law_invite_input(mut lobby, law_poster_key(b'e'), idle)
+    let choice = client_hud.initial_deploy_choice()
+    let _ = tick_lobby_flow(mut lobby.flow, worker, choice, join, 2u64)
+    let Ok(take request) = channel.try_receive(inbox) else {
+        return Error("Enter did not confirm the invite")
+    }
+    match request.command {
+        JoinRoom(
+            _,
+            code,
+            None,
+        ) => require(kind == ShareServer && code == "KQX-7PM", "wrong server")?,
+        JoinSquad(_, code) => require(kind == ShareSquad && code == "WRK-4A9", "wrong squad")?,
+        RefreshServers => {
+            let Requested(JoinMatchByInvite(id)) = lobby.flow.attempt else {
+                return Error("match used Quick Play")
+            }
+            require(kind == ShareMatch && id == int.U64_MAX, "match id changed")?
+            let fresh = lobby_decode_servers(LAW_LOBBY_DIRECTORY)?
+            let Ok(
+                (),
+            ) = channel.try_send(
+                answers,
+                LobbyNetReply(id: request.id, event: ServersListed(take fresh)),
+            ) else {
+                return Error("missing directory receiver")
+            }
+            let _ = tick_lobby_flow(mut lobby.flow, worker, choice, LobbyIdle, 3u64)
+            let Failed(MatchUnavailable) = lobby.flow.screen else {
+                return Error("a stale invite joined another match")
+            }
+        },
+        _ => return Error("invite contacted the wrong destination"),
+    }
+    require(result.is_err(channel.try_receive(inbox)), "unexpected second join")
+}
+
+@test
+fn law_lobby_invite_copy_preview_confirm(tasks: Tasks) -> Result[(), String] waits {
+    let (
+        take requests,
+        take inbox,
+    ): (Sender[LobbyNetRequest], Receiver[LobbyNetRequest]) = channel.new(8u64)
+    let (
+        take answers,
+        take events,
+    ): (Sender[LobbyNetReply], Receiver[LobbyNetReply]) = channel.new(8u64)
+    let (take cancel, take unused): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let _ = take unused
+    let worker = LobbyNetwork(
+        origin: "",
+        requests: take requests,
+        events: take events,
+        cancel: take cancel,
+        task_handle: task.spawn(tasks, bytes 65536u64, (), law_update_link_idle),
+        ping_handle: task.spawn(tasks, bytes 65536u64, (), law_update_link_idle),
+    )
+    let mut solo = law_poster_model(false)?
+    solo.room_code = ""
+    require(
+        option.is_none(copied_text(solo, true, CopyInvite))
+            && option.is_none(copied_text(solo, false, CopyInvite)),
+        "practice and empty lobbies have no invite",
+    )?
+    let idle = client_hud.empty_lobby_keys()
+    for (
+        backend,
+        modifier,
+        v,
+    ) in [(gfx.BACKEND_METAL, MAC_COMMAND, MAC_V), (gfx.BACKEND_VULKAN, 29u32, 47u32)] {
+        let mut input = new_desktop_input()
+        desktop_input_event(mut input, backend, gfx.EVENT_KEY_DOWN, modifier, 1u32, false, false)
+        desktop_input_event(mut input, backend, gfx.EVENT_KEY_DOWN, v, 1u32, false, false)
+        desktop_input_event(mut input, backend, gfx.EVENT_TEXT_CHAR, 0u32, 118u32, false, false)
+        let keys = input.keys
+        require(
+            keys.paste && keys.bind == 0u16 && list.len(input.ui.text_input) == 0u64,
+            "paste leaked into text or bindings",
+        )?
+        for kind in [client_hud.ShareServer, client_hud.ShareSquad, client_hud.ShareMatch] {
+            law_invite_route(worker, inbox, answers, keys, kind)?
+        }
+        let mut focus = law_invite_receiver()?
+        focus.flow.model.servers[0].humans = 1u64
+        let _ = law_invite_input(mut focus, ui_im.empty_input(), idle)
+        let _ = law_invite_input(mut focus, law_poster_key(b't'), idle)
+        let QuickPlay = law_invite_input(mut focus, law_poster_key(b'e'), keys) else {
+            return Error("paste stole activation of the keyboard-focused button")
+        }
+        let _ = law_poster_press(
+            mut focus.overlay,
+            mut focus.flow.screen,
+            focus.flow.model,
+            "Settings",
+            800.0f32,
+            600.0f32,
+        )?
+        let LobbyIdle = law_invite_input(mut focus, ui_im.empty_input(), keys) else {
+            return Error("lobby paste leaked into settings")
+        }
+        for bad in [
+            b"",
+            b"Friday",
+            b"KQX-7PM",
+            b"Match code: 1",
+            b"my server code: KQX-7PM",
+            b"Join my Ramshoot match.\nMatch code: 18446744073709551616",
+            b"Join my Ramshoot server.\nSquad code: KQX-7PM",
+            b"Join my Ramshoot server.\nServer code: KQX-7PM.example.org",
+            b"Join my Ramshoot match.\nMatch code: 1\nMatch code: 2",
+        ] {
+            let mut receiver = law_invite_receiver()?
+            law_invite_clip(mut receiver, keys, bad, false)?
+            require(
+                receiver.overlay.code_source == BareCode && receiver.overlay.code.count == 0u64,
+                "unrelated clipboard leaked into a target",
+            )?
+            let LobbyIdle = law_invite_input(mut receiver, law_poster_key(b'e'), idle) else {
+                return Error("Enter after a refused paste must not play")
+            }
+        }
+        let mut lobby = law_invite_receiver()?
+        lobby.flow.model = law_poster_model(true)?
+        law_invite_clip(
+            mut lobby,
+            keys,
+            b"Join my Ramshoot squad.\r\nIn Ramshoot, paste this whole message.\r\nSquad code: kqx-7pm\r\n",
+            true,
+        )?
+        let _ = law_poster_find(
+            mut lobby.overlay,
+            mut lobby.flow.screen,
+            lobby.flow.model,
+            "LEAVE SQUAD FIRST",
+            800.0f32,
+            600.0f32,
+        )?
+        let LobbyIdle = law_invite_input(mut lobby, law_poster_key(b'e'), idle) else {
+            return Error("a squad invite must not replace the current squad")
+        }
+        law_invite_clip(mut lobby, keys, b" kqx-7pm\n", true)?
+        let JoinServerByCode(code) = law_invite_input(mut lobby, law_poster_key(b'e'), idle) else {
+            return Error("focused bare-code paste stopped working")
+        }
+        require(client_hud.invite_input_text(code) == "KQX-7PM", "wrong focused code")?
+        let PasteCode = law_poster_press(
+            mut lobby.overlay,
+            mut lobby.flow.screen,
+            lobby.flow.model,
+            "Paste invite",
+            800.0f32,
+            600.0f32,
+        )? else {
+            return Error("Paste invite did not request the clipboard")
+        }
+        require(
+            paste_lobby_text(
+                mut lobby,
+                b"Join my Ramshoot match on Rivet Field. On the other team? Esc, then Switch sides.\nMatch code: 123",
+            )
+                == NoClipboardNote,
+            "old match invite rejected",
+        )?
+        let JoinMatchByInvite(
+            123u64,
+        ) = law_invite_input(mut lobby, law_poster_key(b'e'), idle) else {
+            return Error("old invite misdirected")
+        }
+        let warm = law_poster_find(
+            mut lobby.overlay,
+            mut lobby.flow.screen,
+            lobby.flow.model,
+            "Practice vs bots",
+            800.0f32,
+            600.0f32,
+        )?
+        let PlayPractice = law_invite_input(
+            mut lobby,
+            law_poster_click_at(warm, 0.5f32),
+            keys,
+        ) else {
+            return Error("paste stole a button press")
+        }
+        lobby.flow.model.desktop_settings.name = client_core.no_player_name()
+        client_core.type_player_name(mut lobby.overlay.name_draft, b"Rowan", false)
+        lobby.overlay.focus = 0u64
+        law_invite_clip(mut lobby, keys, b"Join my Ramshoot server.\nServer code: KQX 7PM.", false)?
+        require(
+            client_core.player_name_text(lobby.overlay.name_draft) == "Rowan",
+            "invite replaced the player name",
+        )?
+        law_invite_clip(mut lobby, keys, b"Moss_42", true)?
+        require(
+            client_core.player_name_text(lobby.overlay.name_draft) == "Moss_42",
+            "ordinary name paste was lost",
+        )?
+    }
+    stop_lobby_network(take worker)
+    Ok(())
+}
+
 /// What `text` reads back as, for comparing a copied invite with its paste.
 fn law_invite_read(text: Option[String]) -> Option[(client_hud.InviteSource, String)] {
     let Some(copied) = text else {
