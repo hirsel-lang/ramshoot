@@ -1226,14 +1226,51 @@ fn desktop_voice_tick(
 // Per talker slot, whether playback mixed that speaker's voice in the last 120 ms, so a plate never
 // shows for a frame that is only buffered, was dropped, or could not be placed.
 fn talkers_mixing(
-    bridge: AudioBridge,
-    talkers: Inline[client_core.VoipTalker, 6],
+    mut voices: client_core.MatchVoices,
+    voip: client_core.VoipHookState,
+    report: OutputReport,
+    round: u32,
+    now: u64,
 ) -> Inline[bool, 6] noalloc {
     let mut mixing: Inline[bool, 6] = [false; 6]
+    if report.round != round || report.state != Playing {
+        return mixing
+    }
     for i in 0u64 .. client_core.VOIP_TALKER_SLOTS {
-        mixing[i] = talkers[i].active && speaker_heard(bridge.output, talkers[i].player_id)
+        let id = report.heard[i]
+        let slot: u64 = int.widen(id)
+        if slot >= game_rules.MAX_PLAYERS
+            || id == voip.local_id
+            || voip.speaker_epochs[slot] != report.heard_epochs[i]
+            || client_core.speaker_muted(voip.speaker_epochs, id) {
+            continue
+        }
+        if report.heard_blocks[i] > voices.heard[slot] {
+            voices.heard[slot] = report.heard_blocks[i]
+            voices.heard_ns[slot] = now
+        }
+        for j in 0u64 .. client_core.VOIP_TALKER_SLOTS {
+            if voip.talkers[j].active && voip.talkers[j].player_id == id {
+                mixing[j] = true
+            }
+        }
     }
     mixing
+}
+
+fn send_speaker_changes(
+    mut voices: client_core.MatchVoices,
+    voip: client_core.VoipHookState,
+    requests: Sender[SessionRequest],
+) {
+    while voices.count != 0u64 {
+        let id = voices.pending[voices.count - 1u64]
+        let epoch = voip.speaker_epochs[int.widen(id)]
+        if result.is_err(channel.try_send(requests, SpeakerListening(id, epoch))) {
+            break
+        }
+        voices.count -= 1u64
+    }
 }
 
 fn sync_live_voice_listening(mut game: LiveMatch, voice: client_core.VoicePrefs) {
@@ -1245,6 +1282,7 @@ fn sync_live_voice_listening(mut game: LiveMatch, voice: client_core.VoicePrefs)
     }
     client_core.shown_set_voice_listening(mut game.shown, voice.hear_squad, voice.hear_near)
     let voip = view game.shown.view.voip
+    send_speaker_changes(mut game.shown.voices, voip, game.session.requests)
     let desired = (
         voip.squad_channel,
         voip.proximity_channel,
@@ -3177,7 +3215,6 @@ fn run_desktop_lobby(
                 ) {
                     Ok(voice) => {
                         hud.self_voice = voice
-                        hud.talkers_heard = talkers_mixing(bridge, game.shown.view.vm.talkers)
                         Ok(())
                     },
                     Error(take message) => Error(take message),
@@ -3196,6 +3233,15 @@ fn run_desktop_lobby(
             if !bridge_output_live(bridge) {
                 // No block renders, so the last heard talkers would otherwise stay lit.
                 hud.talkers_heard = [false; 6]
+            } else if let Some(mut game) = lobby.game {
+                hud
+                    .talkers_heard = talkers_mixing(
+                    mut game.shown.voices,
+                    game.shown.view.voip,
+                    bridge.output.report,
+                    bridge.game.round,
+                    now,
+                )
             }
             if bridge_music_failed(mut bridge) {
                 lobby.flow.model.audio_notice = MUSIC_FAILURE_NOTICE
@@ -3230,7 +3276,27 @@ fn run_desktop_lobby(
             profile_stage(mut gpu.profile, FRAME_UI)
             input.ui.pointer = desktop_ui_pointer(input.logical_pointer, gpu.surface.scale_x120)
             let squad_sheet = client_hud.squad_sheet_showing(lobby.overlay, lobby.flow.screen)
+            let voice_sheet = client_hud.voice_sheet_showing(
+                lobby.overlay,
+                lobby.flow.screen,
+                lobby.flow.model,
+            )
+            let mut voice_pick: Option[(u16, u32)] = None
             action = match lobby.game {
+                Some(game) if voice_sheet => {
+                    voice_pick = client_hud.render_voice_sheet(
+                        mut lobby.overlay,
+                        lobby.flow.model,
+                        game.shown.voices,
+                        game.shown.view.voip,
+                        game.shown.view.vm,
+                        input.ui,
+                        float.from_int(gpu.targets.width),
+                        float.from_int(gpu.targets.height),
+                        now,
+                    )
+                    LobbyIdle
+                },
                 Some(
                     game,
                 ) if squad_sheet => client_hud.render_squad_sheet(
@@ -3254,6 +3320,30 @@ fn run_desktop_lobby(
                 ),
             }
             clear_desktop_ui_events(mut input)
+            if let Some((id, epoch)) = voice_pick {
+                if let Some(mut game) = lobby.game {
+                    client_core.toggle_speaker(
+                        mut game.shown.voices,
+                        mut game.shown.view.voip,
+                        mut game.shown.view.vm,
+                        id,
+                        epoch,
+                    )
+                    sync_live_voice_listening(mut game, input.game.settings.voice)
+                    if let Some(bridge) = audio {
+                        let next = game.shown.view.voip.speaker_epochs[int.widen(id)]
+                        let _ = play_sound(bridge.output.orders, HearSpeaker(id, next))
+                        hud
+                            .talkers_heard = talkers_mixing(
+                            mut game.shown.voices,
+                            game.shown.view.voip,
+                            bridge.output.report,
+                            bridge.game.round,
+                            now,
+                        )
+                    }
+                }
+            }
             // As with votes: a full request queue drops the press and the player presses again.
             let squad_press = client_hud.take_lobby_squad_action(mut lobby.overlay)
             if squad_press != SquadPanelNone {

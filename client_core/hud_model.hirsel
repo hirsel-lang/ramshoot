@@ -558,6 +558,11 @@ pub type VoipHookState {
     squad_epoch: u32,
     proximity_epoch: u32,
     near_speakers: Inline[u64, 4],
+    // The session advances the high half on replacement. Each local toggle advances
+    // the low half, odd while muted, so even a skipped pair of toggles cuts the stream.
+    speaker_epochs: Inline[u32, 254],
+    incarnations: Inline[u8, 254],
+    replacements: u32,
     local_id: u16,
     next_seq: u16,
     talkers: Inline[VoipTalker, 6],
@@ -598,6 +603,9 @@ pub fn new_voip_hook_state(local_id: u16) -> VoipHookState {
         squad_epoch: 0u32,
         proximity_epoch: 0u32,
         near_speakers: [~0u64; 4],
+        speaker_epochs: [0u32; 254],
+        incarnations: [0u8; 254],
+        replacements: 0u32,
         local_id: local_id,
         next_seq: 0u16,
         talkers: [empty_voip_talker(); 6],
@@ -620,10 +628,28 @@ pub fn near_voice_allowed(speakers: Inline[u64, 4], id: u16) -> bool noalloc {
     i < game_rules.MAX_PLAYERS && (speakers[i >> 6u64] & (1u64 << (i & 63u64))) != 0u64
 }
 
-fn voip_purge_channels(mut v: VoipHookState, drop_squad: bool, drop_proximity: bool) noalloc {
+pub fn speaker_muted(epochs: Inline[u32, 254], id: u16) -> bool noalloc {
+    let i: u64 = int.widen(id)
+    i < game_rules.MAX_PLAYERS && epochs[i] & 1u32 != 0u32
+}
+
+pub fn speaker_changed(before: Inline[u32, 254], after: Inline[u32, 254], id: u16) -> bool noalloc {
+    let i: u64 = int.widen(id)
+    i < game_rules.MAX_PLAYERS && before[i] != after[i]
+}
+
+fn cut_speaker(mut v: VoipHookState, id: u16, epoch: u32) noalloc {
+    v.speaker_epochs[int.widen(id)] = epoch
+    voip_purge(mut v, false, false, id)
+}
+
+fn voip_purge(mut v: VoipHookState, drop_squad: bool, drop_proximity: bool, speaker: u16) noalloc {
     let mut kept = 0u64
     for i in 0u64 .. v.in_count {
         let f = v.inbound[(v.in_head + i) & (VOIP_INBOUND_FRAMES - 1u64)]
+        if f.speaker_id == speaker {
+            continue
+        }
         if (f.squad && !drop_squad)
             || (!f.squad && !drop_proximity && near_voice_allowed(v.near_speakers, f.speaker_id)) {
             v.inbound[(v.in_head + kept) & (VOIP_INBOUND_FRAMES - 1u64)] = f
@@ -635,7 +661,8 @@ fn voip_purge_channels(mut v: VoipHookState, drop_squad: bool, drop_proximity: b
         let t = v.talkers[i]
         if t.active
             && (
-                (t.squad && drop_squad)
+                t.player_id == speaker
+                    || (t.squad && drop_squad)
                     || (
                         !t.squad
                             && (drop_proximity || !near_voice_allowed(v.near_speakers, t.player_id))
@@ -664,7 +691,7 @@ pub fn voip_filter_near(mut v: VoipHookState, iv: InterpView, life: u8, team: u8
         }
     }
     v.near_speakers = speakers
-    voip_purge_channels(mut v, false, false)
+    voip_purge(mut v, false, false, game_rules.INVALID_PLAYER_ID)
 }
 
 /// Sets which voice channels the player hears. Changing a channel advances its epoch and drops its
@@ -681,7 +708,12 @@ pub fn voip_set_listening(mut v: VoipHookState, squad: bool, proximity: bool) no
     v.squad_channel = squad
     v.proximity_channel = proximity
     if squad_changed || proximity_changed {
-        voip_purge_channels(mut v, !squad || squad_changed, !proximity || proximity_changed)
+        voip_purge(
+            mut v,
+            !squad || squad_changed,
+            !proximity || proximity_changed,
+            game_rules.INVALID_PLAYER_ID,
+        )
     }
 }
 
@@ -701,7 +733,12 @@ pub fn voip_apply_listening(
     v.squad_epoch = squad_epoch
     v.proximity_epoch = proximity_epoch
     if squad_changed || proximity_changed {
-        voip_purge_channels(mut v, !squad || squad_changed, !proximity || proximity_changed)
+        voip_purge(
+            mut v,
+            !squad || squad_changed,
+            !proximity || proximity_changed,
+            game_rules.INVALID_PLAYER_ID,
+        )
     }
 }
 
@@ -739,7 +776,9 @@ pub fn voip_pop_outbound(mut v: VoipHookState) -> Option[VoipFrame] noalloc {
 }
 
 pub fn voip_ingest_inbound(mut v: VoipHookState, f: VoipFrame, tick: u32) -> bool noalloc {
-    if (f.squad && !v.squad_channel) || (!f.squad && !v.proximity_channel) {
+    if speaker_muted(v.speaker_epochs, f.speaker_id)
+        || (f.squad && !v.squad_channel)
+        || (!f.squad && !v.proximity_channel) {
         return false
     }
     if v.in_count >= VOIP_INBOUND_FRAMES {
@@ -1047,6 +1086,129 @@ pub fn rescue_thanks(vm: HudViewModel) -> Option[RescueMessage] noalloc {
     None
 }
 
+// The squad marks lead the world list and appear in the same order on the minimap.
+fn remove_rose(mut vm: HudViewModel, row: u64) noalloc {
+    let mut squad = 0u64
+    for i in 0u64 .. int.widen(vm.minimap_count) {
+        if vm.minimap[i].kind != MINIMAP_SQUAD_MARK {
+            continue
+        }
+        if squad == row {
+            vm.minimap_count -= 1u8
+            for j in i .. int.widen(vm.minimap_count) {
+                vm.minimap[j] = vm.minimap[j + 1u64]
+            }
+            break
+        }
+        squad += 1u64
+    }
+    vm.mark_count -= 1u8
+    for j in row .. int.widen(vm.mark_count) {
+        vm.marks[j] = vm.marks[j + 1u64]
+    }
+    for j in row .. SQUAD_MARKS - 1u64 {
+        vm.mark_senders[j] = vm.mark_senders[j + 1u64]
+    }
+    vm.mark_senders[SQUAD_MARKS - 1u64] = game_rules.INVALID_PLAYER_ID
+}
+
+fn filter_speaker_messages(
+    mut vm: HudViewModel,
+    received: Inline[u32, 254],
+    current: Inline[u32, 254],
+) noalloc {
+    if let Some(message) = rescue_thanks(vm) {
+        let id = message.reply.helper
+        if speaker_changed(received, current, id) || speaker_muted(current, id) {
+            vm.rescue_message = None
+        }
+    }
+    let mut row = order.min(SQUAD_MARKS, int.widen(vm.mark_count))
+    while row > 0u64 {
+        row -= 1u64
+        let id = vm.mark_senders[row]
+        if (speaker_changed(received, current, id) || speaker_muted(current, id))
+            && option.is_some(mark_rose_kind(vm.marks[row].kind)) {
+            remove_rose(mut vm, row)
+        }
+    }
+}
+
+fn cut_received_speaker(mut h: HudModel, mut v: VoipHookState, id: u16, epoch: u32) noalloc {
+    let old = v.speaker_epochs
+    cut_speaker(mut v, id, epoch)
+    filter_speaker_messages(mut h.vm, old, v.speaker_epochs)
+    h.vm.talkers = v.talkers
+    for i in 0u64 .. SQUAD_MARKS {
+        let mark = h.squad_marks[i]
+        if mark.valid && mark.from_id == id && option.is_some(mark_rose_kind(mark.kind)) {
+            h.squad_marks[i] = empty_squad_mark()
+        }
+    }
+}
+
+pub fn apply_speaker_listening(mut h: HudModel, mut v: VoipHookState, id: u16, epoch: u32) noalloc {
+    let Some(i) = player_index(id) else {
+        return
+    }
+    let current = v.speaker_epochs[i]
+    if current != epoch && current >> 16u32 == epoch >> 16u32 && id != v.local_id {
+        cut_received_speaker(mut h, mut v, id, epoch)
+    }
+}
+
+const VOICE_WAIT_ROSTER: u8 = 128u8
+
+pub fn hearing_control_event(
+    mut h: HudModel,
+    mut v: VoipHookState,
+    ev: netcode.types.ControlEvent,
+) noalloc {
+    if ev.kind == server.CH0_EV_SQUAD_MARK
+        && speaker_muted(v.speaker_epochs, ev.actor_id)
+        && option.is_some(server.decode_wave_rose_event(ev.flags, ev.target_id)) {
+        return
+    }
+    if ev.kind == server.CH0_EV_PLAYER_NAME || ev.kind == server.CH0_EV_SCORE_DELTA {
+        let id = ev.actor_id & 255u16
+        if let Some(i) = player_index(id) {
+            let previous = v.incarnations[i]
+            let mut replaced = false
+            if ev.kind == server.CH0_EV_PLAYER_NAME {
+                let (_, name) = server.decode_player_name(ev)
+                let old = h.vm.names[i]
+                replaced = (old.lo != 0u64 || old.hi != 0u32)
+                    && (old.lo != name.lo || old.hi != name.hi)
+                if replaced {
+                    v.incarnations[i] = VOICE_WAIT_ROSTER
+                }
+            } else {
+                let departed = ev.flags & 3u8 == game_rules.TEAM_NONE_U8
+                let seat: u8 = int.truncate(ev.target_id >> 8u16)
+                replaced = if departed {
+                    previous != VOICE_WAIT_ROSTER || h.seen[i]
+                } else {
+                    previous != 0u8 && previous != VOICE_WAIT_ROSTER && previous != seat
+                }
+                v.incarnations[i] = if departed {
+                    VOICE_WAIT_ROSTER
+                } else {
+                    seat
+                }
+                if replaced {
+                    h.vm.names[i] = server.NO_NAME
+                }
+            }
+            if replaced {
+                let epoch = int.wrapping_add(v.speaker_epochs[i] & 0xffff0000u32, 65536u32)
+                v.replacements = int.wrapping_add(v.replacements, 1u32)
+                cut_received_speaker(mut h, mut v, id, epoch)
+            }
+        }
+    }
+    hud_apply_control_event(mut h, ev)
+}
+
 pub type RescueMessage {
     kind: u8,
     name: server.PackedName,
@@ -1096,6 +1258,7 @@ pub type HudViewModel {
     boxes: Inline[math3d.Vec3, 4],
     box_count: u8,
     marks: Inline[WorldMark, 12],
+    mark_senders: Inline[u16, 5],
     mark_count: u8,
     supply_toasts: Inline[SupplyToast, 2],
     eye: HudEye,
@@ -1476,6 +1639,7 @@ pub fn new_hud_model(
         boxes: [math3d.vec3.zero(); 4],
         box_count: 0u8,
         marks: [empty_world_mark(); 12],
+        mark_senders: [game_rules.INVALID_PLAYER_ID; 5],
         supply_toasts: [empty_supply_toast(); 2],
         mark_count: 0u8,
         eye: no_hud_eye(),
@@ -2012,6 +2176,18 @@ pub fn push_player_label(mut out: Bytes, vm: HudViewModel, id: u16) {
             return
         }
     }
+}
+
+pub fn push_voice_label(mut out: Bytes, vm: HudViewModel, id: u16) {
+    let Some(i) = player_index(id) else {
+        return
+    }
+    server.push_player_name(mut out, vm.names[i])
+    if list.len(out) > 0u64 {
+        list.push(mut out, b' ')
+    }
+    list.push(mut out, b'#')
+    push_decimal(mut out, int.widen(id))
 }
 
 fn push_decimal(mut out: Bytes, n: u64) {
@@ -2690,11 +2866,13 @@ pub fn hud_set_minimap(
     h.vm.contested = cap_contested
     // Squad pings first, so ammo boxes and downed teammates never crowd them out.
     let mut marks: u64 = 0u64
+    h.vm.mark_senders = [game_rules.INVALID_PLAYER_ID; 5]
     for i in 0u64 .. SQUAD_MARKS {
         let m = h.squad_marks[i]
         if !m.valid {
             continue
         }
+        h.vm.mark_senders[marks] = m.from_id
         h.vm.marks[marks] = WorldMark(kind: m.kind, x: m.x, y: m.y, z: m.z)
         marks += 1u64
         if n < MINIMAP_MAX_MARKERS {
