@@ -77,10 +77,11 @@ with the `VERSION` file inside the installed bundle to skip a current install.
 
 The desktop entry point is a standalone Hirsel program in `deploy/launcher`.
 It uses the pinned `hirsel.ai/app_launcher@1` package at revision
-`179eeec613c0262f6894a724cf8260be6bb08d26`. Linux builds
-`ramshoot-client` beside `libexec/ramshoot-game`. Apple silicon builds
-`Ramshoot.app/Contents/MacOS/Ramshoot` beside the same runtime and keeps the
-outer app layout used by the bundle.
+`e0de382bee363b63f1e636284d2ceea0c5a662b9`. On Linux,
+`ramshoot-client` starts the game through `libexec/hirsel`. On Apple Silicon,
+`Ramshoot.app/Contents/MacOS/Ramshoot` starts the signed standalone game
+directly in `Contents/Resources`. The game resolves hostnames using its own
+network grants. The bundled runtime remains part of the update layout.
 
 The launcher finds its install parent from its own executable on every start, so
 an unpacked or renamed bundle remains portable and a PATH symlink does not
