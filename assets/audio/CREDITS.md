@@ -46,8 +46,9 @@ To reproduce the masters, put the source in the checkout root and run
 
 The [importer](../../tools/sfx_bank/pick.hirsel) folds the channels to mono and cuts
 two 220 ms taps at 250 and 1280 ms and two 380 ms breaks at 3082 and 4149 ms.
-Each take is resampled to 24 kHz, faded over the first 2 and last 30 ms with a raised
-cosine and normalized to a peak of 31000. The ordinary build uses the two masters here.
+Each take is resampled to 24 kHz. A −9 dB high shelf at 1750 Hz softens the steel edge
+on repeated strikes. Raised cosine fades cover the first 2 and last 30 ms. The importer
+normalizes each peak to 31000. The ordinary build uses the two masters here.
 
 ## Canal steps
 
