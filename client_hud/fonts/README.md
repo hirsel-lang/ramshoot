@@ -6,9 +6,11 @@ License](Inter-OFL.txt) with the asset.
 
 ## Pinned inputs
 
-Use [ui_im at 20655946f2a3d9e6c5db2055fe887b067182acbf](https://github.com/hirsel-lang/ui_im/tree/20655946f2a3d9e6c5db2055fe887b067182acbf).
+Use [ui_im at e99358358312537101d63808dcbdf22d227c5296](https://github.com/hirsel-lang/ui_im/tree/e99358358312537101d63808dcbdf22d227c5296).
 Its `font_atlas` directory provides `hirsel.ai/font_atlas@0` with root
-`sha256:e446c54cabe96ae02973b0b7d57ebbb096c47d34d0dd83b45a2967ac7146fca8`.
+`sha256:7a8c64de8eb495b54754c5b1bb02f03fad5f142101c99068e5f50b2008182985`.
+The generator uses `ui_text.sdf` to shape, rasterize and pack the glyphs, then
+encodes the texture and tables for `ui_im.font`.
 
 Use local files from [Inter 4.1](https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip).
 
