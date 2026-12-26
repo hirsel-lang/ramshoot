@@ -350,11 +350,27 @@ pub fn post_pass_runs(v: VideoPasses, grade: ScreenGrade) -> bool noalloc {
         || grade.dust != 0u32
 }
 
+/// Boundaries in command order. A skipped pass shares its predecessor's
+/// query, so the profiler can distinguish an absent pass from a fast one.
+pub type GpuQueries = Inline[u32, 6]
+
+pub const GPU_CULL: u64 = 1u64
+
+pub const GPU_SHADOW: u64 = 2u64
+
+pub const GPU_SCENE: u64 = 3u64
+
+pub const GPU_POST: u64 = 4u64
+
+pub const GPU_HUD: u64 = 5u64
+
 pub type FrameEncoderState {
     res: RenderResourceIds,
     video: VideoPasses,
     // Binary `hgfx_frame_encode` command stream (8-byte aligned packets).
     cmd_buf: Bytes,
+    profile_gpu: bool,
+    gpu_queries: GpuQueries,
     // Camera-chunk-relative 48-byte `BlockDesc` array for `cs_voxel_cull`.
     block_desc_bytes: Bytes,
     block_count: u32,
@@ -403,6 +419,8 @@ pub fn new_frame_encoder(res: RenderResourceIds) -> FrameEncoderState {
         res: res,
         video: default_video_passes(),
         cmd_buf: list.with_capacity(CMD_STREAM_CAP_BYTES),
+        profile_gpu: false,
+        gpu_queries: [0u32; 6],
         block_desc_bytes: list.with_capacity(BLOCK_DESC_CAP_BLOCKS * BLOCK_DESC_BYTES),
         block_count: 0u32,
         camera_ubo_f32: [0.0f32; 64],
@@ -907,6 +925,18 @@ pub fn cmd_timestamp(mut buf: Bytes, query_slot: u32) noalloc {
     put_u32_le_within(mut buf, query_slot)
 }
 
+fn end_gpu_pass(mut fe: FrameEncoderState, pass: u64, ran: bool) noalloc {
+    if fe.profile_gpu {
+        let last = fe.gpu_queries[pass - 1u64]
+        if ran {
+            cmd_timestamp(mut fe.cmd_buf, last + 1u32)
+            fe.gpu_queries[pass] = last + 1u32
+        } else {
+            fe.gpu_queries[pass] = last
+        }
+    }
+}
+
 pub fn cmd_copy_texture_to_buffer(
     mut buf: Bytes,
     src_tex: u32,
@@ -1278,7 +1308,9 @@ pub fn encode_prepared_frame(
     let rh_u32: u32 = int.widen(render_h)
     let rw_i32: i32 = int.widen(render_w)
     let rh_i32: i32 = int.widen(render_h)
-    cmd_timestamp(mut fe.cmd_buf, 0u32)
+    if fe.profile_gpu {
+        cmd_timestamp(mut fe.cmd_buf, 0u32)
+    }
     cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_TRANSFER_TO_SHADER, 0u32, 0u32, 0u32, 0u32)
     // 3a. P4 Compute Frustum/Face Cull Pass (`cs_voxel_cull`).
     if block_count > 0u32 {
@@ -1299,6 +1331,7 @@ pub fn encode_prepared_frame(
         cmd_dispatch(mut fe.cmd_buf, groups_x, 1u32, 1u32)
         cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_COMPUTE_TO_DRAW, 0u32, 0u32, 0u32, 0u32)
     }
+    end_gpu_pass(mut fe, GPU_CULL, block_count > 0u32)
     let video = fe.video
     cmd_begin_render(
         mut fe.cmd_buf,
@@ -1328,6 +1361,7 @@ pub fn encode_prepared_frame(
     }
     draw_actors(mut fe, sb, r.pso_mesh_sun, 1u32)
     cmd_end_render(mut fe.cmd_buf)
+    end_gpu_pass(mut fe, GPU_SHADOW, true)
     cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_RENDER_TO_SAMPLED, 0u32, 0u32, 0u32, 0u32)
     // The scene lands in the output unless the post pass scales or grades it from `scene_tex_id`.
     let post = post_pass_runs(video, fe.grade)
@@ -1411,11 +1445,14 @@ pub fn encode_prepared_frame(
         draw_actors(mut fe, sb, r.pso_instanced_mesh, 2u32)
     }
     cmd_end_render(mut fe.cmd_buf)
+    end_gpu_pass(mut fe, GPU_SCENE, true)
     if post {
         encode_post_pass(mut fe, render_w, render_h)
     }
+    end_gpu_pass(mut fe, GPU_POST, post)
     // 3c. 2D `client_hud` `ui_im` Overlay Pass (`vs_ui` and `fs_ui_srgb`, `UiPush` 20 B).
-    if hud_dl.command_count > 0u32 && fe.ui_vertex_count > 0u32 {
+    let draw_hud = hud_dl.command_count > 0u32 && fe.ui_vertex_count > 0u32
+    if draw_hud {
         let flags_ui = pack_render_flags(
             HGFX_LOAD_LOAD,
             HGFX_STORE_STORE,
@@ -1493,7 +1530,7 @@ pub fn encode_prepared_frame(
         }
         cmd_end_render(mut fe.cmd_buf)
     }
-    cmd_timestamp(mut fe.cmd_buf, 1u32)
+    end_gpu_pass(mut fe, GPU_HUD, draw_hud)
     fe.frames_encoded += 1u64
     list.len(fe.cmd_buf)
 }
