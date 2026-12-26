@@ -50,6 +50,14 @@ while IFS= read -r -d '' lock; do
     else
         fail "$lock needs a workspace at $manifest for locked fetches"
     fi
+    # --workspace-root selects a Package. Build and run nested Workspaces from inside them.
+    if [[ $lock == */hirsel.lock ]]; then
+        tool=${lock%/hirsel.lock}
+        if git -C "$root" grep -nF -e "hirsel build $tool " -e "hirsel run $tool " \
+            -e "--workspace-root $tool" -- .github/workflows 'tools/*/README.md'; then
+            fail "build and run $tool from its own workspace"
+        fi
+    fi
 done < "$work/locks"
 
 # --- 1. matrix guard -------------------------------------------------------------
