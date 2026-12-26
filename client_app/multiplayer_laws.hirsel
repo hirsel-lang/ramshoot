@@ -92,16 +92,14 @@ fn quick_join(
     clk: Clock,
     rnd: Random,
     tasks: Tasks,
-    again: bool,
+    action: client_hud.LobbyAction,
+    requested_bank: u8,
 ) -> Result[(), String] waits {
-    let action: client_hud.LobbyAction = if again {
+    let again = if let NextMatch = action {
         require(match_result_due(player.lobby, host.mono_ns(clk)), "ballot has not rotated")?
-        NextMatch
+        true
     } else {
-        let QuickPlay = quick_press(mut player.lobby, "Quick Play")? else {
-            return Error("Quick Play did not start a search")
-        }
-        QuickPlay
+        false
     }
     match quick_route(mut player, action, clk) {
         NoLobbyHostAction => require(!again, "rematch left the old UDP worker running")?,
@@ -112,6 +110,10 @@ fn quick_join(
     while host.mono_ns(clk) < deadline {
         match quick_route(mut player, LobbyIdle, clk) {
             ConnectWithTicket(take ticket) => {
+                require(
+                    ticket.team == requested_bank && !player.lobby.flow.model.keep_bank,
+                    "the room ticket changed the requested bank or retained a previous preference",
+                )?
                 require(
                     ticket.address.ip == net.LOCALHOST_V4
                         && ticket.tick_hz == 60u64
@@ -140,7 +142,21 @@ fn quick_join(
                 )
                 player.lobby.game = Some(take game)
                 lobby_flow_connected(mut player.lobby.flow, choice)
-                return Ok(())
+                // The worker can publish its initial local HUD before the first
+                // authenticated snapshot. Only the latter establishes life state.
+                while host.mono_ns(clk) < deadline {
+                    if let Some(active) = player.lobby.game {
+                        let v = view active.shown.view
+                        if v.clock_est.valid {
+                            return require(
+                                v.vm.life_state == game_rules.LIFE_DEAD && v.deploy_seq == 0u8,
+                                "server deployed a player before kit confirmation",
+                            )
+                        }
+                    }
+                    quick_frame(mut player.lobby, clk)?
+                }
+                return Error("the server never supplied an initial life state")
             },
             NoLobbyHostAction => {},
             _ => return Error("unexpected placement response"),
@@ -177,6 +193,45 @@ fn quick_frame(mut lobby: DesktopLobby, clk: Clock) -> Result[(), String] waits 
     Ok(())
 }
 
+fn quick_clock_between_snapshots() -> Result[(), String] {
+    let mut layout = conquest_map.build_riverfront_layout(19u64)
+    layout.spec = game_rules.last_call_spec(19u64)
+    for hz in [60u32, 120u32] {
+        let mut hud = client_core.new_hud_model(0u16, game_rules.TEAM_A_U8, 0u8, hz, layout)
+        let mut sync = netcode.types.ControlEvent(
+            seq: 1u16,
+            kind: server.CH0_EV_CONQUEST_SYNC,
+            flags: game_rules.LAST_CALL_FLAG,
+            actor_id: 60u16,
+            target_id: 60u16,
+            param_a: game_rules.LAST_CALL_SECONDS << 16u32,
+            param_b: 0u32,
+        )
+        for i in 0u32 .. 3u32 * hz {
+            if i == 2u32 * hz {
+                sync.param_a = 179u32 << 16u32
+            }
+            if i % 6u32 == 0u32 {
+                sync.param_b = 1000u32 + i
+                client_core.hud_apply_control_event(mut hud, sync)
+                sync.seq += 1u16
+            }
+            client_core.hud_tick(mut hud)
+            let expected = if i < 2u32 * hz {
+                180u32
+            } else if i + 1u32 < 3u32 * hz {
+                179u32
+            } else {
+                178u32
+            }
+            if client_core.last_call_seconds(hud.vm) != expected {
+                return Error("clock changed between snapshots at \(hz) Hz on tick \(i)")
+            }
+        }
+    }
+    Ok(())
+}
+
 fn quick_wait_for_deploy(
     mut lobby: DesktopLobby,
     clk: Clock,
@@ -197,8 +252,9 @@ fn quick_wait_for_deploy(
             v.deploy_seq == 0u8
                 && v.vm.life_state == game_rules.LIFE_DEAD
                 && client_core.last_call_seconds(v.vm) == game_rules.LAST_CALL_SECONDS
-                && option.is_none(v.vm.bell_best),
-            "room began before the first deployment",
+                && option.is_none(
+                    v.vm.bell_best,
+                ), "room began before deployment seq=\(v.deploy_seq) life=\(v.vm.life_state) seconds=\(client_core.last_call_seconds(v.vm))",
         )?
         if host.mono_ns(clk) >= until {
             let _ = stdout.write(
@@ -338,6 +394,7 @@ fn quick_pair(
     mut b: QuickClient,
     clk: Clock,
     out: Stdout,
+    bank: u8,
 ) -> Result[game_rules.MatchSpec, String] waits {
     require(
         a.lobby.flow.model.room_code == b.lobby.flow.model.room_code
@@ -356,10 +413,17 @@ fn quick_pair(
                     x.client_id != y.client_id && x.spec == y.spec,
                     "clients did not receive independent seats in one match",
                 )?
-                require(
-                    x.vm.local_team != y.vm.local_team,
-                    "automatic bot replacement stacked both players on one bank",
-                )?
+                if bank == game_rules.TEAM_NONE_U8 {
+                    require(
+                        x.vm.local_team != y.vm.local_team,
+                        "automatic bot replacement stacked both players on one bank",
+                    )?
+                } else {
+                    require(
+                        x.vm.local_team == bank && y.vm.local_team == bank,
+                        "the server split invited players despite an open bank",
+                    )?
+                }
                 if quick_named(x, y.client_id, b.lobby.flow.model.player_id)
                     && quick_named(y, x.client_id, a.lobby.flow.model.player_id) {
                     quick_population(a, clk, out, 2u64)?
@@ -371,26 +435,52 @@ fn quick_pair(
     Error("one client never received the other's name")
 }
 
+fn quick_stay(mut player: QuickClient, bank: u8, clk: Clock) -> Result[(), String] {
+    let label = if bank == game_rules.TEAM_A_U8 {
+        "Stay North if open"
+    } else {
+        "Stay South if open"
+    }
+    let action = quick_press(mut player.lobby, label)?
+    let ToggleRematchBank = action else {
+        return Error("Stay did not request the current bank")
+    }
+    let NoLobbyHostAction = quick_route(mut player, action, clk) else {
+        return Error("Stay interrupted voting")
+    }
+    require(
+        player.lobby.flow.model.keep_bank
+            && option.is_none(player.lobby.flow.pending)
+            && option.is_none(client_hud.take_lobby_vote(mut player.lobby.overlay)),
+        "Stay must request a bank without voting or leaving the results",
+    )
+}
+
 fn quick_ballot(
-    mut lobby: DesktopLobby,
+    mut player: QuickClient,
     clk: Clock,
     mut voted: bool,
+    bank: u8,
 ) -> Result[bool, String] waits {
-    let MatchResult = lobby.flow.screen else {
+    let MatchResult = player.lobby.flow.screen else {
         return Ok(false)
     }
-    let Some(ballot) = lobby.flow.model.ballot else {
+    let Some(ballot) = player.lobby.flow.model.ballot else {
         return Ok(false)
     }
     if !voted {
-        let LobbyIdle = quick_press(mut lobby, "Play again")? else {
+        require(!player.lobby.flow.model.keep_bank, "Stay was selected before the player opted in")?
+        if bank != game_rules.TEAM_NONE_U8 {
+            quick_stay(mut player, bank, clk)?
+        }
+        let LobbyIdle = quick_press(mut player.lobby, "Play again")? else {
             return Error("Play again left the match before voting")
         }
-        let Some(card) = client_hud.take_lobby_vote(mut lobby.overlay) else {
+        let Some(card) = client_hud.take_lobby_vote(mut player.lobby.overlay) else {
             return Error("Play again did not choose the rematch")
         }
         require(card == 0u8, "Play again picked a different map")?
-        let Some(game) = lobby.game else {
+        let Some(game) = player.lobby.game else {
             return Error("missing session for ballot")
         }
         require(
@@ -399,11 +489,11 @@ fn quick_ballot(
         )?
         voted = true
     }
-    if !match_result_due(lobby, host.mono_ns(clk)) {
+    if !match_result_due(player.lobby, host.mono_ns(clk)) {
         return Ok(false)
     }
     let vote = ballot.vote
-    let Some(game) = lobby.game else {
+    let Some(game) = player.lobby.game else {
         return Error("lost session before the vote locked")
     }
     require(game.shown.view.ack_tick >= vote.close_tick, "input stalled during the ballot")?
@@ -411,7 +501,7 @@ fn quick_ballot(
         vote.own_choice == 0u8
             && vote.winner == 0u8
             && vote.cards[0].count == 2u16
-            && vote.cards[0].spec == lobby.flow.model.match_result.next_spec,
+            && vote.cards[0].spec == player.lobby.flow.model.match_result.next_spec,
         "server did not lock both human rematch votes",
     )?
     Ok(true)
@@ -422,6 +512,7 @@ fn quick_round(
     mut b: QuickClient,
     clk: Clock,
     out: Stdout,
+    bank: u8,
 ) -> Result[game_rules.MatchSpec, String] waits {
     let deadline = host.mono_ns(clk) + 215000000000u64
     let mut voted_a = false
@@ -468,8 +559,8 @@ fn quick_round(
                 }
             }
         }
-        let ready_a = quick_ballot(mut a.lobby, clk, mut voted_a)?
-        let ready_b = quick_ballot(mut b.lobby, clk, mut voted_b)?
+        let ready_a = quick_ballot(mut a, clk, mut voted_a, bank)?
+        let ready_b = quick_ballot(mut b, clk, mut voted_b, bank)?
         if ready_a && ready_b {
             let r = a.lobby.flow.model.match_result
             let s = b.lobby.flow.model.match_result
@@ -491,13 +582,86 @@ fn quick_round(
                 "players did not share a takeover, final result and fresh Last Call choice",
             )?
             let _ = stdout.write(
-                out, "result=\(r.score_a)-\(r.score_b) winner=\(r.winner_team) votes=\(ballot.vote.cards[0].count) next=\(r.next_spec.seed)\n",
+                out, "result=\(r.score_a)-\(r.score_b) winner=\(r.winner_team) votes=\(ballot.vote.cards[0].count) next=\(r.next_spec.seed) stay=\(a.lobby.flow.model.keep_bank)/\(b.lobby.flow.model.keep_bank)\n",
             )
             return Ok(r.next_spec)
         }
         std.clock.sleep_ns(clk, 50000000u64)
     }
     Error("round and ballot did not complete within 215 seconds")
+}
+
+fn quick_play_action(mut lobby: DesktopLobby) -> Result[client_hud.LobbyAction, String] {
+    let action = quick_press(mut lobby, "Quick Play")?
+    let QuickPlay = action else {
+        return Error("Quick Play did not start a search")
+    }
+    Ok(action)
+}
+
+fn quick_invite(
+    mut host_player: QuickClient,
+    mut friend: QuickClient,
+    clk: Clock,
+    out: Stdout,
+) -> Result[(client_hud.LobbyAction, u8), String] waits {
+    let bank = host_player.lobby.flow.model.team
+    let label = if bank == game_rules.TEAM_A_U8 {
+        "North"
+    } else {
+        "South"
+    }
+    let _ = law_private_list(mut friend, clk, host_player.lobby.flow.model.joined_match)?
+    let _ = quick_route(mut host_player, PauseMatch, clk)
+    let _ = quick_press(mut host_player.lobby, "Invite friends")?
+    let share = quick_press(mut host_player.lobby, "Copy invite")?
+    let CopyText(take text) = quick_route(mut host_player, share, clk) else {
+        return Error("the owner could not copy the live room invitation")
+    }
+    let _ = quick_route(mut host_player, ResumeMatch, clk)
+    let before = friend.lobby.flow.next_request
+    let paste = quick_press(mut friend.lobby, "Paste invite")?
+    let PasteClipboard = quick_route(mut friend, paste, clk) else {
+        return Error("Paste invite did not request the clipboard")
+    }
+    require(
+        paste_lobby_text(mut friend.lobby, string.as_bytes(text)) == NoClipboardNote,
+        "the receiving lobby rejected the owner's invite",
+    )?
+    for probe in ["Join server", "Ask for \(label) if open"] {
+        let _ = law_poster_find(
+            mut friend.lobby.overlay,
+            mut friend.lobby.flow.screen,
+            friend.lobby.flow.model,
+            probe,
+            1280.0f32,
+            720.0f32,
+        )?
+    }
+    require(
+        friend.lobby.flow.next_request == before
+            && option.is_none(friend.lobby.flow.pending)
+            && option.is_none(friend.lobby.game)
+            && friend.lobby.flow.model.joined_match == 0u64,
+        "preview submitted the invitation without confirmation",
+    )?
+    quick_population(host_player, clk, out, 1u64)?
+    let join = law_invite_input(
+        mut friend.lobby,
+        law_poster_key(b'e'),
+        client_hud.empty_lobby_keys(),
+    )
+    let JoinServerOnBank(code, team) = join else {
+        return Error("confirmation dropped the requested bank")
+    }
+    require(
+        client_hud.invite_input_text(code) == host_player.lobby.flow.model.room_code
+            && team == bank
+            && bank != game_rules.TEAM_NONE_U8,
+        "invite confirmation changed room or bank",
+    )?
+    let _ = stdout.write(out, "preview=Ask for \(label) if open confirmed=\(team)\n")
+    Ok((join, bank))
 }
 
 fn quick_playtest(
@@ -508,8 +672,19 @@ fn quick_playtest(
     rnd: Random,
     tasks: Tasks,
     out: Stdout,
+    invited: bool,
 ) -> Result[(), String] waits {
-    quick_join(mut a, network, clk, rnd, tasks, false)?
+    let start = if invited {
+        let _ = quick_press(mut a.lobby, "Create server")?
+        let action = quick_press(mut a.lobby, "Create")?
+        let CreateServer(_) = action else {
+            return Error("the desktop could not open a Last Call room")
+        }
+        action
+    } else {
+        quick_play_action(mut a.lobby)?
+    }
+    quick_join(mut a, network, clk, rnd, tasks, start, game_rules.TEAM_NONE_U8)?
     quick_wait_for_deploy(mut a.lobby, clk, out)?
     quick_deploy(mut a, clk, out)?
     quick_population(a, clk, out, 1u64)?
@@ -524,19 +699,24 @@ fn quick_playtest(
             }
         }
     }
-    quick_join(mut b, network, clk, rnd, tasks, false)?
+    let (join, bank) = if invited {
+        quick_invite(mut a, mut b, clk, out)?
+    } else {
+        (quick_play_action(mut b.lobby)?, game_rules.TEAM_NONE_U8)
+    }
+    quick_join(mut b, network, clk, rnd, tasks, join, bank)?
     quick_deploy(mut b, clk, out)?
-    let spec = quick_pair(mut a, mut b, clk, out)?
+    let spec = quick_pair(mut a, mut b, clk, out, bank)?
     if let Some(late) = b.lobby.game {
         let left = client_core.last_call_seconds(late.shown.view.vm)
         require(left > 0u32 && left <= 177u32, "late join did not receive the running clock")?
     }
-    let next = quick_round(mut a, mut b, clk, out)?
-    quick_join(mut a, network, clk, rnd, tasks, true)?
-    quick_join(mut b, network, clk, rnd, tasks, true)?
+    let next = quick_round(mut a, mut b, clk, out, bank)?
+    quick_join(mut a, network, clk, rnd, tasks, NextMatch, bank)?
+    quick_join(mut b, network, clk, rnd, tasks, NextMatch, bank)?
     quick_deploy(mut a, clk, out)?
     quick_deploy(mut b, clk, out)?
-    let replay = quick_pair(mut a, mut b, clk, out)?
+    let replay = quick_pair(mut a, mut b, clk, out, bank)?
     require(
         replay == next
             && replay != spec
@@ -587,14 +767,14 @@ fn quick_finish(
     }
 }
 
-@test
-fn law_last_call_quick_play_two_desktops(
+fn two_desktops(
     network: Net,
     clk: Clock,
     rnd: Random,
     tasks: Tasks,
     out: Stdout,
     err: Stderr,
+    invited: bool,
 ) -> Result[(), String] waits {
     let (take running, take address, take stop) = quick_start(network, clk, rnd, tasks, out, err)
     let outcome = if let Ok(
@@ -608,7 +788,7 @@ fn law_last_call_quick_play_two_desktops(
             start_lobby_network(network, clk, rnd, tasks, System, law_script_origin(local.port)),
             "Reed",
         )
-        let played = quick_playtest(mut a, mut b, network, clk, rnd, tasks, out)
+        let played = quick_playtest(mut a, mut b, network, clk, rnd, tasks, out, invited)
         quick_close(take a, clk)
         quick_close(take b, clk)
         take played
@@ -616,6 +796,31 @@ fn law_last_call_quick_play_two_desktops(
         Error("dedicated server did not announce its loopback listener")
     }
     quick_finish(take running, stop, take outcome)
+}
+
+@test
+fn law_last_call_quick_play_two_desktops(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), String] waits {
+    two_desktops(network, clk, rnd, tasks, out, err, false)
+}
+
+@test
+fn law_last_call_invite_and_stay_two_desktops(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), String] waits {
+    quick_clock_between_snapshots()?
+    two_desktops(network, clk, rnd, tasks, out, err, true)
 }
 
 fn law_lobby_options() -> Result[(), String] {
