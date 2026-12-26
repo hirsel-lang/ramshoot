@@ -76,6 +76,16 @@ pub fn replay_present(frame: ReplayEndpoint, slot: u64) -> bool noalloc {
     slot < REPLAY_SLOTS && frame.present[slot / 64u64] & (1u64 << (slot % 64u64)) != 0u64
 }
 
+fn replay_continuous(frame: ReplayEndpoint, slot: u64) -> bool noalloc {
+    frame.continuous[slot / 64u64] & (1u64 << (slot % 64u64)) != 0u64
+}
+
+fn replay_matches(frame: ReplayEndpoint, slot: u64, target: ReplayTarget) -> bool noalloc {
+    replay_present(frame, slot)
+        && frame.entity_id[slot] == target.entity_id
+        && frame.generation[slot] == target.generation
+}
+
 // Populate a fresh endpoint from the filtered presentation, omitting hidden or
 // retired bodies. Use stable slots, not the dense InterpView index. Advance the
 // generation on disconnect, slot reuse or a new BodyWindow, even off camera.
@@ -176,6 +186,10 @@ fn replay_continue(mut prior: ReplayEndpoint, frame: ReplayEndpoint) noalloc {
 // Call only with the session's current epoch after interpolation. The first
 // newest snapshot in each 30 Hz bucket wins. Never backfill missed buckets.
 pub fn replay_record_sample(mut r: Replay, frame: ReplayEndpoint) -> bool noalloc {
+    record_replay_endpoint(mut r, frame, false)
+}
+
+fn record_replay_endpoint(mut r: Replay, frame: ReplayEndpoint, finish: bool) -> bool noalloc {
     if r.tick_hz != 60u32 && r.tick_hz != 120u32 {
         return false
     }
@@ -195,7 +209,9 @@ pub fn replay_record_sample(mut r: Replay, frame: ReplayEndpoint) -> bool noallo
             r.next = 0u64
         } else {
             replay_continue(mut r.live[last], frame)
+            // Keep the actual death snapshot even when its bucket already has an opening pose.
             store = h.sample_tick / stride != prev.sample_tick / stride
+                || (finish && h.sample_tick > prev.sample_tick)
         }
     }
     r.newest_server = h.server_tick
@@ -257,12 +273,62 @@ pub fn replay_freeze_for_death(
         || death_tick - last.server_tick > r.tick_hz / 10u32 {
         return false
     }
-    for i in start .. end {
-        r.frozen[i - start] = r.live[(oldest + i) % REPLAY_ENDPOINTS]
+    freeze_replay_range(mut r, oldest + start, end - start, death_tick, killer)
+    true
+}
+
+fn freeze_replay_range(
+    mut r: Replay,
+    start: u64,
+    count: u64,
+    death_tick: u32,
+    killer: Option[ReplayTarget],
+) noalloc {
+    for i in 0u64 .. count {
+        r.frozen[i] = r.live[(start + i) % REPLAY_ENDPOINTS]
     }
-    r.frozen_count = end - start
+    r.frozen_count = count
     r.death_tick = death_tick
     r.killer = killer
+}
+
+fn replay_gap_ok(a: ReplayHeader, b: ReplayHeader, hz: u32) -> bool noalloc {
+    b.sample_tick - a.sample_tick <= hz / 10u32 && b.server_tick - a.server_tick <= hz / 10u32
+}
+
+fn freeze_last_call_replay(mut r: Replay, death_tick: u32, target: ReplayTarget) -> bool noalloc {
+    replay_cancel(mut r)
+    let slot: u64 = int.widen(target.entity_id)
+    if r.count == 0u64 || slot >= MAX_REMOTE_ENTITIES {
+        return false
+    }
+    let last = r.next + REPLAY_ENDPOINTS - 1u64
+    let finish = view r.live[last % REPLAY_ENDPOINTS]
+    let mut first = finish.header
+    if first.sample_tick != death_tick
+        || first.server_tick != death_tick
+        || first.local_id == target.entity_id
+        || !replay_matches(finish, slot, target) {
+        return false
+    }
+    let mut count = 1u64
+    while count < r.count {
+        let frame = view r.live[(last - count) % REPLAY_ENDPOINTS]
+        let h = frame.header
+        if death_tick - h.sample_tick > 2u32 * r.tick_hz
+            || h.terrain_rev != first.terrain_rev
+            || !replay_gap_ok(h, first, r.tick_hz)
+            || !replay_matches(frame, slot, target)
+            || !replay_continuous(frame, slot) {
+            break
+        }
+        first = h
+        count += 1u64
+    }
+    if death_tick - first.sample_tick < r.tick_hz {
+        return false
+    }
+    freeze_replay_range(mut r, last + 1u64 - count, count, death_tick, Some(target))
     true
 }
 
@@ -323,7 +389,7 @@ fn replay_between(
     out = empty_replay_endpoint(h)
     out.plumes = a.plumes
     for i in 0u64 .. REPLAY_SLOTS {
-        if a.continuous[i / 64u64] & (1u64 << (i % 64u64)) == 0u64 {
+        if !replay_continuous(a, i) {
             continue
         }
         let orientation = if i < MAX_REMOTE_ENTITIES {
@@ -352,9 +418,7 @@ fn replay_view(frame: ReplayEndpoint, killer: Option[ReplayTarget]) -> ReplayMod
         if target.entity_id != frame.header.local_id
             && target.entity_id < server.SERVER_VEHICLE_ENTITY_BASE {
             for i in 0u64 .. MAX_REMOTE_ENTITIES {
-                if replay_present(frame, i)
-                    && frame.entity_id[i] == target.entity_id
-                    && frame.generation[i] == target.generation {
+                if replay_matches(frame, i, target) {
                     return ReconstructedFollow(i)
                 }
             }
@@ -387,8 +451,7 @@ pub fn replay_sample_playback(r: Replay, tick: u32, mut out: ReplayEndpoint) -> 
                 return DeathCard
             }
             let prev = r.frozen[i - 1u64].header
-            if h.sample_tick - prev.sample_tick > r.tick_hz / 10u32
-                || h.server_tick - prev.server_tick > r.tick_hz / 10u32 {
+            if !replay_gap_ok(prev, h, r.tick_hz) {
                 return DeathCard
             }
             replay_between(r.frozen[i - 1u64], r.frozen[i], tick, mut out)

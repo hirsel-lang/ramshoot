@@ -429,6 +429,123 @@ fn law_replay_sparse_history_and_unobserved_death_tick() -> Result[(), String] {
     Ok(())
 }
 
+type ReplayBreak: key =
+    HiddenPose
+    | HiddenBetween
+    | WrongId
+    | ReusedSlot
+    | NewTerrain
+    | SampleGap
+    | ServerGap
+
+fn last_call_replay_span(mut r: Replay, fault: ReplayBreak, back: u32) -> Result[(), String] {
+    let hz = r.tick_hz
+    let stride = hz / 30u32
+    let death = 8u32 * hz
+    let cut = death - back * stride
+    let target = replay_law_target()
+    let mut out = replay_law_frame(0u32)
+    let bounded = bound bytes 0 {
+        r.count = 0u64
+        for n in 0u32 ..= 210u32 {
+            let tick = hz + n * stride
+            let mut frame = replay_law_frame(tick)
+            if tick == death {
+                frame.header.camera = None
+            }
+            if tick <= cut && fault == NewTerrain {
+                frame.header.terrain_rev -= 1u32
+            }
+            if tick <= cut && fault == SampleGap {
+                frame.header.sample_tick -= hz / 10u32
+            }
+            if tick <= cut && fault == ServerGap {
+                frame.header.server_tick -= hz / 10u32
+            }
+            let mut actor = target
+            if tick == cut && fault == WrongId {
+                actor.entity_id += 1u16
+            }
+            if tick == cut && fault == ReusedSlot {
+                actor.generation += 1u16
+            }
+            if tick != cut || fault != HiddenPose {
+                replay_set_pose(
+                    mut frame,
+                    7u64,
+                    actor,
+                    replay_law_pose(int.narrow(tick)),
+                    0u16,
+                    0u16,
+                )
+            }
+            let _ = replay_record_sample(mut r, frame)
+            if tick == cut && fault == HiddenBetween {
+                let _ = replay_record_sample(mut r, replay_law_frame(tick + 1u32))
+            }
+        }
+        let active = freeze_last_call_replay(mut r, death, target)
+        let mut follows = true
+        if active {
+            for tick in r.frozen[0u64].header.sample_tick ..= death {
+                let mode = replay_sample_playback(r, tick, mut out)
+                if !replay_law_follow(mode) || out.x_mm[7u64] != int.narrow(tick) {
+                    follows = false
+                }
+            }
+        }
+        (active, follows)
+    }
+    let Ok((active, follows)) = bounded else {
+        return Error("Last Call replay allocated")
+    }
+    if back <= 30u32 {
+        require(
+            !active
+                && r.frozen_count == 0u64
+                && replay_law_card(
+                    replay_sample_playback(r, death, mut out),
+                ), "Last Call played a broken or short finish at \(hz) Hz, \(back) frames before death",
+        )
+    } else {
+        let start = death - order.min(back - 1u32, 60u32) * stride
+        require(
+            active
+                && follows
+                && r.frozen[0u64].header.sample_tick == start
+                && out.header.sample_tick == death
+                && out.header.server_tick == death
+                && replay_law_card(
+                    replay_sample_playback(r, death + 1u32, mut out),
+                ), "Last Call lost the continuous final follow at \(hz) Hz, \(back) frames before death",
+        )
+    }
+}
+
+@test
+fn law_last_call_replay_continuous_finish() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut r = new_replay(hz)
+        for fault in [
+            HiddenPose,
+            HiddenBetween,
+            WrongId,
+            ReusedSlot,
+            NewTerrain,
+            SampleGap,
+            ServerGap,
+        ] {
+            for back in [0u32, 1u32, 23u32, 30u32, 31u32, 46u32, 75u32] {
+                if back == 0u32 && (fault == NewTerrain || fault == HiddenBetween) {
+                    continue
+                }
+                last_call_replay_span(mut r, fault, back)?
+            }
+        }
+    }
+    Ok(())
+}
+
 fn bell_law_ring() -> netcode.types.ControlEvent {
     let mut m = game_rules.new_conquest_match(LAW_SEED, 60u32, 0u32, 0u32)
     m
@@ -653,26 +770,30 @@ fn law_last_call_live_clock_and_ringer() -> Result[(), String] {
     Ok(())
 }
 
+type ReplayRoute: key = ReplayOff | DirectCard | SkipReplay | DeployAtDeath | RespawnDuringReplay
+
 // Feed the same real transport snapshots through capture, skip and replay-off sessions.
 fn replay_transport_law(
-    enabled: bool,
+    spec: game_rules.MatchSpec,
+    hz: u32,
+    death: u32,
     killer: u16,
-    deploy: bool,
+    route: ReplayRoute,
 ) -> Result[(Inline[u8, 32], u32, i32, u32), String] {
     let admission = SessionAdmission(
         match_epoch: 14143u64,
-        tick_hz: 60u32,
+        tick_hz: hz,
         life_sequence: 1u32,
         client_id: 0u16,
         conn_id: 42u16,
         server_tick: 0u32,
-        spec: game_rules.default_match_spec(LAW_SEED),
+        spec: spec,
         team: game_rules.TEAM_A_U8,
         class_id: game_rules.CLASS_ASSAULT,
     )
     let mut s = new_session_core(admission, 0u64)?
     let mut revisions = published_revisions_core(s)
-    let cfg = server.ramshoot_net_config(60u32)
+    let cfg = server.ramshoot_net_config(hz)
     let slice = netcode.types.ViewerSlice(start: 0u64, end: 1u64)
     let mut srv = result.unwrap(netcode.transport.new_net_server(cfg, slice, 0u64, 0u64))
     netcode.transport.activate_peer(mut srv, 0u16, 42u16, Addr(ip: net.LOCALHOST_V4, port: 0u16))
@@ -689,8 +810,9 @@ fn replay_transport_law(
     let mut trailer: Bytes = list.with_capacity(64u64)
     append_local_snapshot_trailer(mut trailer, 1u32, game_rules.WPN_ASSAULT_RIFLE)
     let mut first_x = 0i32
-    for tick in 1u32 ..= 12u32 {
-        let now = (int.widen(tick) : u64) * 16666667u64
+    let end = death + 4u32
+    for tick in 1u32 ..= end {
+        let now = (int.widen(tick) : u64) * (s.clock_est.tick_dt_ns + 1u64)
         let _ = session_core_step_input(mut s, now, walk_cmd(tick))?
         srv.server_tick = tick
         netcode.baseline.begin_world_tick(mut srv.world_ring, tick)
@@ -708,7 +830,7 @@ fn replay_transport_law(
         )
         netcode.baseline.set_world_entity(mut srv.world_ring, tick, 1u16, remote)
         srv.peers[0u64].ch0_count = 0u8
-        if tick == 4u32 || tick == 8u32 {
+        if tick == 4u32 || tick == death {
             srv.peers[0u64].ch0_queue[0u64] = netcode.types.ControlEvent(
                 seq: if tick == 4u32 {
                     1u16
@@ -728,9 +850,14 @@ fn replay_transport_law(
             )
             srv.peers[0u64].ch0_count = 1u8
         }
-        let life = if tick < 4u32 {
+        let respawned = route == RespawnDuringReplay && tick >= death + 2u32
+        if respawned && tick == death + 2u32 {
+            list.clear(mut trailer)
+            append_local_snapshot_trailer(mut trailer, 2u32, game_rules.WPN_ASSAULT_RIFLE)
+        }
+        let life = if tick < 4u32 || respawned {
             game_rules.LIFE_ALIVE
-        } else if tick < 8u32 {
+        } else if tick < death {
             game_rules.LIFE_DOWNED
         } else {
             game_rules.LIFE_DEAD
@@ -773,7 +900,7 @@ fn replay_transport_law(
             session_core_ingest_packet(mut s, netcode.types.PKT_SNAPSHOT, seq, plain, now)?,
             "replay snapshot not ingested",
         )?
-        if deploy && tick == 8u32 {
+        if route == DeployAtDeath && tick == death {
             let _ = session_core_prepare_loadout(
                 mut s,
                 server.LoadoutRequest(
@@ -786,15 +913,18 @@ fn replay_transport_law(
                 ),
             )?
         }
-        if !enabled {
+        if route == ReplayOff {
             s.replay.pending = false
         }
         session_core_render(mut s, now)
         let count = s.replay.history.count
         session_core_render(mut s, now + 1000u64)
         require(count == s.replay.history.count, "recorded a second frame without a snapshot")?
-        if tick == 10u32 {
-            session_skip_replay(mut s, 8u32)
+        if tick == death + 1u32 {
+            session_skip_replay(mut s, death - 1u32)
+        }
+        if tick == death + 2u32 && !respawned {
+            session_skip_replay(mut s, death)
         }
         let picture = publish_client_view_core(
             mut s,
@@ -802,7 +932,8 @@ fn replay_transport_law(
             mut revisions,
             now + 1000u64,
         )
-        if enabled && !deploy && killer == 1u16 && (tick == 8u32 || tick == 9u32) {
+        if (route == SkipReplay || route == RespawnDuringReplay)
+            && (tick == death || tick == death + 1u32) {
             let Some(camera) = picture.vm.replay else {
                 return Error("final death did not start replay")
             }
@@ -811,7 +942,8 @@ fn replay_transport_law(
             }
             require(
                 camera.follow
-                    && camera.death_tick == 8u32
+                    && camera.death_tick == death
+                    && camera.pose.x_mm == frame.x_mm[1u64]
                     && picture.vm.death.server_tick == 4u32
                     && replay_present(frame, 1u64)
                     && frame.header.sample_tick < tick
@@ -819,7 +951,7 @@ fn replay_transport_law(
                     && picture.vm.life_state == game_rules.LIFE_DEAD,
                 "playback used the down tick or blocked live ACKs",
             )?
-            if tick == 8u32 {
+            if tick == death {
                 first_x = frame.x_mm[1u64]
             }
             require(
@@ -844,15 +976,20 @@ fn replay_transport_law(
                     && s.replay.history.frozen_count == 0u64,
                 "down, hidden killer or skip retained a replay",
             )?
-            if tick >= 8u32 {
+            if respawned {
+                require(
+                    picture.vm.life_state == game_rules.LIFE_ALIVE && !picture.vm.death.active,
+                    "respawn retained the death view",
+                )?
+            } else if tick >= death {
                 require(picture.vm.death.active, "death card lost")?
             }
         }
     }
     require(
-        s.stats.snapshots == 12u64
+        s.stats.snapshots == int.widen(end)
             && s.stats.bound_refusals == 0u64
-            && s.net.input_ring.last_acked_tick == 12u32,
+            && s.net.input_ring.last_acked_tick == end,
         "replay stalled a live session",
     )?
     Ok((
@@ -865,9 +1002,23 @@ fn replay_transport_law(
 
 @test
 fn law_live_replay_death_skip_and_hidden_killer() -> Result[(), String] {
-    let off = replay_transport_law(false, 1u16, false)?
-    let skipped = replay_transport_law(true, 1u16, false)?
-    let _ = replay_transport_law(true, 2u16, false)?
-    let _ = replay_transport_law(true, 1u16, true)?
+    let spec = game_rules.default_match_spec(LAW_SEED)
+    let off = replay_transport_law(spec, 60u32, 8u32, 1u16, ReplayOff)?
+    let skipped = replay_transport_law(spec, 60u32, 8u32, 1u16, SkipReplay)?
+    let _ = replay_transport_law(spec, 60u32, 8u32, 2u16, DirectCard)?
+    let _ = replay_transport_law(spec, 60u32, 8u32, 1u16, DeployAtDeath)?
     require(off == skipped, "skip changed the live world, ACK, tickets or score")
+}
+
+@test
+fn law_last_call_live_replay_card_skip_and_respawn() -> Result[(), String] {
+    let spec = game_rules.last_call_spec(LAW_SEED)
+    for hz in [60u32, 120u32] {
+        let stride = hz / 30u32
+        let _ = replay_transport_law(spec, hz, 22u32 * stride + 1u32, 1u16, DirectCard)?
+        let death = 45u32 * stride + 1u32
+        let _ = replay_transport_law(spec, hz, death, 1u16, SkipReplay)?
+        let _ = replay_transport_law(spec, hz, death, 1u16, RespawnDuringReplay)?
+    }
+    Ok(())
 }
