@@ -3958,3 +3958,201 @@ fn law_downed_hitbox_matches_downed_pose() -> Result[(), String] {
     }
     Ok(())
 }
+
+// Read the striking point and sight clearance from the indexed triangles that reach the GPU.
+fn law_pick_tip(
+    catalog: RigCatalog,
+    model: RigModel,
+    frame: RigFrame,
+) -> Result[math3d.Vec3, String] {
+    let actor = option.unwrap(unpack_actor_instance(rig_instance_bytes(frame), 0u64))
+    let vertices = rig_vertex_bytes(catalog)
+    let indices = rig_index_bytes(catalog)
+    let pose = rig_pose_bytes(frame)
+    let mut tip = math3d.vec3.zero()
+    let mut left = 0.0f32
+    let mut right = 0.0f32
+    for tri in 0u64 .. (int.widen(model.index_count) : u64) / 3u64 {
+        let start = (int.widen(model.first_index) : u64) + tri * 3u64
+        let mut beside = true
+        let mut below = true
+        for corner in 0u64 .. 3u64 {
+            let v = law_rig_vertex(vertices, law_rig_index(indices, start + corner))
+            let joint: u64 = int.widen(v.tag & 255u32)
+            let rows = read_pose_joint(pose, joint * POSE_JOINT_BYTES)
+            let p = law_pose_point(actor.root, law_pose_point(rows, v.pos))
+            if !rig_vec_finite(p) || float.ge(p.z, -HELD_NEAR_PLANE_M) {
+                return Error("pick, glove or sleeve crossed the held near plane")
+            }
+            beside = beside && float.gt(p.x, -0.035f32 * p.z)
+            below = below && float.lt(p.y, 0.035f32 * p.z)
+            if joint == 0u64 {
+                if float.lt(v.pos.x, left) {
+                    left = v.pos.x
+                    tip = p
+                }
+                right = std.float.max_f32(right, v.pos.x)
+                if float.gt(v.pos.y, 0.25f32) && float.gt(p.x, -1.71f32 * p.z) {
+                    return Error("pick head left the 16:9 held view")
+                }
+            }
+        }
+        if !beside && !below {
+            return Error("pick triangle entered the reticle")
+        }
+    }
+    require(
+        float.lt(left, -0.20f32) && float.gt(right, 0.14f32),
+        "shortened point or missing chisel",
+    )?
+    Ok(tip)
+}
+
+@test
+fn law_pick_tap_and_dig_plant_clear_of_the_sight_and_loop() -> Result[(), String] {
+    let catalog = law_rig_catalog()?
+    let model = option.unwrap(rig_model(catalog, RIG_PICK))
+    let mut batch = new_rig_anim_batch()
+    let mut frame = new_rig_frame()
+    let mut tap_height = 0.0f32
+    for heavy in [false, true] {
+        let mut tips = [math3d.vec3.zero(); 101]
+        let mut peak = 0.0f32
+        for step in 0u64 .. 101u64 {
+            let phase = (float.from_int(step) : f32) / 100.0f32
+            let held = pick_pose(phase, heavy, HELD_HIP_FOV_Y_DEG)
+            require(
+                !held.firearm_shot && anim_law_rigid(held.pose.root),
+                "nonrigid or firing pick",
+            )?
+            anim_law_pack_held(mut frame, mut batch, catalog, held)?
+            tips[step] = law_pick_tip(catalog, model, frame)?
+            peak = std.float.max_f32(peak, tips[step].y)
+            if step > 0u64 {
+                require(
+                    float.lt(anim_law_offset(tips[step], tips[step - 1u64]), 0.025f32),
+                    "jump in pick arc",
+                )?
+            }
+            for hand in [9u64, 11u64] {
+                let grip = read_pose_joint(rig_pose_bytes(frame), hand * POSE_JOINT_BYTES)
+                require(
+                    float.lt(float.abs(grip.rows[3]) + float.abs(grip.rows[11]), 0.01f32)
+                        && float.gt(grip.rows[7], -0.05f32)
+                        && float.lt(grip.rows[7], 0.18f32),
+                    "glove lost the haft",
+                )?
+            }
+        }
+        require(
+            float.gt(tips[10].y, tips[0].y + 0.035f32)
+                && float.lt(tips[62].z, tips[0].z - 0.14f32)
+                && float.lt(tips[62].y, tips[60].y - 0.01f32)
+                && float.lt(anim_law_offset(tips[62], tips[67]), 0.0001f32)
+                && float.gt(tips[79].z, tips[62].z + 0.075f32)
+                && float.lt(anim_law_offset(tips[0], tips[100]), 0.0001f32),
+            "stroke must lift, drive, plant, recoil and meet the next stroke",
+        )?
+        if heavy {
+            require(
+                float.gt(peak, tap_height + 0.065f32),
+                "full swing needs more windup than a tap",
+            )?
+        } else {
+            tap_height = peak
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_pick_replaces_only_the_visible_viewmodel_and_restores_the_weapon() -> Result[(), String] {
+    let pool = new_chunk_page_pool(2u32, 1u64)
+    let iv = client_core.new_interp_view()
+    let cam = CameraParams(
+        pos_m: point(64.0, 8.0, 40.0),
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        fov_y_deg: 70.0,
+        aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1,
+        z_far: 512.0,
+        cull_widen_rad: 0.08,
+    )
+    let mut sb = new_scene_buffers()
+    let mut fe = new_frame_encoder(default_resource_ids())
+    for class_id in [
+        game_rules.CLASS_ASSAULT,
+        game_rules.CLASS_MEDIC,
+        game_rules.CLASS_ENGINEER,
+        game_rules.CLASS_RECON,
+    ] {
+        let mut row = client_core
+            .weapon_predictor_row(client_core.new_weapon_predictor(class_id, 60u32))
+        let gun = rig_held_optic_model(
+            client_core.weapon_row_active_id(row),
+            game_rules.row_active_optic(row),
+        )
+        for step in 0u64 .. 6u64 {
+            fe.draw_viewmodel = step != 3u64
+            fe.scene_time += 0.016f32
+            row.ads_blend = if step == 1u64 || step == 2u64 {
+                1.0f32
+            } else {
+                0.0f32
+            }
+            let active = step >= 2u64 && step <= 4u64
+            let action = if active {
+                Some(0.62f32)
+            } else {
+                None
+            }
+            let proof = bound bytes 0 {
+                set_pick_pose(mut sb, action, step == 2u64)
+                prepare_scene(mut fe, pool, mut sb, cam, iv, row)
+            }
+            let Ok(Ok(())) = proof else {
+                return Error("pick transition allocated or failed to pack")
+            }
+            if active {
+                let (yaw, pitch) = held_scope_sway_rad(sb.held)
+                require(
+                    option.is_none(held_muzzle_view(sb))
+                        && float.eq(yaw, 0.0f32)
+                        && float.eq(pitch, 0.0f32),
+                    "muzzle or scope sway survived the pick",
+                )?
+                if fe.draw_viewmodel {
+                    require(
+                        sb.viewmodel_count == 1u32 && sb.batch.held_mesh == Some(RIG_PICK),
+                        "pick must own the visible held pass",
+                    )?
+                    let actor = option
+                        .unwrap(unpack_actor_instance(rig_instance_bytes(sb.rig), 0u64))
+                    let proj = held_projection(fe.held_fov_y_deg, cam.aspect, cam.z_far)
+                    let p = math3d.mat4.project_point(
+                        proj,
+                        law_pose_point(actor.root, point(0.0, 0.345, 0.0)),
+                    )
+                    require(
+                        float.gt(p.x, 0.12f32)
+                            && float.lt(p.x, 0.22f32)
+                            && float.eq(actor.aux3, 0.0f32),
+                        "pick inherited weapon zoom or flash",
+                    )?
+                } else {
+                    require(
+                        sb.viewmodel_count == 0u32 && option.is_none(sb.batch.held_mesh),
+                        "pick leaked into a hidden view",
+                    )?
+                }
+            } else if step != 1u64 {
+                require(
+                    sb.batch.held_mesh == gun && option.is_some(held_muzzle_view(sb)),
+                    "active weapon did not return on the clearing frame",
+                )?
+            }
+        }
+    }
+    Ok(())
+}
