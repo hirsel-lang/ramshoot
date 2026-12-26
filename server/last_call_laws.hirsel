@@ -113,7 +113,7 @@ fn bell_benchmark_opening(cfg: MatchServerConfig, out: Stdout) -> Result[(), Str
     let mate = core.srv.peer_chars[248].position
     let hz = cfg.tick_hz
     let _ = stdout.write(
-        out, "HQ hz=\(hz) Quay=(\(start.x),\(start.y),\(start.z)) Bot_6=(\(mate.x),\(mate.y),\(mate.z))\n",
+        out, "HQ hz=\(hz) Quay=(\(start.x),\(start.y),\(start.z)) mate=(\(mate.x),\(mate.y),\(mate.z))\n",
     )
     bell_lineup(core.srv)?
     let mut gap = 128.0f32
@@ -220,11 +220,11 @@ type BellFrame {
     vote: Option[game_rules.VoteState],
 }
 
-fn bell_frame(
+fn bell_receive(
     srv: MatchServer,
     out: CoreTickOutput,
     mut client: netcode.transport.NetClient,
-) -> BellFrame {
+) -> WaveSuffix {
     let peer = srv.peers[int.widen(client.client_id)].peer_addr
     for packet in out.packets {
         if packet.to != peer {
@@ -257,26 +257,112 @@ fn bell_frame(
             no_reconcile,
         ))
         assert(snap.server_tick == srv.server_tick)
-        let mut sync: Option[netcode.types.ControlEvent] = None
-        let mut ring: Option[netcode.types.ControlEvent] = None
-        let mut rescue: Option[netcode.types.ControlEvent] = None
-        while let Some(ev) = netcode.transport.client_next_control_event(mut client) {
-            if ev.kind == CH0_EV_CONQUEST_SYNC {
-                assert(
-                    ev.flags & 7u8 == game_rules.LAST_CALL_FLAG && ev.param_b == snap.server_tick,
-                )
-                assert(option.is_none(sync))
-                sync = Some(ev)
-            } else if ev.kind == CH0_EV_FLAG_CAPTURED {
-                assert(option.is_none(ring))
-                ring = Some(ev)
-            } else if ev.kind == CH0_EV_REVIVE {
-                rescue = Some(ev)
-            }
-        }
-        return BellFrame(sync: option.unwrap(sync), ring, rescue, vote: wave.vote)
+        return wave
     }
     fail("no bridge snapshot")
+}
+
+fn bell_frame(
+    srv: MatchServer,
+    out: CoreTickOutput,
+    mut client: netcode.transport.NetClient,
+) -> BellFrame {
+    let wave = bell_receive(srv, out, mut client)
+    let mut sync: Option[netcode.types.ControlEvent] = None
+    let mut ring: Option[netcode.types.ControlEvent] = None
+    let mut rescue: Option[netcode.types.ControlEvent] = None
+    while let Some(ev) = netcode.transport.client_next_control_event(mut client) {
+        if ev.kind == CH0_EV_CONQUEST_SYNC {
+            assert(ev.flags & 7u8 == game_rules.LAST_CALL_FLAG && ev.param_b == srv.server_tick)
+            assert(option.is_none(sync))
+            sync = Some(ev)
+        } else if ev.kind == CH0_EV_FLAG_CAPTURED {
+            assert(option.is_none(ring))
+            ring = Some(ev)
+        } else if ev.kind == CH0_EV_REVIVE {
+            rescue = Some(ev)
+        }
+    }
+    BellFrame(sync: option.unwrap(sync), ring, rescue, vote: wave.vote)
+}
+
+fn check_pack_names(srv: MatchServer, names: Inline[PackedName, 254]) -> Result[(), String] {
+    let mut seen = [false; 100]
+    for rank in 0u64 .. 12u64 {
+        let pid = SERVER_MAX_PLAYERS - 1u64 - rank
+        let number = game_rules.backplate_number(int.narrow(pid))
+        let index: u64 = int.widen(number)
+        require(index == 56u64 - rank && !seen[index], "wrong or repeated pack at \(pid)")?
+        seen[index] = true
+        let expected = if srv.peers[pid].active {
+            "Quay"
+        } else {
+            assert(option.is_some(srv.bots[pid]))
+            "Bot_\(number)"
+        }
+        let mut text: Bytes = list.new()
+        push_player_name(mut text, names[pid])
+        require(text == string.as_bytes(expected), "expected \(expected) at \(pid)")?
+    }
+    Ok(())
+}
+
+@test
+fn law_last_call_pack_names() -> Result[(), String] {
+    let cap = fleet_control.LAST_CALL_PLAYERS
+    let mut cfg = default_test_server_cfg(14279u64, 77u64, false)
+    let mut classic = match_core_open(cfg, 0u64)
+    assert(match_core_fill_bots(mut classic, cap))
+    for i in 1u64 ..= 12u64 {
+        let mut text: Bytes = list.new()
+        push_player_name(mut text, classic.srv.peer_name[SERVER_MAX_PLAYERS - i])
+        assert(text == string.as_bytes("Bot_\(i)"))
+    }
+    cfg.spec = game_rules.last_call_spec(cfg.spec.seed)
+    let mut core = match_core_open(cfg, 0u64)
+    assert(result.is_ok(enable_seats(mut core.srv, SeatPolicy(humans: cap, fill: cap))))
+    assert(match_core_fill_bots(mut core, cap))
+    check_pack_names(core.srv, core.srv.peer_name)?
+    for team in [game_rules.TEAM_B_U8, game_rules.TEAM_A_U8] {
+        let join = match_core_admit_local(
+            mut core,
+            net.localhost(41722u16),
+            int.widen(team),
+            team,
+            game_rules.CLASS_ASSAULT,
+            "Quay",
+            0u64,
+        )
+        assert(join.accepted && join.team == team && core.srv.bot_count == cap - 1u16)
+        let mut client = netcode.transport.new_net_client(
+            ramshoot_net_config(cfg.tick_hz),
+            join.client_id,
+            join.conn_id,
+        )
+        let mut names = [NO_NAME; 254]
+        for _ in 0u32 .. cfg.tick_hz {
+            let out = bell_step(mut core)
+            let _ = bell_receive(core.srv, out, mut client)
+            while let Some(ev) = netcode.transport.client_next_control_event(mut client) {
+                if ev.kind == CH0_EV_PLAYER_NAME {
+                    let (id, name) = decode_player_name(ev)
+                    names[int.widen(id)] = name
+                }
+            }
+        }
+        check_pack_names(core.srv, names)?
+        for pid in 242u64 .. SERVER_MAX_PLAYERS {
+            if option.is_some(core.srv.bots[pid]) {
+                require(client.baselines.entities[pid].in_scope, "missing bot entity \(pid)")?
+            }
+        }
+        let slot: u64 = int.widen(join.client_id)
+        assert(release_peer_state(mut core.srv, slot))
+        assert(player_name_symbol(core.srv.peer_name[slot], 0u64) == 0u8)
+        assert(match_core_fill_bots(mut core, cap))
+        check_pack_names(core.srv, core.srv.peer_name)?
+    }
+    Ok(())
 }
 
 // Follow the gaps between the warehouses and freight, then take the central ramp on foot.
