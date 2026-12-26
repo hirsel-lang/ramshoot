@@ -180,11 +180,11 @@ run_member_laws() {
     local expected_json
     expected_json=$(printf '%s\n' "${selected_defs[@]}" | jq -R . | jq -s .)
 
-    # Desktop laws run their own concurrent UDP sessions against real 120 Hz
-    # deadlines. Keep other tests (especially software Vulkan) off that runner
-    # during each measurement. The server, client and relay still run together.
+    # Both desktop pacing and the 254-socket soak run concurrent UDP workers
+    # against real 120 Hz deadlines. Isolate them from other tests on that
+    # runner, including software Vulkan and the full bot matches.
     local jobs=$JOBS
-    if [[ $member == client_app ]]; then
+    if [[ $member == client_app || $require_soak == true ]]; then
         jobs=1
     fi
     local start_ts elapsed

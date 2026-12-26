@@ -342,16 +342,20 @@ qualify() {
 calls() { paste -sd' ' "$work/q-$1/calls"; }
 
 workspace='{"v":2,"exit":0,"result":{"root":"pkg_v1.Workspace","value":{"root_package":{"case":"None"},"members":["client_audio","client_app"]}}}'
-pacing_workspace=$(jq '.result.value.members = ["client_app","client_core"]' <<< "$workspace")
+pacing_workspace=$(jq '.result.value.members = ["client_app","server","client_core"]' <<< "$workspace")
+soak=ramshoot.ai/server@0/server/law_3_254_bot_loopback_udp_soak
+sample=ramshoot.ai/client_core@0/client_core/law_a
 if qualify pacing config "$pacing_workspace" 0 \
     list "${listed//client_core/client_app}" 0 run "${passed//client_core/client_app}" 0 \
+    list "${listed/$sample/$soak}" 0 run "${passed/$sample/$soak}" 0 \
     list "$listed" 0 run "$passed" 0 &&
-   [[ $(calls pacing) == 'config list run list run' ]] &&
+   [[ $(calls pacing) == 'config list run list run list run' ]] &&
    grep -q '^test --member client_app .* --release --fail-fast -j 1 ' "$work/q-pacing/calls.argv" &&
+   grep -q '^test --member server .* --release --fail-fast -j 1 ' "$work/q-pacing/calls.argv" &&
    grep -q '^test --member client_core .* --release --fail-fast -j 4 ' "$work/q-pacing/calls.argv"; then
-    pass 'desktop timing laws run alone and the next member retains its parallelism'
+    pass 'desktop pacing and the UDP soak run alone and the next member retains its parallelism'
 else
-    fail 'desktop timing laws run alone and the next member retains its parallelism'
+    fail 'desktop pacing and the UDP soak run alone and the next member retains its parallelism'
     cat "$work/q-pacing/calls.argv" >&2
 fi
 if qualify discovery config "$workspace" 0 \
