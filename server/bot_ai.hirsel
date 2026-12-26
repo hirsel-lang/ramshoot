@@ -1156,6 +1156,22 @@ fn bot_reach(
     }
 }
 
+fn bot_heli_target(
+    sector: Option[(u64, math3d.Quat)],
+    eye: math3d.Vec3,
+    target: math3d.Vec3,
+) -> bool noalloc {
+    let Some((seat, rot)) = sector else {
+        return true
+    }
+    let dir = math3d.vec3.normalize(math3d.vec3.sub(target, eye))
+    if seat == 0u64 {
+        float.gt(math3d.vec3.dot(vehicles.seat_fire_axis(Heli, seat, rot), dir), 0.96f32)
+    } else {
+        vehicles.seat_aim_in_arc(Heli, seat, rot, dir)
+    }
+}
+
 // Choose and confirm a target: view cone and range, line of sight against the carved world
 // (bounded per tick), last-known position memory, and reactions to hits and nearby gunfire. A
 // soldier on foot takes on crewed vehicles only with an RPG in hand (`bot_reach`).
@@ -1166,6 +1182,19 @@ fn bot_perceive(
     eye: math3d.Vec3,
     range: f32,
     crew: bool,
+    mut los: u32,
+) {
+    bot_perceive_sector(srv, pid, mut bot, eye, range, crew, None, mut los)
+}
+
+fn bot_perceive_sector(
+    srv: MatchServer,
+    pid: u64,
+    mut bot: MatchBot,
+    eye: math3d.Vec3,
+    range: f32,
+    crew: bool,
+    sector: Option[(u64, math3d.Quat)],
     mut los: u32,
 ) {
     let tick = srv.server_tick
@@ -1190,7 +1219,9 @@ fn bot_perceive(
     if bot.target != BOT_NO_TARGET {
         let t: u64 = int.widen(bot.target)
         let reach = bot_reach(srv, t, eye, range, armor_reach, crew)
-        if !bot_enemy(srv, pid, t) || float.le(reach, 0.0f32) {
+        if !bot_enemy(srv, pid, t)
+            || float.le(reach, 0.0f32)
+            || (option.is_some(sector) && !bot_heli_target(sector, eye, bot_target_point(srv, t))) {
             bot.target = BOT_NO_TARGET
         } else if los > 0u32 {
             los -= 1u32
@@ -1228,7 +1259,11 @@ fn bot_perceive(
         let dx = at.x - eye.x
         let dz = at.z - eye.z
         let d2 = dx * dx + dz * dz
-        if float.ge(d2, far * far) {
+        if float.ge(d2, far * far)
+            || (
+                option.is_some(sector)
+                    && !bot_heli_target(sector, eye, bot_target_point(srv, other))
+            ) {
             continue
         }
         // Gunfire within earshot draws attention even from behind.
@@ -3280,7 +3315,10 @@ fn bot_crew_tick(
 ) -> netcode.types.InputCmd {
     match srv.battlefield.slots[slot].kind {
         Heli => if seat == 0u64 {
-            bot_fly(srv, pid, mut bot, slot, think)
+            let mut flight = bot_fly(srv, pid, mut bot, slot, think)
+            let gun = bot_passenger(srv, pid, mut bot, slot, seat, think, mut los)
+            flight.buttons |= gun.buttons
+            flight
         } else if vehicles.passenger_fires(Heli, seat) {
             bot_passenger(srv, pid, mut bot, slot, seat, think, mut los)
         } else {
@@ -3303,8 +3341,6 @@ fn bot_crew_tick(
     }
 }
 
-// A jeep or heli passenger looks out from the seat, turns to an enemy inside the seat's arc and
-// fires the soldier's own rifle or sidearm at him; with none there it faces the way the hull points.
 fn bot_passenger(
     srv: MatchServer,
     pid: u64,
@@ -3317,28 +3353,51 @@ fn bot_passenger(
     let tick = srv.server_tick
     let hz = srv.tick_hz
     let eye = vehicles.seat_eye_m(srv.battlefield, slot, seat)
+    let kind = srv.battlefield.slots[slot].kind
+    let rot = vehicles.vehicle_transform_phys(srv.battlefield, slot).q
+    let axis = vehicles.seat_fire_axis(kind, seat, rot)
+    let pilot = kind == Heli && seat == 0u64
+    let sector = if kind == Heli {
+        Some((seat, rot))
+    } else {
+        None
+    }
     if think {
-        bot_perceive(srv, pid, mut bot, eye, BOT_VIEW_RANGE_M, false, mut los)
+        bot_perceive_sector(srv, pid, mut bot, eye, BOT_VIEW_RANGE_M, false, sector, mut los)
     }
     let row = option.unwrap(columns.get(srv.rules.weapons, pid))
     let weapon = weapon_for_command(row, row.active_slot)
     let visible = bot.target != BOT_NO_TARGET
         && tick - bot.target_seen_tick <= bot_ticks(hz, 0.3f32)
-    let mut want_yaw = bot_yaw_to(vehicles.vehicle_forward(srv.battlefield, slot))
-    let mut want_pitch = 0.0f32
+    let mut want_yaw = bot_yaw_to(axis)
+    let mut want_pitch = bot_pitch_to(axis)
     let mut sight = eye
     let mut in_arc = false
     if visible {
         sight = bot_shot_point(srv, eye, int.widen(bot.target), weapon)
+        if kind == Heli {
+            let time = math3d.vec3.length(math3d.vec3.sub(sight, eye))
+                / physics.math.max_f32(1.0f32, game_rules.weapon_spec(weapon).muzzle_velocity_mps)
+            let drift = math3d.vec3.scale(
+                vehicles.vehicle_velocity_mps(srv.battlefield, slot),
+                time,
+            )
+            sight = math3d.vec3.sub(sight, drift)
+        }
         let d = physics.math.v3_sub(sight, eye)
-        in_arc = vehicles.passenger_aim_in_arc(srv.battlefield, slot, bot_yaw_to(d))
-        if in_arc {
+        in_arc = vehicles.seat_aim_in_arc(kind, seat, rot, math3d.vec3.normalize(d))
+        if in_arc && !pilot {
             bot_track_error(srv, pid, mut bot, think)
             want_yaw = bot_yaw_to(d) + bot.err_yaw
             want_pitch = bot_pitch_to(d) + bot.err_pitch
         }
     }
-    bot_turn(mut bot, want_yaw, want_pitch, hz)
+    if pilot {
+        bot.yaw = want_yaw
+        bot.pitch = want_pitch
+    } else {
+        bot_turn(mut bot, want_yaw, want_pitch, hz)
+    }
     let mut cmd = bot_command(bot)
     let busy = row.reload_ticks_remaining > 0u16 || row.switch_cooldown_ticks > 0u16
     if game_rules.active_weapon_mag(srv.rules.weapons, pid) == 0u16 {
@@ -3347,7 +3406,11 @@ fn bot_passenger(
         }
         return cmd
     }
-    if !in_arc || busy || tick < bot.react_tick || row.fire_cooldown_ticks != 0u16 {
+    if !in_arc
+        || busy
+        || tick < bot.react_tick
+        || row.fire_cooldown_ticks != 0u16
+        || !seat_look_allowed(kind, seat, rot, cmd.yaw_q16, cmd.pitch_q16) {
         return cmd
     }
     let d = physics.math.v3_sub(sight, eye)

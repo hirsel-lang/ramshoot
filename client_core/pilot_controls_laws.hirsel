@@ -672,3 +672,589 @@ fn law_pilot_cyclic_flies_alike_at_every_frame_rate() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+fn law_heli_fire_reaches_enemy_and_both_clients() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        for seat in [1u8, 2u8, 0u8, 3u8] {
+            heli_fire_exchange(hz, seat)?
+        }
+    }
+    Ok(())
+}
+
+fn heli_sight(mut s: SessionCore, input: ControlState, now: u64) -> Result[(), String] {
+    let mut revisions = published_revisions_core(s)
+    let picture = publish_client_view_core(mut s, new_view_camera(), mut revisions, now)
+    let mut shown = new_shown_match(take picture)
+    let own = shown.view.own
+    let seat: u64 = int.widen(own.seat_idx)
+    let index: u64 = int.widen(own.vehicle_id - server.SERVER_VEHICLE_ENTITY_BASE)
+    let hull = shown.view.iv.vehicles[index]
+    let center = math3d.vec3.new(hull.x, hull.y, hull.z)
+    let eye = vehicles.seat_eye_world_m(Heli, seat, center, hull.rotation)
+    let mut controls = input
+    controls.seat_look.chase = false
+    let (camera, _, _) = seat_view(mut shown, controls.seat_look, center, 0.0f32, 0.0f32, now)
+    require(float.lt(dist3(camera, eye), 0.001f32), "first person must sit at the muzzle eye")?
+    let Some(mark) = chase_aim_mark(shown, controls) else {
+        return Error("the first-person helicopter sight is missing")
+    }
+    let direction = math3d.vec3.normalize(math3d.vec3.sub(mark, eye))
+    let expected = math3d
+        .vec3
+        .normalize(math3d.vec3.add(
+        math3d.vec3.scale(
+            vehicles.seat_fire_axis(Heli, seat, hull.rotation),
+            game_rules.weapon_spec(game_rules.WPN_ASSAULT_RIFLE).muzzle_velocity_mps,
+        ),
+        hull.velocity_mps,
+    ))
+    require(
+        float.lt(dist3(direction, expected), 0.015f32),
+        "the sight must follow the banked seat and carry hull velocity",
+    )?
+    controls.seat_look.chase = true
+    let Some(chase) = chase_aim_mark(shown, controls) else {
+        return Error("the chase helicopter sight is missing")
+    }
+    require(float.lt(dist3(chase, mark), 0.001f32), "camera toggle changed the line of fire")?
+    controls.look.yaw = (controls.look.yaw + 32768i64) & 65535i64
+    controls.look.pitch = -controls.look.pitch
+    if seat == 0u64 {
+        let Some(fixed) = chase_aim_mark(shown, controls) else {
+            return Error("free look hid the pilot's aim point")
+        }
+        require(float.lt(dist3(fixed, mark), 0.001f32), "free look steered the nose gun")?
+    } else {
+        require(
+            option.is_none(chase_aim_mark(shown, controls)),
+            "the sight aimed through the cabin",
+        )?
+    }
+    Ok(())
+}
+
+fn heli_fire_exchange(hz: u32, seat: u8) -> Result[(), String] {
+    let mut cfg = e2e_cfg(73260001u64)
+    cfg.tick_hz = hz
+    cfg.enable_fow = false
+    let mut host = server.match_core_open(cfg, 0u64)
+    let aa = Addr(ip: net.LOCALHOST_V4, port: 41926u16)
+    let ba = Addr(ip: net.LOCALHOST_V4, port: 41927u16)
+    let (ra, rb) = e2e_pair(mut host, aa, ba, 1926u64)?
+    let shooter: u64 = int.widen(ra.client_id)
+    let victim: u64 = int.widen(rb.client_id)
+    let mut a = new_session_core(admission_from_connect_response(ra), 0u64)?
+    let mut b = new_session_core(admission_from_connect_response(rb), 0u64)?
+    let slot = e2e_seat_pilot(mut host, shooter)?
+    if seat != 0u8 {
+        require(
+            vehicles.switch_seat(mut host.srv.battlefield, ra.client_id, int.widen(seat))
+                == vehicles.Seated,
+            "could not move the shooter to the helicopter seat",
+        )?
+    }
+    let body = host.srv.battlefield.slots[slot].body
+    let hp = host.srv.battlefield.slots[slot].hp
+    let at = math3d.vec3.new(64.0f32, 21.0f32, 64.0f32)
+    let rot = math3d.quat.mul(
+        physics.math.q_from_axis_angle(physics.math.VEC3_AXIS_X, 0.16f32),
+        physics.math.q_from_axis_angle(physics.math.VEC3_AXIS_Z, 0.22f32),
+    )
+    let speed = math3d.vec3.new(4.0f32, 0.0f32, 6.0f32)
+    let local_axis = match seat {
+        1u8 => math3d.vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        2u8 => physics.math.VEC3_AXIS_X,
+        _ => physics.math.VEC3_AXIS_Z,
+    }
+    let axis = physics.math.q_rotate(rot, local_axis)
+    let eye = vehicles.seat_eye_world_m(Heli, int.widen(seat), at, rot)
+    let target = math3d.vec3.add(
+        eye,
+        math3d.vec3.scale(
+            axis,
+            if seat == 3u8 {
+                5.2f32
+            } else {
+                3.35f32
+            },
+        ),
+    )
+    let mut input = new_controls()
+    input.captured = true
+    input.look.yaw = 49152i64
+    let mut prior = neutral_control_command()
+    let mut pending = neutral_control_command()
+    let dt = 1000000000u64 / int.widen(hz)
+    let mut predicted = 0u32
+    let mut remote = 0u32
+    let mut local_dir = math3d.vec3.zero()
+    let mut remote_dir = math3d.vec3.zero()
+    let mut local_eye = math3d.vec3.zero()
+    let mut predicted_eye = math3d.vec3.zero()
+    let mut launch_eye = math3d.vec3.zero()
+    let mut remote_eye = math3d.vec3.zero()
+    let mut feedback = false
+    let mut damaged = false
+    let mut shots = 0u32
+    for tick in 1u64 ..= 20u64 + int.widen(hz) / 2u64 {
+        let now = tick * dt
+        let displacement = math3d.vec3.scale(
+            speed,
+            (float.from_int(tick) : f32) / (float.from_int(hz) : f32),
+        )
+        let moving = math3d.vec3.add(at, displacement)
+        let enemy = math3d.vec3.add(
+            target,
+            math3d.vec3.scale(speed, 19.0f32 / (float.from_int(hz) : f32)),
+        )
+        physics.body.set_transform(mut host.srv.battlefield.world.bodies, body, moving, rot)
+        physics.body.set_velocity(
+            mut host.srv.battlefield.world.bodies,
+            body,
+            speed,
+            physics.math.VEC3_ZERO,
+        )
+        e2e_place(mut host.srv, victim, enemy.x, enemy.y - 1.05f32, enemy.z)
+        host.srv.rules.combatants.spawn_protect_ticks[victim] = 0u16
+        let _ = track_seat_look(mut input, a.predictor.current, a.iv, now)
+        if tick == 16u64 {
+            require(
+                a.hud.vm.vehicle.embarked && a.hud.vm.vehicle.seat == seat,
+                "the firing client never received its seat",
+            )?
+            if seat == 0u8 {
+                capture_key(mut input, PILOT_KEY_ALT, true, true)
+                input_mouse(mut input, 180i64 * PILOT_MOUSE_COUNT, 0i64)
+            } else if seat == 3u8 {
+                input.look.yaw = 16384i64
+                input.look.pitch = int.widen(server.pitch_rad_to_q16(-0.16f32))
+            }
+            heli_sight(mut a, input, now)?
+            capture_button(mut input, BIND_MOUSE, true, true, None)
+        } else if seat != 0u8 && tick == 16u64 + int.widen(hz) / 3u64 {
+            input.look.yaw = (input.look.yaw + 32768i64) & 65535i64
+            input.look.pitch = -input.look.pitch
+            capture_button(mut input, BIND_MOUSE, true, true, None)
+        } else if tick == 17u64 || tick == 17u64 + int.widen(hz) / 3u64 {
+            capture_button(mut input, BIND_MOUSE, false, true, None)
+        }
+        let hand = control_command(input, true)
+        if take_control_command(mut input, mut prior, hand) {
+            merge_control_command(mut pending, hand)?
+        }
+        let (raw, press) = tick_command(mut pending, a.hud.vm, now - dt, now, now)
+        let mut cmd = raw
+        if !a.hud.vm.vehicle.embarked {
+            cmd.weapon_slot = seat
+        }
+        let mut packet: Bytes = list.new()
+        let _ = session_core_build_local_input(mut a, now, cmd, press, mut packet)?
+        if tick == 16u64 {
+            let frame = a.predictor.current
+            predicted_eye = vehicles.seat_eye_world_m(
+                Heli,
+                int.widen(seat),
+                frame.capsule.position,
+                frame.hull_rotation,
+            )
+        }
+        let _ = server.match_core_ingest_plain(mut host, aa, packet, now)
+        e2e_send(mut host, mut b, ba, now, true)?
+        let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+        let out = server.match_core_step_tick(mut host, now)
+        require(out.report.bound_zero_ok, "helicopter fire tick allocated")?
+        if host.srv.peer_fired_this_tick[shooter] {
+            shots += 1u32
+            launch_eye = vehicles.seat_eye_m(host.srv.battlefield, slot, int.widen(seat))
+        }
+        damaged = damaged
+            || (
+                host.srv.rules.combatants.hp[victim] < game_rules.MAX_HP
+                    && host.srv.rules.combatants.last_attacker[victim] == ra.client_id
+            )
+        for datagram in out.packets {
+            if datagram.to == aa {
+                let _ = session_core_ingest_local_datagram(mut a, datagram.data, now)?
+            } else if datagram.to == ba {
+                let _ = session_core_ingest_local_datagram(mut b, datagram.data, now)?
+            }
+        }
+        session_core_render(mut a, now)
+        session_core_render(mut b, now)
+        let marker = a.hud.vm.hit_marker
+        feedback = feedback
+            || (marker.active && !marker.friendly && marker.target_id == rb.client_id)
+        while let Some(ev) = session_core_next_audio_event(mut a) {
+            if let EvLocalShot(w, source, dir) = ev {
+                local_eye = math3d.vec3.new(
+                    source.x,
+                    source.y + server.stance_eye_height_m(a.hud.vm.stance),
+                    source.z,
+                )
+                require(w == game_rules.WPN_ASSAULT_RIFLE, "wrong local helicopter gun")?
+                local_dir = dir
+                predicted += 1u32
+            }
+        }
+        while let Some(ev) = session_core_next_audio_event(mut b) {
+            if let EvRemoteShot(id, w, source, dir) = ev {
+                remote_eye = source
+                require(
+                    id == ra.client_id && w == game_rules.WPN_ASSAULT_RIFLE,
+                    "wrong remote shooter",
+                )?
+                remote_dir = dir
+                remote += 1u32
+            }
+        }
+    }
+    require(
+        shots == 1u32
+            && host.srv.rules.total_shots_fired
+                == 1u64, "heli seat \(seat) at \(hz) Hz accepted \(shots) shots for one trigger tap",
+    )?
+    require(
+        damaged
+            && feedback
+            && host.srv.battlefield.slots[slot].hp
+                == hp, "heli seat \(seat) at \(hz) Hz damage=\(damaged) marker=\(feedback) or struck own hull",
+    )?
+    require(
+        a.shot_receipts_seen == 1u64
+            && list.len(a.shot_receipts) == 1u64
+            && b.shot_receipts_seen == 0u64,
+        "missing or duplicated shooter receipt",
+    )?
+    let receipt = a.shot_receipts[0]
+    let Some(hit) = receipt.impact else {
+        return Error("the enemy hit has no impact receipt")
+    }
+    require(
+        hit.kind == server.SHOT_IMPACT_PLAYER
+            && hit.target == rb.client_id
+            && receipt.launch.identity.soldier_id == ra.client_id
+            && receipt.launch.identity.shot_sequence == 1u32
+            && float.gt(math3d.vec3.dot(receipt.launch.direction, axis), 0.99f32),
+        "the shot did not hit along the seat axis",
+    )?
+    require(
+        float.lt(dist3(launch_eye, receipt.launch.origin_m), 0.001f32),
+        "server launch did not use the seat at the firing tick",
+    )?
+    let local_error = dist3(local_eye, predicted_eye)
+    let remote_error = dist3(remote_eye, receipt.launch.origin_m)
+    require(
+        float.lt(local_error, 0.001f32)
+            && float.lt(
+                remote_error,
+                0.18f32,
+            ), "seat \(seat) local muzzle error \(local_error), remote error \(remote_error)",
+    )?
+    require(
+        predicted == 1u32
+            && remote == 1u32
+            && float.lt(dist3(local_dir, receipt.launch.direction), 0.025f32)
+            && float.lt(
+                dist3(remote_dir, receipt.launch.direction),
+                0.001f32,
+            ), "seat \(seat) local=\(predicted) remote=\(remote) shot direction or count disagreed",
+    )?
+    require(
+        a.hud.vm.mag == 29u16 && host.srv.rules.weapons.primary_mag[shooter] == 29u16,
+        "release or snapshot replay changed the magazine",
+    )
+}
+
+@test
+fn law_heli_doors_follow_the_bank_across_yaw_wrap() -> Result[(), String] {
+    let mut input = new_controls()
+    let mut iv = pilot_hull_view(2u8)
+    for yaw in [-3.1414f32, -0.02f32, 0.02f32, 1.57f32, 3.1414f32] {
+        for bank in [-0.74f32, 0.0f32, 0.74f32] {
+            let rot = math3d.quat.mul(
+                math3d.quat.from_rotation_y(yaw),
+                physics.math.q_from_axis_angle(physics.math.VEC3_AXIS_Z, bank),
+            )
+            iv.vehicles[0].rotation = rot
+            for seat in [1u8, 2u8] {
+                let own = pilot_seat(seat)
+                let _ = track_seat_look(mut input, own, iv, 0u64)
+                let cmd = input_levels(input)
+                let (x, y, z) = server.yaw_pitch_to_look(cmd.yaw_q16, cmd.pitch_q16)
+                let normal = physics.math.q_rotate(
+                    rot,
+                    math3d.vec3.new(
+                        if seat == 1u8 {
+                            -1.0f32
+                        } else {
+                            1.0f32
+                        },
+                        0.0f32,
+                        0.0f32,
+                    ),
+                )
+                require(
+                    float.lt(dist3(math3d.vec3.new(x, y, z), normal), 0.002f32),
+                    "entering a door did not face out after a seat change",
+                )?
+                let mut hud = seated_vehicle_hud(2u8, 800u16, 800u16, seat, 4u8, 15u8)
+                hud.seat_axis = normal
+                for pitch in [-1.22f32, -0.35f32, 0.0f32, 0.35f32, 1.22f32] {
+                    let (center, width) = hud_seat_arc(hud, pitch)
+                    for i in 0u32 .. 36u32 {
+                        let angle = (float.from_int(i) : f32) * math3d.TAU / 36.0f32
+                        let look = view_direction(angle, pitch)
+                        let dot = math3d.vec3.dot(normal, look)
+                        if float.lt(float.abs(dot - 0.258819045f32), 0.002f32) {
+                            continue
+                        }
+                        let legal = float.gt(dot, 0.258819045f32)
+                        let allowed = server.seat_look_allowed(
+                            Heli,
+                            int.widen(seat),
+                            rot,
+                            server.rad_to_u16_angle(angle),
+                            server.pitch_rad_to_q16(pitch),
+                        )
+                        let (s, c) = std.float.sin_cos_f32(angle - center)
+                        let error = float.abs(std.float.atan2_f32(s, c))
+                        let guided = float.gt(width, 0.0f32) && float.le(error, width + 0.0001f32)
+                        require(
+                            legal == allowed && guided == allowed,
+                            "door arc disagrees with the banked cabin or its HUD boundaries",
+                        )?
+                    }
+                }
+            }
+        }
+    }
+    for seat in [0u64, 1u64, 2u64, 3u64, 4u64, 15u64, 255u64] {
+        require(
+            vehicles.passenger_fires(Heli, seat) == (seat < 4u64)
+                && vehicles.passenger_fires(Jeep, seat) == (seat == 2u64 || seat == 3u64)
+                && !vehicles.passenger_fires(Tank, seat),
+            "an unavailable seat or a mounted gun acquired a carried firearm",
+        )?
+    }
+    require(option.is_none(own_seat_role(pilot_seat(4u8), iv)), "missing seat became a passenger")?
+    iv.vehicles[0].destroyed = true
+    require(option.is_none(own_seat_role(pilot_seat(1u8), iv)), "a wreck retained a gunner")
+}
+
+@test
+fn law_heli_holds_reload_and_seat_changes_keep_one_loadout() -> Result[(), String] {
+    for rate in [60u32, 120u32] {
+        let hz: u64 = int.widen(rate)
+        let dt = 1000000000u64 / hz
+        let mut cfg = e2e_cfg(73260002u64)
+        cfg.tick_hz = rate
+        let mut host = server.match_core_open(cfg, 0u64)
+        let addr = Addr(ip: net.LOCALHOST_V4, port: 41928u16)
+        let a = server.match_core_admit_local(
+            mut host,
+            addr,
+            1927u64,
+            game_rules.TEAM_A_U8,
+            game_rules.CLASS_ASSAULT,
+            "Pilot",
+            0u64,
+        )
+        let pid: u64 = int.widen(a.client_id)
+        let mut s = new_session_core(admission_from_connect_response(a), 0u64)?
+        let slot = e2e_seat_pilot(mut host, pid)?
+        let body = host.srv.battlefield.slots[slot].body
+        let mut input = new_controls()
+        input.captured = true
+        let mut prior = neutral_control_command()
+        let mut pending = neutral_control_command()
+        let interval: u64 = int
+            .widen(game_rules.weapon_fire_interval_ticks(game_rules.WPN_ASSAULT_RIFLE, rate))
+        let mut local = 0u64
+        let mut reload = false
+        let mut sidearm = false
+        let mut door = false
+        let mut rear = false
+        let mut right = false
+        let pistol = game_rules.weapon_spec(game_rules.WPN_SIDEARM)
+        for t in 1u64 ..= 6u64 * hz {
+            let now = t * dt
+            physics.body.set_transform(
+                mut host.srv.battlefield.world.bodies,
+                body,
+                math3d.vec3.new(64.0f32, 23.0f32, 64.0f32),
+                math3d.quat.identity(),
+            )
+            physics.body.set_velocity(
+                mut host.srv.battlefield.world.bodies,
+                body,
+                physics.math.VEC3_ZERO,
+                physics.math.VEC3_ZERO,
+            )
+            let _ = track_seat_look(mut input, s.predictor.current, s.iv, now)
+            if t == 16u64 || t == hz + hz / 2u64 {
+                capture_button(mut input, BIND_MOUSE, true, true, None)
+            } else if t == 17u64 + interval || t == 2u64 * hz {
+                capture_button(mut input, BIND_MOUSE, false, true, None)
+            } else if t == hz / 2u64 {
+                input_key(mut input, 3u32, true)
+                input_key(mut input, 3u32, false)
+            } else if t == hz {
+                input_key(mut input, 16u32, true)
+                input_key(mut input, 16u32, false)
+            } else if t == 2u64 * hz + 2u64 {
+                input_key(mut input, 19u32, true)
+                input_key(mut input, 19u32, false)
+            } else if t == 2u64 * hz + hz / 2u64 {
+                input_key(mut input, 4u32, true)
+                input_key(mut input, 4u32, false)
+            } else if t == 4u64 * hz {
+                input_key(mut input, 5u32, true)
+                input_key(mut input, 5u32, false)
+            } else if t == 5u64 * hz {
+                input_wheel(mut input, -65536i64)
+            }
+            let hand = control_command(input, true)
+            if take_control_command(mut input, mut prior, hand) {
+                merge_control_command(mut pending, hand)?
+            }
+            let (cmd, press) = tick_command(mut pending, s.hud.vm, now - dt, now, now)
+            let mut packet: Bytes = list.new()
+            let _ = session_core_build_local_input(mut s, now, cmd, press, mut packet)?
+            let _ = server.match_core_ingest_plain(mut host, addr, packet, now)
+            let out = server.match_core_step_tick(mut host, now)
+            for d in out.packets {
+                if d.to == addr {
+                    let _ = session_core_ingest_local_datagram(mut s, d.data, now)?
+                }
+            }
+            session_core_render(mut s, now)
+            let row = s.predictor.current.weapon
+            let seat = s.hud.vm.vehicle.seat
+            door = door || seat == 1u8
+            right = right || seat == 2u8
+            rear = rear || seat == 3u8
+            sidearm = sidearm
+                || (
+                    seat == 1u8
+                        && row.active_slot == game_rules.SLOT_SECONDARY
+                        && row.secondary_mag == pistol.mag_size - 1u16
+                        && row.primary_mag == 28u16
+                )
+            reload = reload
+                || (
+                    row.reload_ticks_remaining > 0u16
+                        && host.srv.rules.weapons.reload_ticks_remaining[pid] > 0u16
+                )
+            while let Some(ev) = session_core_next_audio_event(mut s) {
+                if let EvLocalShot(w, _, _) = ev {
+                    require(
+                        (local < 2u64 && w == game_rules.WPN_ASSAULT_RIFLE)
+                            || (local == 2u64 && w == game_rules.WPN_SIDEARM),
+                        "a held trigger fired the wrong gun or replayed a press",
+                    )?
+                    local += 1u64
+                }
+            }
+        }
+        let row = s.predictor.current.weapon
+        let auth = option.unwrap(columns.get(host.srv.rules.weapons, pid))
+        require(
+            door
+                && right
+                && rear
+                && sidearm
+                && reload, "seat changes or sidearm reload missing at \(rate) Hz, sidearm=\(sidearm), reload=\(reload)",
+        )?
+        require(
+            local == 3u64
+                && host.srv.rules.total_shots_fired == 3u64
+                && row.active_slot == game_rules.SLOT_PRIMARY
+                && auth.active_slot == row.active_slot
+                && s.hud.vm.mag == 28u16
+                && row.primary_mag == 28u16
+                && auth.primary_mag == row.primary_mag
+                && row.secondary_mag == pistol.mag_size + 1u16
+                && auth.secondary_mag == row.secondary_mag
+                && row.secondary_reserve == pistol.reserve_max - 2u16
+                && auth.secondary_reserve == row.secondary_reserve,
+            "held fire, reload or seat replay duplicated a shot or refilled a magazine",
+        )?
+    }
+    Ok(())
+}
+
+@test
+fn law_heli_kit_uses_the_dated_door_angle() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let admission = SessionAdmission(
+            match_epoch: 0x14261u64,
+            tick_hz: hz,
+            life_sequence: 1u32,
+            client_id: 0u16,
+            conn_id: 1u16,
+            server_tick: 10u32,
+            spec: game_rules.default_match_spec(LAW_SEED),
+            team: game_rules.TEAM_A_U8,
+            class_id: game_rules.CLASS_ASSAULT,
+        )
+        let mut s = new_session_core(admission, 0u64)?
+        s.iv = pilot_hull_view(2u8)
+        s.predictor.current = pilot_seat(2u8)
+        s.predictor.seeded = true
+        let mut kit = game_rules.stock_kit(game_rules.WPN_ASSAULT_RIFLE)
+        kit.parts.extended = true
+        require(
+            predictor_deploy_kit(mut s.predictor, game_rules.CLASS_ASSAULT, kit, 1u32),
+            "crew kit must deploy",
+        )?
+        let full = s.predictor.current.weapon.primary_mag
+        let mut inside = netcode.types.empty_input_cmd(0u32)
+        inside.weapon_slot = server.pack_embarked_slot(2u8, None)
+        inside.yaw_q16 = server.rad_to_u16_angle(74.0f32 * physics.math.DEG_TO_RAD)
+        let mut outside = inside
+        outside.yaw_q16 = server.rad_to_u16_angle(76.0f32 * physics.math.DEG_TO_RAD)
+        let dt: u64 = 1000000000u64 / int.widen(hz)
+        let _ = session_core_step_ordered_input(
+            mut s,
+            dt,
+            inside,
+            Some(server.command_fire_sample(outside, 2u8)),
+        )?
+        require(
+            s.predictor.current.weapon.primary_mag == full && option.is_none(s.predicted_shot_axis),
+            "turning back into the arc replayed an invalid press",
+        )?
+        let _ = session_core_step_ordered_input(
+            mut s,
+            2u64 * dt,
+            outside,
+            Some(server.command_fire_sample(inside, 2u8)),
+        )?
+        require(
+            s.predictor.current.weapon.primary_mag == full - 1u16
+                && option.is_some(s.predicted_shot_axis)
+                && s.predictor.current.cmd.yaw_q16 == outside.yaw_q16,
+            "a legal subtick press must shoot once and leave the final look intact",
+        )?
+        s.wave[0].controls.taps = game_rules.WAVE_RELOAD_EDGE
+        inside.buttons = netcode.types.BTN_RELOAD
+        let _ = session_core_step_ordered_input(mut s, 3u64 * dt, inside, None)?
+        require(
+            s.predictor.current.weapon.reload_ticks_remaining > 0u16,
+            "the helicopter kit dropped a dated reload",
+        )?
+        let mut row = s.predictor.current.weapon
+        inside.buttons = netcode.types.BTN_FIRE
+        for slot in [game_rules.SLOT_GADGET, game_rules.SLOT_CHARGE, game_rules.SLOT_REPAIR] {
+            row.active_slot = slot
+            let ready = server.seated_weapon_cmd(row, inside, true)
+            require(
+                !ready.fire && ready.switch_slot == game_rules.SLOT_PRIMARY,
+                "the helicopter must stow a gadget before firing",
+            )?
+        }
+    }
+    Ok(())
+}
