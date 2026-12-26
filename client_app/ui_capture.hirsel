@@ -988,16 +988,76 @@ type FirstPlayShot: key + cross =
     | Rallied
     | Results
     | Voted
+    | TeamStats
+
+fn first_play_match(spec: game_rules.MatchSpec, hz: u32) -> Result[client_core.ShownMatch, String] {
+    let admission = client_core.SessionAdmission(
+        match_epoch: 1u64,
+        tick_hz: hz,
+        life_sequence: 1u32,
+        client_id: 0u16,
+        conn_id: 1u16,
+        server_tick: 0u32,
+        spec,
+        team: game_rules.TEAM_A_U8,
+        class_id: game_rules.CLASS_ASSAULT,
+    )
+    let mut session = client_core.new_session_core(admission, 0u64)?
+    let mut revisions = client_core.published_revisions_core(session)
+    let initial = client_core.publish_client_view_core(
+        mut session,
+        client_core.new_view_camera(),
+        mut revisions,
+        0u64,
+    )
+    Ok(client_core.new_shown_match(take initial))
+}
+
+fn first_play_live_frame(
+    mut gpu: Gpu,
+    mut pool: client_render.ChunkPagePool,
+    mut shown: client_core.ShownMatch,
+    mut signal: BellSignal,
+    draw: ui_im.DrawList,
+    cam: client_render.CameraParams,
+    clk: Clock,
+    mut rgba: Bytes,
+) -> Result[(), String] waits {
+    let begin = host.mono_ns(clk)
+    if !gfx_result(gpu_begin(mut gpu))? {
+        return Error("capture: match frame unavailable")
+    }
+    let tick = shown.view.own.tick
+    let now = (int.widen(tick) : u64) * shown.view.clock_est.tick_dt_ns
+    client_core.clock_estimate_on_snapshot(mut shown.view.clock_est, tick, now)
+    stage_bell_signal(mut signal, mut gpu.fx, shown, now)
+    let rally = option.is_some(shown.view.vm.bell_recent)
+    if rally {
+        // The glint peaks 45 ms into the first strike. The menu encoder clears these lights.
+        let peak = now + 45000000u64
+        shown
+            .view
+            .iv
+            .server_est_tick = client_core.clock_estimate_server_tick(shown.view.clock_est, peak)
+        stage_bell_signal(mut signal, mut gpu.fx, shown, peak)
+    }
+    render_live_match(mut gpu, mut shown, mut pool, draw, true, clk, cam, begin, keep_frame_angles)?
+    if rally && gpu.encoder.light_count == 0u32 {
+        return Error("capture: no bell lights at the first strike")
+    }
+    read_pixels(mut gpu, mut rgba)
+}
 
 fn first_play_scene(
     shot: FirstPlayShot,
-    map: conquest_map.GeneratedMap,
+    mut shown: client_core.ShownMatch,
     end: u32,
     mut gpu: Gpu,
     mut iv: client_core.InterpView,
     mut cam: client_render.CameraParams,
     mut state: client_core.HudModel,
 ) -> Result[(), String] {
+    let map = view shown.presented.replica.map
     let a = game_rules.TEAM_A_U8
     let b = game_rules.TEAM_B_U8
     let hz = gpu.scene.tick_hz
@@ -1033,7 +1093,6 @@ fn first_play_scene(
         client_core.hud_apply_control_event(mut state, down)
         state.vm.bleed_out_s = game_rules.DOWNED_DURATION_S - 0.5f32
         first_play_sync(mut state, tick, 14u32, 83u32, false)
-        gpu.encoder.grade = client_render.downed_screen_grade(0.5f32, game_rules.DOWNED_DURATION_S)
     } else if shot == Rallied {
         tick = end - 2u32 * hz
         for target in [0u16, 253u16] {
@@ -1052,6 +1111,17 @@ fn first_play_scene(
         )
         ring.param_b = tick
         client_core.hud_apply_control_event(mut state, ring)
+        let Some(moment) = state.vm.bell_recent else {
+            return Error("capture: no recent rescue at the bell")
+        }
+        state
+            .vm
+            .rescue_message = Some(client_core.RescueMessage(
+            kind: server.RESCUE_BELL,
+            name: moment.name,
+            reply: server.RescueReply(helper: moment.actor_id, tick: moment.tick),
+            proximity_epoch: shown.view.voip.proximity_epoch,
+        ))
     }
     if !conquest_map.position_has_solid_ground_and_headroom(map.world, feet, 4i32) {
         return Error("capture: no standing room on the bridge or at HQ")
@@ -1110,26 +1180,24 @@ fn first_play_scene(
             iv.entities[i].grounded = true
         }
     }
-    if shot != Results && shot != Voted {
-        let mut body = client_core.empty_remote_render()
-        body.entity_id = state.vm.local_id
-        body.team = a
-        body.class_id = state.vm.class_id
-        body.life_state = state.vm.life_state
-        body.grounded = true
-        body.x = feet.x
-        body.y = feet.y
-        body.z = feet.z
-        body.yaw_q16 = 16384u16
-        gpu.encoder.local_body = Some(body)
-        gpu.encoder.draw_viewmodel = body.life_state == game_rules.LIFE_ALIVE
-        client_core.hud_set_minimap(mut state, feet.x, feet.z, body.yaw_q16, iv)
+    if shot != Results && shot != Voted && shot != TeamStats {
+        shown.view.own.tick = tick
+        shown.view.own.capsule.position = feet
+        shown.view.own.capsule.ground_state = OnGround
+        shown.view.own.life_state = state.vm.life_state
+        shown.view.own.cmd.yaw_q16 = 16384u16
+        shown.view.own.cmd.pitch_q16 = netcode.predict.rad_to_pitch_q16(cam.pitch_rad)
+        client_core.hud_set_minimap(mut state, feet.x, feet.z, shown.view.own.cmd.yaw_q16, iv)
+        client_core.project_rescue(mut state.vm, feet, true, map, iv, None, shown.view.actors)
         if shot == Ringing && state.vm.capture_flag != game_rules.LAST_CALL_FLAG {
             return Error("capture: player outside the bell")
         }
-        let eye_delta = client_core.presented_eye_height_m(body.life_state, body.stance) -
-            server.PLAYER_EYE_HEIGHT_M
-        state.vm.eye = hud_eye(client_render.offset_camera(cam, eye_delta, 0.0f32, 0.0f32))
+        cam
+            .pos_m
+            .y = feet.y + client_core.presented_eye_height_m(state.vm.life_state, state.vm.stance)
+        state.vm.eye = hud_eye(cam)
+        shown.view.vm = state.vm
+        shown.view.iv = iv
     }
     Ok(())
 }
@@ -1146,7 +1214,6 @@ fn capture_first_play(
         return Error("capture: first-play: requires an output directory")
     }
     let spec = game_rules.last_call_spec(MAP_SEED)
-    let map = conquest_map.generate_map_for_spec(spec)
     let a = game_rules.TEAM_A_U8
     let hz = 120u32
     let name = client_core.suggest_player_name(MAP_SEED)
@@ -1184,7 +1251,10 @@ fn capture_first_play(
             client_render.DEFAULT_PAGE_CAPACITY,
             client_render.MAX_CHUNKS_TRACKED,
         )
-        seed_pages(mut pool, map)?
+        let mut shown = first_play_match(spec, hz)?
+        let mut signal = new_bell_signal()
+        let layout = shown.presented.replica.map.layout
+        seed_pages(mut pool, shown.presented.replica.map)?
         let mut gpu = gfx_result(new_gpu_for_video(
             graphics,
             w,
@@ -1196,7 +1266,7 @@ fn capture_first_play(
             settings_video_passes(model.desktop_settings),
         ))?
         gfx_result(gpu_upload_pages(mut gpu, mut pool))?
-        prepare_scene_map(mut gpu, map.layout)?
+        prepare_scene_map(mut gpu, layout)?
         gpu.scene.tick_hz = hz
         gpu.scene.timing = client_render.new_held_reload_timing(hz)
         let mut rgba = client_audio.alloc_zero_bytes(
@@ -1206,8 +1276,9 @@ fn capture_first_play(
         ui.name_draft = name
         let mut hud = client_hud.new_hud_renderer()
         let mut input = client_core.new_controls()
+        input.captured = true
         input.settings = model.desktop_settings
-        let mut state = client_core.new_hud_model(0u16, a, game_rules.CLASS_ASSAULT, hz, map.layout)
+        let mut state = client_core.new_hud_model(0u16, a, game_rules.CLASS_ASSAULT, hz, layout)
         first_play_roster(mut state, name)
         let mut weapon = client_core
             .weapon_predictor_row(client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, hz))
@@ -1232,6 +1303,7 @@ fn capture_first_play(
             (Rallied, "08-rally"),
             (Results, "09-results"),
             (Voted, "10-rematch"),
+            (TeamStats, "11-team-stats"),
         ] {
             let mut iv = client_core.new_interp_view()
             let mut cam = lobby_camera(gpu, 5000000000u64)
@@ -1252,7 +1324,7 @@ fn capture_first_play(
                     client_core.hud_apply_weapon(mut state, weapon)
                     state.vm.health = 71u8
                     hud.spawn_hint_s = 0.0f32
-                } else if shot == Results || shot == Voted {
+                } else if shot == Results || shot == Voted || shot == TeamStats {
                     screen = MatchResult
                     if shot == Results {
                         first_play_sync(mut state, end, 0u32, 100u32, true)
@@ -1287,7 +1359,7 @@ fn capture_first_play(
                         for (voter, card) in [(1u8, 1u8), (2u8, 0u8), (3u8, 1u8)] {
                             first_play_ballot(mut model, mut votes, voter, card, end + 4u32 * hz)?
                         }
-                    } else {
+                    } else if shot == Voted {
                         let mut press = ui_im.empty_input()
                         press.key_enter = true
                         let _ = client_hud.render_overlay(
@@ -1303,21 +1375,47 @@ fn capture_first_play(
                             return Error("capture: Enter did not vote for Last Call")
                         }
                         first_play_ballot(mut model, mut votes, 0u8, 0u8, end + 5u32 * hz)?
+                        ui.probe = "Team stats"
+                    } else {
+                        let Some(r) = ui.probe_hit else {
+                            return Error("capture: Team stats button missing")
+                        }
+                        let mut click = ui_im.empty_input()
+                        click.pointer = math3d.Vec2(x: r.x + r.w * 0.5f32, y: r.y + r.h * 0.5f32)
+                        click.pointer_pressed = true
+                        click.pointer_released = true
+                        ui.probe = "Team board"
+                        let _ = client_hud.render_overlay(
+                            mut ui,
+                            mut screen,
+                            model,
+                            click,
+                            client_hud.empty_lobby_keys(),
+                            fw,
+                            fh,
+                        )
                     }
                 }
-                first_play_scene(shot, map, end, mut gpu, mut iv, mut cam, mut state)?
+                first_play_scene(shot, mut shown, end, mut gpu, mut iv, mut cam, mut state)?
             }
-            let draw = if client_hud.lobby_pointer_locked(screen) {
-                client_hud.compose_match_hud(
-                    mut hud,
-                    state.vm,
-                    map.layout,
-                    input,
-                    8333333u64,
-                    fw,
-                    fh,
+            if client_hud.lobby_pointer_locked(screen) {
+                client_hud.compose_match_hud(mut hud, state.vm, layout, input, 8333333u64, fw, fh)?
+                let offer = client_hud.draw_rescue_message(mut hud, state.vm, input.settings)
+                if shot == Rallied
+                    && offer != Some(server.RescueReply(helper: 2u16, tick: shown.view.own.tick)) {
+                    return Error("capture: no thanks action for the ringer")
+                }
+                shown.view.own.weapon = weapon
+                first_play_live_frame(
+                    mut gpu,
+                    mut pool,
+                    mut shown,
+                    mut signal,
+                    hud.ctx.draw_list,
+                    cam,
+                    clk,
+                    mut rgba,
                 )?
-                view hud.ctx.draw_list
             } else {
                 let _ = client_hud.render_overlay(
                     mut ui,
@@ -1329,11 +1427,26 @@ fn capture_first_play(
                     fh,
                 )
                 if shot == ChooseHQ {
-                    cam = rivet_deploy_camera(ui, screen, map.layout, model.team, fw, fh)
+                    cam = rivet_deploy_camera(ui, screen, layout, model.team, fw, fh)
                 }
-                view ui.ctx.draw_list
+                if shot == TeamStats
+                    && (
+                        option.is_none(ui.probe_hit) || client_hud.take_lobby_vote(mut ui) != None
+                    ) {
+                    return Error("capture: Team stats did not open independently of the vote")
+                }
+                capture_frame(
+                    mut gpu,
+                    pool,
+                    cam,
+                    iv,
+                    weapon,
+                    layout,
+                    ui.ctx.draw_list,
+                    clk,
+                    mut rgba,
+                )?
             }
-            capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, draw, clk, mut rgba)?
             write_shot(root, directory, file, w, h, percent, rgba)?
             written += 1u64
         }
