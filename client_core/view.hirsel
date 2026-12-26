@@ -406,6 +406,131 @@ pub fn published_revisions(session: ClientSession) -> List[u32] {
     published_revisions_core(session.core)
 }
 
+fn rescue_sight(
+    map: conquest_map.GeneratedMap,
+    iv: InterpView,
+    feet: math3d.Vec3,
+    mate: math3d.Vec3,
+) -> bool noalloc {
+    let mut eye = feet
+    eye.y += server.stance_eye_height_m(game_rules.STANCE_CROUCH)
+    let mut target = mate
+    target.y += 0.35f32
+    let delta = math3d.vec3.sub(target, eye)
+    let distance = float.sqrt(math3d.vec3.length_squared(delta))
+    if server.plumes_segment_blocked(iv.plumes, eye, target) {
+        return false
+    }
+    if float.le(distance, 0.001f32) {
+        return true
+    }
+    let ray = math3d.Ray(origin: eye, dir: math3d.vec3.scale(delta, 1.0f32 / distance))
+    !physics.voxel_collide.raycast_voxels(map.world, conquest_map.VOXEL_SIZE_M, ray, distance).hit
+}
+
+fn rescue_claimed(actors: game_rules.VisibleActors, id: u16) -> bool noalloc {
+    for i in 0u64 .. int.widen(actors.count) {
+        let row = actors.rows[i]
+        if int.widen(row.player) == id {
+            return row.partner != game_rules.WAVE_NONE
+        }
+    }
+    false
+}
+
+/// Filter the presentation copy only. Interact arbitration still reads the server's own state.
+pub fn project_rescue(
+    mut vm: HudViewModel,
+    feet: math3d.Vec3,
+    grounded: bool,
+    map: conquest_map.GeneratedMap,
+    iv: InterpView,
+    owner: Option[game_rules.WaveOwner],
+    actors: game_rules.VisibleActors,
+) noalloc {
+    vm.drag = NoDrag
+    if vm.spec.mode != game_rules.MODE_LAST_CALL {
+        return
+    }
+    let medic = vm.revive_prompt && vm.class_id == game_rules.CLASS_MEDIC
+    vm.revive_prompt = false
+    let id: u64 = int.widen(game_rules.LAST_CALL_FLAG)
+    if !hud_flag_active(vm, id)
+        || last_call_seconds(vm) == 0u32
+        || world_stale(vm.net)
+        || vm.local_team == game_rules.TEAM_NONE_U8
+        || vm.vehicle.embarked {
+        return
+    }
+    let bell = map.layout.flags[id]
+    let r2 = bell.radius_m * bell.radius_m
+    if vm.capture_flag == game_rules.LAST_CALL_FLAG
+        && float.gt(math3d.vec3.length_squared(math3d.vec3.sub(feet, bell.pos)), r2) {
+        vm.capture_flag = NO_FLAG
+    }
+    let mut partner = game_rules.WAVE_NONE
+    if let Some(row) = owner {
+        if row.partner < 254u8 && int.widen(row.partner) != vm.local_id {
+            if vm.life_state == game_rules.LIFE_DOWNED
+                && row.flags & game_rules.ACTOR_CASUALTY != 0u8
+                && !float.gt(vm.revive_progress, 0.0f32) {
+                vm.drag = BeingDragged
+                return
+            }
+            if row.flags & game_rules.ACTOR_CARRIER != 0u8 {
+                partner = row.partner
+            }
+        }
+    }
+    if vm.life_state != game_rules.LIFE_ALIVE || (!grounded && !medic) {
+        return
+    }
+    let mut nearest = game_rules.REVIVE_RANGE_M * game_rules.REVIVE_RANGE_M
+    let mut best = 4.0f32
+    let mut chosen = int.U16_MAX
+    for i in 0u64 .. int.widen(iv.count) {
+        let e = iv.entities[i]
+        if e.entity_id == vm.local_id
+            || e.team != vm.local_team
+            || e.life_state != game_rules.LIFE_DOWNED
+            || e.vehicle_id != 0u16
+            || e.vaulting {
+            continue
+        }
+        let mate = math3d.vec3.new(e.x, e.y, e.z)
+        let d2 = math3d.vec3.length_squared(math3d.vec3.sub(mate, feet))
+        let revive = medic && float.le(d2, nearest)
+        let pulling = partner != game_rules.WAVE_NONE && e.entity_id == int.widen(partner)
+        let drag = grounded
+            && e.grounded
+            && float.le(d2, best)
+            && (float.lt(d2, best) || e.entity_id < chosen)
+            && float.le(float.abs(e.y - feet.y), server.SOLDIER_CONFIG.step_up + 0.02f32)
+            && (
+                pulling || (partner == game_rules.WAVE_NONE && !rescue_claimed(actors, e.entity_id))
+            )
+        if !revive && !drag {
+            continue
+        }
+        let visible = rescue_sight(map, iv, feet, mate)
+        if revive {
+            nearest = d2
+            vm.revive_prompt = visible
+        }
+        if drag && visible {
+            best = d2
+            chosen = e.entity_id
+            let toward = vm.flags[id].owner_team != vm.local_team
+                && float.gt(math3d.vec3.length_squared(math3d.vec3.sub(mate, bell.pos)), r2)
+            vm.drag = if pulling {
+                Dragging(toward)
+            } else {
+                DragReady(toward)
+            }
+        }
+    }
+}
+
 /// Publishes the session's view and hands its drained audio events, shot receipts, inbound
 /// voice frames and changed chunks to the presentation side.
 pub fn publish_client_view_core(
@@ -473,6 +598,24 @@ pub fn publish_client_view_core(
         actors: session_core_visible_actors(session),
         light: session_core_light(session, now_ns),
     )
+    if picture.spec.mode == game_rules.MODE_LAST_CALL {
+        let me = view session.predictor.current
+        let grounded = match me.capsule.ground_state {
+            OnGround => me.capsule.active
+                && me.air.state == server.AIR_NONE
+                && me.vehicle_id == 0u16,
+            _ => false,
+        }
+        project_rescue(
+            mut picture.vm,
+            me.capsule.position,
+            grounded,
+            session.replica.map,
+            session.iv,
+            picture.utilities.owner,
+            picture.actors,
+        )
+    }
     session
         .voip
         .in_head = (session.voip.in_head + session.voip.in_count) & (VOIP_INBOUND_FRAMES - 1u64)
