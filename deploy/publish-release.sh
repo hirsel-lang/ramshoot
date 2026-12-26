@@ -2,6 +2,7 @@
 # Publish the bundles one "Build Ramshoot playtest artifact" run built as a GitHub release.
 #
 #   deploy/publish-release.sh <tag> <run-id> [notes.md]
+#   deploy/publish-release.sh --prerelease <tag> <run-id> notes.md
 #
 # The run must have succeeded with build_macos on and version=<tag>, and every qualify
 # shard named in the workflow at the built commit, plus both builds, must have run and
@@ -14,8 +15,15 @@ set -euo pipefail
 repo=${RAMSHOOT_RELEASE_REPO:-hirsel-lang/ramshoot}
 workflow='Build Ramshoot playtest artifact'
 
+prerelease=false
+release_flags=(--latest)
+if [[ ${1:-} == --prerelease ]]; then
+    prerelease=true
+    release_flags=(--prerelease --latest=false)
+    shift
+fi
 if [[ $# -lt 2 || $# -gt 3 ]]; then
-    printf 'Usage: %s <release-tag> <run-id> [notes.md]\n' "$0" >&2
+    printf 'Usage: %s [--prerelease] <release-tag> <run-id> [notes.md]\n' "$0" >&2
     exit 2
 fi
 tag=$1
@@ -27,6 +35,10 @@ if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
 fi
 if [[ -n $notes && ! -f $notes ]]; then
     printf 'No release notes file at %s\n' "$notes" >&2
+    exit 2
+fi
+if [[ $prerelease == true ]] && { [[ -z $notes ]] || ! grep -q '[^[:space:]]' -- "$notes"; }; then
+    printf 'A prerelease requires a nonempty release notes file.\n' >&2
     exit 2
 fi
 
@@ -111,6 +123,10 @@ cat "$stage/SHA256SUMS.txt"
 files=("${assets[@]/#/$stage/}" "$stage/SHA256SUMS.txt")
 
 if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+    if [[ $prerelease == true ]]; then
+        printf 'Refusing to overwrite existing release %s in prerelease mode.\n' "$tag" >&2
+        exit 1
+    fi
     if [[ $tag_sha != "$release_sha" ]]; then
         printf 'Existing release %s has no tag at %s\n' "$tag" "$release_sha" >&2
         exit 1
@@ -121,6 +137,6 @@ else
     if [[ -n $notes ]]; then
         notes_args=(--notes-file "$notes")
     fi
-    gh release create "$tag" --repo "$repo" --target "$release_sha" --latest --title "Ramshoot $tag" \
+    gh release create "$tag" --repo "$repo" --target "$release_sha" "${release_flags[@]}" --title "Ramshoot $tag" \
         "${notes_args[@]}" "${files[@]}"
 fi

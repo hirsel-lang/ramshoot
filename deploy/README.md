@@ -96,6 +96,12 @@ with the `VERSION` file inside the installed bundle to skip a current install.
    tag that points elsewhere, writes `SHA256SUMS.txt` over both tarballs and the
    disk image, and creates the release as latest.
 
+   For an opt-in playtest, use
+   `deploy/publish-release.sh --prerelease v0.10.0-alpha.1 <run-id> notes.md`.
+   The same job, tag and bundle checks apply. This mode requires nonempty notes,
+   refuses to overwrite an existing release and passes `--prerelease --latest=false`
+   to GitHub so the installer's latest release stays unchanged.
+
 `bash deploy/test-release-helpers.sh` uses the installed Hirsel CLI to read
 workspace members with `hirsel config export` and verify the qualify matrix.
 It checks the fail-fast matrix with and without macOS and uses stubs for

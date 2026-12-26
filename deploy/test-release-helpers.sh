@@ -142,14 +142,16 @@ case "$1 $2" in
         dir=${*: -1}
         [[ $dir == /* && ${*: -2:1} == --dir ]] || { printf 'unexpected gh %s\n' "$*" >&2; exit 99; }
         bash -c 'source "$1"; make_artifacts "$2"' _ "$STUB_HELPERS" "$dir" ;;
-    "release view") exit 1 ;;
+    "release view") [[ $STUB_EXISTING == true ]] ;;
     "release create") printf 'created\n' > "$STUB_CREATED" ;;
+    "release upload") printf 'uploaded\n' > "$STUB_CREATED" ;;
     *) printf 'unexpected gh %s\n' "$*" >&2; exit 99 ;;
 esac
 SH
 cat > "$work/bin/git" <<'SH'
 #!/usr/bin/env bash
 [[ $1 == ls-remote ]] || { printf 'unexpected git %s\n' "$*" >&2; exit 99; }
+if [[ $STUB_EXISTING == true ]]; then printf '%s\t%s\n' "$STUB_SHA" "$3"; fi
 SH
 chmod +x "$work/bin/gh" "$work/bin/git"
 declare -f make_artifacts > "$work/helpers.sh"
@@ -162,18 +164,22 @@ all_jobs() {
     printf 'success\tbuild (ubuntu-latest)\nsuccess\tbuild (macos-26)\n'
 }
 
-# publish <case> <jobs file>: exit status of publish-release.sh against the stubs.
+# publish <case> <jobs file> [publish arguments...]
 publish() {
+    local name=$1 jobs=$2
+    shift 2
+    if (( ! $# )); then set -- "$tag" 1; fi
     rm -f "$work/created"
     : > "$work/gh.log"
-    PATH="$work/bin:$PATH" STUB_LOG="$work/gh.log" STUB_JOBS=$2 STUB_SHA=$sha \
+    PATH="$work/bin:$PATH" STUB_LOG="$work/gh.log" STUB_JOBS=$jobs STUB_SHA=$sha \
+        STUB_EXISTING=${existing:-false} \
         STUB_WORKFLOW="$workflow" STUB_HELPERS="$work/helpers.sh" STUB_CREATED="$work/created" \
-        bash "$root/deploy/publish-release.sh" "$tag" 1 > "$work/$1.out" 2>&1
+        bash "$root/deploy/publish-release.sh" "$@" > "$work/$name.out" 2>&1
 }
 
 expect_refused() {
     local name=$1 jobs=$2
-    if ! publish "$name" "$jobs" && [[ ! -e $work/created ]] &&
+    if ! publish "$name" "$jobs" "${@:3}" && [[ ! -e $work/created ]] &&
        ! grep -q '^run download' "$work/gh.log"; then
         pass "refused: $name"
     else
@@ -182,10 +188,39 @@ expect_refused() {
 }
 
 all_jobs > "$work/jobs-good"
-if publish good "$work/jobs-good" && [[ -e $work/created ]]; then
+if publish good "$work/jobs-good" && [[ -e $work/created ]] &&
+   grep -q '^release create .* --latest ' "$work/gh.log" && ! grep -q -- '--prerelease' "$work/gh.log"; then
     pass 'published: every shard and both builds succeeded'
 else
     fail 'published: every shard and both builds succeeded'; cat "$work/good.out" >&2
+fi
+
+notes="$work/playtest.md"
+printf 'Playtest notes\n' > "$notes"
+preview=(--prerelease "$tag" 1)
+if publish preview "$work/jobs-good" "${preview[@]}" "$notes" &&
+   grep -qx created "$work/created" &&
+   grep -Fq -- "--target $sha --prerelease --latest=false --title Ramshoot $tag --notes-file $notes " "$work/gh.log" &&
+   ! grep -qE ' --latest | --clobber ' "$work/gh.log"; then
+    pass 'prerelease uses supplied notes without changing latest'
+else
+    fail 'prerelease uses supplied notes without changing latest'; cat "$work/preview.out" >&2
+fi
+expect_refused 'prerelease without notes' "$work/jobs-good" "${preview[@]}"
+printf ' \n' > "$work/blank.md"
+expect_refused 'prerelease with blank notes' "$work/jobs-good" "${preview[@]}" "$work/blank.md"
+if ! existing=true publish collision "$work/jobs-good" "${preview[@]}" "$notes" &&
+   grep -q 'Refusing to overwrite existing release' "$work/collision.out" &&
+   ! grep -qE '^release (create|upload)' "$work/gh.log"; then
+    pass 'prerelease refuses an existing release even at the same commit'
+else
+    fail 'prerelease refuses an existing release even at the same commit'
+fi
+if existing=true publish replace "$work/jobs-good" && grep -qx uploaded "$work/created" &&
+   grep -q '^release upload .* --clobber ' "$work/gh.log"; then
+    pass 'default mode still replaces assets at the same commit'
+else
+    fail 'default mode still replaces assets at the same commit'
 fi
 
 grep -v 'qualify (server-app-1)' "$work/jobs-good" > "$work/jobs-unnamed"
@@ -196,6 +231,7 @@ workflow=$good_workflow
 
 grep -v 'qualify (fleet-control)' "$work/jobs-good" > "$work/jobs-missing"
 expect_refused 'a qualify shard is absent' "$work/jobs-missing"
+expect_refused 'a prerelease qualify shard is absent' "$work/jobs-missing" "${preview[@]}" "$notes"
 
 for shard in server-app-1 server-app-2; do
     grep -v "qualify ($shard)" "$work/jobs-good" > "$work/jobs-missing-$shard"
