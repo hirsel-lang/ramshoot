@@ -2082,41 +2082,67 @@ fn fx_prepare(
     }
 }
 
-fn fx_upload(
-    mut ctx: gfx.Context,
-    fx: Effects,
+type FxBuffers {
     lights: gfx.Buffer,
     records: gfx.Buffer,
     indices: gfx.Buffer,
     contacts: gfx.Buffer,
-) -> Result[(), gfx.GfxError] waits {
-    if fx.light_count > 0u32 {
-        gfx.upload_u8(
-            mut ctx,
-            lights,
-            0u64,
-            list.slice(fx.lights, 0u64, int.widen(fx.light_count) * 32u64),
-        )?
+}
+
+// Metal shares its other frame resources, but scatter destinations always rotate on Ready.
+type FxStream {
+    slots: List[FxBuffers],
+    slot: u64,
+    writes: gfx.Scatter,
+}
+
+fn new_fx_stream(mut ctx: gfx.Context, usage: u32) -> Result[FxStream, gfx.GfxError] waits {
+    let mut slots: List[FxBuffers] = list.with_capacity(gfx.FRAME_SLOTS)
+    for slot in 0u64 .. gfx.FRAME_SLOTS {
+        let take buffers = FxBuffers(
+            lights: gfx.create_scatter_buffer(mut ctx, 256u64, usage, slot)?,
+            records: gfx.create_scatter_buffer(mut ctx, FX_SLOTS * 64u64, usage, slot)?,
+            indices: gfx.create_scatter_buffer(mut ctx, FX_SLOTS * 4u64, usage, slot)?,
+            contacts: gfx.create_scatter_buffer(mut ctx, FX_SLOTS * 8u64, usage, slot)?,
+        )
+        list.push(mut slots, take buffers)
     }
+    Ok(FxStream(slots: take slots, slot: 0u64, writes: gfx.new_scatter(ctx, 6u64)?))
+}
+
+fn use_fx_resources(mut ids: client_render.RenderResourceIds, stream: FxStream) {
+    let f = view stream.slots[stream.slot]
+    ids.light_buf_id = gfx.buffer_id(f.lights)
+    ids.fx_buf_id = gfx.buffer_id(f.records)
+    ids.fx_indices_id = gfx.buffer_id(f.indices)
+    ids.fx_contacts_id = gfx.buffer_id(f.contacts)
+}
+
+fn fx_upload(
+    mut ctx: gfx.Context,
+    mut stream: FxStream,
+    fx: Effects,
+) -> Result[(), gfx.GfxError] waits {
+    let f = view stream.slots[stream.slot]
+    gfx.begin_scatter(ctx, mut stream.writes)?
+    let light_bytes = (int.widen(fx.light_count) : u64) * 32u64
+    gfx.scatter_span(mut stream.writes, f.lights, 0u64, gfx.SourceA, 0u64, light_bytes)?
     let count: u64 = int.widen(fx.solid_count + fx.alpha_count)
     if count > 0u64 {
         for i in 0u64 .. fx.record_span_count {
             let span = fx.record_spans[i]
             let off = span.start * 64u64
-            gfx.upload_u8(mut ctx, records, off, list.slice(fx.records, off, span.end * 64u64))?
+            let size = (span.end - span.start) * 64u64
+            gfx.scatter_span(mut stream.writes, f.records, off, gfx.SourceB, off, size)?
         }
-        gfx.upload_u32(mut ctx, indices, 0u64, list.slice(fx.indices, 0u64, count))?
+        gfx.scatter_span(mut stream.writes, f.indices, 0u64, gfx.SourceU32, 0u64, count)?
         if fx.contact_span.end > 0u64 {
             let off = fx.contact_span.start * 8u64
-            gfx.upload_u8(
-                mut ctx,
-                contacts,
-                off,
-                list.slice(fx.contacts, off, fx.contact_span.end * 8u64),
-            )?
+            let size = fx.contact_span.end * 8u64 - off
+            gfx.scatter_span(mut stream.writes, f.contacts, off, gfx.SourceC, off, size)?
         }
     }
-    Ok(())
+    gfx.upload_scatter(mut ctx, mut stream.writes, fx.lights, fx.records, fx.contacts, fx.indices)
 }
 
 fn fx_observe_events(
@@ -2191,11 +2217,7 @@ fn law_fx_stream_preserves_indexed_draw_payload(
         "FX",
         list.new(),
     ))?
-    let usage = STORAGE_UPLOAD | gfx.USAGE_READBACK
-    let take lights = gfx_result(gfx.create_buffer(mut ctx, 256u64, usage))?
-    let take records = gfx_result(gfx.create_buffer(mut ctx, FX_SLOTS * 64u64, usage))?
-    let take indices = gfx_result(gfx.create_buffer(mut ctx, FX_SLOTS * 4u64, usage))?
-    let take contacts = gfx_result(gfx.create_buffer(mut ctx, FX_SLOTS * 8u64, usage))?
+    let mut stream = gfx_result(new_fx_stream(mut ctx, gfx.USAGE_STORAGE | gfx.USAGE_READBACK))?
     let mut lit = client_audio.alloc_zero_bytes(256u64)
     let mut cards = client_audio.alloc_zero_bytes(FX_SLOTS * 64u64)
     let mut ids = client_audio.alloc_zero_bytes(FX_SLOTS * 4u64)
@@ -2264,9 +2286,13 @@ fn law_fx_stream_preserves_indexed_draw_payload(
             let pos = math3d.vec3.new(eye.x, eye.y, eye.z + float.from_int(j))
             fx_light(mut fx, pos, math3d.vec3.zero(), t, 0.5f32, math3d.vec3.one(), 4.0f32, t, eye)
         }
+        let Ready(timing) = gfx_result(gfx.frame_begin(mut ctx))? else {
+            return Error("headless FX frame unavailable")
+        }
+        stream.slot = (timing.frame_id - 1u64) % gfx.FRAME_SLOTS
         let streamed = bound bytes 0 {
             fx_prepare(mut fx, pool, cam, scene, t)
-            fx_upload(mut ctx, fx, lights, records, indices, contacts)
+            fx_upload(mut ctx, mut stream, fx)
         }
         let Ok(Ok(())) = streamed else {
             return Error("FX preparation and upload must succeed without allocating")
@@ -2281,10 +2307,13 @@ fn law_fx_stream_preserves_indexed_draw_payload(
         } else if frame >= 5u64 {
             assert(fx.record_span_count == 0u64 && fx.contact_span.end == 0u64)
         }
-        gfx_result(gfx.download_u8(mut ctx, lights, 0u64, mut lit))?
-        gfx_result(gfx.download_u8(mut ctx, records, 0u64, mut cards))?
-        gfx_result(gfx.download_u8(mut ctx, indices, 0u64, mut ids))?
-        gfx_result(gfx.download_u8(mut ctx, contacts, 0u64, mut hits))?
+        let f = view stream.slots[stream.slot]
+        gfx_result(gfx.frame_encode(mut ctx, list.new()))?
+        gfx_result(gfx.frame_latch_and_submit(mut ctx, f.lights, 0u64, list.new()))?
+        gfx_result(gfx.download_u8(mut ctx, f.lights, 0u64, mut lit))?
+        gfx_result(gfx.download_u8(mut ctx, f.records, 0u64, mut cards))?
+        gfx_result(gfx.download_u8(mut ctx, f.indices, 0u64, mut ids))?
+        gfx_result(gfx.download_u8(mut ctx, f.contacts, 0u64, mut hits))?
         assert(fx.light_count == lamps)
         for j in 0u64 .. (int.widen(lamps) : u64) * 32u64 {
             assert(lit[j] == fx.lights[j])
