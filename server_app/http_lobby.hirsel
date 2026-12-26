@@ -76,9 +76,8 @@ type LobbyOp: send =
     | JoinCode(fleet_control.JoinByCodeReq)
     | Read(String)
     | Edit(String, String, Bytes, MemberEdit)
-    // Squad, player, member token, team, class, and the name a squadless ticket carries (a squad
-    // member's ticket carries the name the squad holds).
-    | Mint(u64, String, Bytes, u8, u8, String)
+    // Match, squad, player, member token, team, class and the name for a squadless ticket.
+    | Mint(u64, u64, String, Bytes, u8, u8, String)
     | JoinRoom(RoomJoin)
     | CreateRoom(fleet_control.RoomSettings)
     // The listed rooms for the server list.
@@ -176,7 +175,7 @@ fn reserve_seat(
 fn seat_claim(op: LobbyOp, source: Ip) -> u64 {
     let mut input = string.from("ramshoot.seat.claim")
     match op {
-        Mint(squad_id, player, ..) => {
+        Mint(_, squad_id, player, ..) => {
             string.push(mut input, "\(squad_id)")
             string.push(mut input, "/")
             if squad_id == 0u64 {
@@ -379,7 +378,7 @@ fn lobby_transaction(
                 },
             }
         },
-        Mint(squad_id, take player, take token, team, class_id, name) => {
+        Mint(_, squad_id, take player, take token, team, class_id, name) => {
             if squad_id == 0u64 {
                 return Ok(Ticket(lobby_ticket(
                     key,
@@ -441,7 +440,7 @@ type LobbyCheck {
 fn lobby_authorize(mut tx: store.Tx, input: LobbyCheck) -> Result[(), fleet_control.SquadError] {
     let h = view input.tables.squads
     match input.op {
-        Mint(squad_id, player, token, ..) => {
+        Mint(_, squad_id, player, token, ..) => {
             if squad_id == 0u64 {
                 return Ok(())
             }
@@ -764,7 +763,13 @@ fn serve_lobby(take job: LobbyJob) waits {
             take other => take other,
         }
         let needs_match = match op {
-            Mint(..) => true,
+            Mint(target, ..) => {
+                if target != match_id {
+                    let _ = channel.try_send(reply, Error(NotFound))
+                    continue
+                }
+                true
+            },
             Edit(_, _, _, Deploy(..)) => true,
             _ => false
         }
@@ -823,7 +828,7 @@ fn serve_lobby(take job: LobbyJob) waits {
                 Error(error) => Answered(Error(error)),
                 Ok(()) => {
                     let anonymous = match op {
-                        Mint(0u64, ..) => Some(source),
+                        Mint(_, 0u64, ..) => Some(source),
                         _ => None,
                     }
                     match reserve_seat(
@@ -1203,21 +1208,26 @@ fn squad_edit_ask(
     Ok(plain_ask(Edit(clone(reference), take player, take token, take edit)))
 }
 
-fn ticket_ask(body: String, listed_match: u64) -> Result[LobbyAsk, fleet_control.SquadError] {
+fn ticket_ask(body: String) -> Result[LobbyAsk, fleet_control.SquadError] {
     let request: fleet_control.TicketRequest = read_request(body)?
-    if request.match_id != listed_match {
-        return Error(NotFound)
-    }
     let player = checked_player(request.player_id)?
     let op = if request.squad_id != 0u64 {
         let token = checked_token(request.member_token)?
-        Mint(request.squad_id, take player, take token, 0u8, 0u8, "")
+        Mint(request.match_id, request.squad_id, take player, take token, 0u8, 0u8, "")
     } else {
         checked_side(request.team, request.class_id)?
         let Some(name) = request.name else {
             return Error(InvalidArg)
         }
-        Mint(0u64, take player, [], request.team, request.class_id, checked_name(name)?)
+        Mint(
+            request.match_id,
+            0u64,
+            take player,
+            [],
+            request.team,
+            request.class_id,
+            checked_name(name)?,
+        )
     }
     Ok(LobbyAsk(
         op: take op,
@@ -1322,11 +1332,11 @@ fn limit_reason_text(reason: LimitReason) -> String {
     }
 }
 
-fn identity_place(identity: StatusIdentity) -> TicketPlace {
+fn site_place(site: StatusSite) -> TicketPlace {
     TicketPlace(
-        endpoint: clone(identity.endpoint),
-        udp_ipv4: clone(identity.udp_ipv4),
-        tick_hz: identity.tick_hz,
+        endpoint: clone(site.endpoint),
+        udp_ipv4: clone(site.udp_ipv4),
+        tick_hz: site.tick_hz,
     )
 }
 
@@ -1478,7 +1488,7 @@ fn lobby_answer(
             Ok((202u16, fleet_control.lobby_json(wait)))
         },
         Ticket(take entry) => {
-            let place = identity_place(latest.read(state.identity))
+            let place = site_place(state.site)
             Ok((200u16, fleet_control.lobby_json(ticket_reply(take entry, place, recipient)?)))
         },
         Seat(take seat) => {
@@ -1498,7 +1508,7 @@ fn lobby_answer(
             Ok((200u16, fleet_control.lobby_json(answer)))
         },
         Snapshot(take record, take leader_ticket) => {
-            let place = identity_place(latest.read(state.identity))
+            let place = site_place(state.site)
             let ticket = match take leader_ticket {
                 Some(take entry) => Some(ticket_reply(take entry, place, recipient)?),
                 None => None,
@@ -1508,7 +1518,8 @@ fn lobby_answer(
         },
         // The official match first, then each listed room.
         Rooms(take rows) => {
-            let mut servers: List[fleet_control.ServerRow] = [official_server(state)]
+            let primary = latest.read(state.snapshot).primary
+            let mut servers: List[fleet_control.ServerRow] = [official_server(state.site, primary)]
             for row in rows {
                 list.push(mut servers, clone(row))
             }
@@ -1605,8 +1616,7 @@ fn lobby_route(
         }
     }
     let asked = if tickets {
-        let identity = latest.read(state.identity)
-        ticket_ask(text, identity.match_id)
+        ticket_ask(text)
     } else if room_join {
         room_join_ask(text)
     } else if room_create {

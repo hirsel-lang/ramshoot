@@ -89,8 +89,37 @@ type RoomPublisher: send {
 type MatchSnapshot: cross {
     listed: bool,
     match_id: u64,
+    spec: game_rules.MatchSpec,
+    max_players: u16,
     status: server.MatchStatus,
     stats: TickStats,
+}
+
+fn match_snapshot(
+    srv: server.MatchServer,
+    listed: bool,
+    stats: TickStats,
+) -> MatchSnapshot noalloc {
+    MatchSnapshot(
+        listed: listed,
+        match_id: srv.match_id,
+        spec: srv.spec,
+        max_players: server.human_ceiling(srv),
+        status: server.match_status(srv),
+        stats: stats,
+    )
+}
+
+fn refill_last_call(mut srv: server.MatchServer, target: u16) -> Result[(), String] {
+    if srv.spec.mode == game_rules.MODE_LAST_CALL && srv.active_players < target {
+        let live = server.match_status(srv)
+        if !live.ended {
+            if let Error(_) = server.fill_bots(mut srv, target - live.humans) {
+                return Error("could not restore the Last Call bot fill")
+            }
+        }
+    }
+    Ok(())
 }
 
 // Budget of a match hosted on its own task: one lead unit, no shard workers, up to 30 humans and
@@ -111,20 +140,32 @@ pub fn resolve_host_rotation_spec(
     current_spec: game_rules.MatchSpec,
     round_id: u64,
     lock: Option[server.RoundLock],
-    fallback_seed: u64,
 ) -> HostRotationDecision noalloc {
     if let Some(b) = lock {
-        if b.round_id == round_id && b.locked && game_rules.match_spec_valid(b.winner_spec) {
-            return HostRotationDecision(spec: b.winner_spec, used_fallback: false)
+        let winner = b.winner_spec
+        if b.round_id == round_id
+            && b.locked
+            && game_rules.match_spec_valid(winner)
+            && winner.seed != 0u64
+            && (
+                winner.mode != game_rules.MODE_LAST_CALL
+                    || (
+                        current_spec.mode == game_rules.MODE_LAST_CALL
+                            && winner.seed != current_spec.seed
+                    )
+            ) {
+            return HostRotationDecision(spec: winner, used_fallback: false)
         }
-        if b.round_id == round_id && game_rules.match_spec_valid(b.fallback_card0) {
-            return HostRotationDecision(spec: b.fallback_card0, used_fallback: true)
+        let first = b.fallback_card0
+        if b.round_id == round_id
+            && first.seed != 0u64
+            && first == game_rules.next_rotation_spec(current_spec, first.seed)
+            && first != current_spec {
+            return HostRotationDecision(spec: first, used_fallback: true)
         }
     }
-    HostRotationDecision(
-        spec: game_rules.next_rotation_spec(current_spec, fallback_seed),
-        used_fallback: true,
-    )
+    let cards = game_rules.build_ballot_cards(current_spec, round_id, current_spec.seed ^ round_id)
+    HostRotationDecision(spec: cards[0].spec, used_fallback: true)
 }
 
 pub type HostedMatch {
@@ -200,7 +241,8 @@ fn drive_hosted_match(take job: HostJob) waits {
         return
     }
     let round_id = server.match_round_id(srv.match_id, srv.match_epoch)
-    latest.publish(status, arc.new(server.match_status(srv)))
+    let mut previous = server.match_status(srv)
+    latest.publish(status, arc.new(previous))
     let _ = channel.try_send(
         ready,
         Ok(HostOpened(udp: srv.bound_addr, epoch: srv.match_epoch, round_id: round_id)),
@@ -210,8 +252,6 @@ fn drive_hosted_match(take job: HostJob) waits {
     let mut window = tick_window(hz)
     let start = host.mono_ns(clock)
     let mut tick = 0u64
-    let mut was_ended = false
-    let mut was_locked = false
     loop {
         match channel.try_receive(stop) {
             Error(Empty) => {},
@@ -232,31 +272,27 @@ fn drive_hosted_match(take job: HostJob) waits {
             host.mono_ns(clock),
             server.tick_deadline(start, tick + 1u64, hz),
         )
-        // A vanished human frees its seat, as on the primary match. The lobby reads the counts
-        // once a second, off the tick, and at once when the round ends or its ballot locks.
         let second = tick % hz == 0u64
         if second {
             server.expire_idle_peers(mut srv, host.mono_ns(clock), PEER_IDLE_NS)
+            if let Error(_) = refill_last_call(mut srv, bots) {
+                break
+            }
         }
         let live = server.match_status(srv)
-        let locked = match live.ballot {
-            Some(b) => b.locked,
-            None => false,
-        }
-        if second || live.ended != was_ended || locked != was_locked {
-            was_ended = live.ended
-            was_locked = locked
+        if second
+            || live.ended != previous.ended
+            || live.ballot != previous.ballot
+            || live.humans != previous.humans
+            || live.held != previous.held
+            || live.bots != previous.bots {
+            previous = live
             latest.publish(status, arc.new(live))
         }
         if second {
             let stats = finish_window(mut window)
             if let Some(publisher) = telemetry {
-                let snapshot = MatchSnapshot(
-                    listed: publisher.listed,
-                    match_id: srv.match_id,
-                    status: live,
-                    stats: stats,
-                )
+                let snapshot = match_snapshot(srv, publisher.listed, stats)
                 latest.publish(publisher.slot, arc.new(Some(snapshot)))
             }
         }

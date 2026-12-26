@@ -6,6 +6,7 @@ type Options {
     public_endpoint: Option[String],
     udp_ipv4: String,
     tick_hz: u32,
+    mode: u8,
     bots: u16,
     shards: u64,
     max_ticks: u64,
@@ -18,7 +19,7 @@ type Options {
 }
 
 const USAGE: String =
-    "ramshoot-server [--bind IP:PORT] [--udp-buffer-bytes N] [--http-bind IP:PORT] [--region NAME] [--public-endpoint HOST:PORT] [--tick-hz 60|120] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--idle-shutdown-secs N] [--seed U64] [--match-id U64] [--room-ports FIRST-LAST] [--no-fow]\n"
+    "ramshoot-server [--bind IP:PORT] [--udp-buffer-bytes N] [--http-bind IP:PORT] [--region NAME] [--public-endpoint HOST:PORT] [--tick-hz 60|120] [--mode last-call|conquest|breakthrough] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--idle-shutdown-secs N] [--seed U64] [--match-id U64] [--room-ports FIRST-LAST] [--no-fow]\nDedicated default: conquest, 64 bots. Last Call: 12 seats, --bots 0..12 (default 12).\n"
 
 const PEER_IDLE_NS: u64 = 30000000000u64
 
@@ -77,6 +78,7 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
         public_endpoint: None,
         udp_ipv4: "",
         tick_hz: 120u32,
+        mode: game_rules.MODE_CONQUEST,
         bots: 64u16,
         shards: 8u64,
         max_ticks: 0u64,
@@ -88,6 +90,7 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
     )
     let len = list.len(argv)
     let mut i = 0u64
+    let mut bots_set = false
     while i < len {
         let flag = argv[i]
         i += 1u64
@@ -101,6 +104,15 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
         let raw = argv[i]
         i += 1u64
         match flag {
+            "--mode" => {
+                opts.mode = match raw {
+                    "last-call" => game_rules.MODE_LAST_CALL,
+                    "conquest" => game_rules.MODE_CONQUEST,
+                    "breakthrough" => game_rules.MODE_BREAKTHROUGH,
+                    _ => return Error("--mode expects last-call, conquest or breakthrough"),
+                }
+                continue
+            },
             "--bind" => {
                 opts.bind_addr = parse_endpoint(flag, raw)?
                 continue
@@ -157,6 +169,7 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
                     return Error("--bots must be in 0..253")
                 }
                 opts.bots = int.narrow(value)
+                bots_set = true
             },
             "--shards" => {
                 if value < 1u64 || value > 8u64 {
@@ -179,7 +192,30 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
             _ => return Error(cli_error(flag, "is an unknown option")),
         }
     }
+    if opts.mode == game_rules.MODE_LAST_CALL {
+        if !bots_set {
+            opts.bots = fleet_control.LAST_CALL_PLAYERS
+        } else if opts.bots > fleet_control.LAST_CALL_PLAYERS {
+            return Error("--bots must be in 0..12 for Last Call")
+        }
+    }
     Ok(opts)
+}
+
+fn initial_match_spec(opts: Options) -> game_rules.MatchSpec noalloc {
+    if opts.mode == game_rules.MODE_LAST_CALL {
+        game_rules.last_call_spec(opts.seed)
+    } else if opts.mode == game_rules.MODE_BREAKTHROUGH {
+        game_rules.MatchSpec(
+            map_id: game_rules.MAP_QUARRY,
+            generator_version: game_rules.QUARRY_GENERATOR_VERSION,
+            mode: game_rules.MODE_BREAKTHROUGH,
+            atmosphere: game_rules.ATMOS_LATE_SHIFT,
+            seed: opts.seed,
+        )
+    } else {
+        game_rules.default_match_spec(opts.seed)
+    }
 }
 
 fn append_duration(mut line: String, ns: u64) {
@@ -250,16 +286,23 @@ fn build_primary_config(
     )
 }
 
+fn primary_seats(opts: Options) -> server.SeatPolicy noalloc {
+    if opts.mode == game_rules.MODE_LAST_CALL {
+        server.SeatPolicy(humans: fleet_control.LAST_CALL_PLAYERS, fill: opts.bots)
+    } else {
+        server.SeatPolicy(
+            humans: int.narrow(server.SERVER_MAX_PLAYERS),
+            fill: int.narrow(server.SERVER_MAX_PLAYERS),
+        )
+    }
+}
+
 fn prepare_primary_server(mut srv: server.MatchServer, opts: Options) -> Result[(), String] {
     if let Error(_) = server.fill_bots(mut srv, opts.bots) {
         return Error("could not populate the requested bots")
     }
     // The lobby mints only against seats this match sets aside.
-    let full = server.SeatPolicy(
-        humans: int.narrow(server.SERVER_MAX_PLAYERS),
-        fill: int.narrow(server.SERVER_MAX_PLAYERS),
-    )
-    if let Error(_) = server.enable_seats(mut srv, full) {
+    if let Error(_) = server.enable_seats(mut srv, primary_seats(opts)) {
         return Error("could not enable seat holds")
     }
     Ok(())
@@ -276,7 +319,6 @@ fn run_rotated_primary(
     http: Option[StatusHttp],
     match_id: u64,
     spec: game_rules.MatchSpec,
-    endpoint: String,
     stop: Receiver[()],
 ) -> Result[PrimaryTickExit, String] waits {
     let config = build_primary_config(opts, rnd, key, match_id, spec)
@@ -296,16 +338,13 @@ fn run_rotated_primary(
             ): (Sender[server.SeatRequest], Receiver[server.SeatRequest]) = channel.new(SEAT_QUEUE)
             if let Some(service) = http {
                 let _ = channel.send(service.lobby_calls, UpdatePrimary(match_id, take seat_calls))
+                let primary = match_snapshot(srv, true, empty_tick_stats())
                 latest.publish(
-                    service.identity,
+                    service.snapshot,
                     arc
-                        .new(StatusIdentity(
-                        spec: spec,
-                        site_region: clone(opts.site_region),
-                        endpoint: clone(endpoint),
-                        udp_ipv4: clone(opts.udp_ipv4),
-                        tick_hz: opts.tick_hz,
-                        match_id: match_id,
+                        .new(StatusSnapshot(
+                        primary: primary,
+                        rooms: clone(latest.read(service.snapshot).rooms),
                     )),
                 )
             }
@@ -330,7 +369,7 @@ fn run_server(
     // Tickets are signed with a key random to this boot; only this server's lobby can mint them.
     let mut key: Bytes = list.with_capacity(32u64)
     host.random(rnd, mut key)
-    let initial_spec = game_rules.default_match_spec(opts.seed)
+    let initial_spec = initial_match_spec(opts)
     let config = build_primary_config(opts, rnd, key, opts.match_id, initial_spec)
     let mut srv = match server.new_match_server(network, clk, tasks, config) {
         Ok(take opened) => take opened,
@@ -371,8 +410,8 @@ fn run_server(
             err,
             addr,
             opts,
-            clone(endpoint),
-            server.match_status(srv),
+            take endpoint,
+            match_snapshot(srv, true, empty_tick_stats()),
             key,
             take seat_calls,
             LobbyPolicy(
@@ -396,6 +435,10 @@ fn run_server(
     string.push(mut line, heartbeat.endpoint)
     string.push(mut line, " map=")
     string.push(mut line, heartbeat.map_name)
+    string.push(mut line, " mode=")
+    string.push(mut line, game_rules.match_mode_name(srv.spec.mode))
+    string.push(mut line, " atmosphere=")
+    string.push(mut line, game_rules.atmosphere_name(srv.spec.atmosphere))
     string.push(mut line, " hz=")
     string.push(mut line, "\(opts.tick_hz)")
     string.push(mut line, " match_id=")
@@ -447,7 +490,6 @@ fn run_server(
             http,
             current_id,
             current_spec,
-            endpoint,
             stop,
         ) {
             Ok(PrimaryRotate(status, rotated_spec, rotated_fallback)) => {
@@ -512,16 +554,12 @@ fn run_ticks(
         let done = tick == opts.max_ticks
         if tick % hz == 0u64 || done {
             let sampled_at = host.mono_ns(clk)
-            if idle_ns != 0u64 {
+            if idle_ns != 0u64 || srv.spec.mode == game_rules.MODE_LAST_CALL {
                 server.expire_idle_peers(mut srv, sampled_at, PEER_IDLE_NS)
             }
-            let status = server.match_status(srv)
-            let primary = MatchSnapshot(
-                listed: true,
-                match_id: match_id,
-                status: status,
-                stats: finish_window(mut window),
-            )
+            refill_last_call(mut srv, opts.bots)?
+            let primary = match_snapshot(srv, true, finish_window(mut window))
+            let status = primary.status
             let mut line = string.with_capacity(512u64)
             append_status(mut line, primary)
             if let Some(service) = http {
@@ -553,13 +591,7 @@ fn run_ticks(
                 let now_ms = sampled_at / 1000000u64
                 let since = option.unwrap_or(ended_since_ms, now_ms)
                 if now_ms - since >= ROOM_ROTATE_GRACE_MS {
-                    let fallback_seed = game_rules.ballot_card_seed(srv.spec.seed, round_id, 0u8)
-                    let decision = resolve_host_rotation_spec(
-                        srv.spec,
-                        round_id,
-                        status.ballot,
-                        fallback_seed,
-                    )
+                    let decision = resolve_host_rotation_spec(srv.spec, round_id, status.ballot)
                     return Ok(PrimaryRotate(status, decision.spec, decision.used_fallback))
                 }
                 ended_since_ms = Some(since)

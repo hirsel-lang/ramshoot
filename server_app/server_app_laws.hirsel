@@ -363,7 +363,14 @@ fn law_hosted_lobby(
         std.net.localhost(0u16),
         opts,
         "ramshoot.hirsel.ai:27015",
-        initial,
+        MatchSnapshot(
+            listed: true,
+            match_id: hosted.match_id,
+            spec: game_rules.default_match_spec(7u64),
+            max_players: seats.humans,
+            status: initial,
+            stats: empty_tick_stats(),
+        ),
         key,
         take seat_calls,
         policy,
@@ -1648,42 +1655,35 @@ fn law_room_lobby(
     ports: List[u16],
     grace_ms: u64,
 ) -> Result[LawLobby, String] waits {
-    let config = server.MatchServerConfig(
-        match_id: 1u64,
-        spec: game_rules.default_match_spec(7u64),
-        zone: "ams",
-        tick_hz: 60u32,
-        shards: 1u64,
-        bind_addr: std.net.localhost(0u16),
-        udp_buffer_bytes: 262144u32,
-        cookie_k0: 11u64,
-        cookie_k1: 13u64,
-        ticket_key: clone(key),
-        enable_fow: false,
-        max_slots_per_source: server.DEFAULT_MAX_SLOTS_PER_SOURCE,
-        friendly_fire: game_rules.FriendlyOff,
-    )
-    let hosted = start_hosted_match(
-        network,
-        clk,
-        tasks,
-        take config,
-        server.SeatPolicy(humans: 30u16, fill: 30u16),
-        0u16,
-    )?
-    let mut opts = result.unwrap(parse_options(["--region", "ams", "--bind", "127.0.0.1:0"]))
+    let mut opts = parse_options([
+        "--region",
+        "ams",
+        "--bind",
+        "127.0.0.1:0",
+        "--mode",
+        "last-call",
+        "--seed",
+        "7",
+        "--tick-hz",
+        "60",
+        "--shards",
+        "1",
+        "--no-fow",
+    ])?
     opts.room_ports = clone(ports)
     opts.udp_buffer_bytes = 262144u32
-    let initial = server.MatchStatus(
-        tick: 0u32,
-        humans: 0u16,
-        held: 0u16,
-        bots: 0u16,
-        carves: 0u64,
-        tickets_a: 0i32,
-        tickets_b: 0i32,
-        ended: false,
-        ballot: None,
+    let config = build_primary_config(opts, rnd, key, opts.match_id, initial_match_spec(opts))
+    let spec = config.spec
+    let seats = primary_seats(opts)
+    let hosted = start_hosted_match(network, clk, tasks, take config, seats, opts.bots)?
+    let status: server.MatchStatus = latest.read(hosted.status)
+    let initial = MatchSnapshot(
+        listed: true,
+        match_id: hosted.match_id,
+        spec: spec,
+        max_players: seats.humans,
+        status: status,
+        stats: empty_tick_stats(),
     )
     let seat_calls = channel.sender(hosted.seats)
     let policy = LobbyPolicy(
@@ -2160,7 +2160,299 @@ fn law_thirty_one_joins_race_for_one_named_room(
     Ok(())
 }
 
-// Thirty-one public joins fill the earliest public room before a second one opens, and a ticket
+fn law_quick_rotation(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let current = game_rules.last_call_spec(7u64)
+    let cards = game_rules.build_ballot_cards(current, 42u64, 7u64 ^ 42u64)
+    let first = cards[0].spec
+    assert(
+        first == game_rules.last_call_spec(first.seed) && first.seed != 7u64 && first.seed != 0u64,
+    )
+    let missing = resolve_host_rotation_spec(current, 42u64, None)
+    assert(missing.used_fallback && missing.spec == first)
+    let mut lock = server.RoundLock(
+        round_id: 42u64,
+        winner_spec: cards[1].spec,
+        fallback_card0: first,
+        locked: true,
+    )
+    let voted = resolve_host_rotation_spec(current, 42u64, Some(lock))
+    assert(!voted.used_fallback && voted.spec == cards[1].spec)
+    lock.locked = false
+    let unlocked = resolve_host_rotation_spec(current, 42u64, Some(lock))
+    assert(unlocked.used_fallback && unlocked.spec == first)
+    lock.locked = true
+    lock.round_id = 41u64
+    let stale = resolve_host_rotation_spec(current, 42u64, Some(lock))
+    assert(stale.used_fallback && stale.spec == first)
+    lock.round_id = 42u64
+    let mut bad = first
+    bad.atmosphere = game_rules.ATMOS_DAYLIGHT
+    for wrong in [current, game_rules.last_call_spec(0u64), bad] {
+        lock.winner_spec = wrong
+        lock.fallback_card0 = wrong
+        let invalid = resolve_host_rotation_spec(current, 42u64, Some(lock))
+        assert(invalid.used_fallback && invalid.spec == first)
+    }
+    lock.winner_spec = first
+    lock.fallback_card0 = first
+    let classic = resolve_host_rotation_spec(game_rules.default_match_spec(7u64), 42u64, Some(lock))
+    assert(classic.used_fallback && classic.spec.mode == game_rules.MODE_BREAKTHROUGH)
+    law_locked_room_rotation(network, clk, rnd, tasks, current, first, first)
+}
+
+fn law_quick_create(
+    network: Net,
+    clk: Clock,
+    addr: Addr,
+    identity: Inline[u8, 4],
+    max_players: u16,
+    bots: u16,
+    listed: bool,
+) -> Result[LawHttpReply, String] waits {
+    let body = fleet_control
+        .lobby_json(fleet_control.RoomCreateRequest(
+        title: "Canal",
+        listed: listed,
+        max_players: max_players,
+        bots: bots,
+        map_id: identity[0],
+        generator_version: identity[1],
+        mode_id: identity[2],
+        atmosphere_id: identity[3],
+        friendly_fire: game_rules.FriendlyReduced,
+        revision: int.widen(fleet_control.GRANT_REVISION),
+    ))
+    law_proxy_op(network, clk, addr, "203.0.113.47", "POST", "/api/v1/rooms/create", body)
+}
+
+fn law_quick_rows(
+    network: Net,
+    clk: Clock,
+    addr: Addr,
+) -> Result[List[fleet_control.ServerRow], String] waits {
+    let reply = law_proxy_op(network, clk, addr, "203.0.113.48", "GET", "/api/v1/servers", "")?
+    let rows: Option[fleet_control.ServersReply] = fleet_control.read_lobby_json(reply.body)
+    let Some(fleet_control.ServersReply(servers: take servers)) = take rows else {
+        return Error("the native client could not read the server list")
+    }
+    assert(reply.status == 200u16)
+    Ok(take servers)
+}
+
+fn law_quick_row(row: fleet_control.ServerRow, match_id: u64, seed: u64, humans: u16) {
+    assert(row.match_id == match_id && row.seed == seed && seed != 0u64)
+    assert(row.map == "SWISS WORKS" && row.mode == "LAST CALL" && row.atmosphere == "Late Shift")
+    assert(
+        row.map_id == 0u8
+            && row.generator_version == 1u8
+            && row.mode_id == 2u8
+            && row.atmosphere_id == 2u8,
+    )
+    assert(
+        row.humans == humans
+            && row.bots == 12u16 - humans
+            && row.players == 12u16
+            && row.max_players == 12u16
+            && row.accepting
+            && row.tick_hz == 60u32,
+    )
+}
+
+fn law_quick_primary(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let opts = parse_options([
+        "--bind",
+        "127.0.0.1:0",
+        "--mode",
+        "last-call",
+        "--shards",
+        "1",
+        "--seed",
+        "33",
+    ])?
+    let config = build_primary_config(
+        opts,
+        rnd,
+        b"primary",
+        opts.match_id,
+        initial_match_spec(opts),
+    )
+    let Ok(take opened) = server.new_match_server(network, clk, tasks, config) else {
+        return Error("could not start dedicated Last Call")
+    }
+    let mut srv = take opened
+    prepare_primary_server(mut srv, opts)?
+    let live = match_snapshot(srv, true, empty_tick_stats())
+    assert(
+        live.spec == game_rules.last_call_spec(33u64)
+            && live.max_players == 12u16
+            && live.status.bots == 12u16
+            && live.status.tickets_a == 60i32
+            && server.seat_open(srv),
+    )
+    assert(result.is_ok(server.fill_bots(mut srv, 10u16)))
+    refill_last_call(mut srv, opts.bots)?
+    assert(server.match_status(srv).bots == 12u16)
+    server.close_match_server(take srv)
+    let site = StatusSite(
+        site_region: "ams",
+        endpoint: "room:27015",
+        udp_ipv4: "",
+        tick_hz: opts.tick_hz,
+    )
+    let mut sample = live
+    sample.status.held = 12u16
+    assert(!official_server(site, sample).accepting)
+    sample.status.held = 0u16
+    sample.status.ended = true
+    assert(!official_server(site, sample).accepting)
+    Ok(())
+}
+
+@test
+fn law_last_call_quick_host(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let legacy = parse_options(["--bots", "64"])?
+    let conquest = parse_options(["--mode", "conquest", "--bots", "253"])?
+    let breakthrough = parse_options(["--bots", "64", "--mode", "breakthrough"])?
+    assert(
+        initial_match_spec(legacy) == game_rules.default_match_spec(legacy.seed)
+            && primary_seats(legacy).humans == 254u16
+            && primary_seats(legacy).fill == 254u16,
+    )
+    assert(initial_match_spec(conquest).mode == 0u8 && conquest.bots == 253u16)
+    let quarry = initial_match_spec(breakthrough)
+    assert(
+        game_rules.match_spec_valid(quarry)
+            && quarry.mode == 1u8
+            && quarry.map_id == 1u8
+            && primary_seats(breakthrough).humans == 254u16,
+    )
+    let empty = parse_options(["--bots", "0", "--mode", "last-call"])?
+    let small = parse_options(["--mode", "last-call", "--bots", "6"])?
+    assert(empty.bots == 0u16 && primary_seats(empty).fill == 0u16)
+    assert(small.bots == 6u16 && primary_seats(small).fill == 6u16)
+    assert(result.is_err(parse_options(["--mode", "mystery"])))
+    assert(result.is_err(parse_options(["--mode", "last-call", "--bots", "13"])))
+    assert(result.is_err(parse_options(["--bots", "64", "--mode", "last-call"])))
+    law_quick_primary(network, clk, rnd, tasks)?
+    law_quick_rotation(network, clk, rnd, tasks)?
+    let lobby = law_room_lobby(
+        network,
+        clk,
+        rnd,
+        tasks,
+        err,
+        b"quick-host",
+        [0u16, 0u16],
+        ROOM_EMPTY_GRACE_MS,
+    )?
+    let addr = lobby.addr
+    let status = loopback_http(network, clk, addr, "GET", "/status.json", "")?
+    let live: Option[StatusReply] = fleet_control.read_lobby_json(status.body)
+    let Some(primary) = live else {
+        return Error("missing dedicated match status")
+    }
+    assert(
+        primary.match_id == 1u64
+            && primary.seed == 7u64
+            && primary.mode_id == 2u8
+            && primary.atmosphere_id == 2u8
+            && primary.max_players == 12u16
+            && primary.bots == 12u16
+            && primary.tickets_a == 60i32
+            && primary.tickets_b == 60i32
+            && primary.accepting,
+    )
+    let Ok(
+        take seat,
+    ) = law_room_seat(network, clk, rnd, addr, "203.0.113.41", None, "first")? else {
+        return Error("public quick play refused the first player")
+    }
+    let rows = law_quick_rows(network, clk, addr)?
+    assert(list.len(rows) == 2u64 && rows[0].room == None && rows[1].room == Some(clone(seat.room)))
+    law_quick_row(rows[0], 1u64, 7u64, 0u16)
+    law_quick_row(rows[1], seat.ticket.match_id, rows[1].seed, 0u16)
+    let first = law_room_connect(network, clk, seat, seat.port, 991u64)?
+    assert(first.accepted && first.spec == game_rules.last_call_spec(rows[1].seed))
+    let Ok(take late) = law_room_seat(network, clk, rnd, addr, "203.0.113.42", None, "late")? else {
+        return Error("public quick play refused the late join")
+    }
+    let second = law_room_connect(network, clk, late, late.port, 992u64)?
+    assert(
+        second.accepted
+            && second.spec == first.spec
+            && late.room == seat.room
+            && late.joined == 1u16
+            && late.ticket.match_id == seat.ticket.match_id
+            && second.match_epoch == first.match_epoch
+            && second.client_id != first.client_id,
+    )
+    let id: Inline[u8, 4] = [0u8, 1u8, 2u8, 2u8]
+    for field in 0u64 .. 4u64 {
+        for value in [0u8, 1u8, 2u8, 3u8, 255u8] {
+            if value == id[field] || (field == 2u64 && value == 0u8) {
+                continue
+            }
+            let mut invalid = id
+            invalid[field] = value
+            let rejected = law_quick_create(network, clk, addr, invalid, 8u16, 4u16, true)?
+            assert(rejected.status == 400u16 && law_has(rejected.body, "InvalidArgument"))
+        }
+    }
+    let giant = law_quick_create(network, clk, addr, id, 30u16, 12u16, true)?
+    let overfilled = law_quick_create(network, clk, addr, id, 8u16, 12u16, true)?
+    assert(giant.status == 400u16 && overfilled.status == 400u16)
+    let code = law_created_code(law_quick_create(network, clk, addr, id, 8u16, 4u16, false)?)?
+    let Ok(
+        take invited,
+    ) = law_room_seat(network, clk, rnd, addr, "203.0.113.43", Some(clone(code)), "invite")? else {
+        return Error("an invited player could not join Last Call")
+    }
+    let friend = law_room_connect(network, clk, invited, invited.port, 993u64)?
+    assert(
+        friend.accepted
+            && friend.spec == game_rules.last_call_spec(friend.spec.seed)
+            && friend.spec.seed != 0u64
+            && invited.room == code
+            && invited.ticket.match_id != seat.ticket.match_id,
+    )
+    let after = law_quick_rows(network, clk, addr)?
+    let _ = channel.send(
+        lobby.http.lobby_calls,
+        UpdatePrimary(2u64, channel.sender(lobby.hosted.seats)),
+    )
+    let stale = law_proxy_op(
+        network,
+        clk,
+        addr,
+        "203.0.113.44",
+        "POST",
+        "/api/v1/tickets",
+        law_native_body(",\"match_id\":1,\"player_id\":\"old\",\"name\":\"Old\""),
+    )?
+    law_stop(take lobby)
+    assert(stale.status == 404u16 && law_has(stale.body, "NotFound"))
+    assert(list.len(after) == 2u64 && after[1].room == Some(clone(seat.room)))
+    law_quick_row(after[1], late.ticket.match_id, first.spec.seed, 2u16)
+    Ok(())
+}
+
+// Thirty-one public joins fill two quick rooms before a third one opens, and a ticket
 // for one room never admits at another.
 @test
 fn law_public_joins_fill_the_earliest_room_first(
@@ -2177,12 +2469,13 @@ fn law_public_joins_fill_the_earliest_room_first(
         tasks,
         err,
         b"public-room-fixture",
-        [0u16, 0u16],
+        [0u16, 0u16, 0u16],
         ROOM_EMPTY_GRACE_MS,
     )?
     let outcomes = law_race_rooms(network, clk, rnd, tasks, http.addr, None, false)?
     let mut first = 0u64
     let mut second = 0u64
+    let mut third = 0u64
     let mut first_port = 0u16
     for outcome in outcomes {
         let Seated(seat, _) = outcome else {
@@ -2193,21 +2486,23 @@ fn law_public_joins_fill_the_earliest_room_first(
             first_port = seat.port
         } else if seat.room == "PUBLIC-2" {
             second += 1u64
+        } else if seat.room == "PUBLIC-3" {
+            third += 1u64
         } else {
-            return Error("a public join landed outside the two public rooms")
+            return Error("a public join landed outside the three public rooms")
         }
     }
-    if first != 30u64 || second != 1u64 {
+    if first != 12u64 || second != 12u64 || third != 7u64 {
         return Error("public fill did not take the earliest room first")
     }
     let late = law_room_seat(network, clk, rnd, http.addr, "203.0.113.150", None, "late")?
     let Ok(take seat) = take late else {
-        return Error("a public join found no seat in the second room")
+        return Error("a public join found no seat in the third room")
     }
     let wrong = law_room_connect(network, clk, seat, first_port, 9001u64)?
     let right = law_room_connect(network, clk, seat, seat.port, 9002u64)?
     law_stop(take http)
-    if seat.room != "PUBLIC-2"
+    if seat.room != "PUBLIC-3"
         || wrong.accepted
         || wrong.reject_reason != server.REJECT_INVALID_TICKET
         || !right.accepted {
@@ -2974,7 +3269,6 @@ fn law_room_consumes_locked_ballot_winner_seed_and_card0_fallback(
             fallback_card0: card0,
             locked: true,
         )),
-        99u64,
     )
     if locked_ok.used_fallback || locked_ok.spec != winning_spec {
         return Error("fresh locked ballot winner must be consumed with exact seed")
@@ -2988,10 +3282,10 @@ fn law_room_consumes_locked_ballot_winner_seed_and_card0_fallback(
             fallback_card0: card0,
             locked: true,
         )),
-        99u64,
     )
     if !stale_lock.used_fallback
-        || stale_lock.spec != game_rules.next_rotation_spec(current, 99u64) {
+        || stale_lock.spec
+            != game_rules.build_ballot_cards(current, 500u64, current.seed ^ 500u64)[0].spec {
         return Error("stale ballot round_id must fall back cleanly to card 0")
     }
     let unlocked = resolve_host_rotation_spec(
@@ -3003,13 +3297,23 @@ fn law_room_consumes_locked_ballot_winner_seed_and_card0_fallback(
             fallback_card0: card0,
             locked: false,
         )),
-        99u64,
     )
     if !unlocked.used_fallback || unlocked.spec != card0 {
         return Error("unlocked ballot must fall back to frozen card 0")
     }
 
-    // 2. End-to-end room rotation consuming the locked ballot in the match status, seed intact.
+    law_locked_room_rotation(network, clk, rnd, tasks, current, winning_spec, card0)
+}
+
+fn law_locked_room_rotation(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    current: game_rules.MatchSpec,
+    winning_spec: game_rules.MatchSpec,
+    card0: game_rules.MatchSpec,
+) -> Result[(), String] waits {
     let opening = store.writer_opening(Memory, 16777216u64, store.default_settings())
     let Ok(take opened_db) = store.memory(clk, rnd, opening) else {
         return Error("could not create ballot rotation law store")
@@ -3138,6 +3442,19 @@ fn law_room_consumes_locked_ballot_winner_seed_and_card0_fallback(
     if !next_ready {
         return Error("rotated ballot room did not open")
     }
+    let rows = room_rows(driver)
+    assert(
+        list.len(rows) == 1u64
+            && rows[0].room == Some(clone(code))
+            && rows[0].seed == winning_spec.seed
+            && rows[0].mode_id == winning_spec.mode
+            && rows[0].map_id == winning_spec.map_id
+            && rows[0].atmosphere_id == winning_spec.atmosphere
+            && rows[0].generator_version == winning_spec.generator_version
+            && rows[0].bots == 2u16
+            && rows[0].max_players == 8u16
+            && rows[0].accepting,
+    )
     let Some(take last) = list.pop(mut driver.hosts) else {
         return Error("missing ballot room host")
     }
