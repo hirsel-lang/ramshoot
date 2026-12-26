@@ -103,6 +103,8 @@ pub type HudRenderer {
     // First-spawn controls hint timer (seconds remaining; fades over the final 2 s).
     spawn_hint_seen: bool,
     spawn_hint_s: f32,
+    drag_hint_id: Option[u16],
+    drag_hint_until_s: f32,
     loadout_slot: Option[u8],
     loadout_s: f32,
     // The controls' refused throw count last seen, and the seconds its flash has left.
@@ -218,6 +220,8 @@ pub fn new_hud_renderer() -> HudRenderer {
         bindings: client_core.default_bindings(),
         spawn_hint_seen: false,
         spawn_hint_s: 0.0f32,
+        drag_hint_id: None,
+        drag_hint_until_s: 0.0f32,
         loadout_slot: None,
         loadout_s: 0.0f32,
         throw_refusals: 0u16,
@@ -667,14 +671,23 @@ fn drag_action(vm: client_core.HudViewModel) -> bool noalloc {
     }
 }
 
-fn drag_words(drag: client_core.DragHud) -> (String, String) noalloc {
-    match drag {
-        DragReady(true) => ("Hold ", " · Drag to bell"),
-        DragReady(false) => ("Hold ", " · Drag"),
-        Dragging(true) => ("Pull into the circle    Release ", " to drop"),
-        Dragging(false) => ("Release ", " to drop"),
-        _ => ("", ""),
+fn busy_sight(vm: client_core.HudViewModel) -> bool noalloc {
+    if vm.fire_cooling
+        || vm.reloading
+        || float.gt(vm.ads_blend, 0.0f32)
+        || float.gt(vm.scope, 0.0f32)
+        || (vm.hit_marker.active && vm.hit_marker.ttl_ticks > 0u16)
+        // Impact flash decays exponentially. Stop when it rounds to zero in the screen grade.
+        || float.ge(vm.live_grade.flash * 255.0f32, 0.5f32)
+        || float.gt(vm.live_grade.suppression, 0.0f32) {
+        return true
     }
+    for d in vm.damage {
+        if d.active && float.gt(d.intensity, 0.0f32) {
+            return true
+        }
+    }
+    false
 }
 
 // The progress ring below the reticle: a bandage in progress, or ammo coming from a box.
@@ -1096,26 +1109,13 @@ fn prompt_layout(
     net: ui_im.Rect,
 ) -> ui_im.Rect noalloc {
     let kind = context_prompt_kind(vm, intent)
-    if kind == PROMPT_NONE {
+    if kind == PROMPT_NONE || kind == PROMPT_DRAG {
         return ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
     }
     let body = ts_body_bold(u)
     let pad = sp(u, 12.0f32)
     let sp8 = sp(u, 8.0f32)
-    let inner_w = if kind == PROMPT_DRAG {
-        let (prefix, suffix) = drag_words(vm.drag)
-        let revive_w = if vm.revive_prompt {
-            str_width(face, body, "Hold ")
-                + bracket_key_width(face, body, bound_key(b, client_core.ACT_INTERACT))
-                + str_width(face, body, " · Revive    ")
-        } else {
-            0.0f32
-        }
-        revive_w
-            + str_width(face, body, prefix)
-            + bracket_key_width(face, body, bound_key(b, client_core.ACT_CONTEXT))
-            + str_width(face, body, suffix)
-    } else if kind == PROMPT_REVIVE {
+    let inner_w = if kind == PROMPT_REVIVE {
         bracket_key_width(face, body, bound_key(b, client_core.ACT_INTERACT))
             + sp8
             + str_width(face, body, "Hold to revive")
@@ -1161,12 +1161,7 @@ fn prompt_layout(
     }
     let w = px(std.float.min_f32(inner_w + pad * 2.0f32 + sp(u, 4.0f32), vw - sp(u, 48.0f32)))
     let h = px(32.0f32 * u)
-    let offset = if kind == PROMPT_DRAG {
-        72.0f32
-    } else {
-        128.0f32
-    }
-    let top = std.float.min_f32(vh * 0.5f32 + offset * u, net.y - sp(u, 12.0f32) - h)
+    let top = std.float.min_f32(vh * 0.5f32 + 128.0f32 * u, net.y - sp(u, 12.0f32) - h)
     ui_im.rect(px((vw - w) * 0.5f32), px(top), w, h)
 }
 
@@ -1633,7 +1628,7 @@ fn bell_rescue_hint(vm: client_core.HudViewModel) -> String noalloc {
         || !client_core.hud_flag_active(vm, id)
         || client_core.last_call_seconds(vm) == 0u32 {
         ""
-    } else if vm.drag == BeingDragged {
+    } else if let BeingDragged = vm.drag {
         "A teammate is dragging you."
     } else if vm.capture_flag != game_rules.LAST_CALL_FLAG {
         "Outside the bell's rescue circle."
@@ -2013,6 +2008,15 @@ fn rescue_controls(
         return
     }
     bindings[client_core.ACT_CONTEXT * 2u64] = key
+    if let DragReady(_) = model.drag {
+        if !model.revive_prompt
+            && (
+                float.gt(model.bandage_progress, 0.0f32)
+                    || float.gt(model.resupply_progress, 0.0f32)
+            ) {
+            model.drag = NoDrag
+        }
+    }
     if let Dragging(_) = model.drag {
         if client_core.action_held(input, client_core.ACT_CONTEXT) {
             model.revive_prompt = false
@@ -2104,7 +2108,11 @@ pub fn compose_match_hud(
     } else if float.gt(hud.spawn_hint_s, 0.0f32) {
         hud.spawn_hint_s = std.float.max_f32(0.0f32, hud.spawn_hint_s - frame_dt)
     }
-    if !teach || (last && (model.revive_prompt || drag_action(model))) {
+    let fighting = (input.buttons | input.taps)
+        & (netcode.types.BTN_FIRE | netcode.types.BTN_ADS | server.BTN_FIRE_PRESS)
+        != 0u16
+        || busy_sight(model)
+    if !teach || (last && (model.revive_prompt || drag_action(model) || fighting)) {
         model.spawn_hint_s = 0.0f32
     } else if !float.gt(model.spawn_hint_s, 0.0f32) {
         model.spawn_hint_s = hud.spawn_hint_s
@@ -2132,7 +2140,7 @@ pub fn compose_match_hud(
     let intent = gadget_intent(vm, input)
     let near_key = downed_near_key(hud, model, input)
     let rendered = bound bytes 0 {
-        render_hud_view(mut hud, model, intent, near_key, map, vw, vh)
+        render_hud_view(mut hud, model, intent, near_key, map, vw, vh, fighting)
     }
     if let Error(_) = rendered {
         return Error("POSTER HUD refused its allocation bound")
@@ -2212,7 +2220,7 @@ pub fn render_hud_frame(
     vw: f32,
     vh: f32,
 ) {
-    render_hud_view(mut r, vm, INTENT_NONE, 0u16, map, vw, vh)
+    render_hud_view(mut r, vm, INTENT_NONE, 0u16, map, vw, vh, busy_sight(vm))
 }
 
 fn render_hud_view(
@@ -2223,6 +2231,7 @@ fn render_hud_view(
     map: conquest_map.ConquestMapLayout,
     vw: f32,
     vh: f32,
+    fighting: bool,
 ) {
     r.frames += 1u64
     let u = ui_unit(vw, vh, r.ui_scale)
@@ -2355,7 +2364,6 @@ fn render_hud_view(
     )
     draw_killer_marker(mut r.ctx, mut r.text, r.face, pal, l, vm, vw, vh)
     draw_death_card(mut r.ctx, mut r.text, r.face, pal, l, vm)
-    draw_context_prompt(mut r.ctx, mut r.text, r.face, l, vm, intent, r.bindings)
     r.layout.bandage_ring = draw_bandage_ring(mut r.ctx, r.face, l, vm, vw, vh)
     draw_revive_ring(mut r.ctx, l, vm, vw, vh)
     draw_status_panel(mut r.ctx, mut r.text, r.face, l, vm, pal, r.bindings)
@@ -2381,6 +2389,17 @@ fn render_hud_view(
         r.show_minimap,
         r.bindings,
     )
+    let kind = context_prompt_kind(vm, intent)
+    if kind == PROMPT_DRAG {
+        draw_drag_prompt(mut r, vm, vw, vh, fighting)
+    } else {
+        r.drag_hint_id = None
+        if fighting && (kind == PROMPT_BLEED || kind == PROMPT_RELOAD || kind == PROMPT_LOW_AMMO) {
+            r.layout.prompt = ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        } else {
+            draw_context_prompt(mut r.ctx, mut r.text, r.face, l, vm, kind, r.bindings)
+        }
+    }
     // A downed or dead soldier has no weapon in hand; the downed panel speaks while downed.
     if vm.life_state == game_rules.LIFE_DOWNED {
         draw_downed_panel(
@@ -4220,6 +4239,197 @@ fn draw_reticle(
     }
 }
 
+fn drag_anchor(
+    vm: client_core.HudViewModel,
+    offer: client_core.DragProposal,
+    vw: f32,
+    vh: f32,
+) -> Option[math3d.Vec2] noalloc {
+    let body = offer.body?
+    let eye = math3d.vec3.new(vm.eye.x, vm.eye.y, vm.eye.z)
+    if offer.player_id >= 254u16
+        || float.gt(math3d.vec3.length_squared(math3d.vec3.sub(eye, offer.eye)), 0.0001f32)
+        || server.player_name_symbol(vm.names[offer.player_id], 0u64) == 0u8 {
+        return None
+    }
+    project_world_point(vm.eye, body.x, body.y, body.z, vw, vh)
+}
+
+fn hold_label(mut t: Bytes, key: u16, suffix: String) {
+    append_str(mut t, "Hold ")
+    append_key_bracket(mut t, key)
+    append_str(mut t, suffix)
+}
+
+fn drag_plate_fits(
+    vm: client_core.HudViewModel,
+    l: HudLayout,
+    p: ui_im.Rect,
+    vw: f32,
+    vh: f32,
+) -> bool noalloc {
+    let gap = sp(l.u, 6.0f32)
+    let center = ui_im.rect(
+        vw * 0.5f32 - 96.0f32 * l.u,
+        vh * 0.5f32 - 96.0f32 * l.u,
+        192.0f32 * l.u,
+        192.0f32 * l.u,
+    )
+    if covers_sight(vm, l.u, vw, vh, p)
+        || float.lt(p.x, gap)
+        || float.gt(p.x + p.w, vw - gap)
+        || float.lt(p.y, l.contested.y + l.contested.h + sp(l.u, 36.0f32))
+        || float.gt(p.y + p.h, l.net.y - gap) {
+        return false
+    }
+    if let Some((_, rally)) = l.rally {
+        if float.gt(deploy_overlap(rally, p), 0.0f32) {
+            return false
+        }
+    }
+    for box in [center, l.minimap, l.killfeed, l.status, l.voice, l.loadout, l.weapon] {
+        if float.gt(deploy_overlap(box, p), 0.0f32) {
+            return false
+        }
+    }
+    true
+}
+
+fn draw_drag_prompt(
+    mut r: HudRenderer,
+    vm: client_core.HudViewModel,
+    vw: f32,
+    vh: f32,
+    fighting: bool,
+) {
+    let l = r.layout
+    let u = l.u
+    let st = ts_body(u)
+    let pad = sp(u, 8.0f32)
+    let h = sp(u, 26.0f32)
+    let drag_key = bound_key(r.bindings, client_core.ACT_CONTEXT)
+    let revive_key = bound_key(r.bindings, client_core.ACT_INTERACT)
+    let mut p = l.prompt
+    list.clear(mut r.text)
+    if let DragReady(offer) = vm.drag {
+        if fighting && !vm.revive_prompt {
+            return
+        }
+        if r.drag_hint_id != Some(offer.player_id) {
+            r.drag_hint_id = Some(offer.player_id)
+            r.drag_hint_until_s = r.alert_clock_s + 2.5f32
+        }
+        if let Some(at) = drag_anchor(vm, offer, vw, vh) {
+            player_label(mut r.text, vm, offer.player_id, r.face, st, sp(u, 168.0f32))
+            append_str(mut r.text, "    ")
+            if vm.revive_prompt {
+                hold_label(mut r.text, revive_key, " · Revive    ")
+            }
+            hold_label(
+                mut r.text,
+                drag_key,
+                if offer.toward_bell {
+                    " · Drag to bell"
+                } else {
+                    " · Drag"
+                },
+            )
+            let w = px(text_width(r.face, st, r.text)) + pad * 2.0f32
+            let gap = sp(u, 14.0f32)
+            let right = float.ge(at.x, vw * 0.5f32)
+            let x = if right {
+                at.x + gap
+            } else {
+                at.x - gap - w
+            }
+            let plate = ui_im.rect(px(x), px(at.y - h * 0.5f32), w, h)
+            if drag_plate_fits(vm, l, plate, vw, vh)
+                && drag_plate_fits(
+                    vm,
+                    l,
+                    ui_im.rect(at.x - gap, at.y - gap, gap * 2.0f32, gap * 2.0f32),
+                    vw,
+                    vh,
+                ) {
+                p = plate
+                let join = math3d.Vec2(
+                    x: if right {
+                        p.x
+                    } else {
+                        p.x + w
+                    },
+                    y: at.y,
+                )
+                ui_im.draw.line_segment(mut r.ctx, at, join, rule_px(u) * 2.0f32, col_green_tint())
+                ui_im.draw.circle_filled(mut r.ctx, at, sp(u, 3.0f32), col_green_tint())
+            }
+        }
+        if !float.gt(p.w, 0.0f32) {
+            let fresh = float.lt(r.alert_clock_s, r.drag_hint_until_s)
+            if !fresh && !vm.revive_prompt {
+                return
+            }
+            list.clear(mut r.text)
+            if fresh {
+                hold_label(mut r.text, drag_key, " · Drag teammate")
+            }
+            let mut width = text_width(r.face, st, r.text)
+            let mut height = h
+            if vm.revive_prompt {
+                // Stack the two actions so even long key names stay outside the sight.
+                list.clear(mut r.text)
+                hold_label(mut r.text, revive_key, " · Revive")
+                width = std.float.max_f32(width, text_width(r.face, st, r.text))
+                if fresh {
+                    height += h
+                }
+            }
+            let w = px(width) + pad * 2.0f32
+            p = ui_im.rect(l.margin, l.minimap.y + l.minimap.h + pad, w, height)
+            if !drag_plate_fits(vm, l, p, vw, vh) {
+                p = ui_im.rect(vw - l.margin - w, l.killfeed.y + l.killfeed.h + pad, w, height)
+                if !drag_plate_fits(vm, l, p, vw, vh) {
+                    return
+                }
+            }
+        }
+    } else if let Dragging(toward) = vm.drag {
+        r.drag_hint_id = None
+        if toward {
+            append_str(mut r.text, "Pull into the circle    ")
+        }
+        append_str(mut r.text, "Release ")
+        append_key_bracket(mut r.text, drag_key)
+        append_str(mut r.text, " to drop")
+        let w = px(text_width(r.face, st, r.text)) + pad * 2.0f32
+        p = ui_im.rect(px((vw - w) * 0.5f32), px(vh * 0.5f32 + 128.0f32 * u), w, h)
+    } else {
+        return
+    }
+    r.layout.prompt = p
+    ui_im.draw.rect_filled(mut r.ctx, p, col_plate())
+    ui_im.draw.rect_filled(mut r.ctx, ui_im.rect(p.x, p.y, sp(u, 3.0f32), p.h), col_enamel_green())
+    for y in [p.y, p.y + h] {
+        if float.gt(y, p.y) {
+            if !float.gt(p.h, h) {
+                break
+            }
+            list.clear(mut r.text)
+            hold_label(mut r.text, drag_key, " · Drag teammate")
+        }
+        let _ = draw_text(
+            mut r.ctx,
+            r.face,
+            st,
+            r.text,
+            p.x + pad,
+            baseline_in(y, h, st),
+            ALIGN_LEFT,
+            col_paper(),
+        )
+    }
+}
+
 // --- Context action prompt (below reticle, driven by live keybinds) ---------------------------
 fn draw_context_prompt(
     mut ctx: ui_im.UiContext,
@@ -4227,26 +4437,18 @@ fn draw_context_prompt(
     face: Typeface,
     l: HudLayout,
     vm: client_core.HudViewModel,
-    intent: u8,
+    kind: u8,
     b: Inline[u16, 72],
 ) {
     let p = l.prompt
     if !float.gt(p.w, 0.0f32) {
         return
     }
-    let kind = context_prompt_kind(vm, intent)
-    if kind == PROMPT_NONE {
-        return
-    }
     let u = l.u
     let pad = sp(u, 12.0f32)
     let body = ts_body_bold(u)
     let accent_w = std.float.max_f32(2.0f32, px(3.0f32 * u))
-    let (
-        fill,
-        fg,
-        accent,
-    ) = if kind == PROMPT_REVIVE || kind == PROMPT_REPAIR || kind == PROMPT_DRAG {
+    let (fill, fg, accent) = if kind == PROMPT_REVIVE || kind == PROMPT_REPAIR {
         (col_plate(), col_paper(), col_enamel_green())
     } else if kind == PROMPT_VEHICLE {
         (col_plate(), col_paper(), col_swiss_blue())
@@ -4260,17 +4462,7 @@ fn draw_context_prompt(
     ui_im.draw.rect_filled(mut ctx, p, fill)
     ui_im.draw.rect_filled(mut ctx, ui_im.rect(p.x, p.y, accent_w, p.h), accent)
     list.clear(mut t)
-    if kind == PROMPT_DRAG {
-        if vm.revive_prompt {
-            append_str(mut t, "Hold ")
-            append_key_bracket(mut t, bound_key(b, client_core.ACT_INTERACT))
-            append_str(mut t, " · Revive    ")
-        }
-        let (prefix, suffix) = drag_words(vm.drag)
-        append_str(mut t, prefix)
-        append_key_bracket(mut t, bound_key(b, client_core.ACT_CONTEXT))
-        append_str(mut t, suffix)
-    } else if kind == PROMPT_REVIVE {
+    if kind == PROMPT_REVIVE {
         append_key_bracket(mut t, bound_key(b, client_core.ACT_INTERACT))
         append_str(mut t, " Hold to revive")
     } else if kind == PROMPT_VEHICLE {
