@@ -6,6 +6,14 @@ records. The script uses `hirsel` from `PATH` (or `HIRSEL`), the package store i
 `.store` (or `PACKAGE_STORE`), an authenticated Fly CLI in the `personal`
 organization, and `~/.config/hirsel/cloudflare.env`.
 
+To update just the existing game Machine after an approved release, use
+**Deploy published Ramshoot server** on `main`. Supply `linux_sha256` from the
+Linux archive you tested with two clients. This manual job downloads GitHub
+Latest and checks that digest before extracting the server. It uses the
+repository's `FLY_API_TOKEN` for `hirsel-ramshoot` and keeps the existing public
+IPv4 address. It leaves the site and DNS alone. Publishing a release never
+starts this job.
+
 The container starts `ramshoot-server --fly` as UID and GID 65534. The featured
 match opens on UDP 27015 with Last Call at Swiss Works, Late Shift. Its 12 seats
 start filled with bots. Humans take their places, and the round starts when a
