@@ -278,9 +278,9 @@ taskset -c 0-15 "$HIRSEL" prof run bench_254 --release --tasks --out bench.hprof
 
 ## Voice
 
-`voice_perf` times the voice work a client does for each 20 ms audio block: one microphone encode,
-and six talkers decoded and mixed. Packets arrive 10 to 25 ms after they are sent, and playout uses
-only those that have arrived. Two in every ten never do.
+`voice_perf` times one microphone encode and the game's playout of three squad and three proximity
+talkers every 20 ms. The game uses native Hirsel Opus at 32 kbit/s per mono stream. Packets arrive
+10 to 25 ms after they are sent. Playout uses only packets that have arrived.
 
 ```sh
 "$HIRSEL" build voice_perf --release --locked --package-store .store -o /tmp/voice_blocks
@@ -292,24 +292,15 @@ Each mode runs three unpaced rounds and one paced round of 500 blocks. For a sho
 with each summary. For a single raw trace, use `/tmp/voice_blocks MODE BLOCKS [--paced]`.
 Only the full sequence compares rounds and enforces the budgets.
 
-| Mode | A lost packet is |
-|---|---|
-| `talk` | never lost |
-| `conceal` | concealed by the game's own playout |
-| `neural-plc` | rebuilt by Opus's neural concealment |
-| `dred` | rebuilt from the recovery data in a later packet that has arrived, otherwise as `neural-plc` |
+`talk` delivers every packet. In `conceal` all six talkers lose the same two consecutive packets
+out of every ten. The game uses classic packet loss concealment (PLC) for missing or late frames.
+The local CELT encoder sends no repair data. In the 32-block run, the mixer conceals 42 of 42
+missing playout frames and recovers 0 of 42 through redundancy. These counts include blocks
+spent waiting for a later packet.
 
-Every mode uses the game's own queue and mix. The `play` columns leave out the encode, so compare
-those between codecs.
-
-It exits 1 when any block takes 20 ms, a paced block ends after its deadline, two runs of one mode
-produce different sound, or a mode did not do the work it is named for. The test speech is made before each block's timing starts, so a
-profile of the whole program includes work that no timing does.
-
-All six talkers lose the same packets, which is the worst case. `neural-plc` and `dred` do not hold
-the limit yet: on a Ryzen 9 5950X shared with other work, Hirsel `7bc19403b4` took up to 28 ms for a
-`neural-plc` block and 22 ms for a `dred` block. `conceal` took at most 3.3 ms. The game therefore
-conceals without the neural models.
+The `play` times exclude microphone encoding. Speech generation happens outside the measured
+block. The sequence exits 1 if any block takes 20 ms or longer, paced playout ends late, a replay
+differs, either route stays silent, or the expected six-talker work is incomplete.
 
 ## Loopback soak with real clients
 
