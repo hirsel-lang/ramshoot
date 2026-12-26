@@ -78,7 +78,11 @@ const MANTLE_INSET_M: f32 = 0.10f32
 
 const MANTLE_MIN_INSET_M: f32 = 0.15f32
 
-const VAULT_EXIT_SPEED_MPS: f32 = 3.0f32
+const VAULT_CARRY: f32 = 0.90f32
+
+const MANTLE_CARRY: f32 = 0.75f32
+
+const VAULT_PLANT_S: f32 = 0.20f32
 
 // The whole path is checked with the crouched capsule at most this far apart.
 const VAULT_PATH_STEP_M: f32 = 0.10f32
@@ -123,21 +127,26 @@ pub fn vault_duration_s(
     }
 }
 
-// The feet's path: straight up beside the face to the end height, then across. `s` runs 0..1 along
-// the path's length.
+// The feet's path is straight up beside the face to the end height, then across.
 fn vault_point(
     start: physics.math.Vec3,
     end: physics.math.Vec3,
     s: f32,
+    setback_m: f32,
 ) -> physics.math.Vec3 noalloc {
     let corner = physics.math.v3(start.x, end.y, start.z)
     let rise = physics.math.max_f32(end.y - start.y, 0.0f32)
-    let across = physics.math.v3_len(physics.math.v3_sub(end, corner))
-    let along = s * (rise + across)
+    let delta = physics.math.v3_sub(end, corner)
+    let across = physics.math.v3_len(delta)
+    let along = s * (rise + across) - setback_m
     if float.le(along, rise) && float.gt(rise, 0.0f32) {
-        physics.math.v3_lerp(start, corner, along / rise)
+        physics.math.v3(start.x, start.y + along, start.z)
     } else if float.gt(across, 0.0f32) {
-        physics.math.v3_lerp(corner, end, physics.math.min_f32((along - rise) / across, 1.0f32))
+        physics.math.v3_mul_add(
+            corner,
+            physics.math.min_f32((along - rise) / across, 1.0f32),
+            delta,
+        )
     } else {
         end
     }
@@ -532,10 +541,49 @@ fn drop_vault(
         ch.position = if float.ge(distance, length) {
             ch.vault_start
         } else {
-            vault_point(ch.vault_start, prev.position, 1.0f32 - distance / length)
+            vault_point(ch.vault_start, prev.position, 1.0f32 - distance / length, 0.0f32)
         }
     }
     ch
+}
+
+// While the hands constrain the capsule, horizontal velocity is the momentum
+// carried along the crossing. The climb itself must never feed back into it.
+fn vault_carry(
+    prev: physics.character.Character,
+    input: physics.character.CharacterInput,
+    over: bool,
+    finishing: bool,
+    dt: f32,
+) -> physics.math.Vec3 noalloc {
+    let delta = physics.math.v3_sub(prev.vault_end, prev.vault_start)
+    let heading = physics.math.v3_normalize(physics.math.v3(delta.x, 0.0f32, delta.z))
+    let stick = movement_stick(input)
+    let push = float.min_f32(1.0f32, float.max_f32(0.0f32, physics.math.v3_dot(stick, heading)))
+    let speed = physics.character.stance_speed(SOLDIER_CONFIG, input.desired_stance, input.sprint)
+    let mut carried = float.max_f32(0.0f32, physics.math.v3_dot(prev.velocity, heading))
+    if float.eq(prev.vault_t, 0.0f32) {
+        let retention = if over {
+            VAULT_CARRY
+        } else {
+            MANTLE_CARRY
+        }
+        carried = float.min_f32(carried, SOLDIER_CONFIG.sprint_speed) * retention
+    }
+    // Brake over one plant, but honour a stop even on the last sample.
+    // A restart earns only the same pull as steering from rest in air.
+    let limit = speed * push
+    let next = if float.gt(carried, limit) {
+        if finishing {
+            limit
+        } else {
+            approach(carried, limit, SOLDIER_CONFIG.sprint_speed * dt / VAULT_PLANT_S)
+        }
+    } else {
+        let pull = float.min_f32(SOLDIER_CONFIG.air_max_wish, speed) * push
+        float.max_f32(carried, float.min_f32(pull, carried + AIR_STEER_ACCEL_MPS2 * dt * push))
+    }
+    physics.math.v3_scale(next, heading)
 }
 
 // One tick along a vault in progress. Ends on the ledge (mantle) or airborne past the far face
@@ -551,32 +599,41 @@ fn advance_vault(
     ch.yaw = input.yaw
     ch.step_height_offset = 0.0f32
     let over = vault_goes_over(prev)
-    let t = prev.vault_t + dt / vault_duration_s(prev.vault_start, prev.vault_end, over)
-    let s = if over {
-        t
-    } else {
-        t * t * (3.0f32 - 2.0f32 * t)
-    }
-    let next = if float.ge(t, 1.0f32) {
+    let duration = vault_duration_s(prev.vault_start, prev.vault_end, over)
+    let t = prev.vault_t + dt / duration
+    let finishing = float.ge(t, 1.0f32)
+    ch.velocity = vault_carry(prev, input, over, finishing, dt)
+    let next = if finishing {
         prev.vault_end
     } else {
-        vault_point(prev.vault_start, prev.vault_end, s)
+        let s = if over {
+            t
+        } else {
+            t * t * (2.0f32 - t)
+        }
+        // A cubic blend keeps the initial stride and matches the exit speed
+        // at the checked endpoint, including a zero tangent for a stop.
+        let remaining = (1.0f32 - t) * duration
+        let plant = float.max_f32(0.0f32, 1.0f32 - remaining / VAULT_PLANT_S)
+        let tail = (1.0f32 - t) * plant * plant
+        vault_point(
+            prev.vault_start,
+            prev.vault_end,
+            s + tail,
+            tail * duration * traversal_speed(ch),
+        )
     }
     if !ledge_remains(prev, static_world)
         || !vault_path_clear(prev.position, next, prev.radius, static_world, bodies) {
         return drop_vault(ch, static_world, bodies)
     }
-    if float.ge(t, 1.0f32) {
-        ch.position = prev.vault_end
+    ch.position = next
+    if finishing {
         ch.vault_t = 0.0f32
         if over {
-            let across = physics.math.v3_sub(prev.vault_end, prev.vault_start)
-            let heading = physics.math.v3_normalize(physics.math.v3(across.x, 0.0f32, across.z))
-            ch.velocity = physics.math.v3_scale(VAULT_EXIT_SPEED_MPS, heading)
             ch.ground_state = InAir
             ch.time_since_grounded = SOLDIER_CONFIG.coyote_time
         } else {
-            ch.velocity = physics.math.v3(0.0f32, 0.0f32, 0.0f32)
             ch.ground_state = OnGround
             ch.ground_normal = physics.math.v3(0.0f32, 1.0f32, 0.0f32)
             ch.time_since_grounded = 0.0f32
@@ -584,21 +641,12 @@ fn advance_vault(
         }
         return ch
     }
-    ch.velocity = physics.math.v3_scale(1.0f32 / dt, physics.math.v3_sub(next, prev.position))
-    ch.position = next
+    ch.velocity.y = (next.y - prev.position.y) / dt
     ch.vault_t = t
     ch
 }
 
-// Physics keeps its slide solver private. Reconstruct the unblocked horizontal velocity
-// from the same ground controls so a long tangential slide cannot mask a blocked riser.
-fn ground_wish(
-    prev: physics.character.Character,
-    stance: physics.character.Stance,
-    input: physics.character.CharacterInput,
-    config: physics.character.CharacterConfig,
-    dt: f32,
-) -> physics.math.Vec3 noalloc {
+fn movement_stick(input: physics.character.CharacterInput) -> physics.math.Vec3 noalloc {
     let cs = physics.math.b3_compute_cos_sin(input.yaw)
     let x = float.from_int(input.move_x) / 127.0f32
     let z = float.from_int(input.move_y) / 127.0f32
@@ -611,12 +659,19 @@ fn ground_wish(
     }
     let nx = x * scale
     let nz = z * scale
-    let stick = physics.math.v3(
-        nx * cs.cosine + nz * cs.sine,
-        0.0f32,
-        nz * cs.cosine - nx * cs.sine,
-    )
-    let (mag, dir) = physics.math.v3_get_length_and_normalize(stick)
+    physics.math.v3(nx * cs.cosine + nz * cs.sine, 0.0f32, nz * cs.cosine - nx * cs.sine)
+}
+
+// Physics keeps its slide solver private. Reconstruct the unblocked horizontal velocity
+// from the same ground controls so a long tangential slide cannot mask a blocked riser.
+fn ground_wish(
+    prev: physics.character.Character,
+    stance: physics.character.Stance,
+    input: physics.character.CharacterInput,
+    config: physics.character.CharacterConfig,
+    dt: f32,
+) -> physics.math.Vec3 noalloc {
+    let (mag, dir) = physics.math.v3_get_length_and_normalize(movement_stick(input))
     let wish = float.min_f32(1.0f32, mag)
         * physics.character.stance_speed(config, stance, input.sprint)
     let mut vel = physics.math.v3(prev.velocity.x, 0.0f32, prev.velocity.z)
@@ -659,26 +714,10 @@ fn air_steer(
     input: physics.character.CharacterInput,
     dt: f32,
 ) -> physics.math.Vec3 noalloc {
-    let x = float.from_int(input.move_x) / 127.0f32
-    let z = float.from_int(input.move_y) / 127.0f32
-    let length_sq = x * x + z * z
-    if !float.gt(length_sq, 0.0f32) {
+    if input.move_x == 0i8 && input.move_y == 0i8 {
         return vel
     }
-    let scale = if float.gt(length_sq, 1.0f32) {
-        1.0f32 / float.sqrt(length_sq)
-    } else {
-        1.0f32
-    }
-    let nx = x * scale
-    let nz = z * scale
-    let cs = physics.math.b3_compute_cos_sin(input.yaw)
-    let stick = physics.math.v3(
-        nx * cs.cosine + nz * cs.sine,
-        0.0f32,
-        nz * cs.cosine - nx * cs.sine,
-    )
-    let (mag, dir) = physics.math.v3_get_length_and_normalize(stick)
+    let (mag, dir) = physics.math.v3_get_length_and_normalize(movement_stick(input))
     let limit = float.max_f32(
         float.sqrt(vel.x * vel.x + vel.z * vel.z),
         SOLDIER_CONFIG.air_max_wish,
