@@ -1,0 +1,218 @@
+type Cut {
+    data: u64,
+    samples: u64,
+    start: u64,
+    span: u64,
+    blend: u64,
+    frames: u64,
+    taps: List[Inline[f64, 32]],
+}
+
+fn wave_cut(
+    wav: Bytes,
+    start_ms: u64,
+    span_ms: u64,
+    blend_ms: u64,
+    frames: u64,
+) -> Result[Cut, String] {
+    let n = list.len(wav)
+    if n < 12u64
+        || word32(wav, 0u64) != 0x46464952u64
+        || word32(wav, 4u64) + 8u64 != n
+        || word32(wav, 8u64) != 0x45564157u64 {
+        return Error("expected a complete RIFF/WAVE file")
+    }
+    let mut at = 12u64
+    let mut format = false
+    let mut data = 0u64
+    let mut samples = 0u64
+    while at < n {
+        if at + 8u64 > n {
+            return Error("truncated WAV chunk header")
+        }
+        let tag = word32(wav, at)
+        let size = word32(wav, at + 4u64)
+        at += 8u64
+        if at + size + size % 2u64 > n {
+            return Error("truncated WAV chunk")
+        }
+        if tag == 0x20746d66u64 {
+            if format
+                || size < 16u64
+                || word16(wav, at) != 1u64
+                || word16(wav, at + 2u64) != 2u64
+                || word32(wav, at + 4u64) != 48000u64
+                || word32(wav, at + 8u64) != 192000u64
+                || word16(wav, at + 12u64) != 4u64
+                || word16(wav, at + 14u64) != 16u64 {
+                return Error("expected 48 kHz stereo signed 16-bit PCM")
+            }
+            format = true
+        } else if tag == 0x61746164u64 {
+            if data != 0u64 || size % 4u64 != 0u64 {
+                return Error("expected one whole-frame WAV data chunk")
+            }
+            data = at
+            samples = size / 4u64
+        }
+        at += size + size % 2u64
+    }
+    let first = start_ms * 48u64
+    let span = span_ms * 48u64
+    let blend = blend_ms * 48u64
+    if !format || first + span > samples {
+        return Error("need a complete WAV phrase from START_MS through START_MS + SPAN_MS")
+    }
+    Ok(Cut(
+        data: data,
+        samples: samples,
+        start: first,
+        span: span,
+        blend: blend,
+        frames: frames,
+        taps: phase_table(span, frames),
+    ))
+}
+
+fn pcm16(wav: Bytes, at: u64) -> f64 {
+    let sample: i16 = list.word_le(wav, at)
+    (float.from_int(sample) : f64) / 32768.0
+}
+
+const HALF_PI: f64 = 1.5707963267948966
+
+fn phase_table(span: u64, frames: u64) -> List[Inline[f64, 32]] {
+    let mut table: List[Inline[f64, 32]] = []
+    if span == frames {
+        return take table
+    }
+    let cutoff = 0.94
+        * std.float.min(1.0, (float.from_int(frames) : f64) / (float.from_int(span) : f64))
+    for phase in 0u64 .. 1024u64 {
+        let mut row: Inline[f64, 32] = [0.0; 32]
+        let mut sum = 0.0f64
+        for i in 0u64 .. 32u64 {
+            let x = 2.0
+                * HALF_PI
+                * ((float.from_int(i) : f64) - 15.0 - (float.from_int(phase) : f64) / 1024.0)
+            let (s, _) = std.float.sin_cos(cutoff * x)
+            let (_, c) = std.float.sin_cos(x / 16.0)
+            row[i] = if float.eq(x, 0.0) {
+                cutoff
+            } else {
+                (0.5 + 0.5 * c) * s / x
+            }
+            sum += row[i]
+        }
+        for i in 0u64 .. 32u64 {
+            row[i] /= sum
+        }
+        list.push(mut table, row)
+    }
+    take table
+}
+
+fn interpolate(wav: Bytes, cut: Cut, at: u64, phase: u64) -> (f64, f64) {
+    if cut.span == cut.frames {
+        let pos = cut.data + at * 4u64
+        return (pcm16(wav, pos), pcm16(wav, pos + 2u64))
+    }
+    let mut l = 0.0f64
+    let mut r = 0.0f64
+    for i in 0u64 .. 32u64 {
+        let index = order.min(cut.samples - 1u64, order.max(at + i, 15u64) - 15u64)
+        let pos = cut.data + index * 4u64
+        let w = cut.taps[phase][i]
+        l += w * pcm16(wav, pos)
+        r += w * pcm16(wav, pos + 2u64)
+    }
+    (l, r)
+}
+
+fn pair(wav: Bytes, cut: Cut, frame: u64) -> (f64, f64) {
+    let offset = frame * cut.span / cut.frames
+    let phase = frame * cut.span % cut.frames * 1024u64 / cut.frames
+    let (l, r) = interpolate(wav, cut, cut.start + offset, phase)
+    if offset + cut.blend >= cut.span {
+        let t = (float.from_int(offset + cut.blend - cut.span) : f64)
+            / (float.from_int(cut.blend) : f64)
+        let (a, b) = std.float.sin_cos(t * HALF_PI)
+        let (pl, pr) = interpolate(wav, cut, cut.start + offset - cut.span, phase)
+        return (b * l + a * pl, b * r + a * pr)
+    }
+    if frame < BLOCK {
+        let (s, c) = std.float.sin_cos((float.from_int(frame) : f64) * (HALF_PI / 960.0))
+        return (l / (s + c), r / (s + c))
+    }
+    (l, r)
+}
+
+type Filter {
+    z1: f64,
+    z2: f64,
+}
+
+type Meter {
+    shelf: Inline[Filter, 2],
+    highpass: Inline[Filter, 2],
+    peak: f64,
+    energy: f64,
+    samples: u64,
+}
+
+fn meter() -> Meter {
+    let zero = Filter(z1: 0.0, z2: 0.0)
+    Meter(shelf: [zero; 2], highpass: [zero; 2], peak: 0.0, energy: 0.0, samples: 0u64)
+}
+
+fn filter(mut f: Filter, x: f64, b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> f64 {
+    let y = b0 * x + f.z1
+    f.z1 = b1 * x - a1 * y + f.z2
+    f.z2 = b2 * x - a2 * y
+    y
+}
+
+fn measure(mut m: Meter, channel: u64, x: f64) {
+    let shelf = filter(
+        mut m.shelf[channel],
+        x,
+        1.53512485958697,
+        -2.69169618940638,
+        1.19839281085285,
+        -1.69065929318241,
+        0.73248077421585,
+    )
+    let y = filter(
+        mut m.highpass[channel],
+        shelf,
+        1.0,
+        -2.0,
+        1.0,
+        -1.99004745483398,
+        0.99007225036621,
+    )
+    m.peak = std.float.max(m.peak, float.abs(x))
+    m.energy += y * y
+    m.samples += 1u64
+}
+
+fn loudness(m: Meter) -> f64 {
+    -0.691 + 10.0 * std.float.log10(2.0 * m.energy / (float.from_int(m.samples) : f64))
+}
+
+fn measure_cut(wav: Bytes, cut: Cut) -> Meter {
+    let mut m = meter()
+    for i in 0u64 .. cut.frames {
+        let (l, r) = pair(wav, cut, i)
+        measure(mut m, 0u64, l)
+        measure(mut m, 1u64, r)
+    }
+    m
+}
+
+fn input_gain(m: Meter, target: f64) -> Result[f64, String] {
+    if !float.gt(m.energy, 0.0) {
+        return Error("silent loop")
+    }
+    Ok(std.float.min(0.75 / m.peak, std.float.pow(10.0, (target - loudness(m)) / 20.0)))
+}

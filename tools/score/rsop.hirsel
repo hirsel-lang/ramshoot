@@ -1,0 +1,263 @@
+const MAX_PACK: u64 = 3999999u64
+
+const INDEX: u64 = 256u64
+
+const BLOCK: u64 = 960u64
+
+const LIMIT: u64 = 1275u64
+
+type Track {
+    row: u64,
+    first: u64,
+    count: u64,
+    start: u64,
+    end: u64,
+    frames: u64,
+    blob: u64,
+}
+
+fn word16(data: Bytes, at: u64) -> u64 {
+    int.widen((list.word_le(data, at) : u16))
+}
+
+fn word32(data: Bytes, at: u64) -> u64 {
+    int.widen((list.word_le(data, at) : u32))
+}
+
+fn loop_track(pack: Bytes, slot: u64) -> Result[Track, String] {
+    if list.len(pack) < INDEX
+        || list.len(pack) > MAX_PACK
+        || word32(pack, 0u64) != 0x504f5352u64
+        || word16(pack, 4u64) != 1u64
+        || word16(pack, 6u64) != 9u64
+        || word32(pack, 8u64) != 48000u64
+        || word16(pack, 12u64) != 2u64
+        || word16(pack, 14u64) != BLOCK {
+        return Error("expected Ramshoot RSOP v1")
+    }
+    let bar = word16(pack, 18u64)
+    let bpm = word16(pack, 16u64)
+    let total = word32(pack, 20u64)
+    let blob = INDEX + total * 8u64
+    if bar < 3u64
+        || bar * bpm + bar / 2u64 < 1200000u64
+        || bar * bpm > 1200000u64 + bar / 2u64
+        || blob >= list.len(pack) {
+        return Error("invalid bar grid or packet table")
+    }
+    for i in 24u64 .. 40u64 {
+        if pack[i] != 0u8 {
+            return Error("invalid RSOP reserved bytes")
+        }
+    }
+    let mut next = 0u64
+    let mut cycle = 0u64
+    for i in 0u64 .. 9u64 {
+        let row = 40u64 + i * 24u64
+        let flags = word16(pack, row + 2u64)
+        let count = word32(pack, row + 12u64)
+        let start = word32(pack, row + 16u64)
+        let end = word32(pack, row + 20u64)
+        if word16(pack, row) != i
+            || word16(pack, row + 4u64) >= BLOCK
+            || word16(pack, row + 6u64) != 0u64
+            || word32(pack, row + 8u64) != next {
+            return Error("invalid track row \(i)")
+        }
+        if i == 4u64 || i == 5u64 {
+            if flags != 0u64 || start != 0u64 || end != 0u64 || count < 301u64 {
+                return Error("invalid stinger \(i)")
+            }
+        } else {
+            if flags != 1u64
+                || start < bar
+                || start % bar != 0u64
+                || end < start + 8u64 * bar
+                || end % bar != 0u64
+                || end + bar > count
+                || (i > 0u64 && end - start != cycle) {
+                return Error("invalid loop or guard bar at slot \(i)")
+            }
+            cycle = end - start
+        }
+        next += count
+    }
+    if next != total {
+        return Error("track sizes disagree with packet count")
+    }
+    let mut offset = 0u64
+    for i in 0u64 .. total {
+        let at = INDEX + i * 8u64
+        let n = word16(pack, at + 4u64)
+        if word32(pack, at) != offset || n == 0u64 || n > LIMIT || word16(pack, at + 6u64) != 0u64 {
+            return Error("invalid packet index at \(i)")
+        }
+        offset += n
+    }
+    if blob + offset != list.len(pack) {
+        return Error("RSOP payload size mismatch")
+    }
+    let row = 40u64 + slot * 24u64
+    Ok(Track(
+        row: row,
+        first: word32(pack, row + 8u64),
+        count: word32(pack, row + 12u64),
+        start: word32(pack, row + 16u64),
+        end: word32(pack, row + 20u64),
+        frames: cycle * BLOCK,
+        blob: blob,
+    ))
+}
+
+fn zeros(n: u64) -> Bytes {
+    let mut buf: Bytes = list.with_capacity(n)
+    list.fill(mut buf, n, 0u8)
+    take buf
+}
+
+fn codec_error(e: opus_native.Error) -> String {
+    "Opus error \(opus_native.error_code(e))"
+}
+
+fn packet_bytes(pack: Bytes, blob: u64, index: u64) -> View[Bytes] in pack {
+    let at = INDEX + index * 8u64
+    let start = blob + word32(pack, at)
+    list.slice(pack, start, start + word16(pack, at + 4u64))
+}
+
+fn check_unchanged(base: Bytes, output: Bytes, track: Track) -> Result[(), String] {
+    let skip = track.row + 4u64
+    if list.slice(base, 0u64, skip) != list.slice(output, 0u64, skip)
+        || list.slice(base, skip + 2u64, INDEX) != list.slice(output, skip + 2u64, INDEX) {
+        return Error("replacement changed the track table")
+    }
+    for i in 0u64 .. word32(base, 20u64) {
+        if (i < track.first || i >= track.first + track.count)
+            && packet_bytes(base, track.blob, i) != packet_bytes(output, track.blob, i) {
+            return Error("replacement changed unrelated packet \(i)")
+        }
+    }
+    Ok(())
+}
+
+fn replace_loop(
+    opus: Foreign[opus_native.Opus],
+    pack: Bytes,
+    track: Track,
+    wav: Bytes,
+    cut: Cut,
+    gain: f64,
+    bitrate: i32,
+) -> Result[Bytes, String] {
+    let mut enc = match opus_native.encoder(opus, Stereo) {
+        Ok(take encoder) => take encoder,
+        Error(e) => return Error(codec_error(e)),
+    }
+    if let Error(e) = opus_native.set_bitrate(mut enc, bitrate) {
+        return Error(codec_error(e))
+    }
+    let skip = match opus_native.lookahead(mut enc) {
+        Ok(delay) if delay < BLOCK => delay,
+        _ => return Error("expected sub-packet Opus lookahead"),
+    }
+    let mut pcm = zeros(BLOCK * 8u64)
+    let mut packet = zeros(LIMIT)
+    let mut output: Bytes = list.with_capacity(MAX_PACK)
+    list.append(mut output, list.slice(pack, 0u64, track.blob))
+    list.set_word_le(mut output, track.row + 4u64, (int.narrow(skip) : u16))
+    let phase = cut.frames - track.start * BLOCK % cut.frames + skip
+    for i in 0u64 .. word32(pack, 20u64) {
+        let at = INDEX + 8u64 * i
+        let offset = list.len(output) - track.blob
+        list.set_word_le(mut output, at, (int.narrow(offset) : u32))
+        if i < track.first || i >= track.first + track.count {
+            list.append(mut output, packet_bytes(pack, track.blob, i))
+        } else {
+            let first = phase + (i - track.first) * BLOCK
+            for j in 0u64 .. BLOCK {
+                let (l, r) = pair(wav, cut, (first + j) % cut.frames)
+                list.set_word_le(mut pcm, j * 8u64, float.to_bits32(float.narrow(gain * l)))
+                list.set_word_le(mut pcm, j * 8u64 + 4u64, float.to_bits32(float.narrow(gain * r)))
+            }
+            let n = match opus_native.encode_f32(mut enc, pcm, mut packet) {
+                Ok(size) if size > 0u64 && size <= LIMIT => size,
+                Ok(_) => return Error("invalid Opus packet length"),
+                Error(e) => return Error(codec_error(e)),
+            }
+            list.set_word_le(mut output, at + 4u64, (int.narrow(n) : u16))
+            list.append(mut output, list.slice(packet, 0u64, n))
+        }
+        if list.len(output) > MAX_PACK {
+            return Error("RSOP must stay under 4 MB")
+        }
+    }
+    Ok(take output)
+}
+
+fn sample(pcm: Bytes, frame: u64, channel: u64) -> f64 {
+    float.widen(float.from_bits32(list.word_le(pcm, frame * 8u64 + channel * 4u64)))
+}
+
+fn decode_loop(
+    opus: Foreign[opus_native.Opus],
+    pack: Bytes,
+    track: Track,
+) -> Result[(Meter, f64), String] {
+    let mut decoder = match opus_native.decoder(opus, Stereo) {
+        Ok(take handle) => take handle,
+        Error(e) => return Error(codec_error(e)),
+    }
+    let mut pcm = zeros(BLOCK * 8u64)
+    let mut head = zeros(BLOCK * 8u64)
+    let mut next: Inline[f64, 2] = [0.0; 2]
+    let mut last: Inline[f64, 2] = [0.0; 2]
+    let mut levels = meter()
+    let mut step = 0.0f64
+    for i in track.start - 2u64 .. track.count {
+        let packet = packet_bytes(pack, track.blob, track.first + i)
+        let Ok(frames) = opus_native.decode_view_f32(mut decoder, Some(packet), mut pcm) else {
+            return Error("cannot decode packet \(i)")
+        }
+        if frames != BLOCK {
+            return Error("expected 20 ms stereo Opus")
+        }
+        if i == track.start {
+            head = clone(pcm)
+        }
+        if i > track.start && i < track.end {
+            for j in 0u64 .. BLOCK {
+                for ch in 0u64 .. 2u64 {
+                    measure(mut levels, ch, sample(pcm, j, ch))
+                }
+            }
+        }
+        for ch in 0u64 .. 2u64 {
+            if i == track.start + 1u64 {
+                next[ch] = sample(pcm, 0u64, ch)
+            }
+            if i == track.end - 1u64 {
+                last[ch] = sample(pcm, BLOCK - 1u64, ch)
+            }
+            if i == track.end {
+                let mut end = last[ch]
+                for j in 0u64 .. BLOCK {
+                    let (s, c) = std.float.sin_cos(HALF_PI * (float.from_int(j) : f64) / 960.0)
+                    let x = c * sample(pcm, j, ch) + s * sample(head, j, ch)
+                    measure(mut levels, ch, x)
+                    if j == 0u64 {
+                        step = std.float.max(step, float.abs(end - x))
+                    }
+                    end = x
+                }
+                step = std.float.max(step, float.abs(end - next[ch]))
+            }
+        }
+    }
+    if !float.lt(step * 0.5, 0.08) {
+        return Error("discontinuity at loop boundary")
+    }
+    if !float.gt(levels.energy, 0.0) || !float.lt(levels.peak, 0.84) {
+        return Error("decoded loop is silent or lacks headroom, reduce target LUFS")
+    }
+    Ok((take levels, step))
+}
