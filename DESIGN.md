@@ -328,12 +328,31 @@ The headless laws read back SWISS WORKS with the POSTER HUD and exercise 60 inte
 loopback frames. Frame command encoding and late latching run under `bound bytes 0`.
 The pinned `gfx` frame-begin and input wrappers allocate scratch lists.
 
-The Cocoa/Metal route needs a precompiled shader library from the pinned `gfx` shaders.
-The pin ships the Vulkan shader binaries. On macOS, compile the pinned shaders with
-its `shaders/build_shaders.sh` and pass the resulting library to
-`python3 client_app/build_assets.py GFX_CHECKOUT --metal-library PATH` before building.
-The Darwin archives declare the Metal, Cocoa, and CoreAudio framework dependencies.
-The macOS client and the connection to Fleet Directory and Squad remain delivery work.
+Linux builds use the checked-in `client_app/assets.hirsel`. To regenerate it, run
+from the repository root on Linux with Slang 2026.23 on `PATH` and a checkout of
+`hirsel-lang/gfx` at `75703262f602d41276e683d9b1559cf1a2b8e784` in `.ci/gfx-shaders`.
+
+```sh
+mkdir -p target
+hirsel build tools/scene_assets --workspace-root tools/scene_assets --release \
+  --locked --grant Exec=host -o target/scene_assets
+target/scene_assets .ci/gfx-shaders --slangc "${SLANGC:-slangc}"
+```
+
+The standalone Hirsel tool checks the pinned cull, UI and shared shader inputs,
+builds the 1024 × 256 R8 signed-distance signage atlas and embeds the assets with
+`hirsel.ai/assets` 1.5.0. Only this offline tool runs compilers. On macOS, use the
+same commands with the Xcode Metal toolchain installed before building `client_app`.
+It compiles all 22 Metal sources and links and embeds the resulting library.
+To supply a complete prebuilt library, add `--metal-library PATH` with a path
+relative to the repository root. Keep the Linux output in Git.
+
+Replacing Slang requires the gfx compiler to lower the 20 game stages and their
+shared imports to SPIR-V 1.6 with scalar layout, column-major matrices, named
+entry points and the bindless capabilities in `tools/scene_assets/shaders.hirsel`.
+Metal needs the same entry points and resource layouts, with Metal 3.1 source
+for offline `xcrun metal` and `metallib`, or a complete native library including
+`cs_voxel_cull` and `vs_ui`.
 
 Prototype gates cover `P1` fog-of-war cost, `P2` fixed packing versus rANS, `P3` duel-set
 rewind under burst loss, `P6` geodesic diffraction, and the `P4`, `P5`, `P7`, and `P9`
