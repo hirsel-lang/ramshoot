@@ -95,7 +95,9 @@ curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh
 ramshoot --solo
 ```
 
-The installer checks `SHA256SUMS.txt`. Use `ramshoot --version` to check the installed version and `ramshoot --update` to update it. Last Call needs v0.10.0-alpha or later and a matching server for online play. To uninstall, run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall`.
+Use `ramshoot --version` to check your version. Run `ramshoot --update` or repeat the install command to update without opening the game. Run `ramshoot` to play. Current builds use the same updater as the in-game button. The installer checks `SHA256SUMS.txt` on first install and when upgrading older builds.
+
+Last Call needs v0.10.0-alpha or later and a matching server for online play. To uninstall, run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall`.
 
 ## Benchmarks
 

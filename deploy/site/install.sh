@@ -3,13 +3,13 @@
 #
 #   curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh
 #
-# Run the same command again to update in place. Options go after `sh -s --`:
+# Run the same command again to update without starting the game. Options go after `sh -s --`:
 #   --version vX.Y.Z[-pre]  install that release (or set RAMSHOOT_VERSION)
 #   --force                 reinstall even when the installed version matches
 #   --uninstall             remove what this script installed
 #
-# Files you add to or change inside the install are kept: beside it on update, in place on
-# uninstall.
+# Manual replacements keep files you add or change beside the install.
+# The native updater refuses a modified install. Uninstall leaves those files in place.
 # macOS (Apple Silicon, macOS 26+): Ramshoot.app in /Applications, or
 # ~/Applications when /Applications is not writable.
 # Linux (x86_64): ~/.local/share/ramshoot, an app launcher entry and icon.
@@ -29,11 +29,11 @@ usage() {
     cat <<'EOF'
 Usage: curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- [options]
 
-Installs Ramshoot, or updates an existing install in place.
+Installs or updates Ramshoot without starting the game. Run `ramshoot` to play.
   --version TAG   install release TAG, such as v0.5.8-alpha (default: latest)
   --force         reinstall even when TAG is already installed
   --uninstall     remove the app, the `ramshoot` command and the launcher entry
-Files you added to or changed in the install are kept, beside it on update.
+Manual replacements keep files you added or changed beside the install.
 EOF
 }
 
@@ -111,6 +111,44 @@ sh_quote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
+# The installer and the command on PATH share this script. A marker beside
+# VERSION advertises --update. Never try the option on a legacy game to find out.
+launcher_script() {
+    printf 'launcher=%s\nversion_file=%s\n' "$(sh_quote "$launcher")" "$(sh_quote "$version_file")"
+    printf 'protocol=%s\n' "$(sh_quote "$protocol")"
+    if [ "$1" = wrapper ]; then
+        printf 'installer=%s\n' "$(sh_quote "$INSTALL_URL")"
+        cat <<'EOF'
+case "${1-}" in
+    --version) cat "$version_file" 2>/dev/null || echo unknown; exit ;;
+    --update) shift ;;
+    *) exec "$launcher" "$@" ;;
+esac
+if [ "$#" != 0 ] || [ -n "${RAMSHOOT_VERSION:-}${RAMSHOOT_RELEASES:-}" ] ||
+    { [ ! -e "$protocol" ] && [ ! -L "$protocol" ]; }; then
+    script=$(curl -fsSL "$installer") || exit $?
+    printf '%s\n' "$script" | /bin/sh -s -- "$@"
+    exit $?
+fi
+EOF
+    fi
+    cat <<'EOF'
+for file in "$launcher" "$version_file" "$protocol"; do
+    dir=${file%/*}
+    if [ ! -f "$file" ] || [ -L "$file" ] || [ "$(CDPATH='' cd -P "$dir" && pwd -P)" != "$dir" ]; then
+        printf 'ramshoot: cannot update an incomplete or symlinked install at %s\n' "$file" >&2
+        exit 1
+    fi
+done
+if [ ! -x "$launcher" ] || [ "$(cat "$protocol")" != 1 ] ||
+    ! LC_ALL=C awk 'END { exit !(NR == 1 && /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/) }' "$version_file"; then
+    printf 'ramshoot: cannot recognize this launcher or version. Run the installer with --force to repair.\n' >&2
+    exit 1
+fi
+exec "$launcher" --update
+EOF
+}
+
 write_wrapper() {
     bin_dir=$(pick_bin_dir)
     mkdir -p "$bin_dir"
@@ -119,15 +157,9 @@ write_wrapper() {
         return
     fi
     tmp_wrapper="$bin_dir/.ramshoot.$$"
-    # shellcheck disable=SC2016 # the wrapper expands these, not this script
     {
         printf '#!/bin/sh\n%s\n' "$WRAPPER_MARK"
-        printf 'case "${1-}" in\n'
-        printf '    --update) shift; exec /bin/sh -c '\''curl -fsSL "$0" | sh -s -- "$@"'\'' %s "$@" ;;\n' \
-            "$(sh_quote "$INSTALL_URL")"
-        printf '    --version) cat %s 2>/dev/null || echo unknown; exit ;;\n' "$(sh_quote "$version_file")"
-        printf 'esac\n'
-        printf 'exec %s "$@"\n' "$(sh_quote "$launcher")"
+        launcher_script wrapper
     } > "$tmp_wrapper"
     chmod 755 "$tmp_wrapper"
     # A new inode: a running `ramshoot --update` keeps reading the old file.
@@ -259,10 +291,10 @@ detect_platform() {
             kept_name=ramshoot
             ;;
     esac
+    protocol=${version_file%/*}/UPDATE_PROTOCOL
 }
 
-# Refuses a destination the game's updater would see differently: a symbolic link resolves to
-# another folder with another parent, so the two would not share the lock below.
+# A symbolic link could put the install and its lock in different directories.
 check_dest() {
     if [ -L "$dest" ]; then
         die "$dest is a symbolic link; put the folder it points to in its place, then run this again"
@@ -388,10 +420,7 @@ drop_shipped() {
 uninstall() {
     if [ -e "$dest" ]; then
         parent=$(dirname -- "$dest")
-        lock_parent
-        if [ -e "$parent/.ramshoot-update.journal" ]; then
-            die "the game's last update of $dest is not finished: start Ramshoot once, then run this again"
-        fi
+        lock_install
         check_dest
         if drop_shipped "$dest"; then
             say "removed $dest"
@@ -400,7 +429,7 @@ uninstall() {
         else
             say "removed Ramshoot from $dest and kept the files you added or changed there"
         fi
-        exec 9<&-
+        exec 8<&- 9<&-
     fi
     for dir in "$HOME/.local/bin" /usr/local/bin; do
         if [ -f "$dir/ramshoot" ] && grep -qF "$WRAPPER_MARK" "$dir/ramshoot" 2>/dev/null; then
@@ -418,24 +447,38 @@ uninstall() {
     fi
 }
 
-# The game's built-in updater replaces the install only while it holds flock(2) on the install's
-# parent directory. Holding the same lock on fd 9 keeps the two from replacing it at once.
-lock_parent() {
+# Manual replacements and uninstall coordinate with both generations. The old
+# updater locks the parent. The native launcher locks a persistent sibling file.
+lock_install() {
     exec 9<"$parent" || die "could not open $parent"
+    lock_fd 9
+    lock=$parent/.ramshoot-install.lock
+    if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+        die "$lock must be a regular file"
+    fi
+    exec 8<>"$lock" || die "could not open $lock"
+    lock_fd 8
+    journal=$parent/.ramshoot-update.journal
+    if [ -e "$journal" ] || [ -L "$journal" ]; then
+        die "the game's last update of $dest is not finished: start Ramshoot once, then run this again"
+    fi
+}
+
+lock_fd() {
     if command -v flock >/dev/null 2>&1; then
-        flock -n 9 && return
+        flock -n "$1" && return
         say "waiting for the game to finish updating $dest"
-        flock -w 300 9 && return
+        flock -w 300 "$1" && return
     elif command -v perl >/dev/null 2>&1; then
         perl -MFcntl=:flock -e '
             $| = 1;
-            open(my $fh, "<&=", 9) or exit 2;
+            open(my $fh, "<&=", $ARGV[1]) or exit 2;
             for my $i (0 .. 300) {
                 exit 0 if flock($fh, LOCK_EX | LOCK_NB);
                 print "ramshoot: waiting for the game to finish updating $ARGV[0]\n" if $i == 0;
                 sleep 1;
             }
-            exit 1;' "$dest" && return
+            exit 1;' "$dest" "$1" && return
     elif [ ! -e "$dest" ]; then
         return
     else
@@ -496,6 +539,20 @@ main() {
         uninstall
         return
     fi
+
+    # Hand off before resolving a release or taking the launcher's own lock.
+    # A failed native update must never turn into a manual replacement.
+    if [ "$force" = 0 ] && [ -z "$tag${RAMSHOOT_RELEASES:-}" ] &&
+        { [ -e "$protocol" ] || [ -L "$protocol" ]; }; then
+        /bin/sh -c "$(launcher_script update)"
+        # Refresh a legacy command or add one to a drag-and-drop install.
+        write_wrapper
+        if [ "$os" = linux ]; then
+            write_desktop_entry
+        fi
+        return
+    fi
+
     command -v curl >/dev/null 2>&1 || die "curl is required"
     command -v tar >/dev/null 2>&1 || die "tar is required"
 
@@ -544,10 +601,7 @@ main() {
             # ad-hoc signed app; clearing the attribute covers any copy that has it.
             xattr -dr com.apple.quarantine "$new" 2>/dev/null || true
         fi
-        lock_parent
-        if [ -e "$parent/.ramshoot-update.journal" ]; then
-            die "the game's last update of $dest is not finished: start Ramshoot once, then run this again"
-        fi
+        lock_install
         check_dest
         current=$(installed_version)
         if leave_installed "$current"; then
@@ -560,29 +614,29 @@ main() {
             fi
             move_exactly "$new" "$dest" || die "could not move Ramshoot $tag into $dest"
             swapped=1
-            exec 9<&-
+            exec 8<&- 9<&-
             if [ -e "$work/old" ]; then
                 keep_previous
             fi
         fi
         finish_install
         trap - EXIT
-        exec 9<&-
+        exec 8<&- 9<&-
     fi
 
     write_wrapper
     if [ "$os" = linux ]; then
         write_desktop_entry
-        say "Ramshoot $tag is ready: open it from your app launcher or run \`ramshoot\`"
+        say "Ramshoot $(installed_version) is ready. Open it from your app launcher or run \`ramshoot\` to play."
     else
         touch "$dest" 2>/dev/null || true
         lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
         if [ -x "$lsregister" ]; then
             "$lsregister" -f "$dest" 2>/dev/null || true
         fi
-        say "Ramshoot $tag is ready: open it from Spotlight or Launchpad or run \`ramshoot\`"
+        say "Ramshoot $(installed_version) is ready. Open it from Spotlight or Launchpad or run \`ramshoot\` to play."
     fi
-    say "update anytime with \`ramshoot --update\` or by re-running the install command"
+    say "To update without starting the game, run \`ramshoot --update\` or repeat the install command."
 }
 
 main "$@"

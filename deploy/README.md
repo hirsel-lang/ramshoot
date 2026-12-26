@@ -68,17 +68,28 @@ that touches `site/`, the brand assets, the two site packages or the site deploy
 files, using the `FLY_SITE_API_TOKEN` deploy token scoped to the site app, then
 checks that `ramshoot.hirsel.ai` serves the new `index.html` and `/install.sh`.
 
-`deploy/site/install.sh` is the install and update command
-(`curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh`). It resolves the latest
-tag from the `/releases/latest` redirect, which is not a rate-limited API call,
-checks the tarball against the release's `SHA256SUMS.txt`, and compares the tag
-with the `VERSION` file inside the installed bundle to skip a current install.
+Run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh` to install or update.
+On a managed install with `UPDATE_PROTOCOL` set to `1` beside `VERSION`, both
+the installer and `ramshoot --update` call the bundled launcher with `--update`.
+It uses the same updater as the in-game button and returns to the terminal.
+Run `ramshoot` to play. A native error ends the update.
+
+First installs, older builds without that marker, `--force`, `--version TAG`,
+`RAMSHOOT_VERSION` and custom `RAMSHOOT_RELEASES` feeds use the shell installer.
+It resolves an unpinned tag from `/releases/latest`, checks the tarball against
+`SHA256SUMS.txt` and keeps added or modified files beside the new install.
+Manual replacements and uninstall lock both the parent directory and the
+native launcher's sibling `.ramshoot-install.lock` file. If an update journal
+remains, start Ramshoot to finish recovery before trying again.
+
+Run `bash deploy/test-installer.sh` on Linux to test both install layouts with
+local archives and stand-in launchers.
 
 ## Native desktop launcher
 
 The desktop entry point is a standalone Hirsel program in `deploy/launcher`.
 It uses the pinned `hirsel.ai/app_launcher@1` package at revision
-`e0de382bee363b63f1e636284d2ceea0c5a662b9`. On Linux,
+`3f967c2c1a14d16853faf37c0387cb1e6f4f45ff`. On Linux,
 `ramshoot-client` starts the game through `libexec/hirsel`. On Apple Silicon,
 `Ramshoot.app/Contents/MacOS/Ramshoot` starts the signed standalone game
 directly in `Contents/Resources`. The game resolves hostnames using its own
@@ -114,11 +125,15 @@ the Linux executable and three directories above the macOS executable. It uses
 When building `client_app` on macOS, pass `--rebind-dir temporary=/private/tmp`
 so the game can open the same directory as the launcher at startup.
 
-The focused native consumer law is `ramshoot_bundle_contract` in each launcher
-member. It checks both layouts, executable-anchored paths, argument forwarding,
-Finder argument filtering and managed-install selection. The upstream
-`app_launcher` package supplies the recovery and exchange laws for update
-interruption, rollback and confirmation.
+Both launchers use the same release configuration and argument handling in
+`deploy/launcher/common`. Its `ramshoot_bundle_contract` test checks both layouts,
+executable paths, argument forwarding, Finder filtering and install locations.
+The release job packs ustar archives so launchers from v0.10 can read long
+filenames. It passes the finished archive through the native updater's
+`validate_bundle` in an empty staging directory, checks the extracted files
+against the manifest and starts the extracted launcher. The separate system
+tar check covers first installs. The upstream `app_launcher` package tests
+interruption, rollback and restart confirmation.
 
 ## Releases
 
