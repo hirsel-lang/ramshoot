@@ -18,6 +18,26 @@ type FrameTargets {
 // Matches the slot ring retired by gfx's Vulkan frame acquisition.
 const VULKAN_FRAME_SLOTS: u64 = 2u64
 
+const _: () = assert(client_render.RETIRE_RING_FRAMES >= VULKAN_FRAME_SLOTS)
+
+type TerrainRange: cross {
+    start: u64,
+    end: u64,
+}
+
+type TerrainMirror {
+    occupancy: gfx.Buffer,
+    roof: gfx.Buffer,
+    chunks: Inline[TerrainRange, 128],
+    roof_bands: Inline[TerrainRange, 8],
+    pending: bool,
+}
+
+type TerrainTraffic: cross {
+    bytes: u64,
+    calls: u64,
+}
+
 type TargetSize: key + cross {
     width: u16,
     height: u16,
@@ -25,6 +45,7 @@ type TargetSize: key + cross {
 
 type GpuFrame {
     targets: FrameTargets,
+    terrain: TerrainMirror,
     blocks: gfx.Buffer,
     visible: gfx.Buffer,
     indirect: gfx.Buffer,
@@ -81,16 +102,18 @@ type Gpu {
     voxel_sun: gfx.Pipeline,
     mesh_sun: gfx.Pipeline,
     map_spec: Option[game_rules.MatchSpec],
-    occupancy: gfx.Buffer,
     has_initial_occupancy: bool,
-    roof: gfx.Buffer,
+    page_slot_ready: bool,
+    pool_frame: u64,
     sign_masks: gfx.Buffer,
     clouds: gfx.Buffer,
     ui: gfx.Pipeline,
     encoder: client_render.FrameEncoderState,
     scene: client_render.SceneBuffers,
     latch: List[f32],
-    uploads: Bytes,
+    terrain_traffic: TerrainTraffic,
+    terrain_words: List[u32],
+    terrain_heights: Bytes,
     frame_in_flight: bool,
     eye_delta_m: f32,
     uploaded_pages: u64,
@@ -305,6 +328,12 @@ fn new_gpu_frame(
     video: client_render.VideoPasses,
 ) -> Result[GpuFrame, gfx.GfxError] waits {
     let take targets = new_targets(mut ctx, output, headless, capture, video)?
+    let take occupancy = gfx.create_buffer(
+        mut ctx,
+        2u64 * client_render.OCC_L0_BYTES,
+        STORAGE_UPLOAD,
+    )?
+    let take roof = gfx.create_buffer(mut ctx, client_render.ROOF_HEIGHTS_BYTES, STORAGE_UPLOAD)?
     let take blocks = gfx.create_buffer(
         mut ctx,
         client_render.BLOCK_DESC_CAP_BLOCKS * client_render.BLOCK_DESC_BYTES,
@@ -366,6 +395,13 @@ fn new_gpu_frame(
     )?
     Ok(GpuFrame(
         targets: take targets,
+        terrain: TerrainMirror(
+            occupancy: take occupancy,
+            roof: take roof,
+            chunks: [TerrainRange(start: 0u64, end: 0u64); 128],
+            roof_bands: [TerrainRange(start: 0u64, end: 0u64); 8],
+            pending: false,
+        ),
         blocks: take blocks,
         visible: take visible,
         indirect: take indirect,
@@ -389,6 +425,8 @@ fn new_gpu_frame(
 }
 
 fn use_frame_resources(mut ids: client_render.RenderResourceIds, f: GpuFrame) {
+    ids.occupancy_buf_id = gfx.buffer_id(f.terrain.occupancy)
+    ids.roof_buf_id = gfx.buffer_id(f.terrain.roof)
     ids.blocks_buf_id = gfx.buffer_id(f.blocks)
     ids.visible_buf_id = gfx.buffer_id(f.visible)
     ids.indirect_buf_id = gfx.buffer_id(f.indirect)
@@ -665,12 +703,6 @@ fn new_gpu_for_video(
         gfx.PSO_DEPTH_TEST | gfx.PSO_DEPTH_WRITE,
         32u32,
     )?
-    let take occupancy = gfx.create_buffer(
-        mut ctx,
-        2u64 * client_render.OCC_L0_BYTES,
-        STORAGE_UPLOAD,
-    )?
-    let take roof = gfx.create_buffer(mut ctx, client_render.ROOF_HEIGHTS_BYTES, STORAGE_UPLOAD)?
     let take sign_masks = gfx.create_buffer(mut ctx, 512u64, STORAGE_UPLOAD)?
     let take clouds = gfx.create_buffer(mut ctx, 4096u64, STORAGE_UPLOAD)?
     let take ui = graphics_pipeline(
@@ -788,8 +820,8 @@ fn new_gpu_for_video(
         pso_instanced_mesh: 0u32,
         frame_buf_id: 0u32,
         sun_blocks_buf_id: 0u32,
-        occupancy_buf_id: gfx.buffer_id(occupancy),
-        roof_buf_id: gfx.buffer_id(roof),
+        occupancy_buf_id: 0u32,
+        roof_buf_id: 0u32,
         sign_masks_buf_id: gfx.buffer_id(sign_masks),
         clouds_buf_id: gfx.buffer_id(clouds),
         shadow_tex_id: 0u32,
@@ -833,16 +865,18 @@ fn new_gpu_for_video(
         voxel_sun: take voxel_sun,
         mesh_sun: take mesh_sun,
         map_spec: None,
-        occupancy: take occupancy,
         has_initial_occupancy: false,
-        roof: take roof,
+        page_slot_ready: false,
+        pool_frame: 0u64,
         sign_masks: take sign_masks,
         clouds: take clouds,
         ui: take ui,
         encoder: take encoder,
         scene: take scene,
         latch: take latch,
-        uploads: list.with_capacity(client_render.PAGE_BYTES),
+        terrain_traffic: TerrainTraffic(bytes: 0u64, calls: 0u64),
+        terrain_words: list.with_capacity(client_render.OCC_L0_WORDS),
+        terrain_heights: list.with_capacity(client_render.ROOF_HEIGHTS_BYTES),
         frame_in_flight: false,
         eye_delta_m: 0.0f32,
         uploaded_pages: 0u64,
@@ -874,8 +908,7 @@ fn gpu_profiled_idle(mut gpu: Gpu) -> Result[(), gfx.GfxError] waits {
     gfx.wait_idle(mut gpu.ctx)
 }
 
-// World uploads and the single Metal slot need all readers to retire before a CPU write.
-// Vulkan frame-local uploads use the fence for their own slot.
+// Shared map replacement and the single Metal slot need all readers to retire.
 fn gpu_wait_for_shared_uploads(mut gpu: Gpu) -> Result[(), gfx.GfxError] waits {
     if gpu.frame_in_flight {
         gpu_profiled_idle(mut gpu)?
@@ -884,52 +917,174 @@ fn gpu_wait_for_shared_uploads(mut gpu: Gpu) -> Result[(), gfx.GfxError] waits {
     Ok(())
 }
 
+fn extend_terrain_range(mut span: TerrainRange, start: u64, end: u64) noalloc {
+    if span.end == 0u64 || span.start > start {
+        span.start = start
+    }
+    if span.end < end {
+        span.end = end
+    }
+}
+
+// Diff once against the last published world. Each slot unions its missed writes until
+// acquisition, then takes the newest bytes from the pool even when carves overlap.
+fn queue_terrain(mut gpu: Gpu, pool: client_render.ChunkPagePool) noalloc {
+    for c in 0u64 .. client_render.OCC_L0_CHUNKS {
+        if pool.dirty_occ_chunks[c] {
+            let mut delta = TerrainRange(start: 0u64, end: 0u64)
+            for w in c * 1024u64 .. (c + 1u64) * 1024u64 {
+                if gpu.terrain_words[w] != pool.occ_l0_words[w] {
+                    gpu.terrain_words[w] = pool.occ_l0_words[w]
+                    extend_terrain_range(mut delta, w, w + 1u64)
+                }
+            }
+            if delta.end != 0u64 {
+                for i in 0u64 .. list.len(gpu.frames) {
+                    extend_terrain_range(
+                        mut gpu.frames[i].terrain.chunks[c],
+                        delta.start,
+                        delta.end,
+                    )
+                    gpu.frames[i].terrain.pending = true
+                }
+            }
+        }
+    }
+    for tile in 0u64 .. client_render.ROOF_COLS_COUNT {
+        if pool.upload_roof_cols[tile] {
+            let band = tile / 8u64
+            let mut delta = TerrainRange(start: 0u64, end: 0u64)
+            for row in 0u64 .. 32u64 {
+                let offset = band * 8192u64 + row * 256u64 + tile % 8u64 * 32u64
+                for x in offset .. offset + 32u64 {
+                    if gpu.terrain_heights[x] != pool.roof_heights[x] {
+                        gpu.terrain_heights[x] = pool.roof_heights[x]
+                        extend_terrain_range(mut delta, x, x + 1u64)
+                    }
+                }
+            }
+            if delta.end != 0u64 {
+                for i in 0u64 .. list.len(gpu.frames) {
+                    extend_terrain_range(
+                        mut gpu.frames[i].terrain.roof_bands[band],
+                        delta.start,
+                        delta.end,
+                    )
+                    gpu.frames[i].terrain.pending = true
+                }
+            }
+        }
+    }
+}
+
+fn flush_terrain(
+    mut ctx: gfx.Context,
+    mut mirror: TerrainMirror,
+    pool: client_render.ChunkPagePool,
+    mut traffic: TerrainTraffic,
+) -> Result[(), gfx.GfxError] waits {
+    if !mirror.pending {
+        return Ok(())
+    }
+    for c in 0u64 .. client_render.OCC_L0_CHUNKS {
+        let span = mirror.chunks[c]
+        if span.end != 0u64 {
+            gfx.upload_u32(
+                mut ctx,
+                mirror.occupancy,
+                span.start * 4u64,
+                list.slice(pool.occ_l0_words, span.start, span.end),
+            )?
+            traffic.bytes += (span.end - span.start) * 4u64
+            traffic.calls += 1u64
+            mirror.chunks[c].end = 0u64
+        }
+    }
+    for band in 0u64 .. 8u64 {
+        let span = mirror.roof_bands[band]
+        if span.end != 0u64 {
+            gfx.upload_u8(
+                mut ctx,
+                mirror.roof,
+                span.start,
+                list.slice(pool.roof_heights, span.start, span.end),
+            )?
+            traffic.bytes += span.end - span.start
+            traffic.calls += 1u64
+            mirror.roof_bands[band].end = 0u64
+        }
+    }
+    mirror.pending = false
+    Ok(())
+}
+
+fn seed_terrain(
+    mut ctx: gfx.Context,
+    mut mirror: TerrainMirror,
+    pool: client_render.ChunkPagePool,
+    mut traffic: TerrainTraffic,
+) -> Result[(), gfx.GfxError] waits {
+    // The second half is the immutable pre-carve occupancy of this map.
+    gfx.upload_u32(mut ctx, mirror.occupancy, 0u64, pool.occ_l0_words)?
+    gfx.upload_u32(mut ctx, mirror.occupancy, client_render.OCC_L0_BYTES, pool.occ_l0_words)?
+    gfx.upload_u8(mut ctx, mirror.roof, 0u64, pool.roof_heights)?
+    traffic.bytes += 2u64 * client_render.OCC_L0_BYTES + client_render.ROOF_HEIGHTS_BYTES
+    traffic.calls += 3u64
+    mirror.chunks = [TerrainRange(start: 0u64, end: 0u64); 128]
+    mirror.roof_bands = [TerrainRange(start: 0u64, end: 0u64); 8]
+    mirror.pending = false
+    Ok(())
+}
+
 fn gpu_upload_pages(
     mut gpu: Gpu,
     mut pool: client_render.ChunkPagePool,
 ) -> Result[(), gfx.GfxError] waits {
     profile_stage(mut gpu.profile, FRAME_UPLOAD)
-    if list.len(pool.upload_spans) != 0u64 || pool.cosmetic_dirty {
+    // Each acquired Vulkan slot advances the pool at most once. Quads go to fresh pages,
+    // retired for longer than the in-flight window. A reset or skipped pool epoch must drain.
+    let live = gpu.page_slot_ready
+        && list.len(gpu.frames) == VULKAN_FRAME_SLOTS
+        && gpu.has_initial_occupancy
+        && pool.frame_index == gpu.pool_frame + 1u64
+    gpu.page_slot_ready = false
+    gpu.pool_frame = pool.frame_index
+    if !live && (list.len(pool.upload_spans) != 0u64 || pool.cosmetic_dirty) {
         gpu_wait_for_shared_uploads(mut gpu)?
     }
     for i in 0u64 .. list.len(pool.upload_spans) {
         let span = pool.upload_spans[i]
-        list.clear(mut gpu.uploads)
-        for w in 0u64 .. span.word_count {
-            list.put_word_le(mut gpu.uploads, pool.upload_words[span.src_word_offset + w])
-        }
-        gfx.upload_u8(mut gpu.ctx, gpu.quad_pool, span.dst_byte_offset, gpu.uploads)?
+        let end = span.src_word_offset + span.word_count
+        gfx.upload_u32(
+            mut gpu.ctx,
+            gpu.quad_pool,
+            span.dst_byte_offset,
+            list.slice(pool.upload_words, span.src_word_offset, end),
+        )?
+        gpu.terrain_traffic.bytes += span.word_count * 4u64
+        gpu.terrain_traffic.calls += 1u64
         gpu.uploaded_pages += 1u64
     }
     if pool.cosmetic_dirty {
-        // The second half preserves originally solid cells to distinguish carve lips from authored edges.
         if !gpu.has_initial_occupancy {
-            gfx.upload_u32(
-                mut gpu.ctx,
-                gpu.occupancy,
-                client_render.OCC_L0_BYTES,
-                pool.occ_l0_words,
-            )?
-            gpu.has_initial_occupancy = true
-        }
-        for c in 0u64 .. 128u64 {
-            if pool.dirty_occ_chunks[c] {
-                list.clear(mut gpu.uploads)
-                for w in 0u64 .. 1024u64 {
-                    list.put_word_le(mut gpu.uploads, pool.occ_l0_words[c * 1024u64 + w])
-                }
-                gfx.upload_u8(mut gpu.ctx, gpu.occupancy, c * 4096u64, gpu.uploads)?
+            list.clear(mut gpu.terrain_words)
+            list.append(mut gpu.terrain_words, pool.occ_l0_words)
+            list.clear(mut gpu.terrain_heights)
+            list.append(mut gpu.terrain_heights, pool.roof_heights)
+            for i in 0u64 .. list.len(gpu.frames) {
+                seed_terrain(mut gpu.ctx, mut gpu.frames[i].terrain, pool, mut gpu.terrain_traffic)?
             }
-        }
-        for tile in 0u64 .. 64u64 {
-            if pool.upload_roof_cols[tile] {
-                for row in 0u64 .. 32u64 {
-                    let off = (tile / 8u64 * 32u64 + row) * 256u64 + tile % 8u64 * 32u64
-                    list.clear(mut gpu.uploads)
-                    for x in 0u64 .. 32u64 {
-                        let _ = list.push_within(mut gpu.uploads, pool.roof_heights[off + x])
-                    }
-                    gfx.upload_u8(mut gpu.ctx, gpu.roof, off, gpu.uploads)?
+            gpu.has_initial_occupancy = true
+        } else {
+            queue_terrain(mut gpu, pool)
+            if !live {
+                for i in 0u64 .. list.len(gpu.frames) {
+                    flush_terrain(
+                        mut gpu.ctx,
+                        mut gpu.frames[i].terrain,
+                        pool,
+                        mut gpu.terrain_traffic,
+                    )?
                 }
             }
         }
@@ -953,6 +1108,7 @@ fn gpu_begin(mut gpu: Gpu) -> Result[bool, gfx.GfxError] waits {
         Ready(timing) => {
             gpu.surface = gfx.get_surface_info(mut gpu.ctx)?
             gpu.frame_slot = (timing.frame_id - 1u64) % list.len(gpu.frames)
+            gpu.page_slot_ready = true
             use_frame_resources(mut gpu.encoder.res, gpu.frames[gpu.frame_slot])
             Ok(true)
         },
@@ -1112,10 +1268,17 @@ fn restore_video_passes(
 
 fn gpu_finish_encoded_frame(
     mut gpu: Gpu,
+    pool: client_render.ChunkPagePool,
     layout: conquest_map.ConquestMapLayout,
     hud: ui_im.DrawList,
 ) -> Result[(), gfx.GfxError] waits {
     profile_stage(mut gpu.profile, FRAME_UPLOAD)
+    flush_terrain(
+        mut gpu.ctx,
+        mut gpu.frames[gpu.frame_slot].terrain,
+        pool,
+        mut gpu.terrain_traffic,
+    )?
     let rw = gpu.targets.width
     let rh = gpu.targets.height
     if let Some(readback) = gpu.frames[gpu.frame_slot].targets.readback {
@@ -1226,7 +1389,7 @@ fn gpu_encode(
     if let Error(_) = encoded {
         return Error(gfx.error_for_code(gfx.ERR_OOM))
     }
-    gpu_finish_encoded_frame(mut gpu, layout, hud)
+    gpu_finish_encoded_frame(mut gpu, pool, layout, hud)
 }
 
 fn upload_frame(mut gpu: Gpu, hud: ui_im.DrawList) -> Result[(), gfx.GfxError] waits {
@@ -1280,6 +1443,7 @@ fn gpu_submit(
     profile_stage(mut gpu.profile, FRAME_SUBMIT)
     gfx.frame_latch_and_submit(mut gpu.ctx, gpu.frames[gpu.frame_slot].camera, 0u64, gpu.latch)?
     gpu.frame_in_flight = true
+    gpu.page_slot_ready = false
     let submitted_ns = pace_frame_cap(mut gpu.display, clk)
     if let Some(mut profile) = gpu.profile {
         profile_finish(

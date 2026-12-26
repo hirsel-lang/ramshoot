@@ -1,0 +1,291 @@
+// The previous single-buffer path is the byte and timing reference. Every reader retires
+// before changing a shared quad, occupancy word or roof row.
+fn serial_terrain_upload(
+    mut gpu: Gpu,
+    mut pool: client_render.ChunkPagePool,
+    mut scratch: Bytes,
+) -> Result[(), gfx.GfxError] waits {
+    profile_stage(mut gpu.profile, FRAME_UPLOAD)
+    if list.len(pool.upload_spans) != 0u64 || pool.cosmetic_dirty {
+        gpu_wait_for_shared_uploads(mut gpu)?
+    }
+    let shared = view gpu.frames[0u64].terrain
+    gpu.encoder.res.occupancy_buf_id = gfx.buffer_id(shared.occupancy)
+    gpu.encoder.res.roof_buf_id = gfx.buffer_id(shared.roof)
+    for i in 0u64 .. list.len(pool.upload_spans) {
+        let span = pool.upload_spans[i]
+        list.clear(mut scratch)
+        for w in 0u64 .. span.word_count {
+            list.put_word_le(mut scratch, pool.upload_words[span.src_word_offset + w])
+        }
+        gfx.upload_u8(mut gpu.ctx, gpu.quad_pool, span.dst_byte_offset, scratch)?
+        gpu.terrain_traffic.bytes += list.len(scratch)
+        gpu.terrain_traffic.calls += 1u64
+        gpu.uploaded_pages += 1u64
+    }
+    if pool.cosmetic_dirty {
+        for c in 0u64 .. 128u64 {
+            if pool.dirty_occ_chunks[c] {
+                list.clear(mut scratch)
+                for w in 0u64 .. 1024u64 {
+                    list.put_word_le(mut scratch, pool.occ_l0_words[c * 1024u64 + w])
+                }
+                gfx.upload_u8(mut gpu.ctx, shared.occupancy, c * 4096u64, scratch)?
+                gpu.terrain_traffic.bytes += list.len(scratch)
+                gpu.terrain_traffic.calls += 1u64
+            }
+        }
+        for tile in 0u64 .. 64u64 {
+            if pool.upload_roof_cols[tile] {
+                for row in 0u64 .. 32u64 {
+                    let off = (tile / 8u64 * 32u64 + row) * 256u64 + tile % 8u64 * 32u64
+                    list.clear(mut scratch)
+                    for x in 0u64 .. 32u64 {
+                        assert(list.push_within(mut scratch, pool.roof_heights[off + x]))
+                    }
+                    gfx.upload_u8(mut gpu.ctx, shared.roof, off, scratch)?
+                    gpu.terrain_traffic.bytes += list.len(scratch)
+                    gpu.terrain_traffic.calls += 1u64
+                }
+            }
+        }
+        client_render.pool_clear_cosmetic_dirty(mut pool)
+    }
+    Ok(())
+}
+
+fn terrain_wall(mut map: conquest_map.GeneratedMap, x: i32, y: i32, z: i32) {
+    let _ = voxel.world_fill_box(
+        mut map.world,
+        voxel.VoxelCoord(x: x, y: y, z: z),
+        voxel.VoxelCoord(x: x + 16i32, y: y + 8i32, z: z + 2i32),
+        conquest_map.MAT_CONCRETE,
+    )
+}
+
+fn terrain_cut(
+    mut map: conquest_map.GeneratedMap,
+    mut pool: client_render.ChunkPagePool,
+    x: i32,
+    y: i32,
+    z: i32,
+    index: u64,
+) -> bool {
+    let left = x + (int.narrow(index % 8u64) : i32) * 2i32
+    let bottom = y + (int.narrow(index / 8u64) : i32) * 4i32
+    let removed = voxel.carve_box(
+        mut map.world,
+        left,
+        bottom,
+        z,
+        left + 2i32,
+        bottom + 4i32,
+        z + 2i32,
+    )
+    removed == 16u32
+        && client_render.pool_mesh_chunk(
+            mut pool,
+            map.world,
+            voxel.ChunkCoord(x: x / 32i32, y: y / 32i32, z: z / 32i32),
+            map.mats,
+            false,
+        )
+}
+
+const TERRAIN_PIXELS: u64 = 320u64 * 180u64 * 4u64
+
+fn terrain_replay(
+    mut gpu: Gpu,
+    clk: Clock,
+    out: Stdout,
+    serial: bool,
+    seed: u64,
+    mut reference: List[Bytes],
+) -> Result[(), String] waits {
+    let mut map = conquest_map.generate_riverfront_map(seed)
+    let _ = voxel.carve_box(mut map.world, 97i32, 7i32, 62i32, 115i32, 18i32, 77i32)
+    terrain_wall(mut map, 98i32, 8i32, 60i32)
+    terrain_wall(mut map, 134i32, 37i32, 165i32)
+    let mut pool = client_render.new_chunk_page_pool(
+        client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED,
+    )
+    seed_pages(mut pool, map)?
+    gpu.has_initial_occupancy = false
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    prepare_scene_map(mut gpu, map.layout)?
+    let mut available: List[gfx.Buffer] = list.with_capacity(32u64)
+    let mut rendered: List[gfx.Buffer] = list.with_capacity(32u64)
+    for _ in 0u64 .. 32u64 {
+        list.push(
+            mut available,
+            gfx_result(gfx.create_buffer(mut gpu.ctx, TERRAIN_PIXELS, gfx.USAGE_READBACK))?,
+        )
+    }
+    let mut scratch: Bytes = list.with_capacity(client_render.PAGE_BYTES)
+    let hud = client_hud.new_hud_renderer()
+    let iv = client_core.new_interp_view()
+    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
+    let weapon = client_core.weapon_predictor_row(predictor)
+    let (base, _) = hero_camera(0u32)
+    gpu.encoder.draw_viewmodel = false
+    let initial_pages = gpu.uploaded_pages
+    gpu.terrain_traffic = TerrainTraffic(bytes: 0u64, calls: 0u64)
+    gpu.profile = Some(new_frame_profile(clk))
+    for frame in 0u64 .. PROFILE_WARMUP + 32u64 {
+        let now = host.mono_ns(clk)
+        require(gfx_result(gpu_begin(mut gpu))?, "headless frame unavailable")?
+        let mut cam = base
+        if frame >= PROFILE_WARMUP {
+            let step = frame - PROFILE_WARMUP
+            let upper = step % 4u64 >= 2u64
+            if upper {
+                cam.pos_m = math3d.vec3.new(71.0f32, 20.5f32, 90.0f32)
+            }
+            profile_stage(mut gpu.profile, FRAME_TERRAIN)
+            let measured = bound bytes 0 {
+                let _ = client_render.pool_begin_frame(mut pool)
+                let index = step / 4u64 * 2u64 + step % 2u64
+                let cut = if upper {
+                    terrain_cut(mut map, mut pool, 134i32, 37i32, 165i32, index)
+                } else {
+                    terrain_cut(mut map, mut pool, 98i32, 8i32, 60i32, index)
+                }
+                if !cut {
+                    Error("recorded carve did not remove and remesh its wall")
+                } else if serial {
+                    gfx_result(serial_terrain_upload(mut gpu, mut pool, mut scratch))
+                } else {
+                    gfx_result(gpu_upload_pages(mut gpu, mut pool))
+                }
+            }
+            match measured {
+                Ok(result) => result?,
+                Error(_) => return Error("terrain replay allocated in the upload path"),
+            }
+        }
+        let encoded = bound bytes 0 {
+            gpu_encode(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list)
+        }
+        match encoded {
+            Ok(take result) => gfx_result(take result)?,
+            Error(
+                _,
+            ) => return Error("the deferred mirror flush must fit the frame's zero-byte bound"),
+        }
+        gfx_result(gpu_submit(mut gpu, clk, cam.yaw_rad, cam.pitch_rad, cam.pos_m, now))?
+        if frame >= PROFILE_WARMUP {
+            let Some(
+                take saved,
+            ) = replace(
+                mut gpu.frames[gpu.frame_slot].targets.readback,
+                list.pop(mut available),
+            ) else {
+                return Error("missing recorded frame")
+            }
+            list.push(mut rendered, take saved)
+        }
+    }
+    gfx_result(gpu_wait_for_shared_uploads(mut gpu))?
+    let Some(take p) = replace(mut gpu.profile, None) else {
+        return Error("missing terrain frame profile")
+    }
+    let pages = gpu.uploaded_pages - initial_pages
+    let mut elapsed = 0u64
+    let mut drains = 0u64
+    for i in 0u64 .. list.len(p.history) {
+        elapsed += p.history[i][FRAME_CADENCE]
+        if p.history[i][FRAME_IDLE] > 0u64 {
+            drains += 1u64
+        }
+    }
+    let _ = stdout.write(
+        out, "terrain serial=\(serial) seed=\(seed) samples=\(p.samples) pages=\(pages) calls=\(gpu.terrain_traffic.calls) bytes=\(gpu.terrain_traffic.bytes) drained_frames=\(drains) total_ns=\(elapsed)\n",
+    )
+    let _ = stdout.write(out, frame_profile_report(p, gpu.surface.backend_id, true))
+    require(
+        p.samples == 32u64 && pages >= 32u64 && pool.total_reclaimed_pages > 0u64,
+        "the replay must recycle pages under active destruction",
+    )?
+    require(
+        drains
+            == (
+                if serial {
+                    32u64
+                } else {
+                    0u64
+                }
+            ),
+        "ordinary slot updates must not drain the queue",
+    )?
+    let mut pixels = client_audio.alloc_zero_bytes(TERRAIN_PIXELS)
+    for i in 0u64 .. list.len(rendered) {
+        gfx_result(gfx.download_u8(mut gpu.ctx, rendered[i], 0u64, mut pixels))?
+        if serial {
+            list.push(mut reference, clone(pixels))
+        } else {
+            require(
+                reference[i] == pixels,
+                "a slot rendered different pixels from the serial terrain path",
+            )?
+        }
+    }
+    if !serial {
+        let mut last = base
+        last.pos_m = math3d.vec3.new(71.0f32, 20.5f32, 90.0f32)
+        capture_frame(
+            mut gpu,
+            pool,
+            last,
+            iv,
+            weapon,
+            map.layout,
+            hud.ctx.draw_list,
+            clk,
+            mut pixels,
+        )?
+        require(pixels == reference[31u64], "the first quiet frame must inherit the final carve")?
+    }
+    require(
+        reference[0u64] != reference[1u64] && reference[2u64] != reference[3u64],
+        "both views must see successive carves",
+    )
+}
+
+@test
+fn law_carved_terrain_matches_serial_uploads_across_frame_slots(
+    graphics: Foreign[gfx.Gfx],
+    clk: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let pool = client_render.new_chunk_page_pool(
+        client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED,
+    )
+    let mut gpu = gfx_result(new_gpu_with_validation(
+        graphics,
+        320u32,
+        180u32,
+        true,
+        true,
+        gfx.FLAG_VALIDATION | gfx.FLAG_VALIDATION_INFO,
+        pool,
+    ))?
+    let before = gfx_result(gfx.validation_counts(gpu.ctx))?
+    require(
+        before.info_enabled && list.len(gpu.frames) == 2u64,
+        "need both Vulkan frame slots with validation",
+    )?
+    for seed in [MAP_SEED ^ 2u64, MAP_SEED] {
+        let mut reference: List[Bytes] = list.with_capacity(32u64)
+        terrain_replay(mut gpu, clk, out, true, seed, mut reference)?
+        let serial = gpu.terrain_traffic
+        terrain_replay(mut gpu, clk, out, false, seed, mut reference)?
+        require(
+            gpu.terrain_traffic.calls < serial.calls && gpu.terrain_traffic.bytes < serial.bytes,
+            "both slots including the quiet catch-up must cost fewer uploads and bytes",
+        )?
+    }
+    let _ = require_clean_vulkan_frames(gpu.ctx, before)?
+    Ok(())
+}
