@@ -190,7 +190,12 @@ fn seat_claim(op: LobbyOp, source: Ip) -> u64 {
             string.push(mut input, "/")
             string.push(mut input, player)
         },
-        _ => return 0u64,
+        Create(..)
+            | JoinCode(..)
+            | Read(..)
+            | JoinRoom(..)
+            | CreateRoom(..)
+            | ListRooms => return 0u64,
     }
     let digest = grant_digest(std.sha256.hash(string.as_bytes(input)))
     order.max(digest, 1u64)
@@ -480,7 +485,13 @@ fn lobby_authorize(mut tx: store.Tx, input: LobbyCheck) -> Result[(), fleet_cont
             }
             Ok(())
         },
-        _ => Ok(()),
+        Create(..)
+            | JoinCode(..)
+            | Read(..)
+            | Edit(_, _, _, Ready(..) | Loadout(..) | Leave | Kick(..))
+            | JoinRoom(..)
+            | CreateRoom(..)
+            | ListRooms => Ok(()),
     }
 }
 
@@ -526,7 +537,7 @@ fn gate_refusal(gate: RateGate, refusal: netcode.admission.Refusal) -> Limited {
     let retry_ms = match refusal {
         AggregateLimit => gate.aggregate_interval_ms,
         SourceTableFull => gate.policy.burst * gate.policy.interval_ms,
-        _ => gate.policy.interval_ms,
+        InvalidLimits | ClockRegressed | SourceLimit => gate.policy.interval_ms,
     }
     Limited(reason: gate.reason, retry_ms: Some(retry_ms))
 }
@@ -707,7 +718,7 @@ fn serve_lobby(take job: LobbyJob) waits {
         let message = match take received {
             Ok(take message) => take message,
             Error(Empty) => continue,
-            Error(_) => return,
+            Error(Closed) => return,
         }
         let call = match take message {
             Call(take call) => take call,
@@ -760,7 +771,24 @@ fn serve_lobby(take job: LobbyJob) waits {
                 let _ = channel.try_send(reply, Ok(Rooms(room_rows(driver))))
                 continue
             },
-            take other => take other,
+            Create(take request) => Create(take request),
+            JoinCode(take request) => JoinCode(take request),
+            Read(take ref) => Read(take ref),
+            Edit(
+                take ref,
+                take player,
+                take token,
+                take edit,
+            ) => Edit(take ref, take player, take token, take edit),
+            Mint(
+                match_id,
+                squad_id,
+                take player,
+                take token,
+                team,
+                class_id,
+                take name,
+            ) => Mint(match_id, squad_id, take player, take token, team, class_id, take name),
         }
         let needs_match = match op {
             Mint(target, ..) => {
@@ -771,25 +799,47 @@ fn serve_lobby(take job: LobbyJob) waits {
                 true
             },
             Edit(_, _, _, Deploy(..)) => true,
-            _ => false
+            Edit(_, _, _, Ready(..) | Loadout(..) | Leave | Kick(..))
+                | Create(..)
+                | JoinCode(..)
+                | Read(..)
+                | JoinRoom(..)
+                | CreateRoom(..)
+                | ListRooms => false
         }
         // Reads and member edits also resolve invite codes. Charge misses so normal polling
         // of a known squad does not spend the lookup budget.
         let lookup = match op {
             Read(ref) => option.is_some(fleet_control.normalize_invite_code(ref)),
             Edit(ref, ..) => option.is_some(fleet_control.normalize_invite_code(ref)),
-            _ => false,
+            Create(..)
+                | JoinCode(..)
+                | Mint(..)
+                | JoinRoom(..)
+                | CreateRoom(..)
+                | ListRooms => false,
         }
         let is_join_code = match op {
             JoinCode(_) => true,
-            _ => false,
+            Create(..)
+                | Read(..)
+                | Edit(..)
+                | Mint(..)
+                | JoinRoom(..)
+                | CreateRoom(..)
+                | ListRooms => false,
         }
         // A create spends its budget only when it creates a squad, and a code join only when it
         // misses, so refusals the address can act on cost nothing.
         let refused = match op {
             Create(_) => gate_check(create_sources, source, now_ns),
             JoinCode(_) => gate_check(join_sources, source, now_ns),
-            _ => if lookup {
+            Read(..)
+                | Edit(..)
+                | Mint(..)
+                | JoinRoom(..)
+                | CreateRoom(..)
+                | ListRooms => if lookup {
                 gate_check(lookup_sources, source, now_ns)
             } else {
                 None
@@ -797,7 +847,13 @@ fn serve_lobby(take job: LobbyJob) waits {
         }
         let is_create = match op {
             Create(_) => true,
-            _ => false
+            JoinCode(..)
+                | Read(..)
+                | Edit(..)
+                | Mint(..)
+                | JoinRoom(..)
+                | CreateRoom(..)
+                | ListRooms => false
         }
         let due_ms = int.saturating_add(now, squad_idle_ms)
         let issued_ms = host.wall_ms(clock)
@@ -822,14 +878,21 @@ fn serve_lobby(take job: LobbyJob) waits {
             ] = match store.run(mut store_db, Some(10000000u64), check, lobby_authorize) {
                 Ok(Committed(_)) => Ok(()),
                 Ok(Aborted(aborted)) => Error(clone(aborted.value)),
-                _ => Error(Storage),
+                Ok(Failed(..) | Refused(..) | Stopped(..)) | Error(_) => Error(Storage),
             }
             match authorized {
                 Error(error) => Answered(Error(error)),
                 Ok(()) => {
                     let anonymous = match op {
                         Mint(_, 0u64, ..) => Some(source),
-                        _ => None,
+                        Mint(..)
+                            | Create(..)
+                            | JoinCode(..)
+                            | Read(..)
+                            | Edit(..)
+                            | JoinRoom(..)
+                            | CreateRoom(..)
+                            | ListRooms => None,
                     }
                     match reserve_seat(
                         seats,
@@ -874,11 +937,24 @@ fn serve_lobby(take job: LobbyJob) waits {
                 ] = match store.run(mut store_db, Some(10000000u64), input, lobby_transaction) {
                     Ok(Committed(done)) => Ok(clone(done.value)),
                     Ok(Aborted(aborted)) => Error(clone(aborted.value)),
-                    _ => Error(Storage),
+                    Ok(Failed(..) | Refused(..) | Stopped(..)) | Error(_) => Error(Storage),
                 }
                 let kept = match outcome {
                     Ok(Ticket(_)) | Ok(Snapshot(_, Some(_))) => true,
-                    _ => false,
+                    Ok(
+                        Snapshot(_, None)
+                            | Left
+                            | RateLimited(..)
+                            | Seat(..)
+                            | Provisioning(..)
+                            | Bind(..)
+                            | RoomFull(..)
+                            | MatchFull
+                            | NoCapacity
+                            | RoomOpenFailed(..)
+                            | Rooms(..),
+                    )
+                        | Error(_) => false,
                 }
                 if reservation != 0u64 && !kept {
                     let _ = channel.try_send(seats, server.Release(reservation))
