@@ -173,8 +173,14 @@ move, aim, fire and swing the equipped pickaxe. The online test equips it with
 the grave key and Practice scrolls up one notch from the rifle. The test pauses without mouse
 motion, then resumes and requires a second pointer lock. Each run must submit
 120 frames including both a first-person swing and the pause menu arrow, and
-report at least ten late pointer polls after warmup. The Linux release job
-runs this before uploading the archive.
+report at least ten late pointer polls after warmup.
+
+The same test runs the packaged client at a fixed mine face. Seven Vulkan
+frames follow the swing, chipped cell, carried block, invalid target, placement
+preview and repaired wall. The test compares the actual face pixels and checks
+the server journal, held mesh and inventory. To keep the pictures, run
+`ramshoot --headless --null-audio --capture-hero /tmp/blocks:mine` on Linux.
+The Linux release job runs both checks before uploading the archive.
 
 ## Releases
 

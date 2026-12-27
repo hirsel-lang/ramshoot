@@ -1,0 +1,435 @@
+// Feed a real captured input edge through the render hand-off and dated command
+// path. The only authority in this fixture is the running game server.
+type Builder {
+    session: Box[SessionCore],
+    address: Addr,
+    input: ControlState,
+    last: ControlCommand,
+    pending: ControlCommand,
+    placed: u32,
+}
+
+fn builder(
+    mut host: server.MatchCore,
+    port: u16,
+    team: u8,
+    class: u8,
+    x: f32,
+    z: f32,
+    yaw: i64,
+    now: u64,
+) -> Result[Builder, String] {
+    let addr = net.localhost(port)
+    let reply = server.match_core_admit_local(
+        mut host,
+        addr,
+        int.widen(port),
+        team,
+        class,
+        "Miner",
+        now,
+    )
+    assert(reply.accepted)
+    let start = conquest_map.knock_pass_face(true)
+    e2e_place(mut host.srv, int.widen(reply.client_id), x, start.y, z)
+    let mut keys = new_controls()
+    keys.captured = true
+    keys.look.yaw = yaw
+    Ok(Builder(
+        session: new_session_core(admission_from_connect_response(reply), now)?,
+        address: addr,
+        input: keys,
+        last: neutral_control_command(),
+        pending: neutral_control_command(),
+        placed: 0u32,
+    ))
+}
+
+fn send_builder(
+    mut user: Builder,
+    mut host: server.MatchCore,
+    now: u64,
+    dt: u64,
+) -> Result[(), String] {
+    let incoming = control_command(user.input, true)
+    if take_control_command(mut user.input, mut user.last, incoming) {
+        merge_control_command(mut user.pending, incoming)?
+    }
+    let (cmd, shot) = tick_command(mut user.pending, user.session.hud.vm, now - dt, now, now)
+    let mut buf: Bytes = list.new()
+    let (_, sent) = session_core_build_local_input(mut user.session, now, cmd, shot, mut buf)?
+    if option.is_some(server.build_blueprint(sent.weapon_slot)) {
+        assert(option.is_none(shot) && sent.buttons == 0u16)
+    }
+    let _ = server.match_core_ingest_plain(mut host, user.address, buf, now)
+    Ok(())
+}
+
+fn read_builder(mut user: Builder, out: server.CoreTickOutput, now: u64) -> Result[(), String] {
+    for packet in out.packets {
+        if packet.to == user.address {
+            let _ = session_core_ingest_local_datagram(mut user.session, packet.data, now)?
+        }
+    }
+    session_core_render(mut user.session, now)
+    track_block_stack(mut user.input, user.session.predictor.current, user.session.hud.vm)
+    while let Some(sound) = session_core_next_audio_event(mut user.session) {
+        match sound {
+            EvBlockPlace(pos, mat) => {
+                assert(mat == conquest_map.MAT_CONCRETE)
+                assert(float.eq(pos.x, 80.25f32) && float.eq(pos.z, 62.25f32))
+                user.placed += 1u32
+            },
+            EvLocalShot(_, _, _)
+                | EvVoxelCollapse(
+                    _,
+                    _,
+                ) => return Error("unexpected shot or collapse while moving a block"),
+            _ => {},
+        }
+    }
+    assert(user.session.stats.bound_refusals == 0u64 && user.session.stats.decode_failures == 0u64)
+    Ok(())
+}
+
+fn click_builder(mut input: ControlState, now: u64) {
+    capture_button(mut input, BIND_MOUSE, true, true, Some(now))
+    capture_button(mut input, BIND_MOUSE, false, true, None)
+}
+
+fn patch_and_steal(hz: u32) -> Result[(), String] {
+    let mut cfg = e2e_cfg(73000018u64)
+    cfg.spec = game_rules.knock_pass_spec(cfg.spec.seed)
+    cfg.tick_hz = hz
+    let mut host = server.match_core_open(cfg, 0u64)
+    // The enemy is off the first miner's axis. Their diagonal ray meets
+    // the same half-metre face without passing through the first miner.
+    let mut a = builder(
+        mut host,
+        41821u16,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        80.25f32,
+        60.25f32,
+        16384i64,
+        0u64,
+    )?
+    let mut b = builder(
+        mut host,
+        41822u16,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_MEDIC,
+        78.95f32,
+        60.75f32,
+        8192i64,
+        0u64,
+    )?
+    let mut late: List[Builder] = list.with_capacity(1u64)
+    let dt = 1000000000u64 / (int.widen(hz) : u64)
+    let mut y = 0i32
+    for tick in 1u32 ..= hz * 4u32 {
+        let now = dt * int.widen(tick)
+        if tick == hz / 4u32 {
+            for down in [true, false] {
+                capture_key(mut a.input, 41u32, down, true)
+                capture_button(mut b.input, BIND_MOUSE + 3u16, down, true, None)
+            }
+        } else if tick == hz {
+            assert(a.session.hud.vm.pick.target == Some(server.ChipBlock))
+            click_builder(mut a.input, now - dt / 2u64)
+        } else if tick == hz * 3u32 / 2u32 {
+            assert(a.session.hud.vm.blocks_left == 1u8 && b.session.hud.vm.blocks_left == 0u8)
+            assert(a.session.hud.vm.block_material == conquest_map.MAT_CONCRETE)
+            assert(list.len(host.srv.carve_journal) == 1u64)
+            let chip = host.srv.carve_journal[0]
+            y = int.widen(chip.y)
+            assert(chip.x == 160i16 && chip.z == 124i16)
+            assert(!voxel.world_is_solid(b.session.replica.map.world, 160i32, y, 124i32))
+            if hz == 60u32 {
+                input_wheel(mut a.input, 65536i64)
+            } else {
+                capture_key(mut a.input, 16u32, true, true)
+                capture_key(mut a.input, 16u32, false, true)
+            }
+            assert(a.input.blueprint == Some(server.ReclaimedBlock(conquest_map.MAT_CONCRETE)))
+            a.input.look.yaw = 49152i64
+            // Fire at air first. Nothing should be spent.
+            click_builder(mut a.input, now - dt / 2u64)
+        } else if tick == hz * 7u32 / 4u32 {
+            assert(a.session.hud.vm.blocks_left == 1u8 && a.placed == 0u32)
+            assert(list.len(host.srv.carve_journal) == 1u64)
+            a.input.look.yaw = 16384i64
+        } else if tick == hz * 2u32 {
+            let Some(
+                aim,
+            ) = preview_aim(a.session.predictor.current, a.session.hud.vm.stance, a.input) else {
+                return Error("a miner must be able to equip the chipped block")
+            }
+            let plan = build_preview(
+                a.session.replica.map.world,
+                a.session.replica.map.layout,
+                server.no_build_beacons(),
+                aim,
+                a.session.predictor.current.capsule,
+                hz,
+            )
+            assert(plan.green && plan.stamp.count == 1u64)
+            let target = plan.stamp.cells[0]
+            assert(target.x == 160i32 && target.y == y && target.z == 124i32)
+            // Keep the button down through the automatic return to the pick.
+            capture_button(mut a.input, BIND_MOUSE, true, true, Some(now - dt / 2u64))
+        } else if tick == hz * 5u32 / 2u32 {
+            assert(a.placed == 1u32 && b.placed == 1u32)
+            assert(a.session.hud.vm.blocks_left == 0u8 && b.session.hud.vm.blocks_left == 0u8)
+            assert(
+                option.is_none(a.input.blueprint) && a.input.weapon_slot == game_rules.SLOT_PICKAXE,
+            )
+            assert(list.len(host.srv.carve_journal) == 2u64)
+            assert(
+                voxel.world_material(b.session.replica.map.world, 160i32, y, 124i32)
+                    == conquest_map.MAT_CONCRETE,
+            )
+            capture_button(mut a.input, BIND_MOUSE, false, true, None)
+            list.push(
+                mut late,
+                builder(
+                    mut host,
+                    41823u16,
+                    game_rules.TEAM_A_U8,
+                    game_rules.CLASS_ENGINEER,
+                    82.25f32,
+                    60.25f32,
+                    16384i64,
+                    now,
+                )?,
+            )
+        } else if tick == hz * 3u32 {
+            let joiner = view late[0]
+            assert(joiner.placed == 0u32 && joiner.session.hud.vm.blocks_left == 0u8)
+            assert(
+                voxel.world_material(joiner.session.replica.map.world, 160i32, y, 124i32)
+                    == conquest_map.MAT_CONCRETE,
+            )
+            click_builder(mut b.input, now - dt / 2u64)
+        }
+        send_builder(mut a, mut host, now, dt)?
+        send_builder(mut b, mut host, now, dt)?
+        if list.len(late) == 1u64 {
+            send_builder(mut late[0], mut host, now, dt)?
+        }
+        let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+        let out = server.match_core_step_tick(mut host, now)
+        assert(out.report.bound_zero_ok)
+        read_builder(mut a, out, now)?
+        read_builder(mut b, out, now)?
+        if list.len(late) == 1u64 {
+            read_builder(mut late[0], out, now)?
+        }
+    }
+    assert(late[0].placed == 0u32 && a.placed == 1u32 && b.placed == 1u32)
+    assert(list.len(host.srv.carve_journal) == 3u64)
+    assert(!voxel.world_is_solid(a.session.replica.map.world, 160i32, y, 124i32))
+    assert(!voxel.world_is_solid(b.session.replica.map.world, 160i32, y, 124i32))
+    assert(a.session.hud.vm.blocks_left == 0u8 && b.session.hud.vm.blocks_left == 1u8)
+    assert(b.session.hud.vm.block_material == conquest_map.MAT_CONCRETE)
+    Ok(())
+}
+
+@test
+fn law_chip_patch_late_join_and_steal() -> Result[(), String] {
+    patch_and_steal(60u32)?
+    patch_and_steal(120u32)
+}
+
+fn builder_key(mut input: ControlState, key: u32) noalloc {
+    capture_key(mut input, key, true, true)
+    capture_key(mut input, key, false, true)
+}
+
+@test
+fn law_stack_controls_and_capture() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let mut keys = new_controls()
+    keys.captured = true
+    let mut own = empty_predicted_frame()
+    own.class_id = game_rules.CLASS_ASSAULT
+    let mut hud = new_hud_model(0u16, game_rules.TEAM_A_U8, own.class_id, 60u32, layout)
+    let mut pending = neutral_control_command()
+    let mut prev = neutral_control_command()
+    let proof = bound bytes 0 {
+        track_block_stack(mut keys, own, hud.vm)
+        builder_key(mut keys, 7u32)
+        assert(option.is_none(keys.blueprint))
+        hud.vm.blocks_left = 2u8
+        hud.vm.block_material = conquest_map.MAT_WOOD
+        track_block_stack(mut keys, own, hud.vm)
+        let wood = Some(server.ReclaimedBlock(conquest_map.MAT_WOOD))
+        // Reverse from primary to stack, back to pick, forward to stack and rifle.
+        input_wheel(mut keys, -65536i64)
+        assert(keys.blueprint == wood)
+        input_wheel(mut keys, -65536i64)
+        assert(option.is_none(keys.blueprint) && keys.weapon_slot == game_rules.SLOT_PICKAXE)
+        builder_key(mut keys, 16u32)
+        assert(keys.blueprint == wood)
+        builder_key(mut keys, 16u32)
+        assert(option.is_none(keys.blueprint) && keys.weapon_slot == game_rules.SLOT_PRIMARY)
+
+        capture_button(mut keys, BIND_MOUSE, true, true, Some(2u64))
+        let gun = control_command(keys, true)
+        assert(take_control_command(mut keys, mut prev, gun))
+        assert(result.is_ok(merge_control_command(mut pending, gun)))
+        builder_key(mut keys, 7u32)
+        assert(keys.blueprint == wood)
+        let stack = control_command(keys, true)
+        assert(take_control_command(mut keys, mut prev, stack))
+        assert(result.is_ok(merge_control_command(mut pending, stack)))
+        let (idle, no_shot) = tick_command(mut pending, hud.vm, 0u64, 10u64, 10u64)
+        assert(
+            idle.buttons == 0u16
+                && option.is_none(no_shot)
+                && idle.weapon_slot == hud.vm.active_slot,
+        )
+        capture_button(mut keys, BIND_MOUSE, false, true, None)
+        capture_button(mut keys, BIND_MOUSE, true, true, None)
+        let click = control_command(keys, true)
+        assert(take_control_command(mut keys, mut prev, click))
+        assert(result.is_ok(merge_control_command(mut pending, click)))
+        let (put, bullet) = tick_command(mut pending, hud.vm, 10u64, 20u64, 20u64)
+        assert(
+            server.build_blueprint(put.weapon_slot) == wood
+                && option.is_none(bullet)
+                && put.buttons == 0u16,
+        )
+        let (held, _) = tick_command(mut pending, hud.vm, 20u64, 30u64, 30u64)
+        assert(held.weapon_slot == hud.vm.active_slot)
+        capture_button(mut keys, BIND_MOUSE, false, true, None)
+        // The next block is a different material. A stale confirm cannot spend it.
+        capture_button(mut keys, BIND_MOUSE, true, true, None)
+        let stale = control_command(keys, true)
+        assert(take_control_command(mut keys, mut prev, stale))
+        assert(result.is_ok(merge_control_command(mut pending, stale)))
+        hud.vm.blocks_left = 1u8
+        hud.vm.block_material = conquest_map.MAT_SNOW
+        track_block_stack(mut keys, own, hud.vm)
+        assert(keys.blueprint == Some(server.ReclaimedBlock(conquest_map.MAT_SNOW)))
+        let (drop, _) = tick_command(mut pending, hud.vm, 30u64, 40u64, 40u64)
+        assert(drop.weapon_slot == hud.vm.active_slot)
+        builder_key(mut keys, 2u32)
+        let rifle = control_command(keys, true)
+        assert(take_control_command(mut keys, mut prev, rifle))
+        assert(result.is_ok(merge_control_command(mut pending, rifle)))
+        let (restore, fire) = tick_command(mut pending, hud.vm, 40u64, 50u64, 50u64)
+        assert(
+            restore.buttons == 0u16
+                && option.is_none(fire)
+                && restore.weapon_slot == game_rules.SLOT_PRIMARY,
+        )
+        capture_button(mut keys, BIND_MOUSE, false, true, None)
+        builder_key(mut keys, 7u32)
+        assert(option.is_some(keys.blueprint))
+        capture_button(mut keys, BIND_MOUSE + 1u16, true, true, None)
+        capture_button(mut keys, BIND_MOUSE + 1u16, false, true, None)
+        assert(option.is_none(keys.blueprint) && input_command(keys).buttons == 0u16)
+        builder_key(mut keys, 7u32)
+        capture_button(mut keys, BIND_MOUSE, true, true, None)
+        reset_capture(mut keys)
+        assert(option.is_none(keys.blueprint) && input_command(keys).buttons == 0u16)
+        capture_button(mut keys, BIND_MOUSE, false, true, None)
+        keys.captured = true
+        builder_key(mut keys, 7u32)
+        own.life_state = game_rules.LIFE_DEAD
+        track_block_stack(mut keys, own, hud.vm)
+        option.is_none(keys.blueprint) && keys.block_material == voxel.MAT_AIR
+    }
+    require(
+        result.unwrap_or(proof, false),
+        "stack selection leaked a click or survived lost control",
+    )
+}
+
+@test
+fn law_stack_build_bindings_survive_updates() -> Result[(), String] {
+    for taken in [false, true] {
+        let mut settings = default_settings()
+        type_player_name(mut settings.name, string.as_bytes("Ash_42"), false)
+        settings.reticle_brightness = 70u8
+        assert(bind_slot(mut settings.bindings, 72u8, 37u16))
+        if taken {
+            assert(bind_slot(mut settings.bindings, 1u8, 7u16))
+        }
+        let mut raw: Bytes = list.new()
+        encode_settings(mut raw, settings)
+        let mut saved: Bytes = list.new()
+        for i in 0u64 .. list.len(raw) {
+            if i < 188u64 || i >= SETTINGS_TAIL_AT {
+                list.push(mut saved, raw[i])
+            }
+        }
+        saved[3] = 0x13u8
+        let Some(restored) = decode_settings(saved) else {
+            return Error("saved pickaxe profile was refused")
+        }
+        let mut result_bytes: Bytes = list.new()
+        encode_settings(mut result_bytes, restored)
+        assert(result_bytes == raw)
+        let mut keys = new_controls()
+        keys.settings = restored
+        keys.block_material = conquest_map.MAT_SNOW
+        builder_key(mut keys, 7u32)
+        assert(option.is_some(keys.blueprint) != taken)
+        assert(bind_slot(
+            mut keys.settings.bindings,
+            int.narrow(2u64 * ACT_BUILD),
+            BIND_MOUSE + 4u16,
+        ))
+        keys.can_fortify = true
+        reset_game_buttons(mut keys)
+        for kind in [
+            server.ReclaimedBlock(conquest_map.MAT_SNOW),
+            server.SandbagWall,
+            server.BreachRamp,
+            server.EmergencyPlank,
+            server.ReclaimedBlock(conquest_map.MAT_SNOW),
+        ] {
+            capture_button(mut keys, BIND_MOUSE + 4u16, true, true, None)
+            capture_button(mut keys, BIND_MOUSE + 4u16, false, true, None)
+            assert(keys.blueprint == Some(kind))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_present_mined_cell_before_neighbour_faces() -> Result[(), String] {
+    let mut map = new_presented_replica(game_rules.knock_pass_spec(LAW_SEED))
+    let wall = voxel.voxel_to_chunk(160i32, 11i32, 124i32)
+    let side = voxel.voxel_to_chunk(159i32, 11i32, 124i32)
+    // First a chip, then a second edit on a neighbouring chunk that was
+    // already waiting for a boundary refresh. Both must win their first frame.
+    for coord in [wall, side, wall] {
+        let slot = option.unwrap(voxel.world_chunk_slot(map.replica.map.world, coord))
+        let mut edits: List[TerrainChange] = list.new()
+        list.push(
+            mut edits,
+            TerrainChange(coord: coord, chunk: clone(map.replica.map.world.chunks[slot])),
+        )
+        apply_terrain_changes(mut map, take edits)
+        let frame = bound bytes 0 {
+            schedule_pending_chunks(mut map)
+            replica_pop_dirty_chunk(mut map.replica)
+        }
+        assert(result.unwrap_or(frame, None) == Some(coord))
+    }
+    let mut neighbours = 0u64
+    for _ in 0u64 .. 14u64 {
+        schedule_pending_chunks(mut map)
+        if option.is_some(replica_pop_dirty_chunk(mut map.replica)) {
+            neighbours += 1u64
+        }
+    }
+    assert(neighbours > 0u64 && neighbours <= 12u64)
+    for pending in map.pending_chunks {
+        assert(pending == MeshReady)
+    }
+    Ok(())
+}

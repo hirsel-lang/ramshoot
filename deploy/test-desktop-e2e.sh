@@ -27,8 +27,10 @@ cleanup() {
             tail -n 40 "$log" | cut -c1-240 >&2
         done
     fi
+    if [[ -n ${shots:-} ]]; then rm -rf -- "$shots"; fi
     rm -rf -- "$runtime"
 }
+shots=
 trap cleanup EXIT
 
 # Make the Linux CI job independent of a physical GPU.
@@ -160,3 +162,14 @@ for mode in "${modes[@]}"; do
     grep -E '^profile_frames pause_pointer_frames=[1-9][0-9]* pick_swing_frames=[1-9][0-9]*$' "$log"
     echo "Passed $mode with captured input in the packaged client"
 done
+
+# Run the shipping renderer and actual terrain journal from a fixed mine face.
+# The seven captures also check the cell's pixels, the held mesh and the spend.
+shots=$(mktemp -d /tmp/ramshoot-blocks.XXXXXXXX)
+timeout 90s "$bundle/ramshoot-client" --headless --null-audio \
+    --capture-hero "/tmp/blocks:${shots##*/}" >"$runtime/blocks.log" 2>&1
+grep -Fxq '7 frames submitted' "$runtime/blocks.log"
+for step in 01-pick 02-swing 03-chip 04-carry 05-blocked 06-preview 07-patch; do
+    test -s "$shots/$step-1280x720@100.png"
+done
+echo 'Passed chip, carry, blocked placement, preview and visible repair in the packaged client'

@@ -1,6 +1,6 @@
 // One shared static planner. The authority supplies the consumed view and
 // checks dynamic clearance, player eligibility and budget at commit.
-pub type Blueprint: key + cross = SandbagWall | BreachRamp | EmergencyPlank
+pub type Blueprint: key + cross = SandbagWall | BreachRamp | EmergencyPlank | ReclaimedBlock(u8)
 
 pub type BuildAim: cross {
     eye: math3d.Vec3,
@@ -50,13 +50,17 @@ fn build_shape(
         SandbagWall => (4i32, 1i32, conquest_map.MAT_SANDBAG),
         BreachRamp => (2i32, 4i32, conquest_map.MAT_WOOD),
         EmergencyPlank => (2i32, 6i32, conquest_map.MAT_COBALT_WALKWAY),
+        ReclaimedBlock(mat) => {
+            s.kind = conquest_map.Reclaimed
+            (1i32, 1i32, mat)
+        },
     }
     for run in 0i32 .. runs {
         for w in 0i32 .. width {
             let high = match kind {
                 SandbagWall => w == 0i32 || w == 3i32,
                 BreachRamp => run >= 2i32,
-                EmergencyPlank => false,
+                EmergencyPlank | ReclaimedBlock(_) => false,
             }
             let (dx, dz) = if rotation == 0u8 {
                 (w, run)
@@ -175,6 +179,22 @@ pub fn plan_fortification(
     if !hit.hit || aim.rotation > 3u8 {
         return plan
     }
+    if let ReclaimedBlock(_) = aim.blueprint {
+        if !float.gt(hit.fraction, 0.0f32) {
+            return plan
+        }
+        let x = hit.vx + result.unwrap_or(float.to_int(hit.normal.x), 0i32)
+        let y = hit.vy + result.unwrap_or(float.to_int(hit.normal.y), 0i32)
+        let z = hit.vz + result.unwrap_or(float.to_int(hit.normal.z), 0i32)
+        plan.stamp = build_shape(x, y, z, aim.blueprint, aim.rotation)
+        let c = plan.stamp.cells[0]
+        let box = placement_cell(c)
+        plan
+            .green = conquest_map.reclaimed_supported(w, c)
+            && !build_reserved(layout, beacons, c)
+            && !hq_spawn_protected(layout, box.min, box.max)
+        return plan
+    }
     let p = physics.math.v3_mul_add(hit.point, 0.01f32, hit.normal)
     let y = conquest_map.meters_to_voxel_floor(p.y)
     plan
@@ -217,7 +237,8 @@ pub type BuildHistory: cross {
     generation: u64,
     life: u32,
     sequence: u32,
-    accepted_tick: Option[u32],
+    blueprint_tick: Option[u32],
+    block_tick: Option[u32],
 }
 
 pub type PlacementState: cross {
@@ -296,11 +317,22 @@ fn prepare_build(
         || srv.rules.combatants.life_sequence[pid] != req.life
         || srv.peer_ack_input_tick[pid] != req.input_tick
         || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE
-        || srv.rules.combatants.class_id[pid] != game_rules.CLASS_ENGINEER
         || (team != game_rules.TEAM_A_U8 && team != game_rules.TEAM_B_U8)
         || srv.peer_air[pid].state != AIR_NONE
         || soldier_vaulting(srv.peer_chars[pid]) {
         return Error(Blocked)
+    }
+    let reclaimed = if let ReclaimedBlock(mat) = req.blueprint {
+        let (count, top) = carried_blocks(srv, pid)
+        if count == 0u8 || mat != top {
+            return Error(Blocked)
+        }
+        true
+    } else {
+        if srv.rules.combatants.class_id[pid] != game_rules.CLASS_ENGINEER {
+            return Error(Blocked)
+        }
+        false
     }
     let (seat, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(pid))
     if seat != vehicles.NO_SLOT {
@@ -310,7 +342,8 @@ fn prepare_build(
         generation: req.generation,
         life: req.life,
         sequence: req.sequence,
-        accepted_tick: None,
+        blueprint_tick: None,
+        block_tick: None,
     )
     if let Some(prev) = state.history[pid] {
         if prev.generation == req.generation {
@@ -318,12 +351,20 @@ fn prepare_build(
             if prev.life == req.life && (delta == 0u32 || delta >= 0x80000000u32) {
                 return Error(Blocked)
             }
-            history.accepted_tick = prev.accepted_tick
+            history.blueprint_tick = prev.blueprint_tick
+            if prev.life == req.life {
+                history.block_tick = prev.block_tick
+            }
         }
     }
     state.history[pid] = Some(history)
-    if let Some(tick) = history.accepted_tick {
-        if int.wrapping_sub(srv.server_tick, tick) < 3u32 * srv.tick_hz {
+    let (last, interval) = if reclaimed {
+        (history.block_tick, (srv.tick_hz + 5u32) / 6u32)
+    } else {
+        (history.blueprint_tick, 3u32 * srv.tick_hz)
+    }
+    if let Some(tick) = last {
+        if int.wrapping_sub(srv.server_tick, tick) < interval {
             return Error(Busy)
         }
     }
@@ -338,14 +379,7 @@ fn prepare_build(
         blueprint: req.blueprint,
         rotation: req.rotation,
     )
-    let mut beacons = no_build_beacons()
-    for i in 0u64 .. game_rules.MAX_SQUADS {
-        let sq = srv.rules.squads.squads[i]
-        if sq.beacon_hp > 0i32 {
-            beacons.positions[i] = Some(math3d.vec3.new(sq.beacon_x, sq.beacon_y, sq.beacon_z))
-        }
-    }
-    let plan = plan_fortification(srv.map.world, srv.map.layout, beacons, aim)
+    let plan = plan_fortification(srv.map.world, srv.map.layout, utility_beacons(srv), aim)
     if !plan.green {
         return Error(Blocked)
     }
@@ -357,12 +391,17 @@ fn prepare_build(
 
 fn debit_build(
     mut state: PlacementState,
-    srv: MatchServer,
+    mut srv: MatchServer,
     pid: u64,
     s: conquest_map.Stamp,
 ) noalloc {
     let mut history = option.unwrap(state.history[pid])
-    history.accepted_tick = Some(srv.server_tick)
+    if s.kind == conquest_map.Reclaimed {
+        srv.picks[pid].stock.count -= 1u8
+        history.block_tick = Some(srv.server_tick)
+    } else {
+        history.blueprint_tick = Some(srv.server_tick)
+    }
     state.history[pid] = Some(history)
     for i in 0u64 .. s.count {
         state.cells[
@@ -408,7 +447,7 @@ pub fn step_placements(
     let settle = settlement_candidate(srv, mut state.rubble_cursor)
     let mut out = arbitrate_placement(mut srv, mut state.arbiter, build, settle)
     if out.build == Accepted {
-        debit_build(mut state, srv, option.unwrap(selected), option.unwrap(build))
+        debit_build(mut state, mut srv, option.unwrap(selected), option.unwrap(build))
     } else if out.build == NoCandidate {
         out.build = refusal
     }
