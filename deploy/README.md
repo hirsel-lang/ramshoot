@@ -170,7 +170,7 @@ With the included server, the test joins Knock Pass on loopback through Quick
 Play, waits for a connected player and clicks Deploy. It also starts a separate
 Practice game, which is the only scenario for client-only bundles. Both paths
 move, aim, fire and swing the equipped pickaxe. The online test equips it with
-the grave key and Practice scrolls up one notch from the rifle. The test pauses without mouse
+Mouse 4 and Practice scrolls up one notch from the rifle. The test pauses without mouse
 motion, then resumes and requires a second pointer lock. Each run must submit
 120 frames including both a first-person swing and the pause menu arrow, and
 report at least ten late pointer polls after warmup.
