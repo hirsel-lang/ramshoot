@@ -18,6 +18,7 @@ fn anim_law_soldier(slot: u64, x: f32, time: f64) -> SoldierAnimSample noalloc {
         reloading: false,
         vaulting: false,
         fired: false,
+        pickaxe: false,
         grounded: true,
     )
 }
@@ -4153,6 +4154,319 @@ fn law_pick_replaces_only_the_visible_viewmodel_and_restores_the_weapon() -> Res
                 )?
             }
         }
+    }
+    Ok(())
+}
+
+fn law_pick_fov_clearance(
+    catalog: RigCatalog,
+    model: RigModel,
+    frame: RigFrame,
+    fov_y_deg: f32,
+    aspect: f32,
+) -> Result[(), String] {
+    let actor = option.unwrap(unpack_actor_instance(rig_instance_bytes(frame), 0u64))
+    let vertices = rig_vertex_bytes(catalog)
+    let indices = rig_index_bytes(catalog)
+    let pose = rig_pose_bytes(frame)
+    let proj = held_projection(fov_y_deg, aspect, 512.0f32)
+    for tri in 0u64 .. (int.widen(model.index_count) : u64) / 3u64 {
+        let start = (int.widen(model.first_index) : u64) + tri * 3u64
+        let mut beside = true
+        let mut below = true
+        for corner in 0u64 .. 3u64 {
+            let v = law_rig_vertex(vertices, law_rig_index(indices, start + corner))
+            let joint: u64 = int.widen(v.tag & 255u32)
+            let rows = read_pose_joint(pose, joint * POSE_JOINT_BYTES)
+            let p = law_pose_point(actor.root, law_pose_point(rows, v.pos))
+            if !rig_vec_finite(p) || float.ge(p.z, -HELD_NEAR_PLANE_M) {
+                return Error("pick clipped the held near plane at common FOV")
+            }
+            let ndc = math3d.mat4.project_point(proj, p)
+            beside = beside && float.gt(ndc.x, 0.02f32)
+            below = below && float.lt(ndc.y, -0.02f32)
+            if joint == 0u64 && float.gt(v.pos.y, 0.25f32) {
+                if float.lt(ndc.x, -0.98f32)
+                    || float.gt(ndc.x, 0.995f32)
+                    || float.lt(ndc.y, -0.98f32)
+                    || float.gt(ndc.y, 0.98f32) {
+                    return Error("pick head clipped out of view at common FOV")
+                }
+            }
+        }
+        if !beside && !below {
+            return Error("pick entered reticle at common FOV")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_pick_equipped_ready_swing_contact_fov_world_and_trade_back() -> Result[(), String] {
+    let catalog = law_rig_catalog()?
+    let Ok(take modular) = build_kit_rig_catalog() else {
+        return Error("modular catalog build failed")
+    }
+    require(
+        rig_held_model(game_rules.WPN_PICKAXE) == Some(RIG_PICK)
+            && rig_is_world_weapon(RIG_WORLD_PICK)
+            && !rig_is_held(RIG_WORLD_PICK)
+            && rig_shares_identity_pose(RIG_WORLD_PICK),
+        "pickaxe lookup or world classification broken",
+    )?
+    for optic in 0u8 .. game_rules.OPTIC_COUNT {
+        require(
+            rig_held_optic_model(game_rules.WPN_PICKAXE, optic) == Some(RIG_PICK)
+                && rig_world_weapon_model(game_rules.WPN_PICKAXE, optic) == Some(RIG_WORLD_PICK),
+            "pickaxe optic lookup failed",
+        )?
+    }
+    for (
+        wpn,
+        expected,
+    ) in [
+        (game_rules.WPN_ASSAULT_RIFLE, RIG_ASSAULT_RIFLE),
+        (game_rules.WPN_SMG, RIG_SMG),
+        (game_rules.WPN_LMG, RIG_LMG),
+        (game_rules.WPN_SNIPER_RIFLE, RIG_SNIPER),
+        (game_rules.WPN_DMR, RIG_DMR),
+        (game_rules.WPN_SIDEARM, RIG_SIDEARM),
+        (game_rules.WPN_RPG7, RIG_RPG7),
+        (game_rules.WPN_FRAG_GRENADE, RIG_GRENADE),
+        (game_rules.WPN_C4_CHARGE, RIG_C4),
+        (game_rules.WPN_DETONATOR, RIG_C4),
+        (game_rules.WPN_REPAIR_TOOL, RIG_C4),
+    ] {
+        require(rig_held_model(wpn) == Some(expected), "existing weapon lookup changed")?
+    }
+    let Some(stock_world_pick) = rig_model(catalog, RIG_WORLD_PICK) else {
+        return Error("missing stock world pick model")
+    }
+    let Some(mod_world_pick) = rig_model(modular, RIG_WORLD_PICK) else {
+        return Error("missing modular world pick model")
+    }
+    for world_pick in [stock_world_pick, mod_world_pick] {
+        require(
+            world_pick.joint_count == 1u32
+                && world_pick.index_count > 0u32
+                && world_pick.index_count / 3u32 <= 240u32,
+            "world pick exceeded triangle or joint budget",
+        )?
+    }
+    let model = option.unwrap(rig_model(catalog, RIG_PICK))
+    let mut batch = new_rig_anim_batch()
+    let mut frame = new_rig_frame()
+    anim_law_pack_held(mut frame, mut batch, catalog, pick_pose(0.0f32, true, HELD_HIP_FOV_Y_DEG))?
+    let ready_tip = law_pick_tip(catalog, model, frame)?
+    law_pick_fov_clearance(catalog, model, frame, HELD_HIP_FOV_Y_DEG, 4.0f32 / 3.0f32)?
+    anim_law_pack_held(mut frame, mut batch, catalog, pick_pose(0.0f32, false, HELD_HIP_FOV_Y_DEG))?
+    let tap_tip = law_pick_tip(catalog, model, frame)?
+    require(
+        float.lt(ready_tip.y, tap_tip.y - 0.04f32) && float.gt(ready_tip.x, tap_tip.x + 0.02f32),
+        "equipped pickaxe ready stance must sit more comfortably clear than quick tap",
+    )?
+    let mut swing_pts = [math3d.vec3.zero(); 6]
+    let phases = [0.0f32, 0.30f32, 0.46f32, 0.62f32, 0.67f32, 0.79f32]
+    for i in 0u64 .. 6u64 {
+        anim_law_pack_held(
+            mut frame,
+            mut batch,
+            catalog,
+            pick_pose(phases[i], true, HELD_HIP_FOV_Y_DEG),
+        )?
+        swing_pts[i] = law_pick_tip(catalog, model, frame)?
+    }
+    let chord_mid = math3d.vec3.scale(math3d.vec3.add(swing_pts[1], swing_pts[3]), 0.5f32)
+    require(
+        float.gt(swing_pts[1].y, swing_pts[0].y + 0.20f32)
+            && float.gt(swing_pts[2].x, chord_mid.x + 0.04f32)
+            && float.gt(swing_pts[2].y, chord_mid.y + 0.06f32)
+            && float.lt(swing_pts[3].z, swing_pts[0].z - 0.14f32)
+            && float.lt(anim_law_offset(swing_pts[3], swing_pts[4]), 0.0001f32)
+            && float.gt(swing_pts[5].z, swing_pts[3].z + 0.075f32),
+        "pickaxe swing must wind up, arc, plant, hold contact and recover cleanly",
+    )?
+    for fov in [60.0f32, 70.0f32, 80.0f32, 88.0f32, 90.0f32, 100.0f32, 110.0f32] {
+        for phase in [0.0f32, 0.30f32, 0.46f32, 0.62f32, 0.79f32, 1.0f32] {
+            let held = pick_pose(phase, true, fov)
+            anim_law_pack_held(mut frame, mut batch, catalog, held)?
+            law_pick_fov_clearance(catalog, model, frame, fov, 16.0f32 / 9.0f32)?
+        }
+    }
+    let mut held_state = new_held_anim_state()
+    let mut fallback_in = anim_law_held_input(game_rules.WPN_PICKAXE)
+    fallback_in.shot_sequence = Some(1u32)
+    let Some(
+        fallback,
+    ) = held_animation_pose(
+        mut held_state,
+        catalog,
+        new_held_reload_timing(60u32),
+        fallback_in,
+    ) else {
+        return Error("held_animation_pose failed for pickaxe weapon id")
+    }
+    require(
+        fallback.pose.mesh_id == RIG_PICK
+            && !fallback.firearm_shot
+            && float.eq(fallback.pose.aux[3], 0.0f32),
+        "pickaxe held fallback emitted firearm artifacts",
+    )?
+    let pool = new_chunk_page_pool(2u32, 1u64)
+    let mut iv = client_core.new_interp_view()
+    iv.count = 1u8
+    iv.entities[0] = client_core.empty_remote_render()
+    iv.entities[0].entity_id = 7u16
+    iv.entities[0].x = 64.0f32
+    iv.entities[0].y = 8.0f32
+    iv.entities[0].z = 36.0f32
+    iv.entities[0].health = 100u8
+    iv.entities[0].life_state = game_rules.LIFE_ALIVE
+    iv.entities[0].team = game_rules.TEAM_A_U8
+    iv.entities[0].class_id = game_rules.CLASS_ENGINEER
+    iv.entities[0].grounded = true
+    iv.entities[0].weapon_id = game_rules.WPN_PICKAXE
+    iv.entities[0].optic = game_rules.OPTIC_RED_DOT
+    let mut cam = CameraParams(
+        pos_m: point(64.0, 9.6, 40.0),
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        fov_y_deg: 90.0,
+        aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1,
+        z_far: 512.0,
+        cull_widen_rad: 0.08,
+    )
+    let mut sb = new_scene_buffers()
+    let mut fe = new_frame_encoder(default_resource_ids())
+    fe.draw_viewmodel = true
+    let row = client_core
+        .weapon_predictor_row(client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32))
+    let gun = rig_held_optic_model(
+        client_core.weapon_row_active_id(row),
+        game_rules.row_active_optic(row),
+    )
+    let chestnut = pack_gfx_rgba8(164u8, 94u8, 54u8, 255u8)
+    let honey = pack_gfx_rgba8(244u8, 163u8, 49u8, 255u8)
+    let sequence: Inline[
+        (Option[f32], bool, u8, f32, f32),
+        6,
+    ] = [
+        (Some(0.0f32), true, game_rules.WPN_PICKAXE, 4.5f32, 1.5f32),
+        (Some(0.30f32), true, game_rules.WPN_PICKAXE, 3.0f32, 0.0f32),
+        (Some(0.62f32), true, game_rules.WPN_PICKAXE, 0.0f32, 0.0f32),
+        (Some(0.79f32), true, game_rules.WPN_PICKAXE, 0.0f32, 0.0f32),
+        (Some(0.0f32), true, game_rules.WPN_PICKAXE, 0.0f32, 0.0f32),
+        (None, false, game_rules.WPN_ASSAULT_RIFLE, 0.0f32, 0.0f32),
+    ]
+    for step in 0u64 .. 6u64 {
+        let (phase_opt, heavy, remote_wpn, speed, strafe) = sequence[step]
+        fe.scene_time += 0.016f32
+        cam.yaw_rad += 0.02f32
+        sb.speed_mps = speed
+        sb.strafe_mps = strafe
+        iv.entities[0].weapon_id = remote_wpn
+        let proof = bound bytes 0 {
+            set_pick_pose(mut sb, phase_opt, heavy)
+            prepare_scene(mut fe, pool, mut sb, cam, iv, row)
+        }
+        let Ok(Ok(())) = proof else {
+            return Error("pickaxe scene frame allocated or failed to pack")
+        }
+        let world_span = option.unwrap(rig_draw_span(sb.rig, RIG_WORLD_PICK))
+        if remote_wpn == game_rules.WPN_PICKAXE {
+            require(
+                world_span.bucket_count == 1u32,
+                "remote player pickaxe missing from world pass",
+            )?
+            let remote_pick = option
+                .unwrap(unpack_actor_instance(
+                rig_instance_bytes(sb.rig),
+                (int.widen(world_span.bucket_start) : u64) * ACTOR_INSTANCE_BYTES,
+            ))
+            require(
+                remote_pick.mesh_id == RIG_WORLD_PICK
+                    && remote_pick.pose_base == 0u32
+                    && remote_pick.accent_rgba == chestnut
+                    && remote_pick.emissive_rgba == honey
+                    && float.eq(remote_pick.aux3, 0.0f32),
+                "remote player pickaxe style or shared pose wrong",
+            )?
+        } else {
+            require(world_span.bucket_count == 0u32, "remote pickaxe did not clear on weapon swap")?
+        }
+        if option.is_some(phase_opt) {
+            let (sy, sp) = held_scope_sway_rad(sb.held)
+            require(
+                sb.viewmodel_count == 1u32
+                    && sb.batch.held_mesh == Some(RIG_PICK)
+                    && option.is_none(held_muzzle_view(sb))
+                    && float.eq(sy, 0.0f32)
+                    && float.eq(sp, 0.0f32),
+                "equipped pickaxe did not cleanly own the viewmodel",
+            )?
+            let held_span = option.unwrap(rig_draw_span(sb.rig, RIG_PICK))
+            let held_actor = option
+                .unwrap(unpack_actor_instance(
+                rig_instance_bytes(sb.rig),
+                (int.widen(held_span.bucket_start) : u64) * ACTOR_INSTANCE_BYTES,
+            ))
+            require(
+                held_actor.accent_rgba == chestnut
+                    && held_actor.emissive_rgba == honey
+                    && float.eq(held_actor.aux3, 0.0f32),
+                "equipped pickaxe palette or flash wrong",
+            )?
+        } else {
+            require(
+                sb.viewmodel_count == 1u32
+                    && sb.batch.held_mesh == gun
+                    && option.is_some(held_muzzle_view(sb)),
+                "firearm did not cleanly trade back after pickaxe",
+            )?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_remote_pickaxe_raises_strikes_and_recovers_without_gun_recoil() -> Result[(), String] {
+    let catalog = law_rig_catalog()?
+    let eye = math3d.vec3.zero()
+    let ground = anim_law_ground(0.0f32)
+    for hz in [60u32, 120u32] {
+        let mut pool = new_soldier_anim_pool()
+        let mut actor = client_core.empty_remote_render()
+        actor.weapon_id = game_rules.WPN_PICKAXE
+        actor.grounded = true
+        actor.life_state = game_rules.LIFE_ALIVE
+        actor.health = 100u8
+        let mut samples: List[
+            SoldierAnimSample,
+        ] = [remote_soldier_anim_sample(actor, 0u64, 1u64, hz, 1.0f32, None, true)]
+        let mut vertical = [0.0f32; 4]
+        for (i, tick) in [(0u64, 0u32), (1u64, 6u32), (2u64, 13u32), (3u64, 22u32)] {
+            actor.base_tick = hz + tick * (hz / 60u32)
+            actor.fired = tick == 0u32
+            let sample = remote_soldier_anim_sample(actor, 0u64, 1u64, hz, 1.0f32, None, true)
+            samples[0] = sample
+            prepare_soldier_animation(mut pool, samples, eye)
+            assert(option.is_some(soldier_animation_pose(mut pool, catalog, sample, ground, eye)))
+            let held = option.unwrap(soldier_weapon_pose(pool, 0u64, RIG_WORLD_PICK))
+            vertical[i] = -held.root.rows[6]
+            assert(float.eq(pool.states[0].recoil_flinch, 0.0f32))
+        }
+        require(
+            float.gt(vertical[1], vertical[0] + 0.5f32)
+                && float.lt(vertical[2], vertical[0] - 0.2f32)
+                && float.lt(float.abs(vertical[3] - vertical[0]), 0.05f32),
+            "remote shaft must rise, drive through the strike and return to rest",
+        )?
+        actor.base_tick += 1u32
+        actor.weapon_id = game_rules.WPN_ASSAULT_RIFLE
+        samples[0] = remote_soldier_anim_sample(actor, 0u64, 1u64, hz, 1.0f32, None, true)
+        prepare_soldier_animation(mut pool, samples, eye)
+        assert(option.is_none(pool.states[0].pick_started_s))
     }
     Ok(())
 }

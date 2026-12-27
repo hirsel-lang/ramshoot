@@ -1,3 +1,270 @@
+fn travel_picture(
+    mut s: SessionCore,
+    mut revisions: List[u32],
+    tick: u64,
+    sent: u64,
+    now: u64,
+) -> ClientView {
+    s.net.client_tick = int.truncate(tick)
+    s.net.last_sent_ns = sent
+    s.predictor.current.tick = s.net.client_tick
+    s.predictor.current.step_eye.tick = s.net.client_tick
+    let distance = 6.0f32 * (float.from_int(tick) : f32) / (float.from_int(s.tick_hz) : f32)
+    s
+        .predictor
+        .current
+        .capsule
+        .position = math3d.vec3.new(10.0f32 + distance, 40.0f32, 12.0f32 - distance * 0.5f32)
+    publish_client_view_core(mut s, new_view_camera(), mut revisions, now)
+}
+
+fn travel_eye(mut shown: ShownMatch, now: u64) -> math3d.Vec3 noalloc {
+    camera_eye_at(
+        mut shown.camera,
+        shown.presented.replica.map.world,
+        shown.view.own,
+        shown.view.vm.stance,
+        now,
+    )
+}
+
+fn measure_camera_travel(
+    mut s: SessionCore,
+    fps: u64,
+    irregular: bool,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let hz = s.tick_hz
+    let period = 1000000000u64 / int.widen(hz)
+    let start = 1000000000u64
+    let mut revisions = published_revisions_core(s)
+    let mut shown = new_shown_match(travel_picture(mut s, mut revisions, 0u64, start, start))
+    let mut tick = 0u64
+    let mut prior = travel_eye(mut shown, start)
+    let mut raw = prior.x
+    let mut last = start
+    let mut held = 0u64
+    let mut raw_held = 0u64
+    let mut peak = 0.0f32
+    let mut raw_peak = 0.0f32
+    let mut worst = 0.0f32
+    for frame in 1u64 ..= (fps + fps / 10u64) {
+        let mut now = start + frame * 1000000000u64 / fps
+        let mut sent = start + (tick + 1u64) * period
+        let mut delay = 0u64
+        if irregular {
+            now += (frame % 3u64) * 400000u64
+            sent += (tick % 4u64) * 200000u64
+            delay = (tick % 5u64) * 550000u64
+        }
+        let sample = bound bytes 0 {
+            if now >= sent + delay {
+                tick += 1u64
+                let picture = travel_picture(mut s, mut revisions, tick, sent, now)
+                adopt_client_view(mut shown, take picture)
+            } else if frame % 2u64 == 0u64 {
+                let duplicate = publish_client_view_core(
+                    mut s,
+                    new_view_camera(),
+                    mut revisions,
+                    now,
+                )
+                adopt_client_view(mut shown, take duplicate)
+            }
+            travel_eye(mut shown, now)
+        }
+        let Ok(eye) = sample else {
+            return Error("camera presentation allocated")
+        }
+        let feet = shown.view.own.capsule.position
+        if frame > fps / 10u64 {
+            let dx = eye.x - prior.x
+            let expected = 0.000000006f32 * (float.from_int(now - last) : f32)
+            worst = float.max_f32(worst, float.abs(dx - expected))
+            peak = float.max_f32(peak, dx)
+            raw_peak = float.max_f32(raw_peak, feet.x - raw)
+            if float.eq(feet.x, raw) {
+                raw_held += 1u64
+            }
+            if float.le(dx, 0.0f32) {
+                held += 1u64
+            }
+            require(
+                float.le(eye.x, feet.x)
+                    && float.lt(feet.x - eye.x, 0.13f32)
+                    && float.lt(float.abs(eye.z - prior.z + dx * 0.5f32), 0.00001f32)
+                    && float.eq(feet.x, s.predictor.current.capsule.position.x),
+                "eye overshot, changed direction or moved the prediction",
+            )?
+        }
+        last = now
+        prior = eye
+        raw = feet.x
+    }
+    let mut line = string.from("travel hz=\(hz) fps=\(fps) irregular=\(irregular)")
+    string.push(
+        mut line, " held=\(raw_held)->\(held) peak_um=\(round_i32(raw_peak * 1000000.0f32))->\(round_i32(peak * 1000000.0f32))",
+    )
+    string.push(mut line, " worst_step_error_um=\(round_i32(worst * 1000000.0f32))\n")
+    let _ = stdout.write(out, line)
+    require(
+        raw_held >= fps - int.widen(hz) - 1u64
+            && held == 0u64
+            && float.lt(peak, raw_peak * 0.75f32)
+            && float.lt(
+                worst,
+                if irregular {
+                    0.001f32
+                } else {
+                    0.00001f32
+                },
+            ),
+        "display steps must track elapsed time across repeated and late pictures",
+    )
+}
+
+fn camera_travel_cuts(mut s: SessionCore) -> Result[(), String] {
+    let dt = 1000000000u64 / int.widen(s.tick_hz)
+    let now = 1000000000u64
+    let mut revisions = published_revisions_core(s)
+    let mut shown = new_shown_match(travel_picture(mut s, mut revisions, 0u64, now - dt, now - dt))
+    let base = travel_eye(mut shown, now - dt)
+    let mut step = travel_picture(mut s, mut revisions, 1u64, now, now)
+    step.own.capsule.position.y += 0.5f32
+    step.own.step_eye.sum_m += 0.5f32
+    adopt_client_view(mut shown, take step)
+    let mid = travel_eye(mut shown, now + dt / 2u64)
+    let again = travel_eye(mut shown, now + dt / 2u64)
+    let end = shown.view.own.capsule.position.x
+    require(
+        float.gt(mid.x, base.x)
+            && float.lt(mid.x, end)
+            && float.eq(mid.x, again.x)
+            && float.gt(mid.y, base.y)
+            && float.lt(mid.y, base.y + 0.14f32),
+        "a repeated draw or supported step applied extra motion",
+    )?
+    let idle = travel_eye(mut shown, now + 500000000u64)
+    require(float.eq(idle.x, end), "stalled eye moved past the final tick")?
+    let at = now + 600000000u64
+    let mut origin = travel_picture(mut s, mut revisions, 0u64, at - dt, at - dt)
+    origin.own.capsule.position.z = 11.9f32
+    adopt_client_view(mut shown, take origin)
+    let mut corrected = travel_picture(mut s, mut revisions, 1u64, at, at)
+    corrected.own.capsule.position.z = 11.9f32
+    let checkpoint = stair_checkpoint(corrected.own, 0u64)
+    corrected.own.capsule.position.x += 0.6f32
+    let after = stair_checkpoint(corrected.own, 1u64)
+    camera_reconcile(mut corrected.camera, checkpoint, after, at)
+    adopt_client_view(mut shown, take corrected)
+    let first = travel_eye(mut shown, at)
+    require(float.lt(float.abs(first.x - base.x), 0.00001f32), "correction became travel")?
+    let _ = voxel.world_set_voxel(
+        mut shown.presented.replica.map.world,
+        20i32,
+        83i32,
+        23i32,
+        conquest_map.MAT_CONCRETE,
+    )
+    let blocked = travel_eye(mut shown, at)
+    require(float.lt(float.abs(blocked.x - 10.51f32), 0.001f32), "eye crossed a new wall")?
+    let _ = voxel.world_set_voxel(
+        mut shown.presented.replica.map.world,
+        20i32,
+        83i32,
+        23i32,
+        voxel.MAT_AIR,
+    )
+    for cut in 0u64 .. 12u64 {
+        let t = now + (cut + 1u64) * 1000000000u64
+        let a = travel_picture(mut s, mut revisions, 0u64, t - dt, t - dt)
+        adopt_client_view(mut shown, take a)
+        let b = travel_picture(mut s, mut revisions, 1u64, t, t)
+        adopt_client_view(mut shown, take b)
+        let moving = travel_eye(mut shown, t + dt / 2u64)
+        require(float.lt(moving.x, end), "cut fixture did not start in motion")?
+        let mut c = travel_picture(mut s, mut revisions, 2u64, t + dt, t + dt)
+        match cut {
+            0u64 => {
+                c.deploy_seq += 1u8
+            },
+            1u64 => {
+                c.own.vehicle_id = 1u16
+            },
+            2u64 => {
+                c.own.life_state = game_rules.LIFE_DEAD
+            },
+            3u64 => {
+                c.own.capsule.ground_state = Vaulting
+            },
+            4u64 => {
+                c.vm.local_team = game_rules.TEAM_NONE_U8
+            },
+            5u64 => {
+                c.own.step_eye.generation += 1u32
+            },
+            6u64 => {
+                c.camera.reset_sequence += 1u64
+            },
+            7u64 => {
+                c.own.capsule.position.x += 20.0f32
+            },
+            8u64 => {
+                c.input_ns += 500000000u64
+            },
+            9u64 => {
+                c.own.life_state = game_rules.LIFE_DOWNED
+            },
+            10u64 => {
+                c
+                    .vm
+                    .replay = Some(ReplayCamera(
+                    pose: ReplayPose(x_mm: 0i32, y_mm: 0i32, z_mm: 0i32, orientation: 0u32),
+                    follow: false,
+                    death_tick: 1u32,
+                ))
+            },
+            _ => {
+                c.own.tick += 1u32
+                c.input_tick += 1u32
+            },
+        }
+        let target = c.own.capsule.position.x
+        adopt_client_view(mut shown, take c)
+        let cut_eye = travel_eye(mut shown, t + dt)
+        require(float.eq(cut_eye.x, target), "camera travel survived cut \(cut)")?
+    }
+    Ok(())
+}
+
+@test
+fn law_camera_travel_at_high_refresh(out: Stdout) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        let mut s = new_session_core(
+            SessionAdmission(
+                match_epoch: 1u64,
+                tick_hz: hz,
+                life_sequence: 1u32,
+                client_id: 0u16,
+                conn_id: 1u16,
+                server_tick: 0u32,
+                spec: game_rules.default_match_spec(LAW_SEED),
+                team: game_rules.TEAM_A_U8,
+                class_id: game_rules.CLASS_ASSAULT,
+            ),
+            0u64,
+        )?
+        s.predictor.seeded = true
+        for fps in [200u64, 240u64, 300u64] {
+            for irregular in [false, true] {
+                measure_camera_travel(mut s, fps, irregular, out)?
+            }
+        }
+        camera_travel_cuts(mut s)?
+    }
+    Ok(())
+}
+
 @test
 fn law_step_eye_signed_risers_and_duplicate_publications() -> Result[(), String] {
     for hz in [60u32, 120u32] {

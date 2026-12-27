@@ -98,6 +98,23 @@ play() {
     events '*zwp_relative_pointer_v1[@#]*.relative_motion(*'
     frames 4
     xdotool mouseup 1 keyup w
+    events '*wl_pointer[@#]*.button(*, 272, 0)'
+    xdotool key grave
+    events '*wl_keyboard[@#]*.key(*, 41, 1)'
+    frames 5
+    xdotool mousedown 1
+    events '*wl_pointer[@#]*.button(*, 272, 1)'
+    frames 12
+    xdotool mouseup 1
+    # Pause without moving the mouse. The arrow must come back before
+    # the first motion event. Resume and require a second pointer lock.
+    xdotool key Escape
+    events '*zwp_locked_pointer_v1[@#]*.destroy()'
+    frames 4
+    xdotool key Escape
+    events '*zwp_locked_pointer_v1[@#]*.locked()'
+    frames 2
+    xdotool key 1
     cat >/dev/null
 }
 
@@ -123,7 +140,7 @@ for mode in "${modes[@]}"; do
     export XDG_CONFIG_HOME="$runtime/$mode"
     log="$runtime/$mode.log"
     WAYLAND_DEBUG=client timeout 120s "$bundle/ramshoot-client" \
-        --lobby "http://127.0.0.1:$port" --frames 90 --profile-frames --null-audio \
+        --lobby "http://127.0.0.1:$port" --frames 120 --profile-frames --null-audio \
         2>&1 | tee "$log" | play "$mode"
     awk '
         /zwp_locked_pointer_v1[@#][0-9]+\.locked\(/ { captured = 1 }
@@ -131,8 +148,9 @@ for mode in "${modes[@]}"; do
         captured && /wl_pointer[@#][0-9]+\.button\(.*, 272, 1\)/ { fired = 1 }
         END { if (!moved || !fired) { print "Missing W or fire input after capture" > "/dev/stderr"; exit 1 } }
     ' "$log"
-    grep -Fxq '90 frames submitted' "$log"
+    grep -Fxq '120 frames submitted' "$log"
     # This counter only advances when we poll captured input and then submit.
     grep -E '^profile_frames poll_frames=.* late_pointer_frames=[1-9][0-9]+ ' "$log"
+    grep -E '^profile_frames pause_pointer_frames=[1-9][0-9]* pick_swing_frames=[1-9][0-9]*$' "$log"
     echo "Passed $mode with captured input in the packaged client"
 done

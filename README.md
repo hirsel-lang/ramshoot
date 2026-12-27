@@ -8,7 +8,9 @@ Ramshoot is a first-person shooter in a destructible alpine valley. In **Last Ca
 
 Choose **Knock Pass** in Practice or run `ramshoot --solo --map knock-pass`. Two crews start in villages on opposite sides of the mountain. The bell hangs in the freight station under the ridge.
 
-Climb over the saddle for a view of the approaches, take the blue railway underground, or follow the amber lamps into the mine. Face the gold seam. Tap **E** (Interact) to knock and listen for a reply. Hold **E** and walk forward to cut a passage. Anyone can use the hole you leave behind.
+Climb over the saddle, take a longer trail around either shoulder of the ridge, follow the blue railway underground, or head into the mine under the amber lamps. Face the gold seam. Tap **E** (Interact) to knock and listen for a reply. Hold **E** and walk forward to clear a passage half a metre at a time. Anyone can use the hole you leave behind.
+
+On main, every class also carries a pickaxe. Use the **grave key** (left of **1** on a US keyboard) or **Mouse 4** to equip it. Click to swing once or hold to keep swinging. Each hit can take out one block or hit someone in reach. Use **1** to go back to your primary.
 
 For multiplayer, choose **Create Server → Last Call → Knock Pass** or add `--map knock-pass` to the Last Call server command below. Use matching clients and servers from the same release.
 
@@ -28,6 +30,7 @@ First to **60 points** wins. After three minutes, the trailing crew gets one 15-
 | --- | --- |
 | Move | **WASD** and mouse look. Hold **Shift** to sprint, **Ctrl** or **C** to crouch, **Z** to lie prone. Press **Space** to jump or vault a low obstacle. |
 | Shoot | Hold **right mouse** to aim, **left mouse** to fire. **R** reloads, **1** and **2** select primary and sidearm. Tap **middle mouse** to ping. |
+| Pickaxe | **Grave** or **Mouse 4** equips the pickaxe. **Left mouse** swings. At the Knock Pass seam you can also tap **E** to knock or hold **E** while moving forward to tunnel. |
 | Rescue | Within 2 m of a downed teammate, hold **F** and move to drag them. Release to let go. As a Medic, hold **E** at the revive prompt for 2.5 seconds. After a save, tap **K** at the prompt to thank your rescuer. |
 | Get help | Hold **H** to bandage. When down, tap **H** to call a medic. Hold **E** to give up. |
 | Look up controls | Hold **F1** for controls or **Tab** for scores. **Esc** opens the menu. Online play continues. |
@@ -105,7 +108,7 @@ See the [design](DESIGN.md), [Last Call server probe](BENCH-254.md#last-call-on-
 
 ### Benchmark Last Call
 
-Run `ramshoot --benchmark knock-pass` to cross the village, dig through the seam and reach the station under fire. Run `ramshoot --benchmark last-call` for the bridge crossing. For a profile of your own round, run `ramshoot --solo --map knock-pass --profile-frames` and quit normally.
+Run `ramshoot --benchmark knock-pass` to cross the village, dig through the seam and reach the station under fire. Version 2 cuts eight half-metre layers, fires an RPG from cover and contests the bell. Run `ramshoot --benchmark last-call` for the bridge crossing. For a profile of your own round, run `ramshoot --solo --map knock-pass --profile-frames` and quit normally.
 
 From the repository root, start the release client directly through Hirsel to bypass the packaged desktop updater. The first command opens a window. Press Esc to abort. The second runs a short headless check. The third uses an explicit render size for a full mountain run.
 

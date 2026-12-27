@@ -186,6 +186,7 @@ pub type SoldierAnimSample: cross {
     reloading: bool,
     vaulting: bool,
     fired: bool,
+    pickaxe: bool,
     // Standing on the ground. Only grounded travel steps.
     grounded: bool,
 }
@@ -229,6 +230,7 @@ pub fn remote_soldier_anim_sample(
         reloading: remote.reloading,
         vaulting: remote.vaulting,
         fired: remote.fired,
+        pickaxe: remote.weapon_id == game_rules.WPN_PICKAXE,
         grounded: remote.grounded,
     )
 }
@@ -263,6 +265,7 @@ pub opaque type SoldierAnimState {
     downed_blend: f32,
     vault_blend: f32,
     fired_prev: bool,
+    pick_started_s: Option[f64],
     recoil_flinch: f32,
     pack_pitch: AnimSpring,
     pack_roll: AnimSpring,
@@ -376,6 +379,7 @@ fn empty_soldier_anim_state() -> SoldierAnimState noalloc {
         downed_blend: 0.0f32,
         vault_blend: 0.0f32,
         fired_prev: false,
+        pick_started_s: None,
         recoil_flinch: 0.0f32,
         pack_pitch: rest_anim_spring(),
         pack_roll: rest_anim_spring(),
@@ -590,6 +594,11 @@ fn reset_soldier_sample(sample: SoldierAnimSample) -> SoldierAnimState noalloc {
             0.0f32
         },
         fired_prev: sample.fired,
+        pick_started_s: if sample.pickaxe && sample.fired {
+            Some(sample.time_s)
+        } else {
+            None
+        },
         recoil_flinch: 0.0f32,
         pack_pitch: rest_anim_spring(),
         pack_roll: rest_anim_spring(),
@@ -712,7 +721,16 @@ fn advance_soldier(mut state: SoldierAnimState, sample: SoldierAnimSample) noall
         }
     }
     state.stance = sample.stance
-    let fired_edge = sample.fired && !state.fired_prev
+    let action_edge = sample.fired && !state.fired_prev
+    if !sample.pickaxe
+        || sample.seated
+        || sample.vaulting
+        || sample.life_state != game_rules.LIFE_ALIVE {
+        state.pick_started_s = None
+    } else if action_edge {
+        state.pick_started_s = Some(sample.time_s)
+    }
+    let fired_edge = action_edge && !sample.pickaxe
     if fired_edge {
         state.recoil_flinch = 1.0f32
     } else {
@@ -1622,7 +1640,7 @@ pub fn soldier_animation_pose(
     )
     let vault_arm = (1.28f32 - 0.45f32 * anim_ramp(vault_p, 0.55f32, 1.0f32)) * vault_w
     let fold = 0.48f32 * prone_w + vault_arm
-    let weapon_hold = soldier_weapon_hold(
+    let mut weapon_hold = soldier_weapon_hold(
         pitch - aim_chest_pitch + math3d.FRAC_PI_2 * prone_w,
         // Prone, the rifle rides on the elbows above the lowered chest.
         0.11f32 * prone_w,
@@ -1630,6 +1648,21 @@ pub fn soldier_animation_pose(
         sample.reloading && !downed && !vaulting,
         state.reload_time_s,
     )
+    // Move the shared grip frame before solving both arms. The haft and
+    // the wrists follow the same arc, with contact at the local swing's .62.
+    if sample.pickaxe && !seated && !downed && !vaulting {
+        if let Some(start) = state.pick_started_s {
+            let phase = float.narrow(sample.time_s - start) / client_core.pick_swing_duration_s()
+            let lift = anim_ramp(phase, 0.0f32, 0.30f32)
+            let strike = anim_ramp(phase, 0.30f32, 0.62f32)
+            let recover = anim_ramp(phase, 0.68f32, 1.0f32)
+            let windup = lift * (1.0f32 - strike)
+            let contact = strike * (1.0f32 - recover)
+            let turn = 0.88f32 * windup - 0.38f32 * contact
+            weapon_hold.rotation = math3d.quat.mul(weapon_hold.rotation, anim_rot_x(turn))
+            weapon_hold.shift.z += 0.05f32 * windup - 0.045f32 * contact
+        }
+    }
     let pelvis_world = math3d.vec3.add(position, math3d.quat.rotate_vec3(rotation, pelvis_pivot))
     let pelvis_rotation = math3d.quat.mul(rotation, pelvis)
     let vault_lead = anim_ramp(vault_p, 0.15f32, 0.55f32) - anim_ramp(vault_p, 0.65f32, 1.0f32)
@@ -2143,57 +2176,206 @@ pub type AnimatedHeldPose: cross {
     firearm_shot: bool,
 }
 
-// The arms lead the head into the cut. The wrist keeps accelerating right up to the
-// plant, holds for a beat, then springs back while the shoulders are still extended.
-fn pick_pose(phase: f32, heavy: bool, fov_y_deg: f32) -> AnimatedHeldPose noalloc {
-    let (lift, ready) = if heavy {
-        (1.0f32, 0.30f32)
+fn pick_pose_at(
+    phase: f32,
+    heavy: bool,
+    fov_y_deg: f32,
+    carry_offset: math3d.Vec3,
+    carry_roll: f32,
+    carry_pitch: f32,
+    carry_yaw: f32,
+) -> AnimatedHeldPose noalloc {
+    let clamped_phase = anim_saturate(phase)
+    let (grip, roll, pitch, yaw, flare, guide_y) = if heavy {
+        let ready = 0.30f32
+        let wind = anim_ramp(clamped_phase, 0.0f32, ready)
+        let drive = anim_saturate((clamped_phase - ready) / (0.62f32 - ready))
+        let snap = drive * drive * (1.5f32 - 0.5f32 * drive)
+        let arc = 4.0f32 * drive * (1.0f32 - drive)
+        let extend = anim_ramp(clamped_phase, ready - 0.065f32, 0.62f32)
+        let release = anim_ramp(clamped_phase, 0.68f32, 1.0f32)
+        let recoil = anim_ramp(clamped_phase, 0.68f32, 0.79f32)
+            * (1.0f32 - anim_ramp(clamped_phase, 0.79f32, 1.0f32))
+        let settle = anim_ramp(clamped_phase, 0.78f32, 0.91f32)
+            * (1.0f32 - anim_ramp(clamped_phase, 0.91f32, 1.0f32))
+        let cock = wind * (1.0f32 - snap)
+        let swing = snap * (1.0f32 - release)
+        let draw = wind * (1.0f32 - extend)
+        let reach = extend * (1.0f32 - release)
+        (
+            point(
+                0.256f32 -
+                    0.072f32 * draw -
+                    0.028f32 * reach
+                    + 0.018f32 * arc
+                    + 0.022f32 * recoil
+                    + 0.008f32 * settle,
+                -0.326f32
+                    + 0.168f32 * draw
+                    + 0.126f32 * reach
+                    + 0.016f32 * arc -
+                    0.018f32 * recoil -
+                    0.010f32 * settle,
+                -0.394f32 -
+                    0.008f32 * draw -
+                    0.085f32 * reach -
+                    0.012f32 * arc
+                    + 0.032f32 * recoil
+                    + 0.010f32 * settle,
+            ),
+            -0.22f32 -
+                0.320f32 * cock
+                + 0.36f32 * swing -
+                0.10f32 * arc -
+                0.14f32 * recoil
+                + 0.04f32 * settle,
+            -0.32f32
+                + 0.34f32 * cock -
+                0.31f32 * swing
+                + 0.05f32 * arc
+                + 0.16f32 * recoil -
+                0.04f32 * settle,
+            -0.64f32
+                + 0.33f32 * cock -
+                0.16f32 * swing -
+                0.06f32 * arc
+                + 0.11f32 * recoil -
+                0.03f32 * settle,
+            0.17f32 * draw - 0.085f32 * reach + 0.04f32 * arc,
+            0.026f32 * draw - 0.012f32 * reach,
+        )
     } else {
-        (0.50f32, 0.19f32)
+        let lift = 0.50f32
+        let ready = 0.19f32
+        let wind = lift * anim_ramp(clamped_phase, 0.0f32, ready)
+        let drive = anim_saturate((clamped_phase - ready) / (0.62f32 - ready))
+        let snap = drive * drive * (1.5f32 - 0.5f32 * drive)
+        let extend = anim_ramp(clamped_phase, ready - 0.065f32, 0.62f32)
+        let release = anim_ramp(clamped_phase, 0.68f32, 1.0f32)
+        let recoil = anim_ramp(clamped_phase, 0.68f32, 0.79f32)
+            * (1.0f32 - anim_ramp(clamped_phase, 0.79f32, 1.0f32))
+        let cock = wind * (1.0f32 - snap)
+        let swing = snap * (1.0f32 - release)
+        let draw = wind * (1.0f32 - extend)
+        let reach = extend * (1.0f32 - release)
+        (
+            point(
+                0.242f32 - 0.062f32 * draw - 0.013f32 * reach + 0.022f32 * recoil,
+                -0.270f32 + 0.112f32 * draw + 0.071f32 * reach - 0.018f32 * recoil,
+                -0.348f32 -
+                    0.049f32 * draw -
+                    (0.071f32 + 0.036f32 * lift) * reach
+                    + 0.028f32 * recoil,
+            ),
+            -0.21f32 - 0.375f32 * cock + 0.35f32 * swing - 0.13f32 * recoil,
+            -0.39f32 + 0.41f32 * cock - 0.24f32 * swing + 0.15f32 * recoil,
+            -0.56f32 + 0.22f32 * cock - 0.24f32 * swing + 0.10f32 * recoil,
+            0.16f32 * draw - 0.085f32 * reach,
+            0.026f32 * draw - 0.012f32 * reach,
+        )
     }
-    let wind = lift * anim_ramp(phase, 0.0f32, ready)
-    let drive = anim_saturate((phase - ready) / (0.62f32 - ready))
-    let snap = drive * drive * (1.5f32 - 0.5f32 * drive)
-    let extend = anim_ramp(phase, ready - 0.065f32, 0.62f32)
-    let release = anim_ramp(phase, 0.68f32, 1.0f32)
-    let recoil = anim_ramp(phase, 0.68f32, 0.79f32) * (1.0f32 - anim_ramp(phase, 0.79f32, 1.0f32))
-    let cock = wind * (1.0f32 - snap)
-    let swing = snap * (1.0f32 - release)
-    let draw = wind * (1.0f32 - extend)
-    let reach = extend * (1.0f32 - release)
-    let grip = point(
-        0.242f32 - 0.062f32 * draw - 0.013f32 * reach + 0.022f32 * recoil,
-        -0.270f32 + 0.112f32 * draw + 0.071f32 * reach - 0.018f32 * recoil,
-        -0.348f32 - 0.049f32 * draw - (0.071f32 + 0.036f32 * lift) * reach + 0.028f32 * recoil,
-    )
-    let roll = -0.21f32 - 0.375f32 * cock + 0.35f32 * swing - 0.13f32 * recoil
-    let pitch = -0.39f32 + 0.41f32 * cock - 0.24f32 * swing + 0.15f32 * recoil
-    let yaw = -0.56f32 + 0.22f32 * cock - 0.24f32 * swing + 0.10f32 * recoil
+    let posed_grip = math3d.vec3.add(grip, carry_offset)
     let turn = math3d.quat.mul(
-        anim_rot_z(roll),
-        math3d.quat.mul(anim_rot_x(pitch), anim_rot_y(yaw)),
+        anim_rot_z(roll + carry_roll),
+        math3d.quat.mul(anim_rot_x(pitch + carry_pitch), anim_rot_y(yaw + carry_yaw)),
     )
-    let mut pose = anim_pose(RIG_PICK, grip, turn, math3d.vec3.zero())
-    // Let the elbows open on the lift, keeping both hands locked to the haft.
+    let mut pose = anim_pose(RIG_PICK, posed_grip, turn, math3d.vec3.zero())
     let counter = math3d.quat.conjugate(turn)
-    let flare = 0.16f32 * draw - 0.085f32 * reach
     for (sleeve, angle) in [(8u64, flare), (10u64, -flare)] {
         let arm = math3d.quat.mul(counter, anim_rot_z(angle))
         pose.joints[sleeve].rotation = arm
         pose.joints[sleeve + 1u64].rotation = math3d.quat.conjugate(arm)
     }
-    // A sight can still be zooming out on entry. Undo its projection on the pick only.
-    if float.lt(fov_y_deg, HELD_HIP_FOV_Y_DEG) {
+    if !float.eq(fov_y_deg, HELD_HIP_FOV_Y_DEG) {
+        let clamped_fov = anim_clamp(fov_y_deg, 25.0f32, 130.0f32)
         let half = math3d.PI / 360.0f32
-        let (s, c) = std.float.sin_cos_f32(fov_y_deg * half)
+        let (s, c) = std.float.sin_cos_f32(clamped_fov * half)
         let (hs, hc) = std.float.sin_cos_f32(HELD_HIP_FOV_Y_DEG * half)
         let scale = (s * hc) / (c * hs)
         for i in 0u64 .. 8u64 {
             pose.root.rows[i] *= scale
         }
     }
-    let guide = point(0.0f32, 0.026f32 * draw - 0.012f32 * reach, 0.0f32)
+    let guide = point(0.0f32, guide_y, 0.0f32)
     AnimatedHeldPose(pose: pose, hand_offsets: [math3d.vec3.zero(), guide], firearm_shot: false)
+}
+
+fn pick_pose(phase: f32, heavy: bool, fov_y_deg: f32) -> AnimatedHeldPose noalloc {
+    pick_pose_at(phase, heavy, fov_y_deg, math3d.vec3.zero(), 0.0f32, 0.0f32, 0.0f32)
+}
+
+fn pick_carried_pose(
+    mut state: HeldAnimState,
+    phase: f32,
+    heavy: bool,
+    fov_y_deg: f32,
+    dt_s: f32,
+    speed_mps: f32,
+    strafe_mps: f32,
+    stepping: bool,
+    look_yaw_delta: f32,
+    look_pitch_delta: f32,
+) -> AnimatedHeldPose noalloc {
+    let dt = std.float.max_f32(dt_s, 0.0f32)
+    state.flash_left = 0.0f32
+    state.scope_sway_yaw = 0.0f32
+    state.scope_sway_pitch = 0.0f32
+    state.breath_holding = false
+    let speed = std.float.max_f32(0.0f32, speed_mps)
+    let target_move = anim_saturate(speed / 5.0f32)
+    state.move_amp = if float.gt(target_move, state.move_amp) {
+        std.float.min_f32(target_move, state.move_amp + dt / 0.10f32)
+    } else {
+        std.float.max_f32(target_move, state.move_amp - dt / 0.10f32)
+    }
+    state.idle_time_s = anim_advance_cycle(state.idle_time_s, dt)
+    state.bob_phase = anim_gait_phase(state.bob_phase, speed * dt, speed, stepping, dt)
+    let strafe_norm = anim_clamp(strafe_mps / STRAFE_REF_MPS, -1.0f32, 1.0f32)
+    let strafe_target = -strafe_norm * STRAFE_CANT_MAX_RAD
+    state.strafe_roll += (strafe_target - state.strafe_roll) * anim_filter(dt, 0.075f32)
+    let sway_limit = math3d.PI / 140.0f32
+    if float.gt(dt, 0.0f32) {
+        let lag_s = 0.044f32
+        let alpha = anim_filter(dt, lag_s)
+        let yaw_lag = look_yaw_delta / dt * lag_s
+        let pitch_lag = look_pitch_delta / dt * lag_s
+        let yaw_target = anim_clamp(0.36f32 * yaw_lag, -sway_limit, sway_limit)
+        let pitch_target = anim_clamp(-0.32f32 * pitch_lag, -sway_limit, sway_limit)
+        let roll_target = anim_clamp(-0.22f32 * yaw_lag, -sway_limit, sway_limit)
+        state.sway_yaw += (yaw_target - state.sway_yaw) * alpha
+        state.sway_pitch += (pitch_target - state.sway_pitch) * alpha
+        state.sway_roll += (roll_target - state.sway_roll) * alpha
+    }
+    let clamped_phase = anim_saturate(phase)
+    let carry_w = if heavy {
+        anim_saturate(
+            (1.0f32 - anim_ramp(clamped_phase, 0.0f32, 0.14f32))
+                + anim_ramp(clamped_phase, 0.86f32, 1.0f32),
+        )
+    } else {
+        0.0f32
+    }
+    let (bs, bc) = std.float.sin_cos_f32(state.bob_phase)
+    let (breath_y, _) = std.float.sin_cos_f32(state.idle_time_s * 1.9f32)
+    let (breath_x, _) = std.float.sin_cos_f32(state.idle_time_s * 0.95f32)
+    let bob = 0.0075f32 * state.move_amp
+    let offset = math3d.vec3.scale(
+        point(
+            0.0012f32 * breath_x + bc * bob,
+            0.0022f32 * breath_y - 0.85f32 * (bs * bs - 0.5f32) * bob,
+            -0.004f32 * state.move_amp,
+        ),
+        carry_w,
+    )
+    pick_pose_at(
+        clamped_phase,
+        heavy,
+        fov_y_deg,
+        offset,
+        (0.65f32 * state.strafe_roll + 0.45f32 * state.sway_roll) * carry_w,
+        0.55f32 * state.sway_pitch * carry_w,
+        0.55f32 * state.sway_yaw * carry_w,
+    )
 }
 
 pub fn new_held_anim_state() -> HeldAnimState noalloc {
@@ -2777,6 +2959,24 @@ fn held_pose_rules(
         rig_held_optic_model(input.weapon_id, input.optic)?
     }
     let model = rig_model(catalog, drawn)?
+    if mesh == RIG_PICK {
+        state.mesh = Some(RIG_PICK)
+        if edge {
+            state.shot_sequence = input.shot_sequence
+        }
+        return Some(pick_carried_pose(
+            mut state,
+            0.0f32,
+            true,
+            HELD_HIP_FOV_Y_DEG,
+            input.dt_s,
+            input.speed_mps,
+            input.strafe_mps,
+            input.stepping,
+            input.look_yaw_delta,
+            input.look_pitch_delta,
+        ))
+    }
     let right_socket = model.sockets.right_grip?
     let left_socket = model.sockets.left_grip?
     let first: u64 = int.widen(model.first_joint)

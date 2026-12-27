@@ -77,7 +77,8 @@ fn pick_pair(hz: u32) -> Result[(), String] {
     let tap = hz
     let reply = tap + hz / 4u32
     let dig = tap + hz / 2u32
-    let release = dig + hz * 3u32 / 2u32
+    // Eight half-metre slices at 350 ms per cut. Keep walking through the opening.
+    let release = dig + hz * 3u32
     let mut fired = false
     for tick in 1u32 ..= release + hz / 3u32 {
         let now = dt * int.widen(tick)
@@ -179,8 +180,8 @@ fn pick_pair(hz: u32) -> Result[(), String] {
         pick_listen(mut b, mut right, tick)?
     }
     require(
-        left.cuts == 3u32
-            && right.cuts == 3u32
+        left.cuts == 8u32
+            && right.cuts == 8u32
             && left.taps == 3u32
             && right.taps
                 == 3u32, "missing or doubled sound at \(hz) Hz. Heard \(left.taps)/\(right.taps) knocks, \(left.cuts)/\(right.cuts) cuts",
@@ -214,5 +215,209 @@ fn law_collapse_sounds_at_the_falling_brick() -> Result[(), String] {
     cmd.flags = 339u16
     let mask = collapse_origin(cmd)
     assert(float.eq(at.x, mask.x) && float.eq(at.y, mask.y) && float.eq(at.z, mask.z))
+    Ok(())
+}
+
+// A click shorter than a simulation tick still has an aim sample. Walk the
+// actual capture -> command -> session -> server -> snapshot path so a new
+// slot cannot silently turn into a rifle shot anywhere along the way.
+fn play_equipped_pick(hz: u32) -> Result[(), String] {
+    let mut cfg = e2e_cfg(73000018u64)
+    cfg.spec = game_rules.knock_pass_spec(cfg.spec.seed)
+    cfg.tick_hz = hz
+    let mut host = server.match_core_open(cfg, 0u64)
+    let addr = net.localhost(41813u16)
+    let join = server.match_core_admit_local(
+        mut host,
+        addr,
+        1853u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Elm",
+        0u64,
+    )
+    assert(join.accepted)
+    let id: u64 = int.widen(join.client_id)
+    let p = conquest_map.knock_pass_face(true)
+    e2e_place(mut host.srv, id, p.x, p.y, p.z)
+    let mut s = new_session_core(admission_from_connect_response(join), 0u64)?
+    let mut keys = new_controls()
+    keys.captured = true
+    keys.look.yaw = 16384i64
+    let mut prior = neutral_control_command()
+    let mut pending = neutral_control_command()
+    let mut buf: Bytes = list.new()
+    let mut swings = 0u32
+    let mut cuts = 0u32
+    let mut taps = 0u32
+    let mut launches = 0u32
+    let click = hz
+    let period = server.pick_interval_ticks(hz)
+    let hold = click + hz
+    let release = hold + period + 2u32
+    let restore = hold + 2u32 * period + 2u32
+    let dt = 1000000000u64 / (int.widen(hz) : u64)
+    let ammo = host.srv.rules.weapons.primary_mag[id]
+    for tick in 1u32 ..= restore + hz / 2u32 {
+        let now = dt * int.widen(tick)
+        if tick == hz / 4u32 {
+            capture_key(mut keys, 41u32, true, true)
+            capture_key(mut keys, 41u32, false, true)
+        } else if tick == click || tick == hold {
+            assert(s.hud.vm.weapon_id == game_rules.WPN_PICKAXE && s.hud.vm.pick.equipped)
+            capture_button(mut keys, BIND_MOUSE, true, true, Some(now - dt / 2u64))
+            if tick == click {
+                assert(s.hud.vm.pick.target == Some(true))
+                capture_button(mut keys, BIND_MOUSE, false, true, None)
+            } else {
+                require(
+                    swings == 1u32
+                        && cuts == 1u32
+                        && launches
+                            == 1u32, "short click at \(hz) Hz gave \(swings) swings, \(cuts) cuts, \(launches) starts",
+                )?
+                assert(list.len(host.srv.carve_journal) == 1u64 && s.stats.carved_voxels == 1u64)
+                let c = host.srv.carve_journal[0]
+                assert(c.param == 1u8 && c.flags == 257u16 && c.z == 124i16)
+                let x: i32 = int.widen(c.x)
+                let y: i32 = int.widen(c.y)
+                assert(!voxel.world_is_solid(s.replica.map.world, x, y, 124i32))
+                assert(voxel.world_is_solid(s.replica.map.world, x, y, 125i32))
+                assert(voxel.world_is_solid(s.replica.map.world, x + 1i32, y, 124i32))
+                // Move up to the face to put the next two blocks in reach.
+                capture_key(mut keys, 17u32, true, true)
+            }
+        } else if tick == release {
+            capture_button(mut keys, BIND_MOUSE, false, true, None)
+            capture_key(mut keys, 17u32, false, true)
+        } else if tick == restore {
+            capture_key(mut keys, 2u32, true, true)
+            capture_key(mut keys, 2u32, false, true)
+        }
+        let incoming = control_command(keys, true)
+        if take_control_command(mut keys, mut prior, incoming) {
+            merge_control_command(mut pending, incoming)?
+        }
+        let (cmd, press) = tick_command(mut pending, s.hud.vm, now - dt, now, now)
+        let (_, sent) = session_core_build_local_input(mut s, now, cmd, press, mut buf)?
+        if tick == click {
+            assert(option.is_some(press) && sent.buttons & server.BTN_FIRE_PRESS != 0u16)
+        }
+        let _ = server.match_core_ingest_plain(mut host, addr, buf, now)
+        let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+        let out = server.match_core_step_tick(mut host, now)
+        assert(out.report.bound_zero_ok)
+        assert(!host.srv.peer_fired_this_tick[id])
+        if host.srv.picks[id].last_swing_tick == Some(host.srv.server_tick) {
+            launches += 1u32
+        }
+        for packet in out.packets {
+            if packet.to == addr {
+                let _ = session_core_ingest_local_datagram(mut s, packet.data, now)?
+            }
+        }
+        session_core_render(mut s, now)
+        if tick == click + period / 3u32 {
+            require(
+                float.gt(option.unwrap_or(s.hud.vm.pick.phase, 0.0f32), 0.2f32)
+                    && list.len(host.srv.carve_journal) == 0u64,
+                "released click lost its windup or carved before contact",
+            )?
+        }
+        while let Some(ev) = session_core_next_audio_event(mut s) {
+            match ev {
+                EvPickSwing(_) => {
+                    swings += 1u32
+                },
+                EvPick(_, true) => {
+                    cuts += 1u32
+                },
+                EvPick(_, false) => {
+                    taps += 1u32
+                },
+                EvDryFire(_, _) | EvLocalShot(_, _, _) | EvReload(_, _, _) => {
+                    return Error("gun audio during a pickaxe swing")
+                },
+                _ => {},
+            }
+        }
+    }
+    require(
+        swings == 3u32
+            && launches == 3u32
+            && cuts == 3u32
+            && taps
+                == 0u32, "tap and hold at \(hz) Hz gave \(swings) swings, \(launches) starts, \(cuts) cuts, \(taps) taps",
+    )?
+    assert(s.stats.bound_refusals == 0u64 && s.stats.carved_voxels == 3u64)
+    assert(list.len(host.srv.carve_journal) == 3u64 && host.srv.rules.total_shots_fired == 0u64)
+    assert(s.hud.vm.active_slot == game_rules.SLOT_PRIMARY && !s.hud.vm.pick.equipped)
+    assert(host.srv.rules.weapons.primary_mag[id] == ammo && s.hud.vm.mag == ammo)
+    Ok(())
+}
+
+@test
+fn law_pickaxe_click_hold_and_switch_back() -> Result[(), String] {
+    play_equipped_pick(60u32)?
+    play_equipped_pick(120u32)
+}
+
+@test
+fn law_pickaxe_switch_drops_held_and_queued_triggers() -> Result[(), String] {
+    let mut keys = new_controls()
+    keys.captured = true
+    let mut prior = neutral_control_command()
+    capture_button(mut keys, BIND_MOUSE, true, true, None)
+    capture_button(mut keys, BIND_MOUSE + 1u16, true, true, None)
+    let mut pending = control_command(keys, true)
+    assert(take_control_command(mut keys, mut prior, pending))
+    assert(pending.fires.count == 1u64)
+    capture_button(mut keys, BIND_MOUSE + 3u16, true, true, None)
+    let equipped = control_command(keys, true)
+    merge_control_command(mut pending, equipped)?
+    assert(pending.levels.weapon_slot == game_rules.SLOT_PICKAXE)
+    assert(pending.fires.count == 0u64 && pending.taps == 0u16)
+    assert(pending.levels.buttons & (netcode.types.BTN_FIRE | netcode.types.BTN_ADS) == 0u16)
+    capture_button(mut keys, BIND_MOUSE, false, true, None)
+    capture_button(mut keys, BIND_MOUSE, true, true, None)
+    assert(keys.fires.count == 1u64)
+    input_wheel(mut keys, 65536i64)
+    assert(keys.weapon_slot == game_rules.SLOT_PRIMARY && keys.fires.count == 0u64)
+    assert((keys.taps | keys.buttons) & netcode.types.BTN_FIRE == 0u16)
+    Ok(())
+}
+
+@test
+fn law_pickaxe_v18_bindings_preserve_other_actions_and_profile() -> Result[(), String] {
+    for reassigned in [false, true] {
+        let mut settings = default_settings()
+        type_player_name(mut settings.name, string.as_bytes("Ash_42"), false)
+        settings.voice.hear_near = false
+        settings.voice.hear_squad = true
+        settings.reticle_brightness = 60u8
+        if reassigned {
+            assert(bind_slot(mut settings.bindings, 1u8, 41u16))
+            assert(bind_slot(mut settings.bindings, 3u8, 515u16))
+        }
+        let mut saved: Bytes = list.new()
+        encode_settings(mut saved, settings)
+        let mut legacy: Bytes = list.new()
+        // V18 ended its table after Utility. Its video, name and voice
+        // settings immediately follow the 72nd binding.
+        for i in 0u64 .. list.len(saved) {
+            if i < 184u64 || i >= 188u64 {
+                list.push(mut legacy, saved[i])
+            }
+        }
+        legacy[3] = 0x12u8
+        let Some(restored) = decode_settings(legacy) else {
+            return Error("valid pre-pickaxe settings refused")
+        }
+        let mut upgraded: Bytes = list.new()
+        encode_settings(mut upgraded, restored)
+        assert(upgraded == saved)
+        legacy[3] = 0x13u8
+        assert(option.is_none(decode_settings(legacy)))
+    }
     Ok(())
 }

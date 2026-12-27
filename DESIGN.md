@@ -30,13 +30,17 @@ The [dedicated executable](server_app/main.hirsel) starts in Conquest unless giv
 
 [The host tick](server/host_tick.hirsel) handles seat requests and UDP input, updates visibility, advances the authoritative world and sends snapshots. `conquest_map` generates the same half-metre voxel grid on both ends from the match specification. `voxel@1` supplies terrain storage and meshing. `physics@1` supplies collision and character motion. The server and [client prediction](client_core/prediction.hirsel) share traversal and drag movement. The client replays unacknowledged input after corrections and interpolates remote entities.
 
-[The protocol](server/protocol.hirsel) uses `netcode@2`, `netcode_io@2`, `netcode_session@1` and `bitpack@1`. Grant and match wire revision 25 pairs the Knock Pass pick event with the rebuilt map geometry. Both sides generate solid cover from the seed, so a revision 24 client would see different walls on the same map. Control events, reliable terrain changes and entity snapshots share a 1,200-byte datagram limit. The snapshot budget is 72,000 bytes/s per client with a 2,400-byte burst. Fog of war runs at 30 Hz by default. Up to 16 opponents get priority in the duel set.
+[The protocol](server/protocol.hirsel) uses `netcode@2`, `netcode_io@2`, `netcode_session@1` and `bitpack@1`. Grant and match wire revision 26 pairs the equipped pickaxe with the new Knock Pass terrain. Both sides generate solid cover from the seed, so the client and host need matching revisions. Control events, reliable terrain changes and entity snapshots share a 1,200-byte datagram limit. The snapshot budget is 72,000 bytes/s per client with a 2,400-byte burst. Fog of war runs at 30 Hz by default. Up to 16 opponents get priority in the duel set.
+
+[Excavation](server/excavation.hirsel) accepts one equipped swing per 350 ms. The client predicts the hands and the swish. The server checks reach, intervening cover and life state at contact, roughly 62% through the stroke. A hit can damage a soldier or cut one eligible half-metre cell. The Knock Pass Interact action starts with a knock and clears a 3 × 4 × 1 cell slice per stroke while held against the seam. Both cuts use the same terrain edit and replication journal. Nearby impact sounds carry no player identity.
 
 Fire presses carry aim and a fraction of the input tick. The server limits rewind to ten ticks at either rate, steps projectiles through the world and reports resolved shots to the shooter. The replica has slots for 254 soldiers, eight vehicles and 64 pieces of rubble.
 
 ## Desktop presentation
 
 [client_render](client_render/frame_step.hirsel) prepares the camera, voxel pages, meshes and draw commands. `client_hud` uses `ui_im@1` at output resolution even when the 3D scene is scaled down. [client_app](client_app/gpu_bridge.hirsel) submits through `gfx@1` to Vulkan on Wayland or Metal on macOS.
+
+On foot the [camera](client_core/view.hirsel) interpolates consecutive predicted positions over one input interval with a 3 ms allowance for timing jitter. It clips the offset against solid cover and resets on discontinuities. Mouse aim is still sampled just before drawing. The Wayland client draws the unlocked menu arrow at the scaled click position. Metal uses its native pointer.
 
 [scene_assets](tools/scene_assets/shaders.hirsel) links Hirsel shader stages with `gfx/shader@1`. `assets@1` embeds SPIR-V, entry names and the stencil atlas in [the generated module](client_app/assets.hirsel). The macOS build regenerates it with an offline-compiled Metal library.
 

@@ -1,9 +1,11 @@
-// The session predicts only the hands. Sound, debris and the opening in the
-// wall all wait for the corresponding authoritative event or terrain edit.
+// Predict the hands and the sound of the handle passing the ear. Impact,
+// debris and the opening in the wall all wait for the server.
 pub type PickMotion {
     target: Option[bool],
     blocked: bool,
     life: u32,
+    equipped: bool,
+    swing_tick: u32,
     start_ns: Option[u64],
     held: bool,
     phase: Option[f32],
@@ -14,6 +16,8 @@ pub const PICK_AT_REST: PickMotion = PickMotion(
     target: None,
     blocked: false,
     life: 0u32,
+    equipped: false,
+    swing_tick: 0u32,
     start_ns: None,
     held: false,
     phase: None,
@@ -22,17 +26,32 @@ pub const PICK_AT_REST: PickMotion = PickMotion(
 
 const TAP_NS: u64 = 210000000u64
 
+pub fn pick_swing_duration_s() -> f32 noalloc {
+    (float.from_int(server.PICK_INTERVAL_MS) : f32) * 0.001f32
+}
+
 // Sample on the render clock. A short tap follows through after key-up.
 // The heavy swing reaches contact at phase .62 on each server cut.
 pub fn sample_pick(mut pick: PickMotion, now: u64) noalloc {
+    let period: u64 = int.widen(server.PICK_INTERVAL_MS) * 1000000u64
+    if pick.equipped {
+        pick.heavy = true
+        pick.phase = Some(0.0f32)
+        if let Some(start) = pick.start_ns {
+            let age = int.saturating_sub(now, start)
+            if age < period {
+                pick.phase = Some((float.from_int(age) : f32) / float.from_int(period))
+            }
+        }
+        return
+    }
     pick.phase = None
     pick.heavy = false
     let Some(start) = pick.start_ns else {
         return
     }
     let elapsed = int.saturating_sub(now, start)
-    let period: u64 = int.widen(server.PICK_INTERVAL_MS) * 1000000u64
-    let windup = period * 62u64 / 100u64
+    let windup = period * int.widen(server.PICK_IMPACT_NUM) / int.widen(server.PICK_IMPACT_DEN)
     if elapsed < TAP_NS && (!pick.held || elapsed < period - windup) {
         pick.phase = Some((float.from_int(elapsed) : f32) / 210000000.0f32)
     } else if pick.held {
@@ -47,10 +66,93 @@ pub fn sample_pick(mut pick: PickMotion, now: u64) noalloc {
     }
 }
 
+// A tap can begin and end between two ticks. The dated trigger still starts
+// one full swing. Only simulation ticks can start another, never the renderer.
+fn predict_pickaxe(mut s: SessionCore, now: u64, cmd: netcode.types.InputCmd) noalloc {
+    let frame = s.predictor.current
+    let last = s.hud.vm.pick
+    if frame.weapon.active_slot != game_rules.SLOT_PICKAXE {
+        if last.equipped {
+            s.hud.vm.pick = PICK_AT_REST
+        }
+        return
+    }
+    if !s.predictor.seeded
+        || frame.vehicle_id != 0u16
+        || frame.life_state != game_rules.LIFE_ALIVE
+        || s.hud.vm.life_state != game_rules.LIFE_ALIVE
+        || server.soldier_vaulting(frame.capsule)
+        || server.air_stows_weapons(frame.air.state)
+        || option.is_some(s.hud.vm.replay)
+        || cmd.buttons & (server.BTN_REVIVE | netcode.types.BTN_USE_SEAT) != 0u16
+        || s.wave[0].controls.held & game_rules.WAVE_DRAG != 0u16
+        || s.wave[0].interact != NoInteract {
+        s.hud.vm.pick = PICK_AT_REST
+        return
+    }
+    let life = s.aim_baseline.life
+    // Interact can be tapped with the tool already equipped. Finish that
+    // light knock instead of replacing it with the carry pose on key-up.
+    if !last.equipped
+        && last.life == life
+        && cmd.buttons & (netcode.types.BTN_FIRE | server.BTN_FIRE_PRESS) == 0u16 {
+        if let Some(start) = last.start_ns {
+            if int.saturating_sub(now, start) < TAP_NS {
+                s.hud.vm.pick.held = false
+                sample_pick(mut s.hud.vm.pick, now)
+                return
+            }
+        }
+    }
+    let mut pick = if last.equipped && last.life == life {
+        last
+    } else {
+        PICK_AT_REST
+    }
+    pick.life = life
+    pick.equipped = true
+    let (x, y, z) = server.yaw_pitch_to_look(cmd.yaw_q16, cmd.pitch_q16)
+    let mut eye = frame.capsule.position
+    eye.y += server.stance_eye_height_m(server.character_stance_to_u8(frame.capsule.stance))
+    pick
+        .target = server.pickaxe_target(
+        s.replica.map.world,
+        s.replica.map.layout,
+        eye,
+        math3d.vec3.new(x, y, z),
+    )
+    let period = server.pick_interval_ticks(s.tick_hz)
+    if int.wrapping_sub(cmd.tick, pick.swing_tick) >= period {
+        pick.start_ns = None
+    }
+    if option.is_none(pick.start_ns)
+        && frame.weapon.switch_cooldown_ticks == 0u16
+        && frame.weapon.fire_cooldown_ticks == 0u16
+        && !float.gt(s.hud.vm.bandage_progress, 0.0f32)
+        && cmd.buttons & (netcode.types.BTN_FIRE | server.BTN_FIRE_PRESS) != 0u16 {
+        pick.start_ns = Some(now)
+        pick.swing_tick = cmd.tick
+        audio_event_push(mut s.audio, EvPickSwing(eye))
+    }
+    sample_pick(mut pick, now)
+    s.hud.vm.pick = pick
+}
+
 fn predict_pick(mut s: SessionCore, now: u64, cmd: netcode.types.InputCmd) -> bool noalloc {
     let use = cmd.buttons & netcode.types.BTN_USE_SEAT != 0u16
-    let last = s.hud.vm.pick
     let frame = s.predictor.current
+    if !use
+        && (
+            frame.weapon.active_slot == game_rules.SLOT_PICKAXE
+                || cmd.weapon_slot == game_rules.SLOT_PICKAXE
+        ) {
+        return false
+    }
+    let last = if s.hud.vm.pick.equipped {
+        PICK_AT_REST
+    } else {
+        s.hud.vm.pick
+    }
     let life = s.aim_baseline.life
     let grounded = match frame.capsule.ground_state {
         OnGround => true,

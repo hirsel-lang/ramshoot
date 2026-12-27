@@ -24,10 +24,23 @@ pub fn downed_view_sway_rad(tick: u32, tick_hz: u32) -> (f32, f32) noalloc {
     (0.016f32 * yaw_wave, 0.011f32 * pitch_wave)
 }
 
+// Interpolate completed motion one tick behind, with a small allowance for late pictures.
+// The tail of the preceding segment covers that allowance without predicting through a stop.
+const CAMERA_JITTER_NS: u64 = 3000000u64
+
+pub type CameraTravel {
+    tick: u32,
+    start_ns: u64,
+    period_ns: u64,
+    back: math3d.Vec3,
+    prior: math3d.Vec3,
+}
+
 pub type ViewCamera {
     eye_height_m: f32,
     eye_updated_ns: Option[u64],
     step_eye: StepEyeSmoother,
+    travel: Option[CameraTravel],
     correction: math3d.Vec3,
     correction_ns: u64,
     reset_sequence: u64,
@@ -50,6 +63,7 @@ pub fn new_view_camera() -> ViewCamera noalloc {
         eye_height_m: server.PLAYER_EYE_HEIGHT_M,
         eye_updated_ns: None,
         step_eye: STEP_EYE_SMOOTHER_ZERO,
+        travel: None,
         correction: math3d.vec3.zero(),
         correction_ns: 0u64,
         reset_sequence: 0u64,
@@ -331,6 +345,95 @@ pub fn poll_session_view(
     Ok(polled)
 }
 
+fn walking_view(v: ClientView) -> bool noalloc {
+    v.own.life_state == game_rules.LIFE_ALIVE
+        && v.vm.life_state == game_rules.LIFE_ALIVE
+        && v.vm.local_team != game_rules.TEAM_NONE_U8
+        && !death_camera_holds(v.vm)
+        && v.own.vehicle_id == 0u16
+        && v.own.air.state == server.AIR_NONE
+        && v.own.capsule.active
+        && !soldier_is_vaulting(v.own)
+        && v.own.tick == v.input_tick
+        && v.input_ns != 0u64
+}
+
+fn camera_travel(
+    last: Option[CameraTravel],
+    before: ClientView,
+    after: ClientView,
+) -> Option[CameraTravel] noalloc {
+    if !walking_view(before)
+        || !walking_view(after)
+        || before.deploy_seq != after.deploy_seq
+        || before.life_seed != after.life_seed
+        || before.vm.local_team != after.vm.local_team
+        || before.camera.reset_sequence != after.camera.reset_sequence
+        || before.own.step_eye.generation != after.own.step_eye.generation {
+        return None
+    }
+    if before.input_tick == after.input_tick {
+        return last
+    }
+    let period = after.input_interval_ns
+    if after.input_tick != int.wrapping_add(before.input_tick, 1u32)
+        || after.input_ns <= before.input_ns
+        || after.input_ns - before.input_ns > period + period / 2u64
+        || after.input_ns - before.input_ns < period / 2u64 {
+        return None
+    }
+    let mut back = math3d.vec3.sub(before.own.capsule.position, after.own.capsule.position)
+    back.y += after.own.step_eye.sum_m - before.own.step_eye.sum_m
+    if before.camera.correction_ns != after.camera.correction_ns {
+        let prior = camera_correction_at(before.camera, after.camera.correction_ns)
+        back = math3d.vec3.add(back, math3d.vec3.sub(prior, after.camera.correction))
+    }
+    let limit = 2.0f32 * server.SOLDIER_CONFIG.sprint_speed / (float.from_int(after.tick_hz) : f32)
+    if float.gt(math3d.vec3.length(back), limit) {
+        return None
+    }
+    let mut start = after.input_ns + CAMERA_JITTER_NS
+    let mut prior = math3d.vec3.zero()
+    if let Some(prev) = last {
+        // Keep the tick clock across publications. Slew phase once per tick, never per draw.
+        let expected = prev.start_ns + prev.period_ns
+        start = if start >= expected {
+            expected + (start - expected) / 8u64
+        } else {
+            expected - (expected - start) / 8u64
+        }
+        let ratio = (float.from_int(period) : f32) / (float.from_int(prev.period_ns) : f32)
+        prior = math3d.vec3.scale(prev.back, ratio)
+    }
+    Some(CameraTravel(
+        tick: after.input_tick,
+        start_ns: start,
+        period_ns: period,
+        back: back,
+        prior: prior,
+    ))
+}
+
+fn travel_offset_at(camera: ViewCamera, own: PredictedFrame, now: u64) -> math3d.Vec3 noalloc {
+    let Some(segment) = camera.travel else {
+        return math3d.vec3.zero()
+    }
+    if segment.tick != own.tick
+        || own.vehicle_id != 0u16
+        || own.life_state != game_rules.LIFE_ALIVE
+        || soldier_is_vaulting(own) {
+        return math3d.vec3.zero()
+    }
+    let dt: f32 = float.from_int(segment.period_ns)
+    if now < segment.start_ns {
+        let tail = order.min(segment.start_ns - now, segment.period_ns / 2u64)
+        let t = (float.from_int(tail) : f32) / dt
+        return math3d.vec3.add(segment.back, math3d.vec3.scale(segment.prior, t))
+    }
+    let elapsed = order.min(now - segment.start_ns, segment.period_ns)
+    math3d.vec3.scale(segment.back, 1.0f32 - (float.from_int(elapsed) : f32) / dt)
+}
+
 pub fn camera_eye_at(
     mut camera: ViewCamera,
     world: voxel.World,
@@ -358,7 +461,10 @@ pub fn camera_eye_at(
     camera.eye_updated_ns = Some(now)
     let position = own.capsule.position
     let stance_eye = math3d.vec3.new(position.x, position.y + target, position.z)
-    let offset = camera_correction_at(camera, now)
+    let offset = math3d.vec3.add(
+        camera_correction_at(camera, now),
+        travel_offset_at(camera, own, now),
+    )
     let mut eye_offset = math3d.vec3.new(
         offset.x,
         offset.y + camera.step_eye.residual_m + camera.eye_height_m - target,
@@ -392,6 +498,8 @@ pub type ClientView: send {
     conn_id: u16,
     tick_hz: u32,
     input_tick: u32,
+    input_ns: u64,
+    input_interval_ns: u64,
     ack_tick: u32,
     inputs_sent: u64,
     own: PredictedFrame,
@@ -759,6 +867,8 @@ pub fn publish_client_view_core(
         conn_id: session.conn_id,
         tick_hz: session.tick_hz,
         input_tick: session.net.client_tick,
+        input_ns: session.net.last_sent_ns,
+        input_interval_ns: session_core_next_tick_dt_ns(session),
         ack_tick: session.net.input_ring.last_acked_tick,
         inputs_sent: session.stats.inputs_sent,
         own: session.predictor.current,
@@ -975,6 +1085,7 @@ pub fn adopt_client_view(mut shown: ShownMatch, take incoming: ClientView) {
     voip_filter_near(mut shown.view.voip, next.iv, next.own.life_state, next.vm.local_team)
     next.voip = shown.view.voip
     next.vm.talkers = shown.view.voip.talkers
+    shown.camera.travel = camera_travel(shown.camera.travel, shown.view, next)
     camera_adopt(mut shown.camera, next.camera)
     if next.deploy_seq != shown.view.deploy_seq
         || next.own.life_state != shown.view.own.life_state {

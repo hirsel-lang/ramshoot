@@ -163,9 +163,11 @@ a keyboard and mouse that can actually enter relative pointer mode.
 With the included server, the test joins Knock Pass on loopback through Quick
 Play, waits for a connected player and clicks Deploy. It also starts a separate
 Practice game, which is the only scenario for client-only bundles. Both paths
-move, aim and fire. Each run must lock the pointer, receive relative motion,
-submit 90 frames and report at least ten late pointer polls on submitted frames
-after warmup. The Linux release job runs this before uploading the archive.
+move, aim, fire and swing the equipped pickaxe. The test pauses without mouse
+motion, then resumes and requires a second pointer lock. Each run must submit
+120 frames including both a first-person swing and the pause menu arrow, and
+report at least ten late pointer polls after warmup. The Linux release job
+runs this before uploading the archive.
 
 ## Releases
 
