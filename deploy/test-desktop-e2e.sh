@@ -99,8 +99,14 @@ play() {
     frames 4
     xdotool mouseup 1 keyup w
     events '*wl_pointer[@#]*.button(*, 272, 0)'
-    xdotool key grave
-    events '*wl_keyboard[@#]*.key(*, 41, 1)'
+    if [[ $1 == online ]]; then
+        xdotool key grave
+        events '*wl_keyboard[@#]*.key(*, 41, 1)'
+    else
+        # A single wheel-up notch from the rifle must draw the pickaxe.
+        xdotool click 4
+        events '*wl_pointer[@#]*.axis(*'
+    fi
     frames 5
     xdotool mousedown 1
     events '*wl_pointer[@#]*.button(*, 272, 1)'

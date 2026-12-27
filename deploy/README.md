@@ -107,6 +107,12 @@ atomic replacement, rollback and restart confirmation. Managed Linux installs
 live under `XDG_DATA_HOME` or `HOME/.local/share`. Managed macOS installs live
 under `/Applications` or `HOME/Applications`.
 
+After the launcher acknowledges the first queued frame, the lobby checks for a
+new version on entry and at most once an hour in the background. The version
+button briefly animates when a new release is available. Opening it reuses a
+check in progress or an offer less than 15 minutes old. Only a player action
+can start a download or restart the game.
+
 Build the standalone members with the shared Hirsel kit and the pinned lock.
 The approval digest is tied to the manifest and target.
 
@@ -163,7 +169,8 @@ a keyboard and mouse that can actually enter relative pointer mode.
 With the included server, the test joins Knock Pass on loopback through Quick
 Play, waits for a connected player and clicks Deploy. It also starts a separate
 Practice game, which is the only scenario for client-only bundles. Both paths
-move, aim, fire and swing the equipped pickaxe. The test pauses without mouse
+move, aim, fire and swing the equipped pickaxe. The online test equips it with
+the grave key and Practice scrolls up one notch from the rifle. The test pauses without mouse
 motion, then resumes and requires a second pointer lock. Each run must submit
 120 frames including both a first-person swing and the pause menu arrow, and
 report at least ten late pointer polls after warmup. The Linux release job

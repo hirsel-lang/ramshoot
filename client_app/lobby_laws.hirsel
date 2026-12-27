@@ -5877,6 +5877,7 @@ fn law_update_view(
             41943040u64
         },
         problem: problem,
+        notice_elapsed_ms: client_hud.UPDATE_NOTICE_SETTLE_MS,
     )
 }
 
@@ -6134,6 +6135,7 @@ fn law_update_channel(root: Dir, token: String) -> Result[Dir, String] waits {
         return Error("could not open the update channel fixture")
     }
     let _ = std.file.remove(channel, "request")
+    let _ = std.file.remove(channel, "status")
     Ok(channel)
 }
 
@@ -6173,9 +6175,20 @@ fn law_update_hello_waits_for_the_first_queued_image(
     require(hello == "1 hello\n", "the image queued after a rejection must say hello first")?
     let _ = tick_update_link(mut link, mut state, false, true, host.mono_ns(clk))
     let _ = tick_update_link(mut link, mut state, true, true, host.mono_ns(clk))
+    update_action(mut link, state, CheckForUpdates, host.mono_ns(clk))
+    let before_ack = law_update_channel_after(channel, clk, hello, 2u64 * UPDATE_POLL_NS)
+    require(before_ack == hello, "even an immediate click must not overwrite hello")?
+    let ack = string.as_bytes("1 idle managed v0.6.0 - 0 0 -\n")
+    let _ = std.file.replace(channel, "status", ack)
+    let until = host.mono_ns(clk) + UPDATE_ANSWER_NS
+    while link.seq == 1u64 && host.mono_ns(clk) < until {
+        std.clock.sleep_ns(clk, 20000000u64)
+        let _ = tick_update_link(mut link, mut state, true, true, host.mono_ns(clk))
+    }
     let check = law_update_channel_after(channel, clk, hello, UPDATE_ANSWER_NS)
     close_update_link(take link)
     let _ = std.file.remove(channel, "request")
+    let _ = std.file.remove(channel, "status")
     require(check == "2 check\n", "after one hello the lobby's requests go out as usual")?
     let plain_token = "fedcba9876543210fedcba9876543210"
     let plain = law_update_channel(root, plain_token)?
@@ -6226,5 +6239,425 @@ fn law_update_refusals_never_point_to_a_reinstall_over_the_folder() -> Result[()
             )?
         }
     }
+    Ok(())
+}
+
+@test
+fn law_update_background_check_can_time_out_and_recover(tasks: Tasks) -> Result[(), String] {
+    let (take link0, take requests, take updater) = law_update_link(tasks)
+    let mut link = take link0
+    let mut state = client_hud.unsupported_update_view()
+    require(law_update_heard(requests) == "1 hello\n", "expected greeting")?
+    law_update_say(updater, "1 idle managed v0.12.0-alpha - 0 0 -\n")?
+    let _ = tick_update_link(mut link, mut state, false, true, 1u64)
+    require(law_update_heard(requests) == "2 check\n", "expected automatic check")?
+    law_update_say(updater, "2 checking managed v0.12.0-alpha - 0 0 -\n")?
+    let _ = tick_update_link(mut link, mut state, false, true, 2u64)
+    let expired = 2u64 + UPDATE_CHECK_NS
+    let _ = tick_update_link(mut link, mut state, false, true, expired)
+    require(state.stage == UpdateIdle && link.waiting == 0u64, "quiet timeout got stuck")?
+    let _ = tick_update_link(mut link, mut state, true, true, expired + 1u64)
+    require(law_update_heard(requests) == "3 check\n", "expected immediate manual retry")?
+    law_update_say(updater, "2 failed managed v0.12.0-alpha - 0 0 offline\n")?
+    let _ = tick_update_link(mut link, mut state, true, true, expired + 2u64)
+    require(state.stage != UpdateFailed && link.waiting == 3u64, "late failure displaced retry")?
+    law_update_say(updater, "3 current managed v0.12.0-alpha v0.12.0-alpha 0 0 -\n")?
+    let _ = tick_update_link(mut link, mut state, true, true, expired + 3u64)
+    require(state.stage == UpdateCurrent && link.waiting == 0u64, "retry did not settle")?
+    close_update_link(take link)
+    Ok(())
+}
+
+@test
+fn law_update_proactive_check_sequence_and_resilience(tasks: Tasks) -> Result[(), String] {
+    // 1. Hello is never overwritten; background checks wait for hello ack and an active lobby,
+    // stay quiet during checking/offline failures, recheck after UPDATE_RECHECK_NS, promote cleanly
+    // on sheet open, and skip redundant checks on a fresh offer until it goes stale.
+    let (take link0, take requests, take updater) = law_update_link(tasks)
+    let mut link = take link0
+    let mut state = client_hud.unsupported_update_view()
+    state.stage = UpdateIdle
+    require(law_update_heard(requests) == "1 hello\n", "hello must go out first")?
+    let _ = tick_update_link(mut link, mut state, false, true, 100u64)
+    require(
+        law_update_heard(requests) == "",
+        "background check must not overwrite an unacknowledged hello",
+    )?
+    law_update_say(updater, "1 idle managed v0.11.3-alpha - 0 0 -\n")?
+    let _ = tick_update_link(mut link, mut state, false, false, 200u64)
+    require(
+        law_update_heard(requests) == "",
+        "background check must not start during gameplay outside the lobby",
+    )?
+    let _ = tick_update_link(mut link, mut state, false, true, 300u64)
+    require(
+        law_update_heard(requests) == "2 check\n",
+        "once hello is acknowledged and the lobby is active, a quiet check runs automatically",
+    )?
+    law_update_say(updater, "2 checking managed v0.11.3-alpha - 0 0 -\n")?
+    let _ = tick_update_link(mut link, mut state, false, true, 400u64)
+    require(
+        state.stage == UpdateIdle && law_update_heard(requests) == "",
+        "a quiet background check must not flash checking or spam requests",
+    )?
+    law_update_say(updater, "2 failed managed v0.11.3-alpha - 0 0 offline\n")?
+    let _ = tick_update_link(mut link, mut state, false, true, 500u64)
+    require(
+        state.stage == UpdateIdle && law_update_heard(requests) == "",
+        "an offline background check must stay quiet instead of flashing Update failed",
+    )?
+    let _ = tick_update_link(mut link, mut state, false, true, 500u64 + UPDATE_RECHECK_NS - 1u64)
+    require(
+        law_update_heard(requests) == "",
+        "background checks must wait the full recheck interval",
+    )?
+    let recheck_at = 500u64 + UPDATE_RECHECK_NS
+    let _ = tick_update_link(mut link, mut state, false, true, recheck_at)
+    require(
+        law_update_heard(requests) == "3 check\n",
+        "the lobby must quietly recheck after the recheck interval",
+    )?
+    law_update_say(updater, "3 checking managed v0.11.3-alpha - 0 0 -\n")?
+    let _ = tick_update_link(mut link, mut state, false, true, recheck_at + 100u64)
+    let _ = tick_update_link(mut link, mut state, true, true, recheck_at + 200u64)
+    require(
+        state.stage == UpdateChecking && law_update_heard(requests) == "",
+        "opening the sheet during an in-flight background check promotes it without duplicating",
+    )?
+    let _ = tick_update_link(mut link, mut state, false, true, recheck_at + 300u64)
+    law_update_say(updater, "3 available managed v0.11.3-alpha v0.12.0-alpha 0 0 -\n")?
+    let offer_at = recheck_at + 1000000000u64
+    let _ = tick_update_link(mut link, mut state, false, true, offer_at)
+    require(
+        state.stage == UpdateAvailable
+            && state.available == "v0.12.0-alpha"
+            && state.notice_elapsed_ms == 0u64,
+        "a discovered offer starts its one-time lobby notice arrival at 0 ms",
+    )?
+    let _ = tick_update_link(mut link, mut state, false, true, offer_at + 180000000u64)
+    require(
+        state.notice_elapsed_ms == 180u64,
+        "the notice arrival advances monotonically in wall time",
+    )?
+    let _ = tick_update_link(mut link, mut state, false, true, offer_at + 5000000000u64)
+    require(
+        state.notice_elapsed_ms == client_hud.UPDATE_NOTICE_SETTLE_MS,
+        "the notice arrival clamps at rest and does not loop",
+    )?
+    // Clicking the fresh offer opens the sheet without firing an unnecessary new check.
+    let _ = tick_update_link(mut link, mut state, true, true, offer_at + 6000000000u64)
+    require(
+        law_update_heard(requests) == "" && state.stage == UpdateAvailable,
+        "opening the sheet on a fresh offer must not start an unnecessary new check",
+    )?
+    // Closing the sheet or returning from a match must not replay the arrival for the same tag.
+    let _ = tick_update_link(mut link, mut state, false, false, offer_at + 7000000000u64)
+    let _ = tick_update_link(mut link, mut state, false, true, offer_at + 8000000000u64)
+    require(
+        state.notice_elapsed_ms == client_hud.UPDATE_NOTICE_SETTLE_MS,
+        "returning to the lobby for the same version must not replay the arrival",
+    )?
+    // Once the offer is stale, opening the sheet refreshes it.
+    let stale_at = offer_at + UPDATE_OFFER_FRESH_NS + 1u64
+    let _ = tick_update_link(mut link, mut state, true, true, stale_at)
+    require(
+        law_update_heard(requests) == "4 check\n",
+        "opening the sheet on a stale offer must refresh it",
+    )?
+    law_update_say(updater, "4 available managed v0.11.3-alpha v0.13.0-alpha 0 0 -\n")?
+    let _ = tick_update_link(mut link, mut state, true, true, stale_at + 100u64)
+    let _ = tick_update_link(mut link, mut state, false, true, stale_at + 200u64)
+    require(
+        state.available == "v0.13.0-alpha" && state.notice_elapsed_ms == 0u64,
+        "a newer release tag plays the one-time lobby arrival once",
+    )?
+    // Download + cancel still work cleanly without proactive checks interfering.
+    update_action(mut link, state, StartUpdate, stale_at + 300u64)
+    require(
+        law_update_heard(requests) == "5 update v0.13.0-alpha\n",
+        "opt-in install approves the offered tag",
+    )?
+    law_update_say(updater, "5 downloading managed v0.11.3-alpha v0.13.0-alpha 5 10 -\n")?
+    let _ = tick_update_link(mut link, mut state, false, true, stale_at + 2u64 * UPDATE_RECHECK_NS)
+    require(
+        state.stage == UpdateDownloading && law_update_heard(requests) == "",
+        "proactive checks must never interrupt an in-progress download",
+    )?
+    update_action(mut link, state, CancelUpdate, stale_at + 2u64 * UPDATE_RECHECK_NS + 10u64)
+    require(law_update_heard(requests) == "6 cancel\n", "cancel must still go out")?
+    close_update_link(take link)
+
+    // 2. Restart outcome stays intact even while the sheet is closed in the lobby.
+    let (take link1, take requests, take updater) = law_update_link(tasks)
+    let mut link = take link1
+    let mut state = client_hud.unsupported_update_view()
+    require(law_update_heard(requests) == "1 hello\n", "hello first")?
+    law_update_say(updater, "1 failed managed v0.11.3-alpha v0.12.0-alpha 0 0 handoff\n")?
+    let _ = tick_update_link(mut link, mut state, false, true, 10u64)
+    let _ = tick_update_link(mut link, mut state, false, true, 10u64 + UPDATE_RECHECK_NS)
+    let _ = tick_update_link(mut link, mut state, true, true, 20u64 + UPDATE_RECHECK_NS)
+    require(
+        state.stage == UpdateFailed
+            && state.problem == UpdateDidNotStart
+            && law_update_heard(requests) == "",
+        "proactive checks and sheet opening must never hide a restart outcome",
+    )?
+    update_action(mut link, state, CheckForUpdates, 30u64 + UPDATE_RECHECK_NS)
+    require(
+        law_update_heard(requests) == "2 check\n",
+        "manual retry after a restart outcome must still work",
+    )?
+    close_update_link(take link)
+
+    // 3. Manual errors are never masked by proactive checks; manual retry still works.
+    let (take link2, take requests, take updater) = law_update_link(tasks)
+    let mut link = take link2
+    let mut state = client_hud.unsupported_update_view()
+    require(law_update_heard(requests) == "1 hello\n", "hello first")?
+    law_update_say(updater, "1 idle managed v0.11.3-alpha - 0 0 -\n")?
+    let _ = tick_update_link(mut link, mut state, true, true, 10u64)
+    require(law_update_heard(requests) == "2 check\n", "opening sheet checks manually")?
+    law_update_say(updater, "2 failed managed v0.11.3-alpha - 0 0 offline\n")?
+    let _ = tick_update_link(mut link, mut state, true, true, 20u64)
+    let _ = tick_update_link(mut link, mut state, false, true, 30u64 + 2u64 * UPDATE_RECHECK_NS)
+    require(
+        state.stage == UpdateFailed
+            && state.problem == UpdateOffline
+            && law_update_heard(requests) == "",
+        "proactive checks must never mask a manual error",
+    )?
+    update_action(mut link, state, CheckForUpdates, 40u64 + 2u64 * UPDATE_RECHECK_NS)
+    require(law_update_heard(requests) == "3 check\n", "manual retry must still work")?
+    close_update_link(take link)
+
+    // 4. DevInstall skips automatic background network checks; unsupported installs stay silent.
+    let (take link3, take requests, take updater) = law_update_link(tasks)
+    let mut link = take link3
+    let mut state = client_hud.unsupported_update_view()
+    require(law_update_heard(requests) == "1 hello\n", "hello first")?
+    law_update_say(updater, "1 idle dev - - 0 0 -\n")?
+    let _ = tick_update_link(mut link, mut state, false, true, 10u64)
+    require(
+        law_update_heard(requests) == "",
+        "development installs must not run automatic background checks",
+    )?
+    close_update_link(take link)
+
+    let mut none_link = no_update_link()
+    let mut none_state = client_hud.unsupported_update_view()
+    require(
+        !tick_update_link(mut none_link, mut none_state, false, true, 10u64)
+            && none_state.stage == UpdateUnsupported,
+        "unsupported installs must stay untouched",
+    )
+}
+
+@test
+fn law_update_lobby_alert_renders_clicks_settles_without_jump_or_focus_theft() -> Result[
+    (),
+    String,
+] {
+    let base = law_poster_model(false)?
+    let mut offered = clone(base)
+    offered.build_label = string.from("v0.11.3-alpha")
+    offered
+        .update = client_hud.UpdateView(
+        stage: UpdateAvailable,
+        install: ManagedInstall,
+        installed: string.from("v0.11.3-alpha"),
+        available: string.from("v0.12.0-alpha"),
+        done: 0u64,
+        total: 0u64,
+        problem: NoUpdateProblem,
+        notice_elapsed_ms: client_hud.UPDATE_NOTICE_SETTLE_MS,
+    )
+    let mut long_offered = clone(offered)
+    long_offered.update = law_update_view(UpdateAvailable, ManagedInstall, NoUpdateProblem)
+
+    let sizes: Inline[
+        (f32, f32, f32),
+        5,
+    ] = [
+        (640.0f32, 360.0f32, 1.0f32),
+        (800.0f32, 600.0f32, 1.0f32),
+        (800.0f32, 600.0f32, 2.0f32),
+        (1280.0f32, 720.0f32, 1.0f32),
+        (1920.0f32, 1080.0f32, 1.0f32),
+    ]
+    for (w, h, scale) in sizes {
+        let mut quiet = clone(base)
+        quiet.desktop_settings.interface_scale = scale
+        quiet.update.stage = UpdateCurrent
+        let mut alert = clone(offered)
+        alert.desktop_settings.interface_scale = scale
+        let mut long_alert = clone(long_offered)
+        long_alert.desktop_settings.interface_scale = scale
+
+        // Departure screen and tabbed paper lobby (Servers, Squad, plus Career at desktop height).
+        let views: Inline[
+            (bool, client_hud.LobbyTab),
+            4,
+        ] = [(false, Servers), (true, Servers), (true, Squad), (true, Career)]
+        for (browsing, tab) in views {
+            if tab == Career && float.lt(h, 720.0f32) {
+                continue
+            }
+            let mut ui = client_hud.new_lobby_overlay()
+            ui.browsing = browsing
+            let mut screen: client_hud.LobbyScreen = Lobby(tab)
+
+            // Normal no-update regression: Updates probe present, no Update arrow, clickable.
+            let quiet_r = law_poster_find(mut ui, mut screen, quiet, "Updates", w, h)?
+            if let Ok(_) = law_poster_find(mut ui, mut screen, quiet, "Update arrow", w, h) {
+                return Error("Normal no-update lobby must not draw the update alert arrow")
+            }
+            let anchor_label = if !browsing && tab == Servers {
+                "Quick Play"
+            } else {
+                "Ramshoot"
+            }
+            let anchor_before = law_poster_find(mut ui, mut screen, quiet, anchor_label, w, h)?
+
+            // Available update: zero-byte budget, valid vertices, zero clipping, no layout jump.
+            for shown in [clone(alert), clone(long_alert)] {
+                let Ok(LobbyIdle) = (
+                    bound bytes 0 {
+                        client_hud.menu_frame(
+                            mut ui,
+                            mut screen,
+                            shown,
+                            ui_im.empty_input(),
+                            client_hud.empty_lobby_keys(),
+                            w,
+                            h,
+                        )
+                    }
+                ) else {
+                    return Error("Lobby update alert failed its zero-byte frame budget")
+                }
+                law_poster_vertices(ui.ctx.draw_list, w, h)
+                require(
+                    ui.clipped == 0u64, "Lobby update alert clipped a label at \(w)x\(h)@\(scale)",
+                )?
+            }
+            let anchor_after = law_poster_find(mut ui, mut screen, alert, anchor_label, w, h)?
+            let alert_r = law_poster_find(mut ui, mut screen, alert, "Updates", w, h)?
+            require(
+                float.eq(anchor_before.y, anchor_after.y) && float.eq(quiet_r.y, alert_r.y),
+                "Update alert must not cause a layout jump",
+            )?
+
+            // Downward arrow arrives and settles once, then stays static at rest (no looping).
+            let mut t0 = clone(alert)
+            t0.update.notice_elapsed_ms = 0u64
+            let a0 = law_poster_find(mut ui, mut screen, t0, "Update arrow", w, h)?
+            let r0 = law_poster_find(mut ui, mut screen, t0, "Updates", w, h)?
+            let mut tmid = clone(alert)
+            tmid.update.notice_elapsed_ms = 120u64
+            let amid = law_poster_find(mut ui, mut screen, tmid, "Update arrow", w, h)?
+            let mut tdone = clone(alert)
+            tdone.update.notice_elapsed_ms = client_hud.UPDATE_NOTICE_SETTLE_MS
+            let adone = law_poster_find(mut ui, mut screen, tdone, "Update arrow", w, h)?
+            let settled_verts = clone(ui.ctx.draw_list.vertices)
+            let mut tlate = clone(alert)
+            tlate.update.notice_elapsed_ms = 60000u64
+            let alate = law_poster_find(mut ui, mut screen, tlate, "Update arrow", w, h)?
+            let late_verts = clone(ui.ctx.draw_list.vertices)
+            require(
+                float.lt(a0.y, amid.y) && float.lt(amid.y, adone.y) && float.eq(adone.y, alate.y),
+                "Downward arrow must descend smoothly and settle at rest",
+            )?
+            require(
+                float.eq(r0.x, alert_r.x)
+                    && float.eq(r0.y, alert_r.y)
+                    && float.eq(r0.w, alert_r.w)
+                    && float.eq(r0.h, alert_r.h),
+                "The alert hit target must not jump while the arrow settles",
+            )?
+            require(
+                settled_verts == late_verts,
+                "Settled update alert must stay static at rest with no looping animation",
+            )?
+
+            // Reduced motion renders immediately at rest.
+            ui.reduced_motion = true
+            let areduced = law_poster_find(mut ui, mut screen, t0, "Update arrow", w, h)?
+            let reduced_verts = clone(ui.ctx.draw_list.vertices)
+            ui.reduced_motion = false
+            require(
+                float.eq(areduced.y, adone.y) && reduced_verts == settled_verts,
+                "Reduced motion must skip the arrow entrance and draw at rest",
+            )?
+
+            // Clicking the alert opens the existing update sheet.
+            let LobbyIdle = law_poster_press(mut ui, mut screen, alert, "Updates", w, h)? else {
+                return Error("Clicking the update alert must only open the sheet")
+            }
+            require(
+                client_hud.updates_sheet_open(ui),
+                "Clicking the update alert must open the Updates sheet",
+            )?
+            let StartUpdate = law_poster_press(
+                mut ui,
+                mut screen,
+                alert,
+                "Update & restart",
+                w,
+                h,
+            )? else {
+                return Error("Update & restart from the opened sheet must start the update")
+            }
+            ui.updates_open = false
+        }
+    }
+
+    // Keyboard reachability + no focus theft during keyboard navigation, code editing, and rebind.
+    let (w, h) = (1280.0f32, 720.0f32)
+    let mut ui = client_hud.new_lobby_overlay()
+    let mut screen: client_hud.LobbyScreen = Lobby(Servers)
+    let _ = law_poster_input(mut ui, mut screen, base, ui_im.empty_input(), w, h)
+    let _ = law_poster_input(mut ui, mut screen, base, law_poster_key(b't'), w, h)
+    let _ = law_poster_input(mut ui, mut screen, base, law_poster_key(b't'), w, h)
+    let focus_before = ui.focus
+    let kb_before = ui.keyboard
+    let _ = law_poster_input(mut ui, mut screen, offered, ui_im.empty_input(), w, h)
+    require(
+        ui.focus == focus_before && ui.keyboard == kb_before && !client_hud.updates_sheet_open(ui),
+        "An arriving update alert must not steal keyboard focus",
+    )?
+    // Walk Tab until Enter activates the Updates alert.
+    let mut reached = false
+    for presses in 1u64 .. 24u64 {
+        let mut fresh = client_hud.new_lobby_overlay()
+        let _ = law_poster_input(mut fresh, mut screen, offered, ui_im.empty_input(), w, h)
+        for _ in 0u64 .. presses {
+            let _ = law_poster_input(mut fresh, mut screen, offered, law_poster_key(b't'), w, h)
+        }
+        let _ = law_poster_input(mut fresh, mut screen, offered, law_poster_key(b'e'), w, h)
+        if client_hud.updates_sheet_open(fresh) {
+            reached = true
+            break
+        }
+    }
+    require(reached, "Tab and Enter must reach and open the update alert without a pointer")?
+
+    // Typing in the invite code field is not interrupted when an update arrives.
+    let mut editing = client_hud.new_lobby_overlay()
+    let _ = law_poster_press(mut editing, mut screen, base, "CODE FIELD", w, h)?
+    require(editing.editing_code, "code field must be active before update arrives")?
+    let _ = law_poster_input(mut editing, mut screen, offered, ui_im.empty_input(), w, h)
+    require(editing.editing_code, "arriving update alert must not drop invite code editing")?
+
+    // Listening for a key rebind in Settings is not interrupted when an update arrives.
+    let mut rebind = client_hud.new_lobby_overlay()
+    let _ = law_poster_input(mut rebind, mut screen, base, ui_im.empty_input(), w, h)
+    rebind.settings_open = true
+    rebind.settings_tab = ControlsTab
+    rebind.bind_slot = Some(0u8)
+    let _ = law_poster_input(mut rebind, mut screen, offered, ui_im.empty_input(), w, h)
+    require(
+        rebind.settings_open && rebind.bind_slot == Some(0u8),
+        "arriving update alert must not interrupt key rebinding",
+    )?
     Ok(())
 }

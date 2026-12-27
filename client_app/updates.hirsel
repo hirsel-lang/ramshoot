@@ -12,6 +12,15 @@ const UPDATE_POLL_NS: u64 = 200000000u64
 /// How long the updater has to answer a request before the lobby says it stopped.
 const UPDATE_ANSWER_NS: u64 = 5000000000u64
 
+/// The launcher's release metadata request has a 60-second HTTP deadline.
+const UPDATE_CHECK_NS: u64 = 65000000000u64
+
+/// How long the lobby waits between quiet background update checks.
+const UPDATE_RECHECK_NS: u64 = 3600000000000u64
+
+/// How long an already-discovered update offer stays fresh when opening the sheet.
+const UPDATE_OFFER_FRESH_NS: u64 = 900000000000u64
+
 fn valid_update_token(token: String) -> bool noalloc {
     let raw = string.as_bytes(token)
     if list.len(raw) != UPDATE_TOKEN_LEN {
@@ -39,6 +48,12 @@ type UpdateLink {
     /// The newest request the updater has not answered, and when it went out; 0 for none.
     waiting: u64,
     waiting_since_ns: u64,
+    /// Sequence number of an in-flight quiet background check, or 0 for none.
+    auto_check_seq: u64,
+    last_check_ns: Option[u64],
+    offer_ns: u64,
+    notice_tag: String,
+    notice_started_ns: Option[u64],
     /// Update & restart was pressed and the sheet is still open: restart once the update is ready.
     restart_wanted: bool,
     /// The restart request sent, 0 for none. The game exits once the updater answers it ready.
@@ -84,6 +99,11 @@ fn no_update_link() -> UpdateLink {
         seq: 0u64,
         waiting: 0u64,
         waiting_since_ns: 0u64,
+        auto_check_seq: 0u64,
+        last_check_ns: None,
+        offer_ns: 0u64,
+        notice_tag: "",
+        notice_started_ns: None,
         restart_wanted: false,
         restart_seq: 0u64,
         sheet_open: false,
@@ -284,6 +304,7 @@ fn parse_update_status(line: String) -> Option[(u64, client_hud.UpdateView)] {
             done: done?,
             total: total?,
             problem: problem?,
+            notice_elapsed_ms: client_hud.UPDATE_NOTICE_SETTLE_MS,
         ),
     ))
 }
@@ -310,11 +331,23 @@ fn send_update_request(mut link: UpdateLink, verb: String, tag: String, now: u64
         return 0u64
     }
     link.seq = seq
+    link.auto_check_seq = 0u64
     if link.waiting == 0u64 {
         link.waiting_since_ns = now
     }
     link.waiting = seq
     seq
+}
+
+/// All checks use the same request. Only an unsolicited check hides progress and errors.
+fn request_update_check(mut link: UpdateLink, quiet: bool, now: u64) {
+    let seq = send_update_request(mut link, "check", "", now)
+    if seq != 0u64 {
+        link.last_check_ns = Some(now)
+        if quiet {
+            link.auto_check_seq = seq
+        }
+    }
 }
 
 /// The sheet's buttons. The rest of the lobby ignores these actions.
@@ -324,13 +357,11 @@ fn update_action(
     action: client_hud.LobbyAction,
     now: u64,
 ) {
-    if !link.greeted {
+    if !link.greeted || link.waiting == 1u64 {
         return
     }
     match action {
-        CheckForUpdates => {
-            let _ = send_update_request(mut link, "check", "", now)
-        },
+        CheckForUpdates => request_update_check(mut link, false, now),
         StartUpdate => if state.stage == UpdateAvailable && state.install == ManagedInstall {
             if send_update_request(mut link, "update", state.available, now) != 0u64 {
                 link.restart_wanted = true
@@ -344,6 +375,28 @@ fn update_action(
             link.restart_wanted = true
         },
         _ => {},
+    }
+}
+
+fn sync_update_notice_timer(
+    mut link: UpdateLink,
+    mut state: client_hud.UpdateView,
+    sheet_open: bool,
+    in_lobby: bool,
+    now: u64,
+) {
+    if state.stage == UpdateAvailable && state.available != "" {
+        if link.notice_tag != state.available {
+            link.notice_tag = clone(state.available)
+            link.notice_started_ns = None
+        }
+        if option.is_none(link.notice_started_ns) && in_lobby && !sheet_open {
+            link.notice_started_ns = Some(now)
+        }
+        let age = int.saturating_sub(now, option.unwrap_or(link.notice_started_ns, now))
+        state.notice_elapsed_ms = order.min(age / 1000000u64, client_hud.UPDATE_NOTICE_SETTLE_MS)
+    } else {
+        state.notice_elapsed_ms = client_hud.UPDATE_NOTICE_SETTLE_MS
     }
 }
 
@@ -365,8 +418,26 @@ fn tick_update_link(
         while let Ok(take raw) = channel.try_receive(worker.statuses) {
             if let Ok(take line) = string.from_utf8(take raw) {
                 if let Some((seq, take shown)) = parse_update_status(line) {
-                    answered = seq
-                    state = take shown
+                    // A late reply to an earlier check must never displace a download or cancel.
+                    if seq != link.seq {
+                        continue
+                    }
+                    let quiet = seq == link.auto_check_seq && seq != 0u64 && !sheet_open
+                    if shown.stage != UpdateChecking {
+                        answered = seq
+                        link.auto_check_seq = 0u64
+                    }
+                    if shown.stage == UpdateAvailable {
+                        link.offer_ns = now
+                    }
+                    if shown.stage == UpdateAvailable
+                        || shown.stage == UpdateCurrent
+                        || shown.stage == UpdateFailed {
+                        link.last_check_ns = Some(now)
+                    }
+                    if !quiet || (shown.stage != UpdateChecking && shown.stage != UpdateFailed) {
+                        state = take shown
+                    }
                 }
             }
         }
@@ -374,15 +445,25 @@ fn tick_update_link(
     if answered >= link.waiting {
         link.waiting = 0u64
     }
-    // What the last restart left stays on the sheet until the player asks again.
+    // A single request file serves both startup and updates. Even an immediate
+    // click on the sheet must leave hello in place until the launcher answers.
     let outcome = state.stage == UpdateFailed && link.seq == 1u64
-    if sheet_open && !link.sheet_open && !outcome {
-        let _ = send_update_request(mut link, "check", "", now)
+    let fresh_offer = state.stage == UpdateAvailable
+        && now >= link.offer_ns
+        && now - link.offer_ns < UPDATE_OFFER_FRESH_NS
+    if sheet_open && !link.sheet_open && link.waiting != 1u64 {
+        if link.auto_check_seq != 0u64 {
+            link.auto_check_seq = 0u64
+            state.stage = UpdateChecking
+            state.problem = NoUpdateProblem
+        } else if !outcome && !fresh_offer && state.stage != UpdateChecking {
+            request_update_check(mut link, false, now)
+        }
     }
     if !sheet_open {
         link.restart_wanted = false
     }
-    link.sheet_open = sheet_open
+    link.sheet_open = sheet_open && link.waiting != 1u64
     if link.restart_seq != 0u64 && answered >= link.restart_seq {
         let agreed = state.stage == UpdateReady && answered == link.restart_seq
         link.restart_seq = 0u64
@@ -390,6 +471,7 @@ fn tick_update_link(
         if agreed {
             if in_lobby && sheet_open {
                 state.stage = UpdateRestarting
+                sync_update_notice_timer(mut link, mut state, sheet_open, in_lobby, now)
                 return true
             }
             // The player closed the sheet or left the lobby before the updater agreed: disarm it,
@@ -397,9 +479,23 @@ fn tick_update_link(
             let _ = send_update_request(mut link, "cancel", "", now)
         }
     }
-    if link.waiting != 0u64 && now - link.waiting_since_ns > UPDATE_ANSWER_NS {
+    let timeout = if link.auto_check_seq != 0u64 || state.stage == UpdateChecking {
+        UPDATE_CHECK_NS
+    } else {
+        UPDATE_ANSWER_NS
+    }
+    if link.waiting != 0u64 && int.saturating_sub(now, link.waiting_since_ns) > timeout {
+        let quiet_auto = !sheet_open
+            && link.auto_check_seq != 0u64
+            && link.waiting == link.auto_check_seq
         let restarting = link.restart_seq != 0u64
         link.waiting = 0u64
+        link.auto_check_seq = 0u64
+        if quiet_auto {
+            link.last_check_ns = Some(now)
+            sync_update_notice_timer(mut link, mut state, sheet_open, in_lobby, now)
+            return false
+        }
         link.restart_seq = 0u64
         link.restart_wanted = false
         if restarting {
@@ -409,7 +505,26 @@ fn tick_update_link(
         }
         state.stage = UpdateFailed
         state.problem = UpdaterGone
+        sync_update_notice_timer(mut link, mut state, sheet_open, in_lobby, now)
         return false
+    }
+    let can_auto_stage = match state.stage {
+        UpdateIdle | UpdateCurrent | UpdateAvailable => true,
+        _ => false,
+    }
+    let recheck_due = match link.last_check_ns {
+        None => true,
+        Some(last) => int.saturating_sub(now, last) >= UPDATE_RECHECK_NS,
+    }
+    if in_lobby
+        && !sheet_open
+        && link.waiting == 0u64
+        && link.restart_seq == 0u64
+        && !link.restart_wanted
+        && state.install != DevInstall
+        && can_auto_stage
+        && recheck_due {
+        request_update_check(mut link, true, now)
     }
     if link.restart_seq != 0u64 {
         state.stage = UpdateRestarting
@@ -421,5 +536,6 @@ fn tick_update_link(
             state.stage = UpdateRestarting
         }
     }
+    sync_update_notice_timer(mut link, mut state, sheet_open, in_lobby, now)
     false
 }
