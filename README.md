@@ -119,7 +119,7 @@ See the [design](DESIGN.md), [Last Call server probe](BENCH-254.md#last-call-on-
 
 ### Benchmark Last Call
 
-Run `ramshoot --benchmark knock-pass` to cross the village, dig through the seam and reach the station under fire. Version 3 equips the pickaxe, swings through eight half-metre layers, fires an RPG from cover and contests the bell. Run `ramshoot --benchmark last-call` for the bridge crossing. For a profile of your own round, run `ramshoot --solo --map knock-pass --profile-frames` and quit normally.
+Run `ramshoot --benchmark knock-pass` to cross the village, dig through the seam and reach the station under fire. Version 5 equips the pickaxe, swings through eight half-metre layers, fires an RPG from cover and contests the bell. Run `ramshoot --benchmark last-call` for the version 4 bridge crossing. Both benchmarks use fixed match IDs for the revised weapon spread. Their scripted inputs are unchanged, but shots can land in different places than in earlier versions. For a profile of your own round, run `ramshoot --solo --map knock-pass --profile-frames` and quit normally.
 
 From the repository root, start the release client directly through Hirsel to bypass the packaged desktop updater. The first command opens a window. Press Esc to abort. The second runs a short headless check. The third uses an explicit render size for a full mountain run.
 
