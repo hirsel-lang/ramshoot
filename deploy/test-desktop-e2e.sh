@@ -146,6 +146,18 @@ else
     modes=(practice)
 fi
 
+# Run the deterministic terrain capture before the interactive Wayland sessions.
+# It is cheaper and has a narrower failure surface, so a broken shipped input or
+# renderer fails this job before we spend time on both desktop playthroughs.
+shots=$(mktemp -d /tmp/ramshoot-blocks.XXXXXXXX)
+timeout 90s "$bundle/ramshoot-client" --headless --null-audio \
+    --capture-hero "/tmp/blocks:${shots##*/}" >"$runtime/blocks.log" 2>&1
+grep -Fxq '7 frames submitted' "$runtime/blocks.log"
+for step in 01-pick 02-swing 03-chip 04-carry 05-blocked 06-preview 07-patch; do
+    test -s "$shots/$step-1280x720@100.png"
+done
+echo 'Passed chip, carry, blocked placement, preview and visible repair in the packaged client'
+
 for mode in "${modes[@]}"; do
     export XDG_CONFIG_HOME="$runtime/$mode"
     log="$runtime/$mode.log"
@@ -164,14 +176,3 @@ for mode in "${modes[@]}"; do
     grep -E '^profile_frames pause_pointer_frames=[1-9][0-9]* pick_swing_frames=[1-9][0-9]*$' "$log"
     echo "Passed $mode with captured input in the packaged client"
 done
-
-# Run the shipping renderer and actual terrain journal from a fixed mine face.
-# The seven captures also check the cell's pixels, the held mesh and the spend.
-shots=$(mktemp -d /tmp/ramshoot-blocks.XXXXXXXX)
-timeout 90s "$bundle/ramshoot-client" --headless --null-audio \
-    --capture-hero "/tmp/blocks:${shots##*/}" >"$runtime/blocks.log" 2>&1
-grep -Fxq '7 frames submitted' "$runtime/blocks.log"
-for step in 01-pick 02-swing 03-chip 04-carry 05-blocked 06-preview 07-patch; do
-    test -s "$shots/$step-1280x720@100.png"
-done
-echo 'Passed chip, carry, blocked placement, preview and visible repair in the packaged client'
