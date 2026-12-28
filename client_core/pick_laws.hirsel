@@ -9,7 +9,8 @@ type PickHeard {
 fn pick_listen(mut s: SessionCore, mut heard: PickHeard, tick: u32) -> Result[(), String] {
     while let Some(sound) = session_core_next_audio_event(mut s) {
         match sound {
-            EvPick(at, cut) => {
+            EvPick(at, cut, normal, material) => {
+                assert(float.eq(float.abs(normal.z), 1.0f32) && material == conquest_map.MAT_SHALE)
                 assert(float.le(float.abs(at.x - 80.0f32), 0.6f32))
                 if cut {
                     heard.cuts += 1u32
@@ -374,10 +375,10 @@ fn play_equipped_pick(hz: u32) -> Result[(), String] {
                 EvPickSwing(_) => {
                     swings += 1u32
                 },
-                EvPick(_, true) => {
+                EvPick(_, true, _, _) => {
                     cuts += 1u32
                 },
-                EvPick(_, false) => {
+                EvPick(_, false, _, _) => {
                     taps += 1u32
                 },
                 EvDryFire(_, _) | EvLocalShot(_, _, _) | EvReload(_, _, _) => {
@@ -426,6 +427,137 @@ fn play_equipped_pick(hz: u32) -> Result[(), String] {
 fn law_pickaxe_click_hold_and_switch_back() -> Result[(), String] {
     play_equipped_pick(60u32)?
     play_equipped_pick(120u32)
+}
+
+// A lane with timber on the right, steel on the left and open air straight ahead.
+fn pick_lane(mut world: voxel.World) {
+    for (
+        lo,
+        hi,
+        mat,
+    ) in [
+        (93i32, 100i32, voxel.MAT_AIR),
+        (100i32, 102i32, conquest_map.MAT_WOOD),
+        (92i32, 93i32, conquest_map.MAT_STEEL),
+    ] {
+        let _ = voxel.world_fill_box(
+            mut world,
+            voxel.VoxelCoord(x: 234i32, y: 8i32, z: lo),
+            voxel.VoxelCoord(x: 248i32, y: 14i32, z: hi),
+            mat,
+        )
+    }
+}
+
+@test
+fn law_pickaxe_move_and_turn_through_contact() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut cfg = e2e_cfg(73000019u64)
+        if hz == 60u32 {
+            cfg.spec = game_rules.last_call_spec(cfg.spec.seed)
+        }
+        cfg.tick_hz = hz
+        let mut host = server.match_core_open(cfg, 0u64)
+        let mut user = builder(
+            mut host,
+            41814u16,
+            game_rules.TEAM_A_U8,
+            game_rules.CLASS_ASSAULT,
+            118.25f32,
+            48.25f32,
+            0i64,
+            0u64,
+        )?
+        pick_lane(mut host.srv.map.world)
+        pick_lane(mut user.session.replica.map.world)
+        host
+            .srv
+            .destruction = conquest_map.new_destruction_state(host.srv.map.world, host.srv.map.mats)
+        user.input.settings.sensitivity_deg_per_count = 0.125f32
+        let turn = 720i64 * 65536i64
+        let dt = 1000000000u64 / (int.widen(hz) : u64)
+        let impact = server.pick_impact_ticks(hz)
+        let second = hz + 2u32 * server.pick_interval_ticks(hz)
+        let miss = second + 2u32 * server.pick_interval_ticks(hz)
+        let mut swings = 0u32
+        let mut contacts = 0u32
+        for tick in 1u32 ..= miss + hz / 2u32 {
+            let now = dt * int.widen(tick)
+            if tick == hz / 4u32 {
+                for down in [true, false] {
+                    capture_button(mut user.input, BIND_MOUSE + 3u16, down, true, None)
+                }
+            } else if tick == hz {
+                capture_key(mut user.input, 17u32, true, true)
+                capture_button(mut user.input, BIND_MOUSE, true, true, Some(now - dt / 2u64))
+            } else if tick == hz + impact + 1u32 {
+                assert(list.len(host.srv.carve_journal) == 0u64 && contacts == 0u32)
+                assert(float.gt(host.srv.peer_chars[0].position.x, 118.6f32))
+                input_mouse(mut user.input, turn, 0i64)
+            } else if tick == hz + impact + 2u32 {
+                capture_button(mut user.input, BIND_MOUSE, false, true, None)
+                capture_key(mut user.input, 17u32, false, true)
+            } else if tick == second {
+                input_mouse(mut user.input, -2i64 * turn, 0i64)
+                click_builder(mut user.input, now - dt / 2u64)
+            } else if tick == second + impact + 1u32 {
+                // A blocked contact already consumed this swing.
+                input_mouse(mut user.input, 2i64 * turn, 0i64)
+            } else if tick == miss {
+                input_mouse(mut user.input, -turn, 0i64)
+                click_builder(mut user.input, now - dt / 2u64)
+            } else if tick == miss + server.pick_contact_end_ticks(hz) + 1u32 {
+                input_mouse(mut user.input, turn, 0i64)
+            }
+            send_builder(mut user, mut host, now, dt)?
+            let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+            let out = server.match_core_step_tick(mut host, now)
+            assert(out.report.bound_zero_ok)
+            for packet in out.packets {
+                if packet.to == user.address {
+                    let _ = session_core_ingest_local_datagram(mut user.session, packet.data, now)?
+                }
+            }
+            session_core_render(mut user.session, now)
+            while let Some(ev) = session_core_next_audio_event(mut user.session) {
+                if let EvPickSwing(_) = ev {
+                    swings += 1u32
+                }
+                if let EvPick(at, cut, face, material) = ev {
+                    let elapsed = host.srv.server_tick -
+                        option.unwrap(host.srv.picks[0].last_swing_tick)
+                    if contacts == 0u32 {
+                        require(
+                            elapsed == impact + 1u32
+                                && cut
+                                && material
+                                    == conquest_map
+                                        .MAT_WOOD, "first contact at \(hz) Hz elapsed \(elapsed) cut=\(cut) mat=\(material)",
+                        )?
+                        assert(float.eq(at.z, 50.0f32) && float.eq(face.z, -1.0f32))
+                        assert(float.gt(at.x, 118.6f32))
+                    } else {
+                        require(
+                            elapsed == impact
+                                && !cut
+                                && material
+                                    == conquest_map
+                                        .MAT_STEEL, "second contact at \(hz) Hz elapsed \(elapsed) cut=\(cut) mat=\(material)",
+                        )?
+                        assert(float.eq(at.z, 46.5f32) && float.eq(face.z, 1.0f32))
+                    }
+                    contacts += 1u32
+                }
+            }
+        }
+        assert(swings == 3u32 && contacts == 2u32 && host.srv.rules.total_shots_fired == 0u64)
+        assert(list.len(host.srv.carve_journal) == 1u64 && user.session.stats.carved_voxels == 1u64)
+        let chip = host.srv.carve_journal[0]
+        assert(chip.param == 1u8 && chip.flags == 257u16 && chip.z == 100i16)
+        assert(server.carried_blocks(host.srv, 0u64) == (1u8, conquest_map.MAT_WOOD))
+        assert(user.session.stats.bound_refusals == 0u64)
+    }
+    Ok(())
 }
 
 @test

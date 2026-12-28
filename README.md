@@ -10,7 +10,7 @@ Choose **Knock Pass** in Practice or run `ramshoot --solo --map knock-pass`. Two
 
 Climb over the saddle, take a longer trail around either shoulder of the ridge, follow the blue railway underground, or head into the mine under the amber lamps. At the gold seam, swing your pickaxe as you walk into the wall. Each hit clears another half metre of passage. Anyone can hear you coming and use the hole you leave behind.
 
-Every class carries a pickaxe. Scroll through your weapons or press **Q** to cycle. **Mouse 4** (the thumb button) selects it directly. Click **Mouse 1** to swing once or hold to keep swinging. You can hit someone in reach or chip a single block. Press **1** to go back to your primary.
+Every class carries a pickaxe. Scroll through your weapons or press **Q** to cycle. **Mouse 4** (the thumb button) selects it directly. Click **Mouse 1** to swing once or hold to keep swinging. You can step or turn into a hit during the downswing. The first thing you hit stops the strike, so you can chip a block or hit someone in reach. Press **1** to go back to your primary.
 
 **Take the wall with you.** Each successful swing at a breakable block gives you one piece, up to six per life. Press **Q** once from the pickaxe or **6** from any weapon to draw the stack. Aim at a face within three metres. A green outline shows the exact spot. Click **Mouse 1** to place one half-metre block. Your newest piece goes first. When your hands are empty, the pickaxe comes back.
 
@@ -39,6 +39,10 @@ First to **60 points** wins. After three minutes, the trailing crew gets one 15-
 | Rescue | Within 2 m of a downed teammate, hold **F** and move to drag them. Release to let go. As a Medic, hold **E** at the revive prompt for 2.5 seconds. After a save, tap **K** at the prompt to thank your rescuer. |
 | Get help | Hold **H** to bandage. When down, tap **H** to call a medic. Hold **E** to give up. |
 | Look up controls | Hold **F1** for controls or **Tab** for scores. **Esc** opens the menu. Online play continues. |
+
+### Check your resolution
+
+Open **Settings → Video** to see your monitor's pixel dimensions, the game's output and the resolution it renders internally. At 200% a 1920×1080 output renders at 3840×2160, four times the pixels. **Use Balanced** caps the pixel count at the equivalent of 1080p and remembers your Manual settings. Choose **Borderless** to fill the monitor.
 
 ### Talk and listen
 
