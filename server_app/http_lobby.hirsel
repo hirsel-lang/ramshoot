@@ -114,10 +114,26 @@ type LobbyCall: send {
     op: LobbyOp,
     instance: Inline[u8, 32],
     source: Ip,
-    reply: Sender[Result[LobbyReply, fleet_control.SquadError]],
 }
 
-pub type LobbyMessage: send = Call(LobbyCall) | UpdatePrimary(u64, Sender[server.SeatRequest])
+pub type LobbyMessage: send =
+    Call(std.request.Request[LobbyCall, Result[LobbyReply, fleet_control.SquadError]])
+    | UpdatePrimary(u64, Sender[server.SeatRequest])
+
+fn wrap_lobby_call(
+    take request: std.request.Request[LobbyCall, Result[LobbyReply, fleet_control.SquadError]],
+) -> LobbyMessage {
+    Call(take request)
+}
+
+fn unwrap_lobby_call(
+    take message: LobbyMessage,
+) -> std.request.Request[LobbyCall, Result[LobbyReply, fleet_control.SquadError]] {
+    let Call(take request) = take message else {
+        fail("expected lobby call request")
+    }
+    take request
+}
 
 type LobbyJob: send {
     inbox: Receiver[LobbyMessage],
@@ -720,15 +736,17 @@ fn serve_lobby(take job: LobbyJob) waits {
             Error(Empty) => continue,
             Error(Closed) => return,
         }
-        let call = match take message {
-            Call(take call) => take call,
+        let (take call, take reply) = match take message {
+            Call(
+                std.request.Request(payload: take call, reply: take reply),
+            ) => (take call, take reply),
             UpdatePrimary(next_match_id, take next_seats) => {
                 match_id = next_match_id
                 seats = take next_seats
                 continue
             },
         }
-        let LobbyCall(op: take call_op, instance, source, reply: take reply) = take call
+        let LobbyCall(op: take call_op, instance, source) = take call
         let op = match take call_op {
             JoinRoom(take join) => {
                 let caller = RoomCaller(
@@ -746,7 +764,7 @@ fn serve_lobby(take job: LobbyJob) waits {
                     mut room_mint_sources,
                     mut join_sources,
                 )
-                let _ = channel.try_send(reply, take answer)
+                let _ = std.request.answer(take reply, take answer)
                 continue
             },
             CreateRoom(take settings) => {
@@ -763,12 +781,12 @@ fn serve_lobby(take job: LobbyJob) waits {
                     caller,
                     now_ns,
                 )
-                let _ = channel.try_send(reply, take answer)
+                let _ = std.request.answer(take reply, take answer)
                 continue
             },
             ListRooms => {
                 sweep_rooms(mut driver, mut store_db, tables, now)
-                let _ = channel.try_send(reply, Ok(Rooms(room_rows(driver))))
+                let _ = std.request.answer(take reply, Ok(Rooms(room_rows(driver))))
                 continue
             },
             Create(take request) => Create(take request),
@@ -793,7 +811,7 @@ fn serve_lobby(take job: LobbyJob) waits {
         let needs_match = match op {
             Mint(target, ..) => {
                 if target != match_id {
-                    let _ = channel.try_send(reply, Error(NotFound))
+                    let _ = std.request.answer(take reply, Error(NotFound))
                     continue
                 }
                 true
@@ -979,7 +997,7 @@ fn serve_lobby(take job: LobbyJob) waits {
                 }
             }
         }
-        let _ = channel.try_send(reply, take answer)
+        let _ = std.request.answer(take reply, take answer)
     }
 }
 
@@ -1611,40 +1629,29 @@ fn send_lobby_ask(
     take ask: LobbyAsk,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let LobbyAsk(op: take op, token: take token, recipient: take recipient) = take ask
-    let (
-        take tx,
-        take rx,
-    ): (
-        Sender[Result[LobbyReply, fleet_control.SquadError]],
-        Receiver[Result[LobbyReply, fleet_control.SquadError]],
-    ) = channel.new(1u64)
     let Some(source) = status_client_ip(req, state.trust_fly_client_ip) else {
         return json_reply(400u16, fleet_control.lobby_json(refusal("invalid_client_ip")))
     }
-    if let Error(
-        _,
-    ) = channel.try_send(
+    let response = std.request.try_ask_variant_until(
         state.lobby,
-        Call(LobbyCall(
+        LobbyCall(
             op: take op,
             instance: std.sha256.hash(recipient),
             source: source,
-            reply: take tx,
-        )),
-    ) {
-        return lobby_error(Storage)
-    }
-    let Ok(
-        take response,
-    ) = channel.receive_until(rx, At(state.clock, std.http.handler_deadline(req))) else {
-        return lobby_error(Storage)
-    }
-    match take response {
-        Ok(take reply) => match lobby_answer(take reply, token, recipient, state) {
-            Ok((status, take text)) => json_reply(status, take text),
+        ),
+        wrap_lobby_call,
+        unwrap_lobby_call,
+        At(state.clock, std.http.handler_deadline(req)),
+    )
+    match response {
+        Ok(Answered(take response)) => match take response {
+            Ok(take reply) => match lobby_answer(take reply, token, recipient, state) {
+                Ok((status, take text)) => json_reply(status, take text),
+                Error(error) => lobby_error(error),
+            },
             Error(error) => lobby_error(error),
         },
-        Error(error) => lobby_error(error),
+        Ok(Unknown(_)) | Error(_) => lobby_error(Storage),
     }
 }
 
