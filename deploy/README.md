@@ -115,7 +115,7 @@ button briefly animates when a new release is available. Opening it reuses a
 check in progress or an offer less than 15 minutes old. Only a player action
 can start a download or restart the game.
 
-CI, site builds and both desktop bundles use `bootstrap-ba8f7854`. Its Linux
+CI, site builds and both desktop bundles use `bootstrap-06efdfa8`. Its Linux
 runtime grows the Wayland event queue as needed. The release workflow copies
 the launcher, license and notices from the same verified seed archive.
 
