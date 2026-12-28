@@ -5707,9 +5707,38 @@ fn publish_gameplay(
     let tick = srv.server_tick
     let carves_emitted: u32 = int.truncate(list.len(srv.carve_journal) - srv.tick_carve_start)
     srv.stats.carves_recorded = list.len(srv.carve_journal)
+    let last_call = srv.spec.mode == game_rules.MODE_LAST_CALL
+    let ch0_emitted = publish_control_events(mut srv, tick, sim_now_ns, last_call)
+    capture_gameplay_snapshot(mut srv, tick, sim_now_ns, occupied, last_call)
+    HotTickReport(
+        server_tick: tick,
+        active_players: srv.active_players,
+        snapshots_built: 0u32,
+        max_datagram_bytes: 0u64,
+        carves_emitted: carves_emitted,
+        carve_admission_refusals: srv.stats.carve_admission_refusals - carve_refusal_start,
+        ch0_events_emitted: ch0_emitted,
+        explosions_triggered: explosions_triggered,
+        bound_zero_ok: true,
+        movement_ns: 0u64,
+        movement_worker_ns: 0u64,
+        movement_last_shard: None,
+        gameplay_ns: 0u64,
+        snapshots_ns: 0u64,
+        snapshot_worker_ns: 0u64,
+        snapshot_last_shard: None,
+        udp_ns: 0u64,
+    )
+}
+
+fn publish_control_events(
+    mut srv: MatchServer,
+    tick: u32,
+    sim_now_ns: u64,
+    last_call: bool,
+) -> u32 {
     // 6. Enqueue Ch 0 combat/flag events + Conquest ticket/flag progress + scoreboard deltas.
     let mut ch0_emitted: u32 = 0u32
-    let last_call = srv.spec.mode == game_rules.MODE_LAST_CALL
     let mut rang = false
     if srv.rules.events.total_pushed > srv.last_event_total_pushed {
         let delta = srv.rules.events.total_pushed - srv.last_event_total_pushed
@@ -5924,6 +5953,16 @@ fn publish_gameplay(
         ch0_emitted += queue_ch0_to_active_peers(mut srv, named, 3u8)
         break
     }
+    ch0_emitted
+}
+
+fn capture_gameplay_snapshot(
+    mut srv: MatchServer,
+    tick: u32,
+    sim_now_ns: u64,
+    occupied: bool,
+    last_call: bool,
+) {
     // 7. Capture kinematics and quantized entity states for the snapshot encoders.
     let mut has_downed_players = false
     let mut box_owners: Inline[u16, 254] = [0u16; 254]
@@ -6058,109 +6097,7 @@ fn publish_gameplay(
         )
         srv.snapshot.entities[i] = st
     }
-    // Replicate active Box3D vehicles on Ch 2 entity slots `254..261`!
-    for vi in 0u64 .. gameplay.SERVER_MAX_VEHICLES {
-        let eid = gameplay.SERVER_MAX_PLAYERS + vi
-        let eid16: u16 = int.truncate(eid)
-        let si: u32 = int.truncate(vi)
-        if si < srv.battlefield.slot_count && srv.battlefield.slots[si].active {
-            let s = srv.battlefield.slots[si]
-            let pos = vehicles.vehicle_position_m(srv.battlefield, si)
-            let vel = vehicles.vehicle_velocity_mps(srv.battlefield, si)
-            let fwd = vehicles.vehicle_forward(srv.battlefield, si)
-            let q = vehicles.vehicle_transform_phys(srv.battlefield, si).q
-            let mut occ_mask: u8 = 0u8
-            let sc64: u64 = int.widen(s.seat_count)
-            for k in 0u64 .. sc64 {
-                if s.seats[k] != vehicles.NO_OCCUPANT {
-                    occ_mask = occ_mask | (1u8 << int.truncate(k))
-                }
-            }
-            let kind_u8 = gameplay.vehicle_kind_to_u8(s.kind)
-            let hp: u16 = if s.hp > 0i32 {
-                int.narrow(s.hp)
-            } else {
-                0u16
-            }
-            let status = gameplay.pack_vehicle_status(hp, kind_u8, s.team, s.destroyed)
-            let (rot_lo, rot_hi) = gameplay.pack_body_rotation(q, occ_mask)
-            let art_u16: u16 = match s.kind {
-                Tank => gameplay.pack_turret_angles(s.turret_yaw, s.turret_pitch),
-                Heli => gameplay.pack_rotor(s.rotor_angle, s.rotor_rate * srv.rules.dt),
-                Jeep => 0u16,
-            }
-            srv.snapshot.kinematics[
-                eid
-            ] = game_net.EntityKinematics(
-                pos_x: pos.x,
-                pos_y: pos.y,
-                pos_z: pos.z,
-                vel_x: vel.x,
-                vel_y: vel.y,
-                vel_z: vel.z,
-                look_x: fwd.x,
-                look_y: fwd.y,
-                look_z: fwd.z,
-                team: game_rules.TEAM_NONE_U8,
-                squad: game_rules.UNASSIGNED_SQUAD,
-                vehicle_id: eid16,
-                active: true,
-                fired_or_damaged: occ_mask != 0u8 || s.destroyed,
-                vehicle_changed: false,
-            )
-            let vst = game_net.NetEntityState(
-                pos_x_mm: f32_to_mm(pos.x),
-                pos_y_mm: f32_to_mm(pos.y),
-                pos_z_mm: f32_to_mm(pos.z),
-                vel_x_cms: f32_to_cms(vel.x),
-                vel_y_cms: f32_to_cms(vel.y),
-                vel_z_cms: f32_to_cms(vel.z),
-                yaw_pitch: rot_lo,
-                anim_stance_health: status,
-                vehicle_seat: art_u16,
-                event_seq_type: rot_hi,
-            )
-            srv.snapshot.entities[eid] = vst
-            srv.snapshot.entity_limit = order.max(srv.snapshot.entity_limit, eid + 1u64)
-        } else {
-            srv.snapshot.kinematics[eid].active = false
-        }
-    }
-    for ri in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
-        let eid: u64 = gameplay.SERVER_RUBBLE_ENTITY_BASE + (int.widen(ri) : u64)
-        if !srv.battlefield.rubble.live[ri] {
-            srv.snapshot.kinematics[eid].active = false
-            continue
-        }
-        let id = srv.battlefield.rubble.bodies[ri]
-        let xf = physics.body.get_transform(srv.battlefield.world.bodies, id)
-        let vel = vehicles.rubble_velocity_mps(srv.battlefield, ri)
-        let (rot_lo, rot_hi) = gameplay.pack_body_rotation(xf.q, 0u8)
-        let mut kin = game_net.empty_kinematics()
-        kin.active = true
-        kin.pos_x = xf.p.x
-        kin.pos_y = xf.p.y
-        kin.pos_z = xf.p.z
-        kin.vel_x = vel.x
-        kin.vel_y = vel.y
-        kin.vel_z = vel.z
-        kin.fired_or_damaged = true
-        srv.snapshot.kinematics[eid] = kin
-        let state = game_net.NetEntityState(
-            pos_x_mm: f32_to_mm(xf.p.x),
-            pos_y_mm: f32_to_mm(xf.p.y),
-            pos_z_mm: f32_to_mm(xf.p.z),
-            vel_x_cms: f32_to_cms(vel.x),
-            vel_y_cms: f32_to_cms(vel.y),
-            vel_z_cms: f32_to_cms(vel.z),
-            yaw_pitch: rot_lo,
-            anim_stance_health: int.widen(srv.battlefield.rubble.material[ri]),
-            vehicle_seat: srv.battlefield.rubble.generation[ri],
-            event_seq_type: rot_hi,
-        )
-        srv.snapshot.entities[eid] = state
-        srv.snapshot.entity_limit = order.max(srv.snapshot.entity_limit, eid + 1u64)
-    }
+    capture_vehicles_and_rubble(mut srv)
     // Capture the immutable inputs to per-viewer packet building.
     srv.snapshot.now_ns = sim_now_ns
     srv.snapshot.tick = tick
@@ -6359,25 +6296,112 @@ fn publish_gameplay(
         wave_live_suffix(mut srv, mut wave, pid, roster, tick)
         srv.snapshot.waves[pid] = wave
     }
-    HotTickReport(
-        server_tick: tick,
-        active_players: srv.active_players,
-        snapshots_built: 0u32,
-        max_datagram_bytes: 0u64,
-        carves_emitted: carves_emitted,
-        carve_admission_refusals: srv.stats.carve_admission_refusals - carve_refusal_start,
-        ch0_events_emitted: ch0_emitted,
-        explosions_triggered: explosions_triggered,
-        bound_zero_ok: true,
-        movement_ns: 0u64,
-        movement_worker_ns: 0u64,
-        movement_last_shard: None,
-        gameplay_ns: 0u64,
-        snapshots_ns: 0u64,
-        snapshot_worker_ns: 0u64,
-        snapshot_last_shard: None,
-        udp_ns: 0u64,
-    )
+}
+
+fn capture_vehicles_and_rubble(mut srv: MatchServer) {
+    // Replicate active Box3D vehicles on Ch 2 entity slots `254..261`!
+    for vi in 0u64 .. gameplay.SERVER_MAX_VEHICLES {
+        let eid = gameplay.SERVER_MAX_PLAYERS + vi
+        let eid16: u16 = int.truncate(eid)
+        let si: u32 = int.truncate(vi)
+        if si < srv.battlefield.slot_count && srv.battlefield.slots[si].active {
+            let s = srv.battlefield.slots[si]
+            let pos = vehicles.vehicle_position_m(srv.battlefield, si)
+            let vel = vehicles.vehicle_velocity_mps(srv.battlefield, si)
+            let fwd = vehicles.vehicle_forward(srv.battlefield, si)
+            let q = vehicles.vehicle_transform_phys(srv.battlefield, si).q
+            let mut occ_mask: u8 = 0u8
+            let sc64: u64 = int.widen(s.seat_count)
+            for k in 0u64 .. sc64 {
+                if s.seats[k] != vehicles.NO_OCCUPANT {
+                    occ_mask = occ_mask | (1u8 << int.truncate(k))
+                }
+            }
+            let kind_u8 = gameplay.vehicle_kind_to_u8(s.kind)
+            let hp: u16 = if s.hp > 0i32 {
+                int.narrow(s.hp)
+            } else {
+                0u16
+            }
+            let status = gameplay.pack_vehicle_status(hp, kind_u8, s.team, s.destroyed)
+            let (rot_lo, rot_hi) = gameplay.pack_body_rotation(q, occ_mask)
+            let art_u16: u16 = match s.kind {
+                Tank => gameplay.pack_turret_angles(s.turret_yaw, s.turret_pitch),
+                Heli => gameplay.pack_rotor(s.rotor_angle, s.rotor_rate * srv.rules.dt),
+                Jeep => 0u16,
+            }
+            srv.snapshot.kinematics[
+                eid
+            ] = game_net.EntityKinematics(
+                pos_x: pos.x,
+                pos_y: pos.y,
+                pos_z: pos.z,
+                vel_x: vel.x,
+                vel_y: vel.y,
+                vel_z: vel.z,
+                look_x: fwd.x,
+                look_y: fwd.y,
+                look_z: fwd.z,
+                team: game_rules.TEAM_NONE_U8,
+                squad: game_rules.UNASSIGNED_SQUAD,
+                vehicle_id: eid16,
+                active: true,
+                fired_or_damaged: occ_mask != 0u8 || s.destroyed,
+                vehicle_changed: false,
+            )
+            let vst = game_net.NetEntityState(
+                pos_x_mm: f32_to_mm(pos.x),
+                pos_y_mm: f32_to_mm(pos.y),
+                pos_z_mm: f32_to_mm(pos.z),
+                vel_x_cms: f32_to_cms(vel.x),
+                vel_y_cms: f32_to_cms(vel.y),
+                vel_z_cms: f32_to_cms(vel.z),
+                yaw_pitch: rot_lo,
+                anim_stance_health: status,
+                vehicle_seat: art_u16,
+                event_seq_type: rot_hi,
+            )
+            srv.snapshot.entities[eid] = vst
+            srv.snapshot.entity_limit = order.max(srv.snapshot.entity_limit, eid + 1u64)
+        } else {
+            srv.snapshot.kinematics[eid].active = false
+        }
+    }
+    for ri in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
+        let eid: u64 = gameplay.SERVER_RUBBLE_ENTITY_BASE + (int.widen(ri) : u64)
+        if !srv.battlefield.rubble.live[ri] {
+            srv.snapshot.kinematics[eid].active = false
+            continue
+        }
+        let id = srv.battlefield.rubble.bodies[ri]
+        let xf = physics.body.get_transform(srv.battlefield.world.bodies, id)
+        let vel = vehicles.rubble_velocity_mps(srv.battlefield, ri)
+        let (rot_lo, rot_hi) = gameplay.pack_body_rotation(xf.q, 0u8)
+        let mut kin = game_net.empty_kinematics()
+        kin.active = true
+        kin.pos_x = xf.p.x
+        kin.pos_y = xf.p.y
+        kin.pos_z = xf.p.z
+        kin.vel_x = vel.x
+        kin.vel_y = vel.y
+        kin.vel_z = vel.z
+        kin.fired_or_damaged = true
+        srv.snapshot.kinematics[eid] = kin
+        let state = game_net.NetEntityState(
+            pos_x_mm: f32_to_mm(xf.p.x),
+            pos_y_mm: f32_to_mm(xf.p.y),
+            pos_z_mm: f32_to_mm(xf.p.z),
+            vel_x_cms: f32_to_cms(vel.x),
+            vel_y_cms: f32_to_cms(vel.y),
+            vel_z_cms: f32_to_cms(vel.z),
+            yaw_pitch: rot_lo,
+            anim_stance_health: int.widen(srv.battlefield.rubble.material[ri]),
+            vehicle_seat: srv.battlefield.rubble.generation[ri],
+            event_seq_type: rot_hi,
+        )
+        srv.snapshot.entities[eid] = state
+        srv.snapshot.entity_limit = order.max(srv.snapshot.entity_limit, eid + 1u64)
+    }
 }
 
 fn shard_for_slot(srv: MatchServer, slot: u64) -> u64 noalloc {
