@@ -7863,9 +7863,11 @@ fn law_server_landing_damage_follows_the_drop_height(
 // holds over for the drop, 1/2 x 0.35 x 9.81 x (d / 140)^2 = 0.32, 0.56 and 0.88 m. Aimed at
 // where the jeep stands at the trigger pull, it has driven 12 x d / 140 = 5.1, 6.9 and 8.6 m on
 // by the time the round arrives, past its 2 m half-length, and no round hits. Fired at a spot
-// that far ahead of it, the rounds meet it; the 0.5 degree aimed spread (up to 0.87 m at 100 m
-// against the hull's 0.45 m half-height) may cost one of four. A round strikes the jeep's near
-// face (0.95 m short of its centre) (d - 0.95) / 140 s after the pull, to a tick.
+// that far ahead of it, the rounds meet it within the 0.5 degree aimed spread (up to 0.87 m at
+// 100 m against the hull's 0.45 m half-height: expected 15.7, 13.6 and 11.7 of 16 at 60, 80 and
+// 100 m). Floors of 12, 7 and 5 per range and 30 of 48 combined sit over 4 sigma below expected.
+// A round strikes the jeep's near face (0.95 m short of its centre) (d - 0.95) / 140 s after the
+// pull, to a tick.
 @test
 fn law_rpg_round_meets_a_crossing_jeep_only_when_led(
     clk: Clock,
@@ -7898,16 +7900,18 @@ fn observe_rpg_crossing_jeep(mut srv: MatchServer, out: Stdout) -> Result[(), St
     place_admitted_player(mut srv, gunman, gun_team, game_rules.CLASS_ENGINEER, None)
     srv.peers[gunman].active = true
     let hz = srv.tick_hz
-    let mut line = "rpg hits on a 12 m/s jeep, at its position | led, of 4 (flight ticks):"
+    let trials = 16u32
+    let mut line = "rpg hits on a 12 m/s jeep, at its position | led, of 16 (flight ticks):"
     let mut ok = true
     let mut on_time = true
-    for range_m in [60.0f32, 80.0f32, 100.0f32] {
+    let mut total_led_hits = 0u64
+    for (range_m, floor) in [(60.0f32, 12u64), (80.0f32, 7u64), (100.0f32, 5u64)] {
         let mut at_hits = 0u64
         let mut led_hits = 0u64
         let expect: f32 = (range_m - 0.95f32) / 140.0f32 * float.from_int(hz)
         string.push(mut line, " ")
-        for trial in 0u32 .. 4u32 {
-            let fire_k = hz + 7u32 * trial
+        for trial in 0u32 .. trials {
+            let fire_k = hz / 2u32 + 5u32 * (trial % 6u32)
             if let Some(_) = rpg_at_crossing_jeep(mut srv, jeep, range_m, false, fire_k)? {
                 at_hits += 1u64
             }
@@ -7919,11 +7923,13 @@ fn observe_rpg_crossing_jeep(mut srv: MatchServer, out: Stdout) -> Result[(), St
                 on_time = on_time && float.le(float.abs(float.from_int(ticks) - expect), 1.0f32)
             }
         }
+        total_led_hits += led_hits
         string.push(mut line, "\(at_hits)")
         string.push(mut line, "|")
         string.push(mut line, "\(led_hits)")
-        ok = ok && at_hits == 0u64 && led_hits >= 3u64
+        ok = ok && at_hits == 0u64 && led_hits >= floor
     }
+    ok = ok && total_led_hits >= 30u64
     string.push(mut line, "\n")
     let _ = stdout.write(out, line)
     require(ok, "an RPG round must miss a crossing jeep aimed where it stood and hit it led")?
@@ -7955,6 +7961,7 @@ fn rpg_at_crossing_jeep(
     let ground = 40.0f32
     let eye_y = ground + gameplay.PLAYER_EYE_HEIGHT_M
     let body = srv.battlefield.slots[jeep].body
+    let shots_before = srv.rules.total_shots_fired
     srv.rules.weapons.gadget_mag[gunman] = 1u16
     srv.rules.weapons.fire_cooldown_ticks[gunman] = 0u16
     srv.rules.weapons.reload_ticks_remaining[gunman] = 0u16
@@ -7991,13 +7998,24 @@ fn rpg_at_crossing_jeep(
         if k == fire_k {
             cmd.buttons |= gameplay.BTN_FIRE_PRESS
         }
-        let (packet, aim) = bot_input_packet(srv, gunman, cmd, 0u32)
+        let ack = match pending_shot_receipt(srv.shot_receipts[gunman]) {
+            Some(receipt) => receipt.launch.identity.shot_sequence,
+            None => 0u32,
+        }
+        let (packet, aim) = bot_input_packet(srv, gunman, cmd, ack)
         require(deliver_input(mut srv, gunman, packet, aim), "the gunman's command was refused")?
         law_sim_tick(mut srv)
         if hit_k == 0u32 && srv.battlefield.slots[jeep].hp < 60000i32 {
             hit_k = k
         }
+        if k > fire_k && (hit_k != 0u32 || srv.rounds.live_count == 0u32) {
+            break
+        }
     }
+    require(
+        srv.rules.total_shots_fired == shots_before + 1u64,
+        "the gunman's RPG round did not fire",
+    )?
     if hit_k == 0u32 {
         return Ok(None)
     }
@@ -13407,6 +13425,19 @@ fn law_server_bullet_and_vault_shatter_connected_glass_panes() -> Result[(), Str
             && server_count_glass(replica, 37i32, 10i32, 65i32, 40i32, 13i32, 66i32) == 0u32,
         "shot window shatter must replicate the whole 3x3 pane via one Ch 1 box carve",
     )?
+    seq = srv.server_tick
+    let mut drain_ticks: u32 = 0u32
+    while srv.bullets.live_count > 0u32 && drain_ticks < 180u32 {
+        seq += 1u32
+        let mut drain = game_net.empty_input_cmd(seq)
+        drain.yaw_q16 = south_yaw
+        let (db, da) = bot_input_packet(srv, 0u64, drain, seq)
+        require(deliver_input(mut srv, 0u64, db, da), "bullet drain input refused")?
+        let rep = step_core_tick_plain(mut srv, 0u64)
+        require(rep.bound_zero_ok, "bullet drain tick allocated")?
+        drain_ticks += 1u32
+    }
+    require(srv.bullets.live_count == 0u32, "rifle shot from window A must retire before vaulting")?
     // (b) Move soldier right outside intact window B (z = 31.55 m, 0.45 m from outer sill z = 32.0).
     //     First stand still for 4 ticks: window B must stay intact.
     place_test_soldier(mut srv, 0u64, math3d.vec3.new(22.25f32, 4.0f32, 31.55f32), south_yaw)
