@@ -70,13 +70,34 @@ tick, in sections (`rules`, `soldiers`, `weapons`, `squads`, `bots`, `vehicles`,
 `terrain` and `replicated`; `state` and `packets` for `bench-254`). Timed runs digest only their
 last tick, after the timing ends, and must land on the same state.
 
-The `bench-254` reference in `perf/reference/` still comes from `186ad3e` with the driver and
-digest added, built by LLVM compiler `19b2b163`. The two Conquest server references include
+The `bench-254` reference covers Physics `80fee258` and Netcode `884ece28`.
+On x86-64 Linux, Hirsel `156903db9d` in release mode reproduced both previous
+columns for all 600 ticks at Ramshoot `0ff216f1`. Both columns change at tick 1
+with the new pins. The world hash now includes body contact revisions, retained
+pairs and resting supports. Capsule contact with crate faces also changed
+(see [the decoded comparison](determinism/README.md)). The packet hash covers
+length-prefixed plaintext in viewer order, including the new snapshot framing and
+Ramshoot’s change mask for each projected entity.
+
+One and eight shards produced identical state and packet words on every tick.
+Both runs built 152,400 packets, peaked at 1,200 bytes and reported zero allocation
+refusals. Shots went from 26,473 to 26,421, hits from 2,802 to 2,822 and carves
+from 355 to 359. Mean entities per packet went from 79 to 74.
+
+The two Conquest server references include
 the medic fix in `18112f1` and the traversal change in `14541d8`. Carried momentum and the new
 climb path first change `soldiers` and `replicated` at tick 917 for 64 bots (slot 208 mantles)
 and tick 916 for 253 bots (slot 235 vaults). Restoring the previous traversal reproduced
 both prior tables exactly. One and eight shards agreed on all nine words for all 2,400 ticks
 with the new movement. Last Call drag is inactive in Conquest.
+
+The live server tables still need investigation. At `0ff216f1` both runs already
+differed from the recorded `soldiers`, `bots`, `terrain` and `replicated` words on
+tick 1. Compared with that build, the new pins first change `vehicles` on tick 1
+(the battlefield digest includes the physics world hash) and `bots` on tick 43.
+One and eight shards agreed on all nine words for all 2,400 ticks in each new
+run. The older discrepancies remain unexplained, so both server tables are
+unchanged.
 
 The current source and compiler must reproduce each reference exactly. These matches leave
 human input, connections and rewind, fog of war, the live server's snapshots and voice untested.
