@@ -69,6 +69,8 @@ latest GitHub release.
 that touches `site/`, the brand assets, the two site packages or the site deploy
 files, using the `FLY_SITE_API_TOKEN` deploy token scoped to the site app, then
 checks that `ramshoot.hirsel.ai` serves the new `index.html` and `/install.sh`.
+Use `[skip site]` in the pushed commit message to update the toolchain without
+deploying. Manual dispatch still deploys the site.
 
 Run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh` to install or update.
 On a managed install with `UPDATE_PROTOCOL` set to `1` beside `VERSION`, both
@@ -113,33 +115,20 @@ button briefly animates when a new release is available. Opening it reuses a
 check in progress or an offer less than 15 minutes old. Only a player action
 can start a download or restart the game.
 
-Build the standalone members with the shared Hirsel kit and the pinned lock.
-The approval digest is tied to the manifest and target.
+CI, site builds and both desktop bundles use `bootstrap-bc88102a`. Its Linux
+runtime grows the Wayland event queue as needed. The release workflow copies
+the launcher, license and notices from the same verified seed archive.
 
-Linux release builds add one deterministic runtime preparation step after the
-`bootstrap-e53f1099` seed is installed. `deploy/prepare-wayland-hirsel.sh`
-applies `deploy/wayland-e53f109959.patch` to the public Hirsel revision
-`e53f109959f56bf63b107b903ac2c7a58beebdcf`, rebuilds only the direct shell,
-and stages the patched launcher and `toolchain/tasks-shell` under the runner's
-temporary directory. The seed archive is pinned to
-`923385bab5cdf76405d241393de6a2aa6586e42a5abf4c587daec54620f95083`, the
-patch to `19654f3389f2582bdabfc4638feb1873facfb3e4f4a04425030b8a8eff5c510e`,
-and the resulting `tasks-shell` to
-`2b79b916dfe51d6ed61dff65b18cfd8dc0d47879cb81f264e7d7e0daf8aac578`.
-This raises the Wayland event queue past 64 records without adding a binary to
-the repository. The helper also accepts `HIRSEL_WAYLAND_SEED_ROOT` for the
-already-unpacked setup action root, which is how the GitHub workflow avoids a
-second seed download.
+Build the standalone launchers with that seed and the committed lock.
+Use `hirsel build --plan` to inspect the declared grants.
 
 ```sh
 cd deploy/launcher
 hirsel fetch . --locked
 hirsel build linux --release --grant Exec=host --target x86_64-unknown-linux-gnu --frozen \
-  -o /tmp/ramshoot-client \
-  --approve sha256:06c4bf125a3ef302b63a8793c1b993d8e5662763d3b5c5e2f4706ead46718a58
+  -o /tmp/ramshoot-client
 hirsel build mac --release --grant Exec=host --target aarch64-apple-darwin --frozen \
-  -o /tmp/Ramshoot \
-  --approve sha256:01316f6e808c3ae3fd97f611b7cc424b8136d056de397b679ade4dae91f011a5
+  -o /tmp/Ramshoot
 ```
 
 The package grants the launcher a writable installed view one directory above
