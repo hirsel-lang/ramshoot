@@ -1,0 +1,139 @@
+const PI_F64: f64 = 3.141592653589793
+
+const TWO_PI_F64: f64 = 6.283185307179586
+
+pub fn yaw_q16_to_rad(yaw_q16: u16) -> f32 noalloc {
+    let y: f64 = float.from_int(yaw_q16)
+    float.narrow((y / 65536.0) * TWO_PI_F64)
+}
+
+pub fn pitch_q16_to_rad(pitch_q16: i16) -> f32 noalloc {
+    let p: f64 = float.from_int(pitch_q16)
+    float.narrow((p / 32768.0) * (PI_F64 * 0.5))
+}
+
+pub fn rad_to_yaw_q16(rad: f32) -> u16 noalloc {
+    let r = float.widen(rad)
+    if float.is_nan(r) || float.is_infinite(r) {
+        return 0u16
+    }
+    let norm = r - float.floor(r / TWO_PI_F64) * TWO_PI_F64
+    let res: Result[u64, FloatError] = float.to_int(float.round((norm / TWO_PI_F64) * 65536.0))
+    match res {
+        Ok(v) => int.truncate(v & 65535u64),
+        Error(_) => 0u16
+    }
+}
+
+pub fn rad_to_pitch_q16(rad: f32) -> i16 noalloc {
+    let r = float.widen(rad)
+    if float.is_nan(r) {
+        return 0i16
+    }
+    let scaled = float.round((r / (PI_F64 * 0.5)) * 32768.0)
+    let res: Result[i16, FloatError] = float.to_int(float.clamp(scaled, -32768.0, 32767.0))
+    match res {
+        Ok(v) => v,
+        Error(_) => 0i16
+    }
+}
+
+fn f32_from_i32_mm(v: i32) -> f32 noalloc {
+    let f: f32 = float.from_int(v)
+    f * 0.001f32
+}
+
+fn f32_from_i16_cms(v: i16) -> f32 noalloc {
+    let f: f32 = float.from_int(v)
+    f * 0.01f32
+}
+
+pub type RemotePoseSample: send + cross {
+    pos_x: f32,
+    pos_y: f32,
+    pos_z: f32,
+    vel_x: f32,
+    vel_y: f32,
+    vel_z: f32,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    anim_stance_health: u16,
+    vehicle_seat: u16,
+    event_seq_type: u16,
+    lower_tick: u32,
+    upper_tick: u32,
+    alpha: f32,
+    base_tick: u32,
+    interp_frac: u8
+}
+
+fn lerp_remote(a: f32, b: f32, alpha: f32) -> f32 noalloc {
+    a + (b - a) * alpha
+}
+
+fn lerp_remote_yaw(lo: u16, hi: u16, alpha: f64) -> f32 noalloc {
+    // q16 yaw is a circular turn. Use a signed modular delta so half-turn ties are exact.
+    let delta: i16 = int.truncate(int.wrapping_sub(hi, lo))
+    let lo_f: f64 = float.from_int(lo)
+    let delta_f: f64 = float.from_int(delta)
+    let q16 = lo_f + delta_f * alpha
+    let yaw = q16 - float.floor(q16 / 65536.0) * 65536.0
+    float.narrow(yaw / 65536.0 * TWO_PI_F64)
+}
+
+/// Sample all fields from one server-tick bracket when the delayed render clock falls within
+/// `[oldest_tick - max_before_ticks, head_tick + max_after_ticks]`. Pass `Some(0.0)` on either
+/// side to refuse holding past that endpoint, or `None` to hold that side without limit.
+/// Returns `None` if the buffer is empty, a bound is negative or NaN, or the delayed render
+/// clock lies outside the allowed window.
+pub fn sample_remote_pose_bounded(
+    buf: netcode.predict.RemoteInterpBuffer[NetEntityState],
+    server_est_tick: f64,
+    max_before_ticks: Option[f64],
+    max_after_ticks: Option[f64],
+) -> Option[RemotePoseSample] noalloc {
+
+    let Some(
+        bracket,
+    ) = netcode.predict.sample_remote_bounded(
+        buf,
+        server_est_tick,
+        max_before_ticks,
+        max_after_ticks,
+    ) else {
+        return None
+    }
+    let s0 = bracket.lower
+    let s1 = bracket.upper
+    let a = bracket.alpha
+    let (yaw0, pitch0) = unpack_yaw_pitch(s0.yaw_pitch)
+    let (yaw1, pitch1) = unpack_yaw_pitch(s1.yaw_pitch)
+    Some(RemotePoseSample(
+        pos_x: lerp_remote(f32_from_i32_mm(s0.pos_x_mm), f32_from_i32_mm(s1.pos_x_mm), a),
+        pos_y: lerp_remote(f32_from_i32_mm(s0.pos_y_mm), f32_from_i32_mm(s1.pos_y_mm), a),
+        pos_z: lerp_remote(f32_from_i32_mm(s0.pos_z_mm), f32_from_i32_mm(s1.pos_z_mm), a),
+        vel_x: lerp_remote(f32_from_i16_cms(s0.vel_x_cms), f32_from_i16_cms(s1.vel_x_cms), a),
+        vel_y: lerp_remote(f32_from_i16_cms(s0.vel_y_cms), f32_from_i16_cms(s1.vel_y_cms), a),
+        vel_z: lerp_remote(f32_from_i16_cms(s0.vel_z_cms), f32_from_i16_cms(s1.vel_z_cms), a),
+        yaw_rad: lerp_remote_yaw(yaw0, yaw1, float.widen(a)),
+        pitch_rad: lerp_remote(pitch_q16_to_rad(pitch0), pitch_q16_to_rad(pitch1), a),
+        anim_stance_health: s0.anim_stance_health,
+        vehicle_seat: s0.vehicle_seat,
+        event_seq_type: s0.event_seq_type,
+        lower_tick: bracket.lower_tick,
+        upper_tick: bracket.upper_tick,
+        alpha: a,
+        base_tick: bracket.base_tick,
+        interp_frac: bracket.interp_frac,
+    ))
+}
+
+/// Sample all fields from one server-tick bracket. A finite server time can use wrapped u32
+/// ticks or a continuous estimate near the latest sample. Before or after the retained range
+/// the pose holds the nearest endpoint while the reported time still follows the render clock.
+pub fn sample_remote_pose(
+    buf: netcode.predict.RemoteInterpBuffer[NetEntityState],
+    server_est_tick: f64,
+) -> Option[RemotePoseSample] noalloc {
+    sample_remote_pose_bounded(buf, server_est_tick, None, None)
+}

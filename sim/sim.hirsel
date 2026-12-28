@@ -34,9 +34,9 @@ pub type PlayerRow: cross {
 pub type SnapshotFrame: shareable + cross {
     tick: u32,
     now_ns: u64,
-    kinematics: List[netcode.priority.EntityKinematics],
-    states: List[netcode.types.NetEntityState],
-    own_states: List[netcode.types.OwnPlayerState],
+    kinematics: List[game_net.EntityKinematics],
+    states: List[game_net.NetEntityState],
+    own_states: List[game_net.OwnPlayerState],
 }
 
 // Cross-unit dynamic crate snapshot (the 16 Box3D crates read by `step_character_shard`).
@@ -164,10 +164,14 @@ pub type MatchState {
     pose_scratch: physics.ballistics.PoseFrame,
     hit_heads: List[u16],
     hit_next: List[u16],
-    net: netcode.transport.NetServer,
-    kinematics: List[netcode.priority.EntityKinematics],
-    own_states: List[netcode.types.OwnPlayerState],
-    vis_empty: List[u64],
+    net: netcode.transport.NetServer[
+        game_net.InputCmd,
+        game_net.OwnPlayerState,
+        game_net.NetEntityState,
+    ],
+    kinematics: List[game_net.EntityKinematics],
+    own_states: List[game_net.OwnPlayerState],
+    states: List[game_net.NetEntityState],
     total_shots: u64,
     total_hits: u64,
     total_carves: u64,
@@ -195,10 +199,8 @@ pub fn default_net_config(tick_hz: u32) -> netcode.types.NetConfig {
         burst_cap_bytes: MTU_BYTES * 2u64,
         ch0_budget_bytes: 192u64,
         ch1_budget_bytes: 256u64,
-        duel_set_max: DUEL_SET_SIZE,
+        focus_set_max: DUEL_SET_SIZE,
         max_rewind_ms: 180u64,
-        fow_hz: 30u32,
-        fow_persist_ms: 200u64,
         max_age_ticks: MAX_ENTITY_AGE_TICKS,
         ch1_queue_capacity: 16u64,
         control_ring_capacity: 16u64,
@@ -421,11 +423,11 @@ fn player_kinematics(
     players: Columns[PlayerRow],
     chars: Columns[physics.character.Character],
     i: u64,
-) -> netcode.priority.EntityKinematics {
+) -> game_net.EntityKinematics {
     let (sy, cy) = std.float.sin_cos_f32(players.yaw[i])
     let p = chars.position[i]
     let v = chars.velocity[i]
-    netcode.priority.EntityKinematics(
+    game_net.EntityKinematics(
         pos_x: p.x,
         pos_y: p.y,
         pos_z: p.z,
@@ -448,8 +450,8 @@ fn player_entity_state(
     players: Columns[PlayerRow],
     chars: Columns[physics.character.Character],
     i: u64,
-) -> netcode.types.NetEntityState {
-    let yaw_q16 = netcode.predict.rad_to_yaw_q16(players.yaw[i])
+) -> game_net.NetEntityState {
+    let yaw_q16 = game_net.rad_to_yaw_q16(players.yaw[i])
     let pitch_q16 = rad_to_pitch_q16(players.pitch[i])
     let stance_u16: u16 = int.widen(stance_code(chars.stance[i]))
     let stance_bits: u16 = stance_u16 << 8u16
@@ -461,14 +463,14 @@ fn player_entity_state(
     let hp_bits: u16 = players.health[i] & 0x00ffu16
     let p = chars.position[i]
     let v = chars.velocity[i]
-    netcode.types.NetEntityState(
+    game_net.NetEntityState(
         pos_x_mm: f32_to_i32_mm(p.x),
         pos_y_mm: f32_to_i32_mm(p.y),
         pos_z_mm: f32_to_i32_mm(p.z),
         vel_x_cms: f32_to_i16_cms(v.x),
         vel_y_cms: f32_to_i16_cms(v.y),
         vel_z_cms: f32_to_i16_cms(v.z),
-        yaw_pitch: netcode.types.pack_yaw_pitch(yaw_q16, pitch_q16),
+        yaw_pitch: game_net.pack_yaw_pitch(yaw_q16, pitch_q16),
         anim_stance_health: alive_bit | stance_bits | hp_bits,
         vehicle_seat: 0u16,
         event_seq_type: 0u16,
@@ -480,10 +482,10 @@ fn player_own_state(
     chars: Columns[physics.character.Character],
     tick: u32,
     i: u64,
-) -> netcode.types.OwnPlayerState {
+) -> game_net.OwnPlayerState {
     let p = chars.position[i]
     let v = chars.velocity[i]
-    netcode.types.OwnPlayerState(
+    game_net.OwnPlayerState(
         ack_input_tick: tick,
         pos_x_mm: f32_to_i32_mm(p.x),
         pos_y_mm: f32_to_i32_mm(p.y),
@@ -509,6 +511,12 @@ fn player_own_state(
 }
 
 pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
+    new_match_for_viewers(seed, tick_hz, MAX_PLAYERS)
+}
+
+// All 254 players participate in simulation. Only viewers encoded in this unit
+// need a peer, scheduler slots and a ring of sent projections.
+pub fn new_match_for_viewers(seed: u64, tick_hz: u32, viewers: u64) -> MatchState {
     let hz = if tick_hz == 0u32 {
         60u32
     } else {
@@ -577,10 +585,16 @@ pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
     let mut hit_next: List[u16] = list.with_capacity(MAX_PLAYERS)
     list.fill(mut hit_next, MAX_PLAYERS, HIT_NONE)
     let cfg = default_net_config(hz)
-    let full_slice = netcode.types.ViewerSlice(start: 0u64, end: MAX_PLAYERS)
+    let slice = netcode.types.ViewerSlice(start: 0u64, end: viewers)
     let mut net_srv = result
-        .unwrap(netcode.transport.new_net_server(cfg, full_slice, 0x52414d53u64, 0x484f4f54u64))
-    for i in 0u64 .. MAX_PLAYERS {
+        .unwrap(netcode.transport.new_net_server(
+        cfg,
+        slice,
+        0x52414d53u64,
+        0x484f4f54u64,
+        game_net.codec(),
+    ))
+    for i in 0u64 .. viewers {
         let cid: u16 = int.truncate(i)
         netcode.transport.activate_peer(
             mut net_srv,
@@ -589,11 +603,12 @@ pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
             Addr(ip: net.LOCALHOST_V4, port: int.truncate(40000u64 + i)),
         )
     }
-    let mut kinematics: List[netcode.priority.EntityKinematics] = list.with_capacity(MAX_PLAYERS)
-    list.fill(mut kinematics, MAX_PLAYERS, netcode.priority.empty_kinematics())
-    let mut own_states: List[netcode.types.OwnPlayerState] = list.with_capacity(MAX_PLAYERS)
-    list.fill(mut own_states, MAX_PLAYERS, netcode.types.empty_own_player_state())
-    let vis_empty: List[u64] = list.with_capacity(0u64)
+    let mut kinematics: List[game_net.EntityKinematics] = list.with_capacity(MAX_PLAYERS)
+    list.fill(mut kinematics, MAX_PLAYERS, game_net.empty_kinematics())
+    let mut own_states: List[game_net.OwnPlayerState] = list.with_capacity(MAX_PLAYERS)
+    list.fill(mut own_states, MAX_PLAYERS, game_net.empty_own_player_state())
+    let mut states: List[game_net.NetEntityState] = list.with_capacity(MAX_PLAYERS)
+    list.fill(mut states, MAX_PLAYERS, game_net.empty_entity_state())
     let pending_carves: List[voxel.VoxelCarveCmd] = list.with_capacity(MAX_PENDING_CARVES)
     let last_tick_carves: List[voxel.VoxelCarveCmd] = list.with_capacity(MAX_PENDING_CARVES + 1u64)
     MatchState(
@@ -620,7 +635,7 @@ pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
         net: take net_srv,
         kinematics: take kinematics,
         own_states: take own_states,
-        vis_empty: take vis_empty,
+        states: take states,
         total_shots: 0u64,
         total_hits: 0u64,
         total_carves: 0u64,
@@ -784,11 +799,12 @@ pub fn capture_char_tick_frame(m: MatchState) -> CharTickFrame {
     let mut crates: Inline[CrateSync, 16] = [empty_crate_sync(); 16]
     let nb: u64 = int.widen(m.phys.bodies.count)
     for bi in 0u64 .. order.min(nb, 16u64) {
-        let xf = m.phys.bodies.sims.transform[bi]
-        let c = m.phys.bodies.sims.center[bi]
-        let bb = m.phys.bodies.metas.aabb[bi]
-        let lv = m.phys.bodies.states.linear_velocity[bi]
-        let av = m.phys.bodies.states.angular_velocity[bi]
+        let idx: u32 = int.narrow(bi)
+        let xf = physics.body.body_transform(m.phys.bodies, idx)
+        let c = physics.body.body_center(m.phys.bodies, idx)
+        let bb = physics.body.body_aabb(m.phys.bodies, idx)
+        let lv = physics.body.linear_velocity(m.phys.bodies.states, idx)
+        let av = physics.body.angular_velocity(m.phys.bodies.states, idx)
         crates[
             bi
         ] = CrateSync(
@@ -858,21 +874,28 @@ pub fn run_char_shard_step(
     let nb: u64 = int.widen(w.phys.bodies.count)
     for bi in 0u64 .. order.min(nb, 16u64) {
         let cs = frame.crates[bi]
-        w.phys.bodies.metas.aabb[
-            bi
-        ] = math3d.Aabb(
-            min: math3d.vec3.new(cs.min_x, cs.min_y, cs.min_z),
-            max: math3d.vec3.new(cs.max_x, cs.max_y, cs.max_z),
+        let idx: u32 = int.narrow(bi)
+        physics.body.set_body_aabb(
+            mut w.phys.bodies,
+            idx,
+            math3d.Aabb(
+                min: math3d.vec3.new(cs.min_x, cs.min_y, cs.min_z),
+                max: math3d.vec3.new(cs.max_x, cs.max_y, cs.max_z),
+            ),
         )
-        w.phys.bodies.sims.transform[
-            bi
-        ] = physics.math.Transform(
-            p: math3d.vec3.new(cs.px, cs.py, cs.pz),
-            q: math3d.Quat(x: cs.qx, y: cs.qy, z: cs.qz, w: cs.qw),
+        // Mirror the solved pose exactly, without normalizing its quaternion a second time.
+        w.phys.bodies.turned[bi] = [cs.qx, cs.qy, cs.qz, cs.qw, cs.cx, cs.cy, cs.cz, 0.0f32]
+        w.phys.bodies.positions[bi] = [cs.px, cs.py, cs.pz, 0.0f32]
+        physics.body.set_linear_velocity(
+            mut w.phys.bodies.states,
+            idx,
+            math3d.vec3.new(cs.vx, cs.vy, cs.vz),
         )
-        w.phys.bodies.sims.center[bi] = math3d.vec3.new(cs.cx, cs.cy, cs.cz)
-        w.phys.bodies.states.linear_velocity[bi] = math3d.vec3.new(cs.vx, cs.vy, cs.vz)
-        w.phys.bodies.states.angular_velocity[bi] = math3d.vec3.new(cs.wx, cs.wy, cs.wz)
+        physics.body.set_angular_velocity(
+            mut w.phys.bodies.states,
+            idx,
+            math3d.vec3.new(cs.wx, cs.wy, cs.wz),
+        )
     }
     let first64: u64 = int.widen(w.first)
     let end64: u64 = int.widen(w.end)
@@ -1061,21 +1084,15 @@ pub fn step_tick(mut m: MatchState, bot_ai: bool) {
     step_tick_finish(mut m)
 }
 
-// Populate `m.net.world_ring`, `m.kinematics`, and `m.own_states` for `m.tick` with zero heap
+// Populate `m.states`, `m.kinematics`, and `m.own_states` for `m.tick` with zero heap
 // allocations (`bound bytes 0`).
 pub fn sync_net_world(mut m: MatchState) {
     let tick = m.tick
     m.net.server_tick = tick
-    netcode.baseline.begin_world_tick(mut m.net.world_ring, tick)
     for i in 0u64 .. MAX_PLAYERS {
         m.kinematics[i] = player_kinematics(m.players, m.phys.characters, i)
         m.own_states[i] = player_own_state(m.players, m.phys.characters, tick, i)
-        netcode.baseline.set_world_entity(
-            mut m.net.world_ring,
-            tick,
-            int.truncate(i),
-            player_entity_state(m.players, m.phys.characters, i),
-        )
+        m.states[i] = player_entity_state(m.players, m.phys.characters, i)
     }
 }
 
@@ -1083,9 +1100,9 @@ pub fn capture_snapshot_frame(m: MatchState) -> SnapshotFrame {
     let tick = m.tick
     let tick64: u64 = int.widen(tick)
     let now_ns = tick64 * m.tick_dt_ns
-    let mut kinematics: List[netcode.priority.EntityKinematics] = list.with_capacity(MAX_PLAYERS)
-    let mut states: List[netcode.types.NetEntityState] = list.with_capacity(MAX_PLAYERS)
-    let mut own_states: List[netcode.types.OwnPlayerState] = list.with_capacity(MAX_PLAYERS)
+    let mut kinematics: List[game_net.EntityKinematics] = list.with_capacity(MAX_PLAYERS)
+    let mut states: List[game_net.NetEntityState] = list.with_capacity(MAX_PLAYERS)
+    let mut own_states: List[game_net.OwnPlayerState] = list.with_capacity(MAX_PLAYERS)
     for i in 0u64 .. MAX_PLAYERS {
         list.push(mut kinematics, player_kinematics(m.players, m.phys.characters, i))
         list.push(mut states, player_entity_state(m.players, m.phys.characters, i))
@@ -1098,21 +1115,6 @@ pub fn capture_snapshot_frame(m: MatchState) -> SnapshotFrame {
         states: take states,
         own_states: take own_states,
     )
-}
-
-// Copy a zero-copy `Shared[SnapshotFrame]`'s world entity states into a shard encoder's
-// `netcode.transport.NetServer` world ring strictly inside `bound bytes 0`.
-pub fn ingest_snapshot_frame(mut srv: netcode.transport.NetServer, frame: SnapshotFrame) {
-    srv.server_tick = frame.tick
-    netcode.baseline.begin_world_tick(mut srv.world_ring, frame.tick)
-    for i in 0u64 .. MAX_PLAYERS {
-        netcode.baseline.set_world_entity(
-            mut srv.world_ring,
-            frame.tick,
-            int.truncate(i),
-            frame.states[i],
-        )
-    }
 }
 
 fn max_viewer_age(sched: netcode.priority.PriorityScheduler, viewer: u64, tick: u32) -> u32 {
@@ -1135,27 +1137,33 @@ fn max_viewer_age(sched: netcode.priority.PriorityScheduler, viewer: u64, tick: 
 
 // Advance server per-entity baselines when a viewer ACKs a previously sent snapshot sequence
 // (strictly zero-alloc, `bound bytes 0`).
-pub fn ack_viewer_packet(mut srv: netcode.transport.NetServer, viewer: u64, ack_seq: u32) -> u64 {
+pub fn ack_viewer_packet(
+    mut srv: netcode.transport.NetServer[
+        game_net.InputCmd,
+        game_net.OwnPlayerState,
+        game_net.NetEntityState,
+    ],
+    viewer: u64,
+    ack_seq: u32,
+) -> u64 {
     let cid: u16 = int.truncate(viewer)
-    netcode.baseline.on_packet_acked(
-        mut srv.baselines,
-        srv.world_ring,
-        cid,
-        srv.server_tick,
-        ack_seq,
-    )
+    netcode.baseline.on_packet_acked(mut srv.baselines, cid, srv.server_tick, ack_seq)
 }
 
 // Encode one viewer snapshot through `hirsel.ai/netcode`'s single-pass `NetServer` (P3 duel set +
 // priority accumulator + hard `max_age_ticks` bound + per-entity baselines + bitpack wire codec).
 // Strictly zero-alloc (`bound bytes 0`); plaintext payload lands in `srv.scratch.plain`.
 pub fn pack_viewer_snapshot_net(
-    mut srv: netcode.transport.NetServer,
+    mut srv: netcode.transport.NetServer[
+        game_net.InputCmd,
+        game_net.OwnPlayerState,
+        game_net.NetEntityState,
+    ],
     viewer: u64,
     now_ns: u64,
-    own_state: netcode.types.OwnPlayerState,
-    kinematics: List[netcode.priority.EntityKinematics],
-    vis_empty: List[u64],
+    own_state: game_net.OwnPlayerState,
+    kinematics: List[game_net.EntityKinematics],
+    states: List[game_net.NetEntityState],
 ) -> PackStats {
     let tick = srv.server_tick
     let max_age = max_viewer_age(srv.scheduler, viewer, tick)
@@ -1175,17 +1183,25 @@ pub fn pack_viewer_snapshot_net(
         mut srv,
         cid,
         now_ns,
-        own_state,
-        kinematics,
-        vis_empty,
-        false,
-        MAX_PLAYERS,
+        netcode.generic.owner_state(own_state.ack_input_tick, own_state),
+        scoped fn(
+            recipient: u16,
+            entity: u16,
+        ) -> Option[netcode.generic.Projection[game_net.NetEntityState]] {
+            if recipient == entity {
+                return None
+            }
+            let source = kinematics[int.widen(recipient)]
+            let e: u64 = int.widen(entity)
+            let target = kinematics[e]
+            game_net.project(source, target, states[e], source.team == target.team, true, true)
+        },
     ) {
         Ok((seq, plain_len, chosen_count)) => {
             let wire_bytes: u32 = int.narrow(
                 netcode.types.OUTER_HEADER_BYTES + plain_len + netcode.types.AEAD_TAG_BYTES,
             )
-            let duel_cnt: u64 = int.widen(srv.scheduler.duel_counts[local])
+            let duel_cnt: u64 = int.widen(srv.scheduler.focus_counts[local])
             let duel_packed: u64 = order.min(duel_cnt, chosen_count)
             let accum_packed: u64 = chosen_count - duel_packed
             PackStats(
@@ -1211,10 +1227,13 @@ pub fn pack_viewer_snapshot_net(
 }
 
 pub fn pack_viewer_snapshot_from_frame(
-    mut srv: netcode.transport.NetServer,
+    mut srv: netcode.transport.NetServer[
+        game_net.InputCmd,
+        game_net.OwnPlayerState,
+        game_net.NetEntityState,
+    ],
     frame: SnapshotFrame,
     viewer: u64,
-    vis_empty: List[u64],
 ) -> PackStats {
     pack_viewer_snapshot_net(
         mut srv,
@@ -1222,7 +1241,7 @@ pub fn pack_viewer_snapshot_from_frame(
         frame.now_ns,
         frame.own_states[viewer],
         frame.kinematics,
-        vis_empty,
+        frame.states,
     )
 }
 
@@ -1235,7 +1254,7 @@ pub fn pack_viewer_snapshot_direct(mut m: MatchState, viewer: u64) -> PackStats 
         now_ns,
         m.own_states[viewer],
         m.kinematics,
-        m.vis_empty,
+        m.states,
     )
 }
 

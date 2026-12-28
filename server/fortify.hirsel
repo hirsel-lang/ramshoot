@@ -1,220 +1,3 @@
-// One shared static planner. The authority supplies the consumed view and
-// checks dynamic clearance, player eligibility and budget at commit.
-pub type Blueprint: key + cross = SandbagWall | BreachRamp | EmergencyPlank | ReclaimedBlock(u8)
-
-pub type BuildAim: cross {
-    eye: math3d.Vec3,
-    yaw: u16,
-    pitch: i16,
-    blueprint: Blueprint,
-    rotation: u8,
-}
-
-pub type BuildPlan: cross {
-    stamp: conquest_map.Stamp,
-    green: bool,
-}
-
-pub type BuildBeacons: cross {
-    positions: Inline[Option[math3d.Vec3], 64],
-}
-
-pub fn no_build_beacons() -> BuildBeacons noalloc {
-    BuildBeacons(positions: [None; 64])
-}
-
-// Insert in T's journal order (rise, then world Z/X) for all orientations.
-fn add_build_cell(mut s: conquest_map.Stamp, c: conquest_map.StampCell) noalloc {
-    let mut i = s.count
-    while i > 0u64 {
-        let p = s.cells[i - 1u64]
-        if p.y < c.y || (p.y == c.y && (p.z < c.z || (p.z == c.z && p.x < c.x))) {
-            break
-        }
-        s.cells[i] = p
-        i -= 1u64
-    }
-    s.cells[i] = c
-    s.count += 1u64
-}
-
-fn build_shape(
-    x: i32,
-    y: i32,
-    z: i32,
-    kind: Blueprint,
-    rotation: u8,
-) -> conquest_map.Stamp noalloc {
-    let mut s = conquest_map.empty_stamp(conquest_map.Build)
-    let (width, runs, mat) = match kind {
-        SandbagWall => (4i32, 1i32, conquest_map.MAT_SANDBAG),
-        BreachRamp => (2i32, 4i32, conquest_map.MAT_WOOD),
-        EmergencyPlank => (2i32, 6i32, conquest_map.MAT_COBALT_WALKWAY),
-        ReclaimedBlock(mat) => {
-            s.kind = conquest_map.Reclaimed
-            (1i32, 1i32, mat)
-        },
-    }
-    for run in 0i32 .. runs {
-        for w in 0i32 .. width {
-            let high = match kind {
-                SandbagWall => w == 0i32 || w == 3i32,
-                BreachRamp => run >= 2i32,
-                EmergencyPlank | ReclaimedBlock(_) => false,
-            }
-            let (dx, dz) = if rotation == 0u8 {
-                (w, run)
-            } else if rotation == 1u8 {
-                (-run, w)
-            } else if rotation == 2u8 {
-                (-w, -run)
-            } else {
-                (run, -w)
-            }
-            let mut cell = conquest_map.StampCell(x: x + dx, y: y, z: z + dz, material: mat)
-            add_build_cell(mut s, cell)
-            if high {
-                cell.y += 1i32
-                add_build_cell(mut s, cell)
-            }
-        }
-    }
-    s
-}
-
-// Reserve the full vertical footprint of the 2 m flag core and 1 m
-// beacon clearance, testing the closest point of the cell in XZ.
-fn inside_core(lo: math3d.Vec3, p: math3d.Vec3, radius: f32) -> bool noalloc {
-    let dx = float.max_f32(0.0f32, float.abs(lo.x + 0.25f32 - p.x) - 0.25f32)
-    let dz = float.max_f32(0.0f32, float.abs(lo.z + 0.25f32 - p.z) - 0.25f32)
-    float.le(dx * dx + dz * dz, radius * radius)
-}
-
-fn build_reserved(
-    layout: conquest_map.ConquestMapLayout,
-    beacons: BuildBeacons,
-    c: conquest_map.StampCell,
-) -> bool noalloc {
-    if placement_reserved(layout, c)
-        || (
-            c.x >= 48i32
-                && c.x < 208i32
-                && ((c.z >= 8i32 && c.z < 24i32) || (c.z >= 232i32 && c.z < 248i32))
-        ) {
-        return true
-    }
-    if c.z >= conquest_map.RIVER_Z_MIN && c.z < conquest_map.RIVER_Z_MAX {
-        // canal_stair_x lacks a noalloc declaration. The law checks these anchors.
-        for x in [32i32, 80i32, 224i32] {
-            if c.x >= x && c.x < x + conquest_map.CANAL_STAIR_WIDTH {
-                return true
-            }
-        }
-    }
-    let lo = conquest_map.voxel_to_meters(c.x, c.y, c.z)
-    for i in 0u64 .. conquest_map.FLAG_COUNT {
-        if inside_core(lo, layout.flags[i].pos, 2.0f32) {
-            return true
-        }
-    }
-    for i in 0u64 .. game_rules.MAX_SQUADS {
-        if let Some(p) = beacons.positions[i] {
-            if inside_core(lo, p, 1.0f32) {
-                return true
-            }
-        }
-    }
-    false
-}
-
-// For these three shapes each upper cell has a lower partner by construction,
-// so only the base cells need a solid column before showing green.
-fn build_supported(w: voxel.World, c: conquest_map.StampCell, base: i32) -> bool noalloc {
-    if c.x < 0i32
-        || c.x >= conquest_map.MAP_SIZE_X
-        || c.z < 0i32
-        || c.z >= conquest_map.MAP_SIZE_Z
-        || base < 1i32
-        || base > conquest_map.GROUND_TOP_Y {
-        return false
-    }
-    let Some(slot) = voxel.world_chunk_slot(w, voxel.voxel_to_chunk(c.x, c.y, c.z)) else {
-        return false
-    }
-    if w.chunks[slot].homogeneous_mat != voxel.HOMO_MIXED
-        || voxel.world_material(w, c.x, c.y, c.z) != voxel.MAT_AIR {
-        return false
-    }
-    if c.y == base {
-        let mat = voxel.world_material(w, c.x, base - 1i32, c.z)
-        if mat == conquest_map.MAT_SANDBAG
-            || mat == conquest_map.MAT_WOOD
-            || mat == conquest_map.MAT_COBALT_WALKWAY {
-            return false
-        }
-        let bottom = if base <= conquest_map.GROUND_ANCHOR_Y {
-            0i32
-        } else {
-            conquest_map.GROUND_ANCHOR_Y
-        }
-        for y in bottom .. base {
-            if !voxel.world_is_solid(w, c.x, y, c.z) {
-                return false
-            }
-        }
-    }
-    true
-}
-
-pub fn plan_fortification(
-    w: voxel.World,
-    layout: conquest_map.ConquestMapLayout,
-    beacons: BuildBeacons,
-    aim: BuildAim,
-) -> BuildPlan noalloc {
-    let mut plan = BuildPlan(stamp: conquest_map.empty_stamp(conquest_map.Build), green: false)
-    let (dx, dy, dz) = yaw_pitch_to_look(aim.yaw, aim.pitch)
-    let ray = math3d.Ray(origin: aim.eye, dir: math3d.vec3.new(dx, dy, dz))
-    let hit = physics.voxel_collide.raycast_voxels(w, conquest_map.VOXEL_SIZE_M, ray, 3.0f32)
-    if !hit.hit || aim.rotation > 3u8 {
-        return plan
-    }
-    if let ReclaimedBlock(_) = aim.blueprint {
-        if !float.gt(hit.fraction, 0.0f32) {
-            return plan
-        }
-        let x = hit.vx + result.unwrap_or(float.to_int(hit.normal.x), 0i32)
-        let y = hit.vy + result.unwrap_or(float.to_int(hit.normal.y), 0i32)
-        let z = hit.vz + result.unwrap_or(float.to_int(hit.normal.z), 0i32)
-        plan.stamp = build_shape(x, y, z, aim.blueprint, aim.rotation)
-        let c = plan.stamp.cells[0]
-        let box = placement_cell(c)
-        plan
-            .green = conquest_map.reclaimed_supported(w, c)
-            && !build_reserved(layout, beacons, c)
-            && !hq_spawn_protected(layout, box.min, box.max)
-        return plan
-    }
-    let p = physics.math.v3_mul_add(hit.point, 0.01f32, hit.normal)
-    let y = conquest_map.meters_to_voxel_floor(p.y)
-    plan
-        .stamp = build_shape(
-        conquest_map.meters_to_voxel_floor(p.x),
-        y,
-        conquest_map.meters_to_voxel_floor(p.z),
-        aim.blueprint,
-        aim.rotation,
-    )
-    for i in 0u64 .. plan.stamp.count {
-        let c = plan.stamp.cells[i]
-        if !build_supported(w, c, y) || build_reserved(layout, beacons, c) {
-            return plan
-        }
-    }
-    plan.green = true
-    plan
-}
-
 // S supplies generation and life from the authenticated dated command.
 // The wire never supplies world coordinates, team, eye or class.
 pub type BuildRequest: cross {
@@ -222,7 +5,7 @@ pub type BuildRequest: cross {
     life: u32,
     input_tick: u32,
     sequence: u32,
-    blueprint: Blueprint,
+    blueprint: gameplay.Blueprint,
     rotation: u8,
 }
 
@@ -318,8 +101,8 @@ fn prepare_build(
         || srv.peer_ack_input_tick[pid] != req.input_tick
         || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE
         || (team != game_rules.TEAM_A_U8 && team != game_rules.TEAM_B_U8)
-        || srv.peer_air[pid].state != AIR_NONE
-        || soldier_vaulting(srv.peer_chars[pid]) {
+        || srv.peer_air[pid].state != gameplay.AIR_NONE
+        || gameplay.soldier_vaulting(srv.peer_chars[pid]) {
         return Error(Blocked)
     }
     let reclaimed = if let ReclaimedBlock(mat) = req.blueprint {
@@ -368,10 +151,11 @@ fn prepare_build(
             return Error(Busy)
         }
     }
-    let aim = BuildAim(
+    let aim = gameplay.BuildAim(
         eye: math3d.vec3.new(
             srv.rules.combatants.px[pid],
-            srv.rules.combatants.py[pid] + stance_eye_height_m(srv.rules.combatants.stance[pid]),
+            srv.rules.combatants.py[pid]
+                + gameplay.stance_eye_height_m(srv.rules.combatants.stance[pid]),
             srv.rules.combatants.pz[pid],
         ),
         yaw: srv.peer_yaw[pid],
@@ -379,7 +163,7 @@ fn prepare_build(
         blueprint: req.blueprint,
         rotation: req.rotation,
     )
-    let plan = plan_fortification(srv.map.world, srv.map.layout, utility_beacons(srv), aim)
+    let plan = gameplay.plan_fortification(srv.map.world, srv.map.layout, utility_beacons(srv), aim)
     if !plan.green {
         return Error(Blocked)
     }
@@ -427,13 +211,13 @@ pub fn step_placements(
     let mut selected: Option[u64] = None
     let mut build: Option[conquest_map.Stamp] = None
     let mut refusal = NoCandidate
-    for k in 0u64 .. SERVER_MAX_PLAYERS {
-        let pid = (state.build_cursor + k) % SERVER_MAX_PLAYERS
+    for k in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
+        let pid = (state.build_cursor + k) % gameplay.SERVER_MAX_PLAYERS
         let Some(req) = confirms[pid] else {
             continue
         }
         selected = Some(pid)
-        state.build_cursor = (pid + 1u64) % SERVER_MAX_PLAYERS
+        state.build_cursor = (pid + 1u64) % gameplay.SERVER_MAX_PLAYERS
         match prepare_build(srv, mut state, pid, req) {
             Ok(s) => {
                 build = Some(s)

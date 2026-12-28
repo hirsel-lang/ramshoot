@@ -1,0 +1,189 @@
+const BOOST_COMBAT: u32 = 65536
+
+const BOOST_VEHICLE: u32 = 131072
+
+const BOOST_SQUAD: u32 = 512
+
+pub type EntityKinematics: send + cross {
+    pos_x: f32,
+    pos_y: f32,
+    pos_z: f32,
+    vel_x: f32,
+    vel_y: f32,
+    vel_z: f32,
+    look_x: f32,
+    look_y: f32,
+    look_z: f32,
+    team: u8,
+    squad: u8,
+    vehicle_id: u16,
+    active: bool,
+    fired_or_damaged: bool,
+    vehicle_changed: bool
+}
+
+pub fn empty_kinematics() -> EntityKinematics noalloc {
+    EntityKinematics(
+        pos_x: 0.0f32,
+        pos_y: 0.0f32,
+        pos_z: 0.0f32,
+        vel_x: 0.0f32,
+        vel_y: 0.0f32,
+        vel_z: 0.0f32,
+        look_x: 1.0f32,
+        look_y: 0.0f32,
+        look_z: 0.0f32,
+        team: 0,
+        squad: 0,
+        vehicle_id: 0,
+        active: false,
+        fired_or_damaged: false,
+        vehicle_changed: false,
+    )
+}
+
+fn to_u32_or(x: f64, fallback: u32) -> u32 noalloc {
+    let r: Result[u32, FloatError] = float.to_int(x)
+    match r {
+        Ok(v) => v,
+        Error(_) => fallback
+    }
+}
+
+/// Piecewise-linear distance weight W_dist(d) in Q8 (4096 at <=15m down to 128 at >350m).
+fn distance_weight_q8(dist_m: f32) -> u32 noalloc {
+    let d = float.widen(dist_m)
+    if float.le(d, 15.0) {
+        return 4096u32
+    }
+    if float.le(d, 60.0) {
+        let t = (d - 15.0) / 45.0
+        return to_u32_or(4096.0 - t * 2048.0, 2048u32)
+    }
+    if float.le(d, 150.0) {
+        let t = (d - 60.0) / 90.0
+        return to_u32_or(2048.0 - t * 1024.0, 1024u32)
+    }
+    if float.le(d, 350.0) {
+        let t = (d - 150.0) / 200.0
+        return to_u32_or(1024.0 - t * 640.0, 384u32)
+    }
+    128u32
+}
+
+/// FOV / aim-cone multiplier M_fov in Q8 (256 = 1.0x).
+fn fov_mult_q8(cos_theta: f32, dist_m: f32) -> u32 noalloc {
+    let c = float.widen(cos_theta)
+    if float.ge(c, 0.966) {
+        768u32
+    } else if float.ge(c, 0.50) {
+        384u32
+    } else if float.ge(c, 0.0) {
+        192u32
+    } else if float.le(float.widen(dist_m), 12.0) {
+        256u32
+    } else {
+        64u32
+    }
+}
+
+/// Relative velocity multiplier M_vel in Q8 (256 = 1.0x).
+fn vel_mult_q8(speed_mps: f32) -> u32 noalloc {
+    let s = float.widen(speed_mps)
+    if float.lt(s, 0.1) {
+        64u32
+    } else if float.gt(s, 10.0) {
+        384u32
+    } else {
+        256u32
+    }
+}
+
+fn viewer_to_entity_geom(v: EntityKinematics, e: EntityKinematics) -> (f32, f32, f32) noalloc {
+    let dx = e.pos_x - v.pos_x
+    let dy = e.pos_y - v.pos_y
+    let dz = e.pos_z - v.pos_z
+    let dist = float.sqrt(dx * dx + dy * dy + dz * dz)
+    let cos_theta = if float.gt(dist, 0.0001f32) {
+        (dx * v.look_x + dy * v.look_y + dz * v.look_z) / dist
+    } else {
+        1.0f32
+    }
+    let speed = float.sqrt(e.vel_x * e.vel_x + e.vel_y * e.vel_y + e.vel_z * e.vel_z)
+    (dist, cos_theta, speed)
+}
+
+fn aim_weight_q16(dist_m: f32, cos_theta: f32) -> u32 noalloc {
+    distance_weight_q8(dist_m) * fov_mult_q8(cos_theta, dist_m)
+}
+
+fn focus_score(weight_q16: u32, mutual_vis: bool, fired: bool) -> u32 noalloc {
+    let base = weight_q16 >> 8u32
+    let mut score = base
+    if mutual_vis {
+        score = int.saturating_add(score, base >> 1u32)
+        score = int.saturating_add(score, 2048u32)
+    }
+    if fired {
+        score = int.saturating_add(score, 4096u32)
+    }
+    if score == 0u32 {
+        1u32
+    } else {
+        score
+    }
+}
+
+fn motion_priority(
+    weight_q16: u32,
+    speed_mps: f32,
+    same_squad: bool,
+    vehicle_boost: bool,
+    fired_or_damaged: bool,
+) -> u64 noalloc {
+    let weight: u64 = int.widen(weight_q16)
+    let m_vel: u64 = int.widen(vel_mult_q8(speed_mps))
+    let mut dp = (weight * m_vel) >> 16u64
+    if fired_or_damaged {
+        dp += int.widen(BOOST_COMBAT)
+    }
+    if vehicle_boost {
+        dp += int.widen(BOOST_VEHICLE)
+    }
+    if same_squad {
+        dp += int.widen(BOOST_SQUAD)
+    }
+    dp
+}
+
+// The caller decides scope, including smoke and vehicle exceptions. Only a
+// visible enemy competes for focus. Netcode handles ageing and the packet budget.
+pub fn project(
+    viewer: EntityKinematics,
+    target: EntityKinematics,
+    state: NetEntityState,
+    teammate: bool,
+    visible: bool,
+    mutual: bool,
+) -> Option[netcode.generic.Projection[NetEntityState]] noalloc {
+    let same_vehicle = target.vehicle_id != 0u16 && target.vehicle_id == viewer.vehicle_id
+    if !target.active || (!visible && !same_vehicle) {
+        return None
+    }
+    let (dist, cone, speed) = viewer_to_entity_geom(viewer, target)
+    let weight = aim_weight_q16(dist, cone)
+    let squad = teammate && target.squad != 0u8 && target.squad == viewer.squad
+    let priority = motion_priority(
+        weight,
+        speed,
+        squad,
+        same_vehicle || target.vehicle_changed,
+        target.fired_or_damaged,
+    )
+    let focus = if !teammate && visible {
+        Some(focus_score(weight, mutual, target.fired_or_damaged))
+    } else {
+        None
+    }
+    Some(netcode.generic.Projection(payload: state, priority: int.narrow(priority), focus))
+}

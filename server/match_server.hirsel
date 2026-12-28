@@ -19,12 +19,6 @@ pub const DEFAULT_UDP_KERNEL_BUFFER_BYTES: u32 = 2_097_152u32
 
 const UDP_GROUP_RECHECK_NS: u64 = 50000u64
 
-pub const MAX_RAYCAST_DIST_M: f32 = 72.0f32
-
-pub const PLAYER_EYE_HEIGHT_M: f32 = 1.55f32
-
-pub const TANK_HE_SPLASH_RADIUS_M: f32 = 7.0f32
-
 pub type MatchServerConfig: send + codec {
     match_id: u64,
     spec: game_rules.MatchSpec,
@@ -143,7 +137,7 @@ fn new_carve_cursor() -> CarveCursor noalloc {
 }
 
 type PeerAdmission {
-    response: ConnectResponse,
+    response: gameplay.ConnectResponse,
     ticket_mac: Inline[u8, 32],
     proof: Inline[u8, 32],
 }
@@ -194,20 +188,21 @@ pub type MatchServer {
     server_tick: u32,
     cookie_k0: u64,
     cookie_k1: u64,
-    peers: List[netcode.transport.ServerPeer],
+    peers: List[netcode.transport.ServerPeer[game_net.InputCmd]],
     peer_session: Inline[u64, 254],
     lobby_squad_map: Inline[u64, 64],
     lobby_players: List[String],
     // Every present player's name, bots included; `NO_NAME` for an empty slot.
-    peer_name: Inline[PackedName, 254],
+    peer_name: Inline[gameplay.PackedName, 254],
     peer_deploy_seq: Inline[u8, 254],
     peer_admission: List[Option[PeerAdmission]],
-    peer_loadout: Inline[Option[LoadoutResult], 254],
+    peer_loadout: Inline[Option[gameplay.LoadoutResult], 254],
     peer_last_udp_ns: Inline[u64, 254],
     last_human_udp_ns: u64,
     openers: List[Option[packet.Opener]],
     encoder: Option[ShardEncoder],
     shards: List[MatchShard],
+    viewer_slots: u64,
     shard_span: u64,
     extra_shards: u64,
     movement: Inline[Option[CapsuleStep], 254],
@@ -224,8 +219,8 @@ pub type MatchServer {
     peer_yaw: Inline[u16, 254],
     peer_pitch: Inline[i16, 254],
     peer_fire_action: Inline[DatedFireAction, 254],
-    peer_press_history: List[Inline[InputFire, 64]],
-    peer_wave_rows: List[Inline[WaveRowAt, 64]],
+    peer_press_history: List[Inline[gameplay.InputFire, 64]],
+    peer_wave_rows: List[Inline[gameplay.WaveRowAt, 64]],
     shot_receipts: List[ShotReceiptQueue],
     bullets: vehicles.BulletPool,
     rounds: vehicles.RoundPool,
@@ -248,12 +243,12 @@ pub type MatchServer {
     picks: List[PickStroke],
     pick_sounds: List[netcode.types.ControlEvent],
     // Each soldier's bail-out state after leaving a helicopter high up (`AirState`).
-    peer_air: Inline[AirState, 254],
+    peer_air: Inline[gameplay.AirState, 254],
     // Each soldier's persistent traversal clocks (slide, reach, peek) between movement steps.
     // Each soldier's traversal state between ticks (heap, beside `peer_chars`).
-    peer_motion: List[TraversalMotion],
+    peer_motion: List[gameplay.TraversalMotion],
     // Smoke and collapse dust: blocks sight for fog of war, the snapshot scope and bots.
-    plumes: PlumePool,
+    plumes: gameplay.PlumePool,
     // The next active plume slot a snapshot refreshes, and the snapshots left that still carry
     // the plume block after the last plume ended.
     plume_cursor: u8,
@@ -277,7 +272,7 @@ pub type MatchServer {
     peer_seat_idx: Inline[u8, 254],
     peer_fired_this_tick: Inline[bool, 254],
     // The rounds soldiers on foot launched this tick, in soldier order.
-    tick_shots: TickShots,
+    tick_shots: gameplay.TickShots,
     peer_incarnation: Inline[u8, 254],
     map: conquest_map.GeneratedMap,
     destruction: conquest_map.DestructionState,
@@ -332,16 +327,6 @@ pub type MatchServer {
     stats: ServerStats,
 }
 
-pub fn yaw_pitch_to_look(yaw_q16: u16, pitch_q16: i16) -> (f32, f32, f32) noalloc {
-    let yaw_f: f32 = float.from_int(yaw_q16)
-    let pitch_f: f32 = float.from_int(pitch_q16)
-    let yaw_rad = (yaw_f / 65536.0f32) * 6.283185307179586f32
-    let pitch_rad = (pitch_f / 32768.0f32) * 1.5707963267948966f32
-    let yaw = physics.math.b3_compute_cos_sin(yaw_rad)
-    let pitch = physics.math.b3_compute_cos_sin(pitch_rad)
-    (yaw.cosine * pitch.cosine, pitch.sine, yaw.sine * pitch.cosine)
-}
-
 fn f32_to_mm(v: f32) -> i32 noalloc {
     let r: Result[i32, FloatError] = float.to_int(float.round(float.widen(v) * 1000.0))
     result.unwrap_or(r, 0i32)
@@ -386,6 +371,21 @@ pub fn new_match_server(
     tasks: Tasks,
     cfg: MatchServerConfig,
 ) -> Result[Box[MatchServer], NetError] waits {
+    new_match_server_for_viewers(network, clk, tasks, cfg, gameplay.SERVER_MAX_PLAYERS)
+}
+
+// Keep the whole entity space for simulation and visibility. Only the lowest viewer_slots
+// player IDs may join as humans and need per-recipient packet history.
+pub fn new_match_server_for_viewers(
+    network: Net,
+    clk: Clock,
+    tasks: Tasks,
+    cfg: MatchServerConfig,
+    viewer_slots: u64,
+) -> Result[Box[MatchServer], NetError] waits {
+    if viewer_slots == 0u64 || viewer_slots > gameplay.SERVER_MAX_PLAYERS {
+        return Error(Refused)
+    }
     let hz = match_hz(cfg)
     let opts = UdpOptions(
         slots: SERVER_UDP_SLOTS,
@@ -424,8 +424,8 @@ pub fn new_match_server(
         }
         (take lead, addr)
     }
-    let base_span = SERVER_MAX_PLAYERS / shards
-    let extra_shards = SERVER_MAX_PLAYERS % shards
+    let base_span = viewer_slots / shards
+    let extra_shards = viewer_slots % shards
     let mut workers: List[MatchShard] = list.with_capacity(
         if shards == 1u64 {
             0u64
@@ -463,7 +463,7 @@ pub fn new_match_server(
         rx_pkts: list.with_capacity(int.widen(SERVER_UDP_SLOTS)),
         ctrl_tx_meta: list.with_capacity(1u64),
     )
-    Ok(build_match(cfg, host.mono_ns(clk), bound_addr, Some(take udp), take workers))
+    Ok(build_match(cfg, host.mono_ns(clk), bound_addr, Some(take udp), take workers, viewer_slots))
 }
 
 // A single-unit match core with no socket and no clock, started at `start_ns` on its caller's
@@ -471,10 +471,21 @@ pub fn new_match_server(
 // with `server_step_tick_at` and drains what it sends into a `LocalQueue`. Sharded matches are
 // native only.
 pub fn new_match_core(cfg: MatchServerConfig, start_ns: u64) -> Result[Box[MatchServer], NetError] {
-    if cfg.shards != 1u64 || !game_rules.match_spec_valid(cfg.spec) {
+    new_match_core_for_viewers(cfg, start_ns, gameplay.SERVER_MAX_PLAYERS)
+}
+
+fn new_match_core_for_viewers(
+    cfg: MatchServerConfig,
+    start_ns: u64,
+    viewer_slots: u64,
+) -> Result[Box[MatchServer], NetError] {
+    if cfg.shards != 1u64
+        || !game_rules.match_spec_valid(cfg.spec)
+        || viewer_slots == 0u64
+        || viewer_slots > gameplay.SERVER_MAX_PLAYERS {
         return Error(Refused)
     }
-    Ok(build_match(cfg, start_ns, cfg.bind_addr, None, list.new()))
+    Ok(build_match(cfg, start_ns, cfg.bind_addr, None, list.new(), viewer_slots))
 }
 
 fn match_hz(cfg: MatchServerConfig) -> u32 noalloc {
@@ -491,24 +502,30 @@ fn build_match(
     bound_addr: Addr,
     take udp: Option[NativeUdp],
     take workers: List[MatchShard],
+    viewer_slots: u64,
 ) -> Box[MatchServer] {
     let hz = match_hz(cfg)
     let hz64: u64 = int.widen(hz)
     let dt_ns = 1000000000u64 / hz64
     let shards = order.max(list.len(workers), 1u64)
-    let base_span = SERVER_MAX_PLAYERS / shards
-    let extra_shards = SERVER_MAX_PLAYERS % shards
-    let full_slice = netcode.types.ViewerSlice(start: 0u64, end: SERVER_MAX_PLAYERS)
+    let base_span = viewer_slots / shards
+    let extra_shards = viewer_slots % shards
+    let viewers = netcode.types.ViewerSlice(start: 0u64, end: viewer_slots)
     let encoder: Option[ShardEncoder] = if shards == 1u64 {
-        Some(new_shard_encoder(hz, full_slice))
+        Some(new_shard_encoder(hz, viewers))
     } else {
         None
     }
-    let mut lobby_players: List[String] = list.with_capacity(SERVER_MAX_PLAYERS)
-    let mut peers: List[netcode.transport.ServerPeer] = list.with_capacity(SERVER_MAX_PLAYERS)
-    let mut openers: List[Option[packet.Opener]] = list.with_capacity(SERVER_MAX_PLAYERS)
-    for i in 0u64 .. SERVER_MAX_PLAYERS {
-        list.push(mut peers, netcode.transport.empty_server_peer(int.truncate(i)))
+    let mut lobby_players: List[String] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    let mut peers: List[
+        netcode.transport.ServerPeer[game_net.InputCmd],
+    ] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    let mut openers: List[Option[packet.Opener]] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    for i in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
+        list.push(
+            mut peers,
+            netcode.transport.empty_server_peer(int.truncate(i), game_net.empty_input_cmd(0u32)),
+        )
         list.push(mut openers, None)
         list.push(mut lobby_players, "")
     }
@@ -530,7 +547,7 @@ fn build_match(
     rules.friendly_fire = cfg.friendly_fire
     // Clear pre-populated dummy squads and mark all 254 combatant slots inactive until JoinTicket.
     rules.squads = game_rules.new_squad_manager()
-    for i in 0u64 .. SERVER_MAX_PLAYERS {
+    for i in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         rules.combatants.life_state[i] = game_rules.LIFE_DEAD
         rules.combatants.respawn_cooldown_ticks[i] = 0u16
         rules.combatants.squad_id[i] = game_rules.UNASSIGNED_SQUAD
@@ -554,10 +571,10 @@ fn build_match(
     let combat_bridge = vehicles.new_combat_bridge()
     let obstacles = vehicles.new_obstacle_store()
     let fow_cfg = netcode.fow.FowConfig(
-        max_entities: SERVER_MAX_ENTITIES,
-        fow_hz: SERVER_FOW_HZ,
+        max_entities: gameplay.SERVER_MAX_ENTITIES,
+        fow_hz: gameplay.SERVER_FOW_HZ,
         server_hz: hz,
-        persist_ms: SERVER_FOW_PERSIST_MS,
+        persist_ms: gameplay.SERVER_FOW_PERSIST_MS,
         voxel_size_m: conquest_map.VOXEL_SIZE_M,
         look_ahead_s: 0.15f32,
         half_width_m: 0.4f32,
@@ -566,24 +583,30 @@ fn build_match(
     )
     let fow_engine = netcode.fow.new_fow_engine(fow_cfg)
     let fow_flat = netcode.fow.flatten_voxel_world(map.world)
-    let mut fow_entities: List[netcode.fow.FowEntity] = list.with_capacity(SERVER_MAX_ENTITIES)
-    for i in 0u64 .. SERVER_MAX_ENTITIES {
+    let mut fow_entities: List[
+        netcode.fow.FowEntity,
+    ] = list.with_capacity(gameplay.SERVER_MAX_ENTITIES)
+    for i in 0u64 .. gameplay.SERVER_MAX_ENTITIES {
         let mut fe = netcode.fow.empty_fow_entity()
         fe.entity_id = int.truncate(i)
         list.push(mut fow_entities, fe)
     }
     let mut kinematics: List[
-        netcode.priority.EntityKinematics,
-    ] = list.with_capacity(SERVER_MAX_ENTITIES)
-    list.fill(mut kinematics, SERVER_MAX_ENTITIES, netcode.priority.empty_kinematics())
-    let mut picks: List[PickStroke] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut picks, SERVER_MAX_PLAYERS, PICK_IDLE)
-    let mut peer_motion: List[TraversalMotion] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut peer_motion, SERVER_MAX_PLAYERS, TRAVERSAL_ZERO)
-    let mut viewer_motions: List[Option[OwnerMotion]] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut viewer_motions, SERVER_MAX_PLAYERS, None)
-    let mut eyes: List[math3d.Vec3] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut eyes, SERVER_MAX_PLAYERS, math3d.vec3.zero())
+        game_net.EntityKinematics,
+    ] = list.with_capacity(gameplay.SERVER_MAX_ENTITIES)
+    list.fill(mut kinematics, gameplay.SERVER_MAX_ENTITIES, game_net.empty_kinematics())
+    let mut picks: List[PickStroke] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    list.fill(mut picks, gameplay.SERVER_MAX_PLAYERS, PICK_IDLE)
+    let mut peer_motion: List[
+        gameplay.TraversalMotion,
+    ] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    list.fill(mut peer_motion, gameplay.SERVER_MAX_PLAYERS, gameplay.TRAVERSAL_ZERO)
+    let mut viewer_motions: List[
+        Option[gameplay.OwnerMotion],
+    ] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    list.fill(mut viewer_motions, gameplay.SERVER_MAX_PLAYERS, None)
+    let mut eyes: List[math3d.Vec3] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    list.fill(mut eyes, gameplay.SERVER_MAX_PLAYERS, math3d.vec3.zero())
     let mut placements: List[PlacementState] = list.with_capacity(1u64)
     list.push(mut placements, new_placement_state())
     let mut confirms: List[Inline[Option[BuildRequest], 254]] = list.with_capacity(1u64)
@@ -599,29 +622,39 @@ fn build_match(
         mut round,
         new_round_results(match_round_id(cfg.match_id, configured_match_epoch(cfg))),
     )
-    let mut viewer_waves: List[WaveSuffix] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut viewer_waves, SERVER_MAX_PLAYERS, empty_wave_suffix())
-    let mut actor_rows: List[WaveActorRow] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut actor_rows, SERVER_MAX_PLAYERS, WaveActorRow(row: None, version: 0u32))
-    let mut voip_recv_talkers: List[Inline[u16, 6]] = list.with_capacity(SERVER_MAX_PLAYERS)
-    let mut voip_recv_ticks: List[Inline[u32, 6]] = list.with_capacity(SERVER_MAX_PLAYERS)
-    for _ in 0u64 .. SERVER_MAX_PLAYERS {
+    let mut viewer_waves: List[
+        gameplay.WaveSuffix,
+    ] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    list.fill(mut viewer_waves, gameplay.SERVER_MAX_PLAYERS, gameplay.empty_wave_suffix())
+    let mut actor_rows: List[WaveActorRow] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    list.fill(mut actor_rows, gameplay.SERVER_MAX_PLAYERS, WaveActorRow(row: None, version: 0u32))
+    let mut voip_recv_talkers: List[
+        Inline[u16, 6],
+    ] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    let mut voip_recv_ticks: List[Inline[u32, 6]] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    for _ in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         list.push(mut voip_recv_talkers, [game_rules.INVALID_PLAYER_ID; 6])
         list.push(mut voip_recv_ticks, [0u32; 6])
     }
     let rx_cap: u64 = int.widen(SERVER_UDP_SLOTS) * int.widen(SERVER_UDP_SLOT_BYTES)
-    let mut press_history: List[Inline[InputFire, 64]] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut press_history, SERVER_MAX_PLAYERS, [empty_input_fire(); 64])
-    let mut wave_rows: List[Inline[WaveRowAt, 64]] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut wave_rows, SERVER_MAX_PLAYERS, [empty_wave_row_at(); 64])
+    let mut press_history: List[
+        Inline[gameplay.InputFire, 64],
+    ] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    list.fill(mut press_history, gameplay.SERVER_MAX_PLAYERS, [gameplay.empty_input_fire(); 64])
+    let mut wave_rows: List[
+        Inline[gameplay.WaveRowAt, 64],
+    ] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    list.fill(mut wave_rows, gameplay.SERVER_MAX_PLAYERS, [gameplay.empty_wave_row_at(); 64])
     let mut wave: List[WaveLive] = list.with_capacity(1u64)
     list.push(mut wave, new_wave_live())
     // A cached admission includes the whole response. Allocate once at boot
     // instead of multiplying its stack cost by every possible player.
-    let mut admissions: List[Option[PeerAdmission]] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut admissions, SERVER_MAX_PLAYERS, None)
-    let mut shot_receipts: List[ShotReceiptQueue] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut shot_receipts, SERVER_MAX_PLAYERS, empty_shot_receipt_queue())
+    let mut admissions: List[
+        Option[PeerAdmission],
+    ] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    list.fill(mut admissions, gameplay.SERVER_MAX_PLAYERS, None)
+    let mut shot_receipts: List[ShotReceiptQueue] = list.with_capacity(gameplay.SERVER_MAX_PLAYERS)
+    list.fill(mut shot_receipts, gameplay.SERVER_MAX_PLAYERS, empty_shot_receipt_queue())
     box
         .new(MatchServer(
         match_id: cfg.match_id,
@@ -651,7 +684,7 @@ fn build_match(
         peer_session: [0u64; 254],
         lobby_squad_map: [0u64; 64],
         lobby_players: take lobby_players,
-        peer_name: [NO_NAME; 254],
+        peer_name: [gameplay.NO_NAME; 254],
         peer_deploy_seq: [0u8; 254],
         peer_admission: take admissions,
         peer_loadout: [None; 254],
@@ -660,6 +693,7 @@ fn build_match(
         openers: take openers,
         encoder: take encoder,
         shards: take workers,
+        viewer_slots: viewer_slots,
         shard_span: base_span,
         extra_shards: extra_shards,
         movement: [None; 254],
@@ -671,13 +705,13 @@ fn build_match(
             use_fow: cfg.enable_fow,
             visibility: clone(fow_engine.matrix.bits),
             kinematics: take kinematics,
-            entities: [netcode.types.empty_entity_state(); 326],
+            entities: [game_net.empty_entity_state(); 326],
             entity_limit: 0u64,
-            world: empty_snapshot_world(),
-            shots: empty_tick_shots(),
+            world: gameplay.empty_snapshot_world(),
+            shots: gameplay.empty_tick_shots(),
             viewers: [None; 254],
-            carves: list.with_capacity(SERVER_MAX_PLAYERS),
-            plumes: new_plume_pool(),
+            carves: list.with_capacity(gameplay.SERVER_MAX_PLAYERS),
+            plumes: gameplay.new_plume_pool(),
             motions: take viewer_motions,
             waves: take viewer_waves,
             actors: take actor_rows,
@@ -687,7 +721,7 @@ fn build_match(
         feedback_data: list.with_capacity(rx_cap),
         batch: new_datagram_batch(
             if shards == 1u64 {
-                SERVER_MAX_PLAYERS
+                viewer_slots
             } else {
                 0u64
             },
@@ -710,8 +744,8 @@ fn build_match(
         peer_press_history: take press_history,
         peer_wave_rows: take wave_rows,
         shot_receipts: take shot_receipts,
-        bullets: vehicles.new_bullet_pool(SERVER_MAX_PLAYERS),
-        rounds: vehicles.new_round_pool(SERVER_MAX_PLAYERS),
+        bullets: vehicles.new_bullet_pool(gameplay.SERVER_MAX_PLAYERS),
+        rounds: vehicles.new_round_pool(gameplay.SERVER_MAX_PLAYERS),
         peer_vel_x: [0.0f32; 254],
         peer_vel_y: [0.0f32; 254],
         peer_vel_z: [0.0f32; 254],
@@ -728,10 +762,10 @@ fn build_match(
         peer_prev_seat_slot: [0u8; 254],
         peer_give_up_ticks: [0u16; 254],
         picks: take picks,
-        pick_sounds: list.with_capacity(SERVER_MAX_PLAYERS),
-        peer_air: [AIR_STATE_NONE; 254],
+        pick_sounds: list.with_capacity(gameplay.SERVER_MAX_PLAYERS),
+        peer_air: [gameplay.AIR_STATE_NONE; 254],
         peer_motion: take peer_motion,
-        plumes: new_plume_pool(),
+        plumes: gameplay.new_plume_pool(),
         plume_cursor: 0u8,
         plume_tail: 0u8,
         repair_acc: [0i32; 8],
@@ -744,7 +778,7 @@ fn build_match(
         peer_veh_id: [0u16; 254],
         peer_seat_idx: [0u8; 254],
         peer_fired_this_tick: [false; 254],
-        tick_shots: empty_tick_shots(),
+        tick_shots: gameplay.empty_tick_shots(),
         peer_incarnation: [0u8; 254],
         map: take map,
         destruction: take destruction,
@@ -767,7 +801,7 @@ fn build_match(
         wave: take wave,
         placements: take placements,
         confirms: take confirms,
-        deferred_explosions: list.with_capacity(16u64 * SERVER_MAX_PLAYERS),
+        deferred_explosions: list.with_capacity(16u64 * gameplay.SERVER_MAX_PLAYERS),
         charges: new_placed_charges(),
         supplies: new_supply_state(cfg.spec.seed),
         carve_cursors: [new_carve_cursor(); 254],
@@ -782,9 +816,9 @@ fn build_match(
         voip_ready_ns: [0u64; 254],
         voip_tx_plain: list.with_capacity(256u64),
         rx_pkt_scratch: list.with_capacity(int.widen(SERVER_UDP_SLOT_BYTES)),
-        open_plain: list.with_capacity(SERVER_MAX_DATAGRAM_BYTES),
+        open_plain: list.with_capacity(gameplay.SERVER_MAX_DATAGRAM_BYTES),
         empty_extra: list.with_capacity(0u64),
-        ctrl_tx_buf: list.with_capacity(SERVER_MAX_DATAGRAM_BYTES),
+        ctrl_tx_buf: list.with_capacity(gameplay.SERVER_MAX_DATAGRAM_BYTES),
         ingress_reply: NoReply,
         last_event_total_pushed: 0u64,
         stats: empty_server_stats(),
@@ -794,7 +828,7 @@ fn build_match(
 pub fn server_max_pending_ch1(srv: MatchServer) -> u64 noalloc {
     let total = list.len(srv.carve_journal)
     let mut pending = 0u64
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if srv.peers[pid].active {
             let left = total - srv.carve_cursors[pid].applied
             if left > pending {
@@ -811,7 +845,7 @@ pub fn build_directory_heartbeat(srv: MatchServer, now_ms: u64) -> fleet_control
         match_id: srv.match_id,
         zone: clone(srv.zone),
         map_name: clone(srv.map_name),
-        endpoint: format_addr_endpoint(srv.bound_addr),
+        endpoint: gameplay.format_addr_endpoint(srv.bound_addr),
         players: srv.active_players,
         max_players: human_ceiling(srv),
         tick_hz: int.truncate(srv.tick_hz),
@@ -834,20 +868,20 @@ fn remove_bot(mut srv: MatchServer, slot: u64) {
     clear_rose_for_player(mut srv.rose[0], slot)
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     srv.bots[slot] = None
-    srv.peer_name[slot] = NO_NAME
+    srv.peer_name[slot] = gameplay.NO_NAME
     srv.bot_count -= 1u16
     srv.active_players -= 1u16
 }
 
-fn bot_name(slot: u64, mode: u8) -> PackedName {
+fn bot_name(slot: u64, mode: u8) -> gameplay.PackedName {
     if mode != game_rules.MODE_LAST_CALL {
-        return pack_player_name("Bot_\(SERVER_MAX_PLAYERS - slot)")
+        return gameplay.pack_player_name("Bot_\(gameplay.SERVER_MAX_PLAYERS - slot)")
     }
     let number = game_rules.backplate_number(int.narrow(slot))
     if number < 10u8 {
-        pack_player_name("Bot_0\(number)")
+        gameplay.pack_player_name("Bot_0\(number)")
     } else {
-        pack_player_name("Bot_\(number)")
+        gameplay.pack_player_name("Bot_\(number)")
     }
 }
 
@@ -860,18 +894,18 @@ pub fn fill_bots(mut srv: MatchServer, count: u16) -> Result[(), NetError] {
         build_bot_nav(mut srv.bot_nav, srv.map.world, srv.map.layout, list.len(srv.carve_journal))
     }
     while srv.bot_count > count {
-        for slot in 0u64 .. SERVER_MAX_PLAYERS {
+        for slot in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
             if option.is_some(srv.bots[slot]) {
                 remove_bot(mut srv, slot)
                 break
             }
         }
     }
-    for i in 1u64 ..= SERVER_MAX_PLAYERS {
+    for i in 1u64 ..= gameplay.SERVER_MAX_PLAYERS {
         if srv.bot_count == count {
             break
         }
-        let slot = SERVER_MAX_PLAYERS - i
+        let slot = gameplay.SERVER_MAX_PLAYERS - i
         if player_present(srv, slot) {
             continue
         }
@@ -924,7 +958,7 @@ pub fn match_status(srv: MatchServer) -> MatchStatus noalloc {
 }
 
 fn find_free_slot(srv: MatchServer) -> Option[u16] noalloc {
-    for i in 0u64 .. SERVER_MAX_PLAYERS {
+    for i in 0u64 .. srv.viewer_slots {
         if !player_present(srv, i) {
             return Some(int.truncate(i))
         }
@@ -932,15 +966,28 @@ fn find_free_slot(srv: MatchServer) -> Option[u16] noalloc {
     None
 }
 
+// Bots keep their stable high entity IDs even in a small room. A human replacing
+// one outside the viewer slice needs a low slot with a packet history.
+fn replacement_slot(srv: MatchServer, evict: Option[u16]) -> Option[u16] noalloc {
+    let bot = evict?
+    if (int.widen(bot) : u64) < srv.viewer_slots {
+        Some(bot)
+    } else {
+        find_free_slot(srv)
+    }
+}
+
 fn find_slot_by_conn_id(srv: MatchServer, conn_id: u16) -> Option[u64] noalloc {
     if conn_id == 0u16 {
         return None
     }
     let hint: u64 = int.widen((conn_id - 1u16) & 255u16)
-    if hint < SERVER_MAX_PLAYERS && srv.peers[hint].active && srv.peers[hint].conn_id == conn_id {
+    if hint < gameplay.SERVER_MAX_PLAYERS
+        && srv.peers[hint].active
+        && srv.peers[hint].conn_id == conn_id {
         return Some(hint)
     }
-    for i in 0u64 .. SERVER_MAX_PLAYERS {
+    for i in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if srv.peers[i].active && srv.peers[i].conn_id == conn_id {
             return Some(i)
         }
@@ -1013,7 +1060,7 @@ fn send_control_on_socket(
     match netcode_io.udp.udp_send_one(
         mut sock,
         to,
-        SERVER_MAX_DATAGRAM_BYTES,
+        gameplay.SERVER_MAX_DATAGRAM_BYTES,
         ctrl_tx_buf,
         0u8,
         0u8,
@@ -1044,7 +1091,7 @@ fn choose_admission_team(srv: MatchServer, requested: u8, leaving: Option[u16]) 
     let mut b = 0u16
     let mut humans_a = 0u16
     let mut humans_b = 0u16
-    for i in 0u64 .. SERVER_MAX_PLAYERS {
+    for i in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if player_present(srv, i) && leaving != Some(int.truncate(i)) {
             if srv.rules.combatants.team[i] == game_rules.TEAM_A_U8 {
                 a += 1u16
@@ -1078,7 +1125,7 @@ fn choose_admission_team(srv: MatchServer, requested: u8, leaving: Option[u16]) 
 
 fn source_slots(srv: MatchServer, ip: Ip) -> u16 noalloc {
     let mut n = 0u16
-    for i in 0u64 .. SERVER_MAX_PLAYERS {
+    for i in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if srv.peers[i].active && srv.peer_source_ip[i] == ip {
             n += 1u16
         }
@@ -1147,7 +1194,7 @@ fn bot_in_squad(srv: MatchServer, sid: u64) -> Option[u16] noalloc {
 }
 
 fn find_bot(srv: MatchServer) -> Option[u16] noalloc {
-    for i in 0u64 .. SERVER_MAX_PLAYERS {
+    for i in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if option.is_some(srv.bots[i]) {
             return Some(int.truncate(i))
         }
@@ -1195,7 +1242,7 @@ fn bell_lane_clear(srv: MatchServer, slot: u64, p: math3d.Vec3, forward: f32) ->
         min: math3d.vec3.new(p.x - 0.5f32, p.y, p.z - 1.5f32),
         max: math3d.vec3.new(p.x + 0.5f32, p.y + physics.character.CHAR_STAND_HEIGHT, p.z + 1.5f32),
     )
-    for other in 0u64 .. SERVER_MAX_PLAYERS {
+    for other in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if other != slot
             && player_present(srv, other)
             && srv.rules.combatants.life_state[other] != game_rules.LIFE_DEAD
@@ -1209,8 +1256,8 @@ fn bell_lane_clear(srv: MatchServer, slot: u64, p: math3d.Vec3, forward: f32) ->
         conquest_map.VOXEL_SIZE_M,
         fn(world: physics.shape.StaticWorld) -> bool noalloc {
             let r = physics.character.CHAR_RADIUS
-            capsule_fits(Stand, 0.00001f32, p, r, world, bodies)
-                && clear_segment(p, exit, r, Stand, 0.00001f32, world, bodies)
+            gameplay.capsule_fits(Stand, 0.00001f32, p, r, world, bodies)
+                && gameplay.clear_segment(p, exit, r, Stand, 0.00001f32, world, bodies)
         },
     )
 }
@@ -1305,12 +1352,12 @@ fn reset_bridge_visibility(mut srv: MatchServer, slot: u64) noalloc {
         return
     }
     let id: u16 = int.truncate(slot)
-    for other in 0u64 .. SERVER_MAX_PLAYERS {
+    for other in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         let ally = srv.rules.combatants.team[slot] == srv.rules.combatants.team[other]
         netcode.fow.vis_set(mut srv.fow_engine.matrix, id, int.truncate(other), ally)
         netcode.fow.vis_set(mut srv.fow_engine.matrix, int.truncate(other), id, ally)
-        srv.fow_engine.has_ever_vis[slot * SERVER_MAX_ENTITIES + other] = 0u8
-        srv.fow_engine.has_ever_vis[other * SERVER_MAX_ENTITIES + slot] = 0u8
+        srv.fow_engine.has_ever_vis[slot * gameplay.SERVER_MAX_ENTITIES + other] = 0u8
+        srv.fow_engine.has_ever_vis[other * gameplay.SERVER_MAX_ENTITIES + slot] = 0u8
     }
 }
 
@@ -1340,8 +1387,8 @@ fn stand_at_hq(mut srv: MatchServer, slot: u64, team_u8: u8) {
     } else {
         49152u16
     }
-    srv.peer_chars[slot] = default_player_capsule(pos, capsule_yaw(init_yaw))
-    srv.peer_motion[slot] = TRAVERSAL_ZERO
+    srv.peer_chars[slot] = gameplay.default_player_capsule(pos, gameplay.capsule_yaw(init_yaw))
+    srv.peer_motion[slot] = gameplay.TRAVERSAL_ZERO
     srv.peer_last_px[slot] = pos.x
     srv.peer_last_py[slot] = pos.y
     srv.peer_last_pz[slot] = pos.z
@@ -1419,7 +1466,7 @@ fn place_admitted_player(
     srv.peer_prev_seat_slot[slot] = game_rules.SLOT_PRIMARY
     srv.peer_give_up_ticks[slot] = 0u16
     srv.picks[slot] = PICK_IDLE
-    srv.peer_air[slot] = AIR_STATE_NONE
+    srv.peer_air[slot] = gameplay.AIR_STATE_NONE
     srv.peer_veh_id[slot] = 0u16
     srv.peer_seat_idx[slot] = 0u8
     srv.peer_fired_this_tick[slot] = false
@@ -1431,10 +1478,10 @@ fn place_admitted_player(
 fn handle_ping(mut srv: MatchServer, peer: Addr) {
     let accepting = seat_open(srv)
     let encoded = bound bytes 0 {
-        if let Some(ts) = decode_ping_request(srv.rx_pkt_scratch) {
-            encode_ping_response(
+        if let Some(ts) = gameplay.decode_ping_request(srv.rx_pkt_scratch) {
+            gameplay.encode_ping_response(
                 mut srv.ctrl_tx_buf,
-                PingResponse(
+                gameplay.PingResponse(
                     accepting: accepting,
                     echo_ts_us: ts,
                     players: srv.active_players,
@@ -1464,7 +1511,7 @@ fn handle_challenge_req(mut srv: MatchServer, peer: Addr, now_ns: u64) {
 }
 
 fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reason: u8) {
-    let resp = ConnectResponse(
+    let resp = gameplay.ConnectResponse(
         match_epoch: 0u64,
         tick_hz: 0u32,
         life_sequence: 0u32,
@@ -1479,7 +1526,7 @@ fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reas
         team: game_rules.TEAM_NONE_U8,
         class_id: game_rules.CLASS_ASSAULT,
     )
-    if let Ok(_) = encode_connect_response(mut srv.ctrl_tx_buf, resp) {
+    if let Ok(_) = gameplay.encode_connect_response(mut srv.ctrl_tx_buf, resp) {
         stage_control_reply(mut srv, peer)
     }
 }
@@ -1488,21 +1535,21 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     if list.len(srv.rx_pkt_scratch) < 17u64 {
         return
     }
-    let nonce = read_u64_le(srv.rx_pkt_scratch, 1u64)
-    let cookie = read_u64_le(srv.rx_pkt_scratch, 9u64)
+    let nonce = gameplay.read_u64_le(srv.rx_pkt_scratch, 1u64)
+    let cookie = gameplay.read_u64_le(srv.rx_pkt_scratch, 9u64)
     // The source address is unproven until the cookie checks, so a bad cookie gets no reply: a
     // spoofed sender must not turn a 17-byte request into a 55-byte reject at a victim.
     if !netcode.wire.verify_challenge_cookie(srv.cookie_k0, srv.cookie_k1, now_ns, peer, cookie) {
         srv.stats.cookies_rejected += 1u64
         return
     }
-    if list.len(srv.rx_pkt_scratch) < CONNECT_REQ_FIXED_BYTES
-        || read_u16_le(srv.rx_pkt_scratch, 21u64) != MATCH_WIRE_REVISION {
-        send_connect_reject(mut srv, peer, nonce, REJECT_UNSUPPORTED_REVISION)
+    if list.len(srv.rx_pkt_scratch) < gameplay.CONNECT_REQ_FIXED_BYTES
+        || gameplay.read_u16_le(srv.rx_pkt_scratch, 21u64) != gameplay.MATCH_WIRE_REVISION {
+        send_connect_reject(mut srv, peer, nonce, gameplay.REJECT_UNSUPPORTED_REVISION)
         return
     }
-    let Ok(take req) = decode_connect_request(srv.rx_pkt_scratch) else {
-        send_connect_reject(mut srv, peer, nonce, REJECT_BAD_PACKET)
+    let Ok(take req) = gameplay.decode_connect_request(srv.rx_pkt_scratch) else {
+        send_connect_reject(mut srv, peer, nonce, gameplay.REJECT_BAD_PACKET)
         return
     }
     srv.ticket_clock_ms = order.max(srv.ticket_clock_ms, now_ms)
@@ -1513,22 +1560,22 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         srv.match_epoch,
         srv.ticket_clock_ms,
     )
-        || !fleet_control.valid_player_name(req.ticket.name) {
+        || !game_rules.valid_player_name(req.ticket.name) {
         srv.stats.tickets_rejected += 1u64
-        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
+        send_connect_reject(mut srv, peer, req.client_nonce, gameplay.REJECT_INVALID_TICKET)
         return
     }
     let traffic = fleet_control.ticket_traffic(srv.ticket_key, req.ticket.mac)
     let key = fleet_control.confirmation_key(traffic)
     if !std.hmac.equal(
-        fleet_control.grant_bytes(connect_proof(key, req)),
-        fleet_control.grant_bytes(req.proof),
+        game_rules.grant_bytes(gameplay.connect_proof(key, req)),
+        game_rules.grant_bytes(req.proof),
     ) {
         srv.stats.tickets_rejected += 1u64
-        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
+        send_connect_reject(mut srv, peer, req.client_nonce, gameplay.REJECT_INVALID_TICKET)
         return
     }
-    for slot in 0u64 .. SERVER_MAX_PLAYERS {
+    for slot in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if let Some(admission) = srv.peer_admission[slot] {
             if srv.peers[slot].peer_addr == peer
                 && admission.response.client_nonce == req.client_nonce
@@ -1537,7 +1584,12 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
                 srv.peer_last_udp_ns[slot] = now_ns
                 if let Ok(
                     _,
-                ) = encode_accept(mut srv.ctrl_tx_buf, admission.response, key, req.ticket.mac) {
+                ) = gameplay.encode_accept(
+                    mut srv.ctrl_tx_buf,
+                    admission.response,
+                    key,
+                    req.ticket.mac,
+                ) {
                     stage_control_reply(mut srv, peer)
                 }
                 return
@@ -1547,11 +1599,11 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     // A ticket admits once. The lost-response resend above is the only replay it is good for.
     if ticket_spent(mut srv, req.ticket.mac, srv.ticket_clock_ms) {
         srv.stats.tickets_rejected += 1u64
-        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
+        send_connect_reject(mut srv, peer, req.client_nonce, gameplay.REJECT_INVALID_TICKET)
         return
     }
     if list.len(srv.spent_tickets) >= SERVER_SPENT_TICKET_CAPACITY {
-        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
+        send_connect_reject(mut srv, peer, req.client_nonce, gameplay.REJECT_MATCH_FULL)
         return
     }
     // A hosted match admits only into a seat it set aside for this ticket. A reconnect's hold
@@ -1561,7 +1613,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     if option.is_some(srv.seats) {
         let Some((claim, rejoins)) = seat_hold(srv, reservation, srv.ticket_clock_ms) else {
             srv.stats.tickets_rejected += 1u64
-            send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
+            send_connect_reject(mut srv, peer, req.client_nonce, gameplay.REJECT_INVALID_TICKET)
             return
         }
         seat_claim = claim
@@ -1573,7 +1625,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         }
     }
     if source_slots(srv, peer.ip) >= srv.max_slots_per_source {
-        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_SOURCE_FULL)
+        send_connect_reject(mut srv, peer, req.client_nonce, gameplay.REJECT_SOURCE_FULL)
         return
     }
     let mut team = choose_admission_team(srv, req.desired_team, None)
@@ -1582,21 +1634,21 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     let lobby_id = req.ticket.squad_id
     if lobby_id != 0u64 {
         let Some(sid) = find_lobby_squad(srv, lobby_id, team) else {
-            send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
+            send_connect_reject(mut srv, peer, req.client_nonce, gameplay.REJECT_MATCH_FULL)
             return
         }
         let count: u64 = int.widen(srv.rules.squads.squads[sid].member_count)
         for i in 0u64 .. count {
             let member: u64 = int.widen(srv.rules.squads.squads[sid].members[i])
             if srv.peers[member].active && srv.lobby_players[member] == req.ticket.player_id {
-                send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
+                send_connect_reject(mut srv, peer, req.client_nonce, gameplay.REJECT_INVALID_TICKET)
                 return
             }
         }
         if count == game_rules.MAX_SQUAD_MEMBERS {
             evict = bot_in_squad(srv, sid)
             if option.is_none(evict) {
-                send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
+                send_connect_reject(mut srv, peer, req.client_nonce, gameplay.REJECT_MATCH_FULL)
                 return
             }
         }
@@ -1631,10 +1683,10 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         if option.is_none(evict) {
             evict = find_bot(srv)
         }
-        free = evict
+        free = replacement_slot(srv, evict)
     }
     let Some(client_id) = free else {
-        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
+        send_connect_reject(mut srv, peer, req.client_nonce, gameplay.REJECT_MATCH_FULL)
         return
     }
     let slot: u64 = int.widen(client_id)
@@ -1642,7 +1694,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     srv.server_nonce_seq = int.wrapping_add(srv.server_nonce_seq, 0x9e3779b97f4a7c15u64)
     let server_nonce = srv.server_nonce_seq
     let Ok((take s_sealer, take s_opener)) = import_traffic_pair(traffic.s2c, traffic.c2s) else {
-        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_PACKET_CAPACITY)
+        send_connect_reject(mut srv, peer, req.client_nonce, gameplay.REJECT_PACKET_CAPACITY)
         return
     }
     if let Some(bot_id) = evict {
@@ -1661,7 +1713,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         srv.lobby_players[slot] = clone(req.ticket.player_id)
     }
     srv.openers[slot] = Some(take s_opener)
-    let mut player = netcode.transport.empty_server_peer(client_id)
+    let mut player = netcode.transport.empty_server_peer(client_id, game_net.empty_input_cmd(0u32))
     player.active = true
     player.conn_id = conn_id
     player.peer_addr = peer
@@ -1702,7 +1754,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         mut srv.spent_tickets,
         SpentTicket(mac: req.ticket.mac, expires_ms: req.ticket.expires_ms),
     )
-    if let Ok(_) = encode_accept(mut srv.ctrl_tx_buf, resp, key, req.ticket.mac) {
+    if let Ok(_) = gameplay.encode_accept(mut srv.ctrl_tx_buf, resp, key, req.ticket.mac) {
         stage_control_reply(mut srv, peer)
     }
 }
@@ -1720,35 +1772,39 @@ fn finalize_admitted_player(
     client_nonce: u64,
     server_nonce: u64,
     now_ns: u64,
-) -> ConnectResponse {
+) -> gameplay.ConnectResponse {
     place_admitted_player(mut srv, slot, team, desired_class & 127u8, lobby_squad)
     let _ = round_admit(mut srv.round[0], slot, true)
     srv.peer_srtt_ns[slot] = srtt_ns
-    if (desired_class & CONNECT_DEPLOY_SELECT) != 0u8 {
+    if (desired_class & gameplay.CONNECT_DEPLOY_SELECT) != 0u8 {
         srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     }
     for vi in 0u16 .. int.narrow(srv.battlefield.slot_count) {
         netcode.fow.vis_set(
             mut srv.fow_engine.matrix,
             client_id,
-            SERVER_VEHICLE_ENTITY_BASE + vi,
+            gameplay.SERVER_VEHICLE_ENTITY_BASE + vi,
             true,
         )
     }
     srv.active_players += 1u16
     srv.stats.handshakes_completed += 1u64
-    srv.peer_name[slot] = pack_player_name(name)
-    let named = player_name_event(next_aux_ch0_seq(mut srv), client_id, srv.peer_name[slot])
+    srv.peer_name[slot] = gameplay.pack_player_name(name)
+    let named = gameplay.player_name_event(
+        next_aux_ch0_seq(mut srv),
+        client_id,
+        srv.peer_name[slot],
+    )
     let _ = queue_ch0_to_active_peers(mut srv, named, 1u8)
     // Only an admission or an opened session packet holds off the idle timeout. Challenges and
     // refused connects are unauthenticated and must not keep an empty server awake.
     srv.last_human_udp_ns = now_ns
-    ConnectResponse(
+    gameplay.ConnectResponse(
         match_epoch: srv.match_epoch,
         tick_hz: srv.tick_hz,
         life_sequence: srv.rules.combatants.life_sequence[slot],
         accepted: true,
-        reject_reason: REJECT_NONE,
+        reject_reason: gameplay.REJECT_NONE,
         client_nonce: client_nonce,
         server_nonce: server_nonce,
         client_id: client_id,
@@ -1764,8 +1820,8 @@ fn rejected_connect_response(
     srv: MatchServer,
     client_nonce: u64,
     reason: u8,
-) -> ConnectResponse noalloc {
-    ConnectResponse(
+) -> gameplay.ConnectResponse noalloc {
+    gameplay.ConnectResponse(
         match_epoch: 0u64,
         tick_hz: 0u32,
         life_sequence: 0u32,
@@ -1793,9 +1849,9 @@ pub fn admit_local_viewer(
     desired_class: u8,
     name: String,
     now_ns: u64,
-) -> ConnectResponse {
+) -> gameplay.ConnectResponse {
     if option.is_none(srv.encoder) {
-        return rejected_connect_response(srv, client_nonce, REJECT_MATCH_FULL)
+        return rejected_connect_response(srv, client_nonce, gameplay.REJECT_MATCH_FULL)
     }
     let mut team = choose_admission_team(srv, desired_team, None)
     let mut evict: Option[u16] = None
@@ -1813,10 +1869,10 @@ pub fn admit_local_viewer(
         if option.is_none(evict) {
             evict = find_bot(srv)
         }
-        free = evict
+        free = replacement_slot(srv, evict)
     }
     let Some(client_id) = free else {
-        return rejected_connect_response(srv, client_nonce, REJECT_MATCH_FULL)
+        return rejected_connect_response(srv, client_nonce, gameplay.REJECT_MATCH_FULL)
     }
     let slot: u64 = int.widen(client_id)
     let conn_id: u16 = client_id + 1u16
@@ -1827,7 +1883,7 @@ pub fn admit_local_viewer(
     }
     srv.openers[slot] = None
     srv.peer_source_ip[slot] = peer.ip
-    let mut player = netcode.transport.empty_server_peer(client_id)
+    let mut player = netcode.transport.empty_server_peer(client_id, game_net.empty_input_cmd(0u32))
     player.active = true
     player.conn_id = conn_id
     player.peer_addr = peer
@@ -1864,20 +1920,20 @@ fn voip_claim_talker_slot(
     speaker_id: u16,
     tick: u32,
 ) -> bool noalloc {
-    let mut free_slot: u64 = VOIP_MAX_TALKERS_PER_RECEIVER
-    for k in 0u64 .. VOIP_MAX_TALKERS_PER_RECEIVER {
+    let mut free_slot: u64 = gameplay.VOIP_MAX_TALKERS_PER_RECEIVER
+    for k in 0u64 .. gameplay.VOIP_MAX_TALKERS_PER_RECEIVER {
         let tid = srv.voip_recv_talkers[dst][k]
         if tid == speaker_id {
             srv.voip_recv_ticks[dst][k] = tick
             return true
         }
         let expired = tid == game_rules.INVALID_PLAYER_ID
-            || tick > srv.voip_recv_ticks[dst][k] + VOIP_TALKER_HOLD_TICKS
-        if expired && free_slot == VOIP_MAX_TALKERS_PER_RECEIVER {
+            || tick > srv.voip_recv_ticks[dst][k] + gameplay.VOIP_TALKER_HOLD_TICKS
+        if expired && free_slot == gameplay.VOIP_MAX_TALKERS_PER_RECEIVER {
             free_slot = k
         }
     }
-    if free_slot < VOIP_MAX_TALKERS_PER_RECEIVER {
+    if free_slot < gameplay.VOIP_MAX_TALKERS_PER_RECEIVER {
         srv.voip_recv_talkers[dst][free_slot] = speaker_id
         srv.voip_recv_ticks[dst][free_slot] = tick
         true
@@ -1889,32 +1945,17 @@ fn voip_claim_talker_slot(
 // One speaker's voice token bucket, as GCRA: admit while the bucket is no more than
 // VOIP_SPEAKER_BURST - 1 intervals behind.
 fn voip_speaker_admit(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) -> bool noalloc {
-    let interval = 1000000000u64 / VOIP_SPEAKER_RATE_PPS
+    let interval = 1000000000u64 / gameplay.VOIP_SPEAKER_RATE_PPS
     let ready = order.max(srv.voip_ready_ns[speaker_slot], now_ns)
-    if ready - now_ns > (VOIP_SPEAKER_BURST - 1u64) * interval {
+    if ready - now_ns > (gameplay.VOIP_SPEAKER_BURST - 1u64) * interval {
         return false
     }
     srv.voip_ready_ns[speaker_slot] = ready + interval
     true
 }
 
-/// A rescue burst stays on the team even if a revive beats its datagram to the server.
-/// The uplink prefix cannot begin an Opus packet (code 3 with zero frames).
-pub const VOIP_RESCUE_PREFIX: Inline[u8, 2] = [3u8, 0u8]
-
-pub fn near_voice_pair(speaker: u8, listener: u8, teammates: bool) -> bool noalloc {
-    (speaker == game_rules.LIFE_ALIVE && listener == game_rules.LIFE_ALIVE)
-        || (
-            teammates
-                && (
-                    (speaker == game_rules.LIFE_DOWNED && listener == game_rules.LIFE_ALIVE)
-                        || (listener == game_rules.LIFE_DOWNED && speaker == game_rules.LIFE_ALIVE)
-                )
-        )
-}
-
 fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits {
-    let Ok(raw_pkt) = decode_voip_wire(srv.open_plain) else {
+    let Ok(raw_pkt) = gameplay.decode_voip_wire(srv.open_plain) else {
         return
     }
     srv.stats.voip_packets_received += 1u64
@@ -1926,8 +1967,8 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits
     let sp_life = srv.rules.combatants.life_state[speaker_slot]
     let rescue = !raw_pkt.squad
         && raw_pkt.payload_len >= 2u16
-        && raw_pkt.payload[0] == VOIP_RESCUE_PREFIX[0]
-        && raw_pkt.payload[1] == VOIP_RESCUE_PREFIX[1]
+        && raw_pkt.payload[0] == gameplay.VOIP_RESCUE_PREFIX[0]
+        && raw_pkt.payload[1] == gameplay.VOIP_RESCUE_PREFIX[1]
     if !raw_pkt.squad
         && sp_life != game_rules.LIFE_ALIVE
         && !(rescue && sp_life == game_rules.LIFE_DOWNED) {
@@ -1941,7 +1982,7 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits
             stamped.payload[i] = raw_pkt.payload[i + 2u64]
         }
     }
-    let Ok(_) = encode_voip_wire(mut srv.voip_tx_plain, stamped) else {
+    let Ok(_) = gameplay.encode_voip_wire(mut srv.voip_tx_plain, stamped) else {
         return
     }
     srv.voip_tx_plain[4] |= srv.peer_incarnation[speaker_slot] << 1u8
@@ -1950,11 +1991,11 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits
     let sp_x = srv.rules.combatants.px[speaker_slot]
     let sp_y = srv.rules.combatants.py[speaker_slot]
     let sp_z = srv.rules.combatants.pz[speaker_slot]
-    let prox_r_sq = VOIP_PROXIMITY_RADIUS_M * VOIP_PROXIMITY_RADIUS_M
+    let prox_r_sq = gameplay.VOIP_PROXIMITY_RADIUS_M * gameplay.VOIP_PROXIMITY_RADIUS_M
     let tick = srv.server_tick
     let mut recipients: Inline[Option[Addr], 254] = [None; 254]
     let mut any_recipients = false
-    for dst in 0u64 .. SERVER_MAX_PLAYERS {
+    for dst in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if dst == speaker_slot || !srv.peers[dst].active {
             continue
         }
@@ -1969,7 +2010,11 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits
             let teammates = sp_team != game_rules.TEAM_NONE_U8
                 && srv.rules.combatants.team[dst] == sp_team
             (!rescue || teammates)
-                && near_voice_pair(sp_life, srv.rules.combatants.life_state[dst], teammates)
+                && gameplay.near_voice_pair(
+                    sp_life,
+                    srv.rules.combatants.life_state[dst],
+                    teammates,
+                )
                 && float.lt(dx * dx + dy * dy + dz * dz, prox_r_sq)
                 && frame_viewer_sees_soldier(srv.snapshot, dst, speaker_slot)
         }
@@ -2057,7 +2102,7 @@ fn release_peer_state(mut srv: MatchServer, slot: u64) -> bool {
         }
     }
     srv.lobby_players[slot] = ""
-    srv.peer_name[slot] = NO_NAME
+    srv.peer_name[slot] = gameplay.NO_NAME
     srv.peer_reservation[slot] = 0u64
     srv.peer_claim[slot] = 0u64
     srv.peer_session[slot] = 0u64
@@ -2087,7 +2132,7 @@ fn release_peer(mut srv: MatchServer, slot: u64) waits {
 }
 
 pub fn expire_idle_peers(mut srv: MatchServer, now_ns: u64, idle_ns: u64) waits {
-    for slot in 0u64 .. SERVER_MAX_PLAYERS {
+    for slot in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if srv.peers[slot].active && now_ns - srv.peer_last_udp_ns[slot] >= idle_ns {
             release_peer(mut srv, slot)
         }
@@ -2098,7 +2143,7 @@ pub fn expire_idle_peers(mut srv: MatchServer, now_ns: u64, idle_ns: u64) waits 
 // living squadmate, gunner and passenger seats before the driver's.
 pub fn squad_vehicle_seat(srv: MatchServer, slot: u64, vehicle: u16) -> Option[(u32, u64)] noalloc {
     let vslot: u32 = int.widen(vehicle)
-    if slot >= SERVER_MAX_PLAYERS || vslot >= srv.battlefield.slot_count {
+    if slot >= gameplay.SERVER_MAX_PLAYERS || vslot >= srv.battlefield.slot_count {
         return None
     }
     let my_squad = srv.rules.combatants.squad_id[slot]
@@ -2121,7 +2166,7 @@ pub fn squad_vehicle_seat(srv: MatchServer, slot: u64, vehicle: u16) -> Option[(
             continue
         }
         let oid: u64 = int.widen(occ)
-        if oid < SERVER_MAX_PLAYERS
+        if oid < gameplay.SERVER_MAX_PLAYERS
             && oid != slot
             && player_present(srv, oid)
             && srv.rules.combatants.squad_id[oid] == my_squad
@@ -2174,37 +2219,38 @@ fn beside_leader_spawn(world: voxel.World, leader: math3d.Vec3) -> Option[math3d
     None
 }
 
-fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
+fn apply_loadout(mut srv: MatchServer, slot: u64, req: gameplay.LoadoutRequest) -> u8 {
     if srv.spec.mode == game_rules.MODE_LAST_CALL && wave_ended(srv) {
-        return LOADOUT_SPAWN_DENIED
+        return gameplay.LOADOUT_SPAWN_DENIED
     }
-    if !valid_primary_loadout(req.class_id, req.primary_weapon_id, req.optic_id) {
-        return LOADOUT_INVALID
+    if !gameplay.valid_primary_loadout(req.class_id, req.primary_weapon_id, req.optic_id) {
+        return gameplay.LOADOUT_INVALID
     }
-    let target: game_rules.SpawnTarget = if req.spawn_kind == SPAWN_HQ {
+    let target: game_rules.SpawnTarget = if req.spawn_kind == gameplay.SPAWN_HQ {
         SpawnTeamHQ
-    } else if req.spawn_kind == SPAWN_FLAG {
+    } else if req.spawn_kind == gameplay.SPAWN_FLAG {
         if req.spawn_target_id > 255u16 {
-            return LOADOUT_INVALID
+            return gameplay.LOADOUT_INVALID
         }
         SpawnFlag(int.narrow(req.spawn_target_id))
-    } else if req.spawn_kind == SPAWN_SQUAD_LEADER {
+    } else if req.spawn_kind == gameplay.SPAWN_SQUAD_LEADER {
         SpawnSquadLeader
-    } else if req.spawn_kind == SPAWN_SQUAD_BEACON {
+    } else if req.spawn_kind == gameplay.SPAWN_SQUAD_BEACON {
         SpawnSquadBeacon
-    } else if req.spawn_kind == SPAWN_SQUAD_VEHICLE {
+    } else if req.spawn_kind == gameplay.SPAWN_SQUAD_VEHICLE {
         let Some((vslot, _)) = squad_vehicle_seat(srv, slot, req.spawn_target_id) else {
-            return LOADOUT_VEHICLE_UNAVAILABLE
+            return gameplay.LOADOUT_VEHICLE_UNAVAILABLE
         }
         let vp = vehicles.vehicle_position_m(srv.battlefield, vslot)
         SpawnSquadVehicle(vp.x, vp.y, vp.z)
     } else {
-        return LOADOUT_INVALID
+        return gameplay.LOADOUT_INVALID
     }
     let previous_life = srv.rules.combatants.life_state[slot]
     let selecting = srv.peer_deploy_seq[slot] == 0u8 && srv.peer_ack_input_tick[slot] == 0u32
     if previous_life != game_rules.LIFE_DEAD && !selecting {
-        if req.flags == LOADOUT_VOLUNTARY_REDEPLOY && previous_life == game_rules.LIFE_ALIVE {
+        if req.flags == gameplay.LOADOUT_VOLUNTARY_REDEPLOY
+            && previous_life == game_rules.LIFE_ALIVE {
             let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
             let _ = game_rules.finalize_death_with_cause(
                 mut srv.rules,
@@ -2212,42 +2258,42 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
                 game_rules.DeathRedeploy,
             )
             srv.rules.combatants.respawn_cooldown_ticks[slot] = int.narrow(3u32 * srv.tick_hz)
-            return LOADOUT_REDEPLOYING
+            return gameplay.LOADOUT_REDEPLOYING
         }
-        return LOADOUT_SPAWN_DENIED
+        return gameplay.LOADOUT_SPAWN_DENIED
     }
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     let allowed = game_rules.validate_spawn_target(srv.rules, slot, target)
     srv.rules.combatants.life_state[slot] = previous_life
     let SpawnAllowed(x, y, z) = allowed else {
         return match allowed {
-            DeniedRespawnCooldown => LOADOUT_RESPAWN_COOLDOWN,
-            DeniedFlagNotOwned => LOADOUT_FLAG_NOT_OWNED,
-            DeniedFlagContested => LOADOUT_FLAG_CONTESTED,
-            DeniedNoSquad => LOADOUT_NO_SQUAD,
-            DeniedLeaderNotAlive => LOADOUT_LEADER_DOWN,
-            DeniedLeaderInCombat => LOADOUT_LEADER_IN_COMBAT,
-            DeniedNoBeacon => LOADOUT_NO_BEACON,
-            DeniedBeaconCooldown => LOADOUT_BEACON_COOLDOWN,
-            SpawnAllowed(..) | DeniedNotDead => LOADOUT_SPAWN_DENIED,
+            DeniedRespawnCooldown => gameplay.LOADOUT_RESPAWN_COOLDOWN,
+            DeniedFlagNotOwned => gameplay.LOADOUT_FLAG_NOT_OWNED,
+            DeniedFlagContested => gameplay.LOADOUT_FLAG_CONTESTED,
+            DeniedNoSquad => gameplay.LOADOUT_NO_SQUAD,
+            DeniedLeaderNotAlive => gameplay.LOADOUT_LEADER_DOWN,
+            DeniedLeaderInCombat => gameplay.LOADOUT_LEADER_IN_COMBAT,
+            DeniedNoBeacon => gameplay.LOADOUT_NO_BEACON,
+            DeniedBeaconCooldown => gameplay.LOADOUT_BEACON_COOLDOWN,
+            SpawnAllowed(..) | DeniedNotDead => gameplay.LOADOUT_SPAWN_DENIED,
         }
     }
     let requested = math3d.vec3.new(x, y, z)
-    let pos = if req.spawn_kind == SPAWN_HQ {
+    let pos = if req.spawn_kind == gameplay.SPAWN_HQ {
         let Some(pad) = hq_spawn(srv, srv.rules.combatants.team[slot], slot) else {
-            return LOADOUT_SPAWN_BLOCKED
+            return gameplay.LOADOUT_SPAWN_BLOCKED
         }
         pad
-    } else if req.spawn_kind == SPAWN_SQUAD_LEADER {
+    } else if req.spawn_kind == gameplay.SPAWN_SQUAD_LEADER {
         let Some(beside) = beside_leader_spawn(srv.map.world, requested) else {
-            return LOADOUT_SPAWN_BLOCKED
+            return gameplay.LOADOUT_SPAWN_BLOCKED
         }
         beside
-    } else if req.spawn_kind == SPAWN_SQUAD_VEHICLE {
+    } else if req.spawn_kind == gameplay.SPAWN_SQUAD_VEHICLE {
         requested
     } else {
         let Some(supported) = supported_spawn(srv.map.world, requested) else {
-            return LOADOUT_SPAWN_BLOCKED
+            return gameplay.LOADOUT_SPAWN_BLOCKED
         }
         supported
     }
@@ -2255,14 +2301,14 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     // supported positions. Neither side can deploy beyond the current front.
     if let Some(state) = srv.rules.conquest.breakthrough {
         let Some(sectors) = srv.map.layout.meta.sectors else {
-            return LOADOUT_SPAWN_DENIED
+            return gameplay.LOADOUT_SPAWN_DENIED
         }
         if state.result != game_rules.BtLive || state.sector >= 3u8 {
-            return LOADOUT_SPAWN_DENIED
+            return gameplay.LOADOUT_SPAWN_DENIED
         }
         let front = sectors[int.widen(state.sector)]
         if float.lt(pos.x, front.team_a[0].pos.x) || float.gt(pos.x, front.team_b[0].pos.x) {
-            return LOADOUT_SPAWN_DENIED
+            return gameplay.LOADOUT_SPAWN_DENIED
         }
     }
     let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
@@ -2275,7 +2321,7 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     // `spawn_player` restores the target's nominal point; keep the supported column instead.
     game_rules.set_player_position(mut srv.rules, slot, pos.x, pos.y, pos.z)
     reset_bridge_visibility(mut srv, slot)
-    if req.spawn_kind == SPAWN_SQUAD_VEHICLE {
+    if req.spawn_kind == gameplay.SPAWN_SQUAD_VEHICLE {
         if let Some((vslot, seat)) = squad_vehicle_seat(srv, slot, req.spawn_target_id) {
             let _ = vehicles.enter_seat(mut srv.battlefield, vslot, int.truncate(slot), seat)
             // The first command after the spawn must not read its weapon slot as a seat switch.
@@ -2288,8 +2334,10 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     srv.rules.weapons.primary_optic[slot] = req.optic_id
     srv.rules.weapons.primary_mag[slot] = primary.mag_size
     srv.rules.weapons.primary_reserve[slot] = primary.reserve_max
-    srv.peer_chars[slot] = default_player_capsule(pos, capsule_yaw(srv.peer_yaw[slot]))
-    srv.peer_motion[slot] = TRAVERSAL_ZERO
+    srv.peer_chars[
+        slot
+    ] = gameplay.default_player_capsule(pos, gameplay.capsule_yaw(srv.peer_yaw[slot]))
+    srv.peer_motion[slot] = gameplay.TRAVERSAL_ZERO
     srv.peer_last_px[slot] = pos.x
     srv.peer_last_py[slot] = pos.y
     srv.peer_last_pz[slot] = pos.z
@@ -2297,16 +2345,16 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     srv.peer_vel_y[slot] = 0.0f32
     srv.peer_vel_z[slot] = 0.0f32
     srv.peer_deploy_seq[slot] = int.wrapping_add(srv.peer_deploy_seq[slot], 1u8)
-    LOADOUT_ACCEPTED
+    gameplay.LOADOUT_ACCEPTED
 }
 
 fn handle_loadout(mut srv: MatchServer, slot: u64) {
-    let Some((req, request_id)) = decode_loadout_request(srv.open_plain) else {
+    let Some((req, request_id)) = gameplay.decode_loadout_request(srv.open_plain) else {
         return
     }
-    let mut outcome = LoadoutResult(
+    let mut outcome = gameplay.LoadoutResult(
         request_id,
-        status: LOADOUT_INVALID,
+        status: gameplay.LOADOUT_INVALID,
         spawn_kind: req.spawn_kind,
         spawn_target_id: req.spawn_target_id,
     )
@@ -2331,7 +2379,7 @@ fn handle_loadout(mut srv: MatchServer, slot: u64) {
         slot,
         netcode.types.ControlEvent(
             seq: seq,
-            kind: CH0_EV_LOADOUT_RESULT,
+            kind: gameplay.CH0_EV_LOADOUT_RESULT,
             flags: outcome.status,
             actor_id: int.truncate(slot),
             target_id: outcome.spawn_target_id,
@@ -2344,7 +2392,7 @@ fn handle_loadout(mut srv: MatchServer, slot: u64) {
 
 // The result rides the owner's next snapshot suffix; the client retries until it arrives.
 fn handle_wave_command(mut srv: MatchServer, slot: u64, now_ns: u64) {
-    let Some(cmd) = decode_wave_command(srv.open_plain) else {
+    let Some(cmd) = gameplay.decode_wave_command(srv.open_plain) else {
         return
     }
     if cmd.op == game_rules.SwitchSide {
@@ -2380,7 +2428,7 @@ fn handle_wave_command(mut srv: MatchServer, slot: u64, now_ns: u64) {
 // onto that flag; a double tap, or a ping on a hull not their team's or on an enemy they can see,
 // marks danger; any other ping is a waypoint. Every member of the squad gets the mark.
 fn handle_squad_mark(mut srv: MatchServer, slot: u64, now_ns: u64) {
-    let Some(mark) = decode_wave_mark(srv.open_plain) else {
+    let Some(mark) = gameplay.decode_wave_mark(srv.open_plain) else {
         return
     }
     if option.is_some(mark.rose) {
@@ -2389,20 +2437,21 @@ fn handle_squad_mark(mut srv: MatchServer, slot: u64, now_ns: u64) {
         srv.rose = take rose
         return
     }
-    let req = SquadMarkRequest(
-        x: decimetres_f32(int.truncate(mark.point.x)),
-        y: decimetres_f32(int.truncate(mark.point.y)),
-        z: decimetres_f32(int.truncate(mark.point.z)),
+    let req = gameplay.SquadMarkRequest(
+        x: gameplay.decimetres_f32(int.truncate(mark.point.x)),
+        y: gameplay.decimetres_f32(int.truncate(mark.point.y)),
+        z: gameplay.decimetres_f32(int.truncate(mark.point.z)),
         target: mark.target,
         flags: if mark.double {
-            MARK_REQ_DOUBLE
+            gameplay.MARK_REQ_DOUBLE
         } else {
             0u8
         },
     )
     if srv.rules.combatants.life_state[slot] != game_rules.LIFE_ALIVE
         || (
-            srv.peer_mark_ns[slot] != 0u64 && now_ns < srv.peer_mark_ns[slot] + MARK_MIN_INTERVAL_NS
+            srv.peer_mark_ns[slot] != 0u64
+                && now_ns < srv.peer_mark_ns[slot] + gameplay.MARK_MIN_INTERVAL_NS
         ) {
         return
     }
@@ -2413,22 +2462,25 @@ fn handle_squad_mark(mut srv: MatchServer, slot: u64, now_ns: u64) {
     let dx = req.x - srv.rules.combatants.px[slot]
     let dy = req.y - srv.rules.combatants.py[slot]
     let dz = req.z - srv.rules.combatants.pz[slot]
-    if !float.le(dx * dx + dy * dy + dz * dz, MARK_MAX_RANGE_M * MARK_MAX_RANGE_M) {
+    if !float.le(
+        dx * dx + dy * dy + dz * dz,
+        gameplay.MARK_MAX_RANGE_M * gameplay.MARK_MAX_RANGE_M,
+    ) {
         return
     }
     srv.peer_mark_ns[slot] = now_ns
-    let double = req.flags & MARK_REQ_DOUBLE != 0u8
+    let double = req.flags & gameplay.MARK_REQ_DOUBLE != 0u8
     let mut kind = if double || mark_target_is_threat(srv, slot, req.target) {
-        SQUAD_MARK_DANGER
+        gameplay.SQUAD_MARK_DANGER
     } else {
-        SQUAD_MARK_WAYPOINT
+        gameplay.SQUAD_MARK_WAYPOINT
     }
     let mut x = req.x
     let mut y = req.y
     let mut z = req.z
     let mut flag_id: u16 = 0u16
     let leader: u64 = int.widen(srv.rules.squads.squads[sid].leader_id)
-    if kind == SQUAD_MARK_WAYPOINT && leader == slot {
+    if kind == gameplay.SQUAD_MARK_WAYPOINT && leader == slot {
         let count = srv.rules.conquest.point_count
         for fi in 0u64 .. int.widen(count) {
             let p = srv.rules.conquest.points[fi]
@@ -2448,7 +2500,7 @@ fn handle_squad_mark(mut srv: MatchServer, slot: u64, now_ns: u64) {
                 p.id,
                 count,
             ) {
-                kind = SQUAD_MARK_ORDER
+                kind = gameplay.SQUAD_MARK_ORDER
                 flag_id = int.widen(p.id)
                 x = p.px
                 y = p.py
@@ -2460,12 +2512,12 @@ fn handle_squad_mark(mut srv: MatchServer, slot: u64, now_ns: u64) {
     let seq = next_aux_ch0_seq(mut srv)
     let ev = netcode.types.ControlEvent(
         seq: seq,
-        kind: CH0_EV_SQUAD_MARK,
+        kind: gameplay.CH0_EV_SQUAD_MARK,
         flags: kind,
         actor_id: int.truncate(slot),
         target_id: flag_id,
-        param_a: decimetres_u16(x) | (decimetres_u16(z) << 16u32),
-        param_b: decimetres_u16(y),
+        param_a: gameplay.decimetres_u16(x) | (gameplay.decimetres_u16(z) << 16u32),
+        param_b: gameplay.decimetres_u16(y),
     )
     let members = srv.rules.squads.squads[sid]
     for k in 0u64 .. int.widen(members.member_count) {
@@ -2476,12 +2528,12 @@ fn handle_squad_mark(mut srv: MatchServer, slot: u64, now_ns: u64) {
 // The ping's target is a standing hull not on the sender's team, or a live enemy the sender's
 // fog of war shows them.
 fn mark_target_is_threat(srv: MatchServer, slot: u64, target: u16) -> bool noalloc {
-    if target == MARK_TARGET_NONE {
+    if target == gameplay.MARK_TARGET_NONE {
         return false
     }
     let team = srv.rules.combatants.team[slot]
-    if target & MARK_TARGET_VEHICLE != 0u16 {
-        let vi: u64 = int.widen(target & ~MARK_TARGET_VEHICLE)
+    if target & gameplay.MARK_TARGET_VEHICLE != 0u16 {
+        let vi: u64 = int.widen(target & ~gameplay.MARK_TARGET_VEHICLE)
         if vi >= int.widen(srv.battlefield.slot_count) {
             return false
         }
@@ -2489,7 +2541,7 @@ fn mark_target_is_threat(srv: MatchServer, slot: u64, target: u16) -> bool noall
         return v.active && !v.destroyed && v.team != team
     }
     let pid: u64 = int.widen(target)
-    pid < SERVER_MAX_PLAYERS
+    pid < gameplay.SERVER_MAX_PLAYERS
         && pid != slot
         && player_present(srv, pid)
         && srv.rules.combatants.life_state[pid] != game_rules.LIFE_DEAD
@@ -2511,7 +2563,7 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
     let open_res = netcode.wire.open_packet(
         opener,
         mut srv.peers[slot].replay,
-        SERVER_MAX_DATAGRAM_BYTES,
+        gameplay.SERVER_MAX_DATAGRAM_BYTES,
         srv.rx_pkt_scratch,
         srv.empty_extra,
         mut srv.open_plain,
@@ -2528,13 +2580,13 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
             srv.openers[slot] = Some(take opener)
             if ohdr.pkt_type == netcode.types.PKT_INPUT {
                 ingest_peer_input(mut srv, slot, peer, now_ns, ohdr)
-            } else if ohdr.pkt_type == PKT_VOIP {
+            } else if ohdr.pkt_type == gameplay.PKT_VOIP {
                 relay_voip_packet(mut srv, slot, now_ns)
-            } else if ohdr.pkt_type == PKT_LOADOUT_REQ {
+            } else if ohdr.pkt_type == gameplay.PKT_LOADOUT_REQ {
                 handle_loadout(mut srv, slot)
-            } else if ohdr.pkt_type == PKT_SQUAD_MARK {
+            } else if ohdr.pkt_type == gameplay.PKT_SQUAD_MARK {
                 handle_squad_mark(mut srv, slot, now_ns)
-            } else if ohdr.pkt_type == PKT_WAVE_COMMAND {
+            } else if ohdr.pkt_type == gameplay.PKT_WAVE_COMMAND {
                 handle_wave_command(mut srv, slot, now_ns)
             }
         },
@@ -2569,7 +2621,7 @@ fn ingest_peer_input(
     header: netcode.types.PacketOuterHeader,
 ) {
     let seq = header.pkt_seq
-    let Some(dated) = read_dated_input(srv.open_plain, seq) else {
+    let Some(dated) = gameplay.read_dated_input(srv.open_plain, seq) else {
         return
     }
     let input_aim = dated.input.aim
@@ -2580,7 +2632,7 @@ fn ingest_peer_input(
         return
     }
     list.truncate(mut srv.open_plain, length)
-    if !valid_press_samples(bundle, input_aim) {
+    if !gameplay.valid_press_samples(bundle, input_aim) {
         return
     }
     srv.peers[slot].peer_addr = addr
@@ -2638,8 +2690,8 @@ fn ingest_peer_input(
 fn deliver_input(
     mut srv: MatchServer,
     slot: u64,
-    bundle: netcode.types.InputBundle,
-    input_aim: InputAim,
+    bundle: netcode.types.InputBundle[game_net.InputCmd],
+    input_aim: gameplay.InputAim,
 ) -> bool noalloc {
     let Ok(
         _,
@@ -2714,7 +2766,7 @@ fn ingest_staged(
     srv.ingress_reply = NoReply
     list.clear(mut srv.ctrl_tx_buf)
     let pkt_type = srv.rx_pkt_scratch[0]
-    if pkt_type == PKT_PING_REQ {
+    if pkt_type == gameplay.PKT_PING_REQ {
         handle_ping(mut srv, peer)
     } else if pkt_type == netcode.types.PKT_CHALLENGE_REQ {
         handle_challenge_req(mut srv, peer, recv_ns)
@@ -2722,10 +2774,10 @@ fn ingest_staged(
         handle_connect_req(mut srv, peer, recv_ns, now_ms)
     } else if pkt_type == netcode.types.PKT_INPUT
         || pkt_type == netcode.types.PKT_DISCONNECT
-        || pkt_type == PKT_VOIP
-        || pkt_type == PKT_LOADOUT_REQ
-        || pkt_type == PKT_SQUAD_MARK
-        || pkt_type == PKT_WAVE_COMMAND {
+        || pkt_type == gameplay.PKT_VOIP
+        || pkt_type == gameplay.PKT_LOADOUT_REQ
+        || pkt_type == gameplay.PKT_SQUAD_MARK
+        || pkt_type == gameplay.PKT_WAVE_COMMAND {
         handle_sealed_client_packet(mut srv, peer, recv_ns)
     }
     replace(mut srv.ingress_reply, NoReply)
@@ -2750,7 +2802,7 @@ pub fn ingest_datagram(
 
 fn handle_plain_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) {
     let n = list.len(srv.rx_pkt_scratch)
-    if n > SERVER_MAX_DATAGRAM_BYTES {
+    if n > gameplay.SERVER_MAX_DATAGRAM_BYTES {
         return
     }
     let Ok(hdr) = netcode.wire.read_outer_header(srv.rx_pkt_scratch) else {
@@ -2785,11 +2837,11 @@ fn handle_plain_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) {
         let _ = release_peer_state(mut srv, slot)
     } else if hdr.pkt_type == netcode.types.PKT_INPUT {
         ingest_peer_input(mut srv, slot, peer, now_ns, hdr)
-    } else if hdr.pkt_type == PKT_LOADOUT_REQ {
+    } else if hdr.pkt_type == gameplay.PKT_LOADOUT_REQ {
         handle_loadout(mut srv, slot)
-    } else if hdr.pkt_type == PKT_SQUAD_MARK {
+    } else if hdr.pkt_type == gameplay.PKT_SQUAD_MARK {
         handle_squad_mark(mut srv, slot, now_ns)
-    } else if hdr.pkt_type == PKT_WAVE_COMMAND {
+    } else if hdr.pkt_type == gameplay.PKT_WAVE_COMMAND {
         handle_wave_command(mut srv, slot, now_ns)
     }
 }
@@ -2808,13 +2860,13 @@ pub fn ingest_plain_datagram(
     srv.ingress_reply = NoReply
     list.clear(mut srv.ctrl_tx_buf)
     let pkt_type = srv.rx_pkt_scratch[0]
-    if pkt_type == PKT_PING_REQ {
+    if pkt_type == gameplay.PKT_PING_REQ {
         handle_ping(mut srv, peer)
     } else if pkt_type == netcode.types.PKT_INPUT
         || pkt_type == netcode.types.PKT_DISCONNECT
-        || pkt_type == PKT_LOADOUT_REQ
-        || pkt_type == PKT_SQUAD_MARK
-        || pkt_type == PKT_WAVE_COMMAND {
+        || pkt_type == gameplay.PKT_LOADOUT_REQ
+        || pkt_type == gameplay.PKT_SQUAD_MARK
+        || pkt_type == gameplay.PKT_WAVE_COMMAND {
         handle_plain_client_packet(mut srv, peer, recv_ns)
     }
     replace(mut srv.ingress_reply, NoReply)
@@ -2910,6 +2962,15 @@ fn take_native_udp(mut srv: MatchServer) -> NativeUdp {
     take udp
 }
 
+// Unassigned soldiers have no visibility group, even when both team IDs are zero.
+fn visibility_group(team: u8) -> Option[u16] noalloc {
+    if team == game_rules.TEAM_A_U8 || team == game_rules.TEAM_B_U8 {
+        Some(int.widen(team))
+    } else {
+        None
+    }
+}
+
 // Steps P1 Fog-of-War visibility (re-flattens voxel world after destruction if dirty, then runs
 // one staggered 30 Hz visibility slice strictly inside `bound bytes 0`).
 pub fn server_step_fow(mut srv: MatchServer, now_ms: u64) -> u64 {
@@ -2921,14 +2982,18 @@ pub fn server_step_fow(mut srv: MatchServer, now_ms: u64) -> u64 {
         srv.fow_world_dirty = false
     }
     let res = bound bytes 0 {
-        for i in 0u64 .. SERVER_MAX_PLAYERS {
-            let active = player_present(srv, i)
-                && srv.rules.combatants.life_state[i] == game_rules.LIFE_ALIVE
+        for i in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
+            let present = player_present(srv, i)
+            let active = present && srv.rules.combatants.life_state[i] == game_rules.LIFE_ALIVE
             srv.fow_entities[
                 i
             ] = netcode.fow.FowEntity(
                 entity_id: int.truncate(i),
-                team: srv.rules.combatants.team[i],
+                shared_visibility: if present {
+                    visibility_group(srv.rules.combatants.team[i])
+                } else {
+                    None
+                },
                 active: active,
                 pos_x: srv.rules.combatants.px[i],
                 pos_y: srv.rules.combatants.py[i],
@@ -2939,8 +3004,8 @@ pub fn server_step_fow(mut srv: MatchServer, now_ms: u64) -> u64 {
             )
         }
         // Keep vehicle entity slots inactive in FoW so vehicles remain globally visible.
-        for vi in 0u64 .. SERVER_MAX_VEHICLES {
-            let eid = SERVER_MAX_PLAYERS + vi
+        for vi in 0u64 .. gameplay.SERVER_MAX_VEHICLES {
+            let eid = gameplay.SERVER_MAX_PLAYERS + vi
             srv.fow_entities[eid].active = false
         }
         netcode.fow.step_fow_slice(mut srv.fow_engine, srv.fow_flat, srv.fow_entities, now_ms)
@@ -2956,7 +3021,7 @@ pub fn server_step_fow(mut srv: MatchServer, now_ms: u64) -> u64 {
 
 // The world section's per-tick fields (WIRE.md revision 3): journal length, live masks and
 // vehicle generations.
-fn snapshot_world_common(srv: MatchServer) -> SnapshotWorld noalloc {
+fn snapshot_world_common(srv: MatchServer) -> gameplay.SnapshotWorld noalloc {
     let mut rubble_live = 0u64
     for ri in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
         if srv.battlefield.rubble.live[ri] {
@@ -2972,7 +3037,7 @@ fn snapshot_world_common(srv: MatchServer) -> SnapshotWorld noalloc {
         }
         vehicle_generation[si] = s.generation & 3u8
     }
-    SnapshotWorld(
+    gameplay.SnapshotWorld(
         terrain_revision: int.truncate(list.len(srv.carve_journal)),
         rubble_live: rubble_live,
         vehicle_live: vehicle_live,
@@ -2982,7 +3047,7 @@ fn snapshot_world_common(srv: MatchServer) -> SnapshotWorld noalloc {
         bandages_left: 0u8,
         bandage_progress_q8: 0u8,
         bandage_ally_prompt: false,
-        support: empty_support_view(),
+        support: gameplay.empty_support_view(),
         driver: None,
         vehicle_respawn_s: [0u8; 8],
         motion: None,
@@ -3009,8 +3074,8 @@ fn support_view(
     box_owners: Inline[u16, 254],
     box_total: u64,
     charge_marks: ChargeMarks,
-) -> SupportView {
-    let mut v = empty_support_view()
+) -> gameplay.SupportView {
+    let mut v = gameplay.empty_support_view()
     if srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
         && srv.rules.combatants.resupply_ticks[pid] > 0u16 {
         let pulse: u32 = int.widen(game_rules.resupply_pulse_ticks(srv.tick_hz))
@@ -3019,14 +3084,14 @@ fn support_view(
     }
     if srv.rules.combatants.class_id[pid] == game_rules.CLASS_ENGINEER
         && srv.rules.combatants.box_cooldown_ticks[pid] == 0u16 {
-        v.flags = v.flags | SUPPORT_BOX_READY
+        v.flags = v.flags | gameplay.SUPPORT_BOX_READY
     }
     if srv.rules.combatants.box_live[pid] != 0u8 {
-        v.flags = v.flags | SUPPORT_BOX_LIVE
+        v.flags = v.flags | gameplay.SUPPORT_BOX_LIVE
     }
     if srv.rules.combatants.life_state[pid] == game_rules.LIFE_DOWNED
         && srv.rules.combatants.medic_call[pid] != 0u8 {
-        v.flags = v.flags | SUPPORT_MEDIC_CALLED
+        v.flags = v.flags | gameplay.SUPPORT_MEDIC_CALLED
     }
     // Keep the nearest SUPPORT_BOXES_CAP: insertion into a short list sorted by distance.
     let mut dist: Inline[f32, 4] = [0.0f32; 4]
@@ -3048,10 +3113,10 @@ fn support_view(
         while slot > 0u64 && float.lt(d2, dist[slot - 1u64]) {
             slot -= 1u64
         }
-        if slot >= SUPPORT_BOXES_CAP {
+        if slot >= gameplay.SUPPORT_BOXES_CAP {
             continue
         }
-        let mut j = order.min(n, SUPPORT_BOXES_CAP - 1u64)
+        let mut j = order.min(n, gameplay.SUPPORT_BOXES_CAP - 1u64)
         while j > slot {
             dist[j] = dist[j - 1u64]
             v.boxes[j] = v.boxes[j - 1u64]
@@ -3059,7 +3124,7 @@ fn support_view(
         }
         dist[slot] = d2
         v.boxes[slot] = at
-        n = order.min(n + 1u64, SUPPORT_BOXES_CAP)
+        n = order.min(n + 1u64, gameplay.SUPPORT_BOXES_CAP)
     }
     v.box_count = int.truncate(n)
     v.supplies = supply_view_bits(srv, pid)
@@ -3080,10 +3145,10 @@ fn support_view(
         while slot > 0u64 && float.lt(d2, cdist[slot - 1u64]) {
             slot -= 1u64
         }
-        if slot >= SNAPSHOT_CHARGES_CAP {
+        if slot >= gameplay.SNAPSHOT_CHARGES_CAP {
             continue
         }
-        let mut j = order.min(cn, SNAPSHOT_CHARGES_CAP - 1u64)
+        let mut j = order.min(cn, gameplay.SNAPSHOT_CHARGES_CAP - 1u64)
         while j > slot {
             cdist[j] = cdist[j - 1u64]
             v.charges[j] = v.charges[j - 1u64]
@@ -3091,26 +3156,26 @@ fn support_view(
         }
         cdist[slot] = d2
         v.charges[slot] = at
-        cn = order.min(cn + 1u64, SNAPSHOT_CHARGES_CAP)
+        cn = order.min(cn + 1u64, gameplay.SNAPSHOT_CHARGES_CAP)
     }
     v.charge_count = int.truncate(cn)
     v
 }
 
 // The recipient's own hull when it drives (seat 0 of a live vehicle).
-fn driver_hull(srv: MatchServer, vid: u16, seat_idx: u8) -> Option[DriverHull] noalloc {
-    if vid < SERVER_VEHICLE_ENTITY_BASE || seat_idx != 0u8 {
+fn driver_hull(srv: MatchServer, vid: u16, seat_idx: u8) -> Option[gameplay.DriverHull] noalloc {
+    if vid < gameplay.SERVER_VEHICLE_ENTITY_BASE || seat_idx != 0u8 {
         return None
     }
-    let slot: u32 = int.widen(vid - SERVER_VEHICLE_ENTITY_BASE)
+    let slot: u32 = int.widen(vid - gameplay.SERVER_VEHICLE_ENTITY_BASE)
     if slot >= srv.battlefield.slot_count || !srv.battlefield.slots[slot].active {
         return None
     }
     let body = srv.battlefield.slots[slot].body
     let q = physics.body.get_transform(srv.battlefield.world.bodies, body).q
     let w = physics.body.get_angular_velocity(srv.battlefield.world.bodies, body)
-    let (rot_lo, rot_hi) = pack_driver_rotation(q)
-    Some(DriverHull(
+    let (rot_lo, rot_hi) = gameplay.pack_driver_rotation(q)
+    Some(gameplay.DriverHull(
         rot_lo: rot_lo,
         rot_hi: rot_hi,
         ang_vel_mrads: [mrads(w.x), mrads(w.y), mrads(w.z)],
@@ -3155,12 +3220,16 @@ fn prepare_carve_block(mut srv: MatchServer, pid: u64) -> Option[ViewerCarve] {
         return None
     }
     if cursor.count == 0u64 {
-        cursor.count = order.min(CH1_CARVES_PER_BLOCK, list.len(srv.carve_journal) - cursor.applied)
+        cursor
+            .count = order.min(
+            gameplay.CH1_CARVES_PER_BLOCK,
+            list.len(srv.carve_journal) - cursor.applied,
+        )
     }
     srv.carve_cursors[pid] = cursor
     let mut commands: Inline[Inline[u8, 12], 8] = [[0u8; 12]; 8]
     for i in 0u64 .. cursor.count {
-        commands[i] = encode_voxel_carve_cmd(srv.carve_journal[cursor.applied + i])
+        commands[i] = gameplay.encode_voxel_carve_cmd(srv.carve_journal[cursor.applied + i])
     }
     Some(ViewerCarve(block_id: cursor.block_id, count: cursor.count, commands: commands))
 }
@@ -3176,9 +3245,9 @@ fn mark_carve_sent(mut cursor: CarveCursor, seq: u32) noalloc {
 }
 
 fn last_call_priority(ev: netcode.types.ControlEvent, pid: u64) -> bool noalloc {
-    ev.kind == CH0_EV_FLAG_CAPTURED
-        || ev.kind == CH0_EV_CONQUEST_SYNC
-        || (ev.kind == CH0_EV_REVIVE && int.widen(ev.target_id) == pid)
+    ev.kind == gameplay.CH0_EV_FLAG_CAPTURED
+        || ev.kind == gameplay.CH0_EV_CONQUEST_SYNC
+        || (ev.kind == gameplay.CH0_EV_REVIVE && int.widen(ev.target_id) == pid)
 }
 
 fn queue_ch0_to_peer(
@@ -3187,7 +3256,7 @@ fn queue_ch0_to_peer(
     ev: netcode.types.ControlEvent,
     reserve_slots: u8,
 ) -> bool noalloc {
-    if pid >= SERVER_MAX_PLAYERS || !srv.peers[pid].active {
+    if pid >= gameplay.SERVER_MAX_PLAYERS || !srv.peers[pid].active {
         return false
     }
     let count = srv.peers[pid].ch0_count
@@ -3201,7 +3270,7 @@ fn queue_ch0_to_peer(
         while i > 0u64 {
             i -= 1u64
             let old = srv.peers[pid].ch0_queue[i]
-            if (old.kind == ev.kind && ev.kind == CH0_EV_CONQUEST_SYNC)
+            if (old.kind == ev.kind && ev.kind == gameplay.CH0_EV_CONQUEST_SYNC)
                 || !last_call_priority(old, pid) {
                 srv.peers[pid].ch0_queue[i] = ev
                 return true
@@ -3215,17 +3284,6 @@ fn queue_ch0_to_peer(
     true
 }
 
-fn decimetres_u16(v: f32) -> u32 noalloc {
-    let r: Result[
-        i16,
-        FloatError,
-    ] = float
-        .to_int(float.round(float.widen(std.float.clamp(v * 10.0f32, -32767.0f32, 32767.0f32))))
-    let d: i16 = result.unwrap_or(r, 0i16)
-    let u: u16 = int.truncate(d)
-    int.widen(u)
-}
-
 pub fn squad_sync_event(
     srv: MatchServer,
     sid: u64,
@@ -3234,7 +3292,7 @@ pub fn squad_sync_event(
     let sq = srv.rules.squads.squads[sid]
     let lid: u64 = int.widen(sq.leader_id)
     let leader_up = sq.member_count > 0u8
-        && lid < SERVER_MAX_PLAYERS
+        && lid < gameplay.SERVER_MAX_PLAYERS
         && player_present(srv, lid)
         && srv.rules.combatants.life_state[lid] == game_rules.LIFE_ALIVE
     let ordered: u16 = if sq.order_active != 0u8 && sq.order_flag_id != game_rules.NO_FLAG_ORDER {
@@ -3244,16 +3302,16 @@ pub fn squad_sync_event(
     }
     let mut flags: u8 = sq.team & 3u8
     if sq.beacon_hp > 0i32 {
-        flags = flags | SQUAD_SYNC_BEACON
+        flags = flags | gameplay.SQUAD_SYNC_BEACON
     }
     if leader_up {
-        flags = flags | SQUAD_SYNC_LEADER_ALIVE
+        flags = flags | gameplay.SQUAD_SYNC_LEADER_ALIVE
         if srv.rules.combatants.in_combat_ticks[lid] > 0u16 {
-            flags = flags | SQUAD_SYNC_LEADER_IN_COMBAT
+            flags = flags | gameplay.SQUAD_SYNC_LEADER_IN_COMBAT
         }
     }
     if sq.beacon_cooldown_ticks > 0u16 {
-        flags = flags | SQUAD_SYNC_BEACON_COOLDOWN
+        flags = flags | gameplay.SQUAD_SYNC_BEACON_COOLDOWN
     }
     let hz: u32 = order.max(srv.tick_hz, 1u32)
     let cd_tenths: u32 = order.min(
@@ -3267,18 +3325,19 @@ pub fn squad_sync_event(
     }
     netcode.types.ControlEvent(
         seq: seq,
-        kind: CH0_EV_SQUAD_SYNC,
+        kind: gameplay.CH0_EV_SQUAD_SYNC,
         flags: flags,
         actor_id: sq.leader_id,
         target_id: int.truncate(sid) | (ordered << 8u16),
-        param_a: decimetres_u16(sq.beacon_x) | (decimetres_u16(sq.beacon_z) << 16u32),
-        param_b: decimetres_u16(sq.beacon_y) | (cd << 16u32),
+        param_a: gameplay.decimetres_u16(sq.beacon_x)
+            | (gameplay.decimetres_u16(sq.beacon_z) << 16u32),
+        param_b: gameplay.decimetres_u16(sq.beacon_y) | (cd << 16u32),
     )
 }
 
 fn squad_sync_signature(ev: netcode.types.ControlEvent) -> u64 noalloc {
     // Position bits only matter while a beacon stands; the cooldown only as on/off.
-    let beacon = (ev.flags & SQUAD_SYNC_BEACON) != 0u8
+    let beacon = (ev.flags & gameplay.SQUAD_SYNC_BEACON) != 0u8
     let pos: u64 = if beacon {
         int.widen(ev.param_a) ^ ((int.widen(ev.param_b & 65535u32) : u64) << 32u64)
     } else {
@@ -3329,7 +3388,7 @@ fn queue_ch0_to_active_peers(
     reserve_slots: u8,
 ) -> u32 noalloc {
     let mut queued: u32 = 0u32
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if queue_ch0_to_peer(mut srv, pid, ev, reserve_slots) {
             queued += 1u32
         }
@@ -3539,12 +3598,12 @@ fn land_round_burst(mut srv: MatchServer, step: vehicles.RoundStep, burst: vehic
         },
     )
     let tick = srv.server_tick
-    let mut impact = ShotImpact(
+    let mut impact = gameplay.ShotImpact(
         tick: tick,
-        kind: SHOT_IMPACT_VOXEL,
+        kind: gameplay.SHOT_IMPACT_VOXEL,
         target: int.widen(burst.material_id),
         point_m: burst.impact_m,
-        normal: wire_normal(burst.normal),
+        normal: gameplay.wire_normal(burst.normal),
     )
     if on_body && burst.hit_entity >= vehicles.VEHICLE_ENTITY_BASE {
         let vslot = burst.hit_entity - vehicles.VEHICLE_ENTITY_BASE
@@ -3558,8 +3617,8 @@ fn land_round_burst(mut srv: MatchServer, step: vehicles.RoundStep, burst: vehic
             true,
             0.0f32,
         )
-        impact.kind = SHOT_IMPACT_VEHICLE
-        impact.target = SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot)
+        impact.kind = gameplay.SHOT_IMPACT_VEHICLE
+        impact.target = gameplay.SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot)
     } else if on_body {
         let victim: u16 = int.truncate(burst.hit_entity)
         let vid: u64 = int.widen(victim)
@@ -3581,11 +3640,11 @@ fn land_round_burst(mut srv: MatchServer, step: vehicles.RoundStep, burst: vehic
             false,
             bearing,
         )
-        impact.kind = SHOT_IMPACT_PLAYER
+        impact.kind = gameplay.SHOT_IMPACT_PLAYER
         impact.target = victim
     }
     let splash_r = if tank {
-        TANK_HE_SPLASH_RADIUS_M
+        gameplay.TANK_HE_SPLASH_RADIUS_M
     } else {
         game_rules.weapon_spec(step.weapon_id).carve.splash_radius_m
     }
@@ -3600,10 +3659,10 @@ fn land_round_burst(mut srv: MatchServer, step: vehicles.RoundStep, burst: vehic
 fn resolve_round_receipt(
     mut srv: MatchServer,
     step: vehicles.RoundStep,
-    impact: Option[ShotImpact],
+    impact: Option[gameplay.ShotImpact],
 ) {
     let pid: u64 = int.widen(step.owner)
-    if step.weapon_id != game_rules.WPN_TANK_HE && pid < SERVER_MAX_PLAYERS {
+    if step.weapon_id != game_rules.WPN_TANK_HE && pid < gameplay.SERVER_MAX_PLAYERS {
         resolve_shot_receipt(
             mut srv.shot_receipts[pid],
             int.truncate(step.tag >> 32u64),
@@ -3640,10 +3699,10 @@ fn apply_bullet_step(mut srv: MatchServer, step: vehicles.BulletStep) {
     let tick = srv.server_tick
     let pid16 = step.owner
     let wpn_id = step.weapon_id
-    let impact: Option[ShotImpact] = match shot.hit {
+    let impact: Option[gameplay.ShotImpact] = match shot.hit {
         ShotPlayer(vid16) => {
             let vid64: u64 = int.widen(vid16)
-            let bearing = if vid64 < SERVER_MAX_PLAYERS {
+            let bearing = if vid64 < gameplay.SERVER_MAX_PLAYERS {
                 physics.math.b3_atan2(
                     step.origin_m.z - srv.rules.combatants.pz[vid64],
                     step.origin_m.x - srv.rules.combatants.px[vid64],
@@ -3661,12 +3720,12 @@ fn apply_bullet_step(mut srv: MatchServer, step: vehicles.BulletStep) {
                 false,
                 bearing,
             )
-            Some(ShotImpact(
+            Some(gameplay.ShotImpact(
                 tick: tick,
-                kind: SHOT_IMPACT_PLAYER,
+                kind: gameplay.SHOT_IMPACT_PLAYER,
                 target: vid16,
                 point_m: shot.hit_point_m,
-                normal: wire_normal(shot.normal),
+                normal: gameplay.wire_normal(shot.normal),
             ))
         },
         ShotVehicle(vslot_hit) => {
@@ -3680,27 +3739,27 @@ fn apply_bullet_step(mut srv: MatchServer, step: vehicles.BulletStep) {
                 true,
                 0.0f32,
             )
-            Some(ShotImpact(
+            Some(gameplay.ShotImpact(
                 tick: tick,
-                kind: SHOT_IMPACT_VEHICLE,
-                target: SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot_hit),
+                kind: gameplay.SHOT_IMPACT_VEHICLE,
+                target: gameplay.SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot_hit),
                 point_m: shot.hit_point_m,
-                normal: wire_normal(shot.normal),
+                normal: gameplay.wire_normal(shot.normal),
             ))
         },
         ShotVoxel(
             material,
-        ) => Some(ShotImpact(
+        ) => Some(gameplay.ShotImpact(
             tick: tick,
-            kind: SHOT_IMPACT_VOXEL,
+            kind: gameplay.SHOT_IMPACT_VOXEL,
             target: int.widen(material),
             point_m: shot.hit_point_m,
-            normal: wire_normal(shot.normal),
+            normal: gameplay.wire_normal(shot.normal),
         )),
         ShotRejected | ShotMissed => None,
     }
     let pid: u64 = int.widen(pid16)
-    if pid < SERVER_MAX_PLAYERS {
+    if pid < gameplay.SERVER_MAX_PLAYERS {
         resolve_shot_receipt(
             mut srv.shot_receipts[pid],
             int.truncate(step.tag >> 32u64),
@@ -3715,10 +3774,13 @@ fn apply_bullet_step(mut srv: MatchServer, step: vehicles.BulletStep) {
 // The broadcast event already named the killer; this adds what only the victim may see.
 fn send_death_report(mut srv: MatchServer, ev: netcode.types.ControlEvent) noalloc {
     let vid: u64 = int.widen(ev.target_id)
-    if vid >= SERVER_MAX_PLAYERS {
+    if vid >= gameplay.SERVER_MAX_PLAYERS {
         return
     }
-    let report = death_report_event(next_aux_ch0_seq(mut srv), death_report(srv.rules, ev, vid))
+    let report = gameplay.death_report_event(
+        next_aux_ch0_seq(mut srv),
+        death_report(srv.rules, ev, vid),
+    )
     if queue_ch0_to_peer(mut srv, vid, report, 0u8) {
         srv.stats.ch0_events_broadcast += 1u64
     }
@@ -3728,30 +3790,30 @@ fn death_report(
     m: game_rules.ConquestMatch,
     ev: netcode.types.ControlEvent,
     vid: u64,
-) -> DeathReport noalloc {
+) -> gameplay.DeathReport noalloc {
     let c = view m.combatants
     let victim_eye = c.py[vid]
         + if c.life_state[vid] == game_rules.LIFE_DOWNED {
-            DOWNED_EYE_HEIGHT_M
+            gameplay.DOWNED_EYE_HEIGHT_M
         } else {
-            stance_eye_height_m(c.stance[vid])
+            gameplay.stance_eye_height_m(c.stance[vid])
         }
     let kid: u64 = int.widen(ev.actor_id)
     let mut distance_m = 0.0f32
-    let mut killer_hp = DEATH_REPORT_NO_HP
+    let mut killer_hp = gameplay.DEATH_REPORT_NO_HP
     let mut yaw_q16: u16 = 0u16
     let mut pitch_q16: i16 = 0i16
-    if kid < SERVER_MAX_PLAYERS && kid != vid {
+    if kid < gameplay.SERVER_MAX_PLAYERS && kid != vid {
         let dx = c.px[kid] - c.px[vid]
-        let dy = c.py[kid] + stance_eye_height_m(c.stance[kid]) - victim_eye
+        let dy = c.py[kid] + gameplay.stance_eye_height_m(c.stance[kid]) - victim_eye
         let dz = c.pz[kid] - c.pz[vid]
         let flat = float.sqrt(dx * dx + dz * dz)
         distance_m = float.sqrt(flat * flat + dy * dy)
         killer_hp = int.narrow(order.max(0i32, order.min(100i32, c.hp[kid])))
-        yaw_q16 = rad_to_u16_angle(physics.math.b3_atan2(dz, dx))
-        pitch_q16 = pitch_rad_to_q16(physics.math.b3_atan2(dy, flat))
+        yaw_q16 = gameplay.rad_to_u16_angle(physics.math.b3_atan2(dz, dx))
+        pitch_q16 = gameplay.pitch_rad_to_q16(physics.math.b3_atan2(dy, flat))
     }
-    DeathReport(
+    gameplay.DeathReport(
         killer_id: ev.actor_id,
         killer_team: ev.flags & 15u8,
         weapon_id: int.truncate(ev.param_a & 255u32),
@@ -3784,7 +3846,7 @@ fn emit_hit_damage_event(
         return
     }
     let aid: u64 = int.widen(attacker_id)
-    let team = if aid < SERVER_MAX_PLAYERS {
+    let team = if aid < gameplay.SERVER_MAX_PLAYERS {
         srv.rules.combatants.team[aid]
     } else {
         game_rules.TEAM_NONE_U8
@@ -3801,14 +3863,14 @@ fn emit_hit_damage_event(
     }
     let tid: u64 = int.widen(target_id)
     let armor_bit: u8 = if !is_vehicle
-        && tid < SERVER_MAX_PLAYERS
+        && tid < gameplay.SERVER_MAX_PLAYERS
         && srv.rules.combatants.last_hit_armored[tid] {
-        HIT_FLAG_ARMOR
+        gameplay.HIT_FLAG_ARMOR
     } else {
         0u8
     }
     let friendly_bit: u8 = if friendly {
-        HIT_FLAG_FRIENDLY
+        gameplay.HIT_FLAG_FRIENDLY
     } else {
         0u8
     }
@@ -3822,20 +3884,20 @@ fn emit_hit_damage_event(
     let wpn_u32: u32 = int.widen(weapon_id)
     let ev = netcode.types.ControlEvent(
         seq: next_aux_ch0_seq(mut srv),
-        kind: CH0_EV_HIT_DAMAGE,
+        kind: gameplay.CH0_EV_HIT_DAMAGE,
         flags: (team & 15u8) | hs_bit | veh_bit | armor_bit | friendly_bit,
         actor_id: attacker_id,
         target_id: target_id,
         param_a: (dmg_u32 & 0xFFFFu32) | ((wpn_u32 & 0xFFu32) << 16u32),
-        param_b: int.widen(rad_to_u16_angle(world_bearing_rad)),
+        param_b: int.widen(gameplay.rad_to_u16_angle(world_bearing_rad)),
     )
     let mut sent = false
-    if aid < SERVER_MAX_PLAYERS && queue_ch0_to_peer(mut srv, aid, ev, 0u8) {
+    if aid < gameplay.SERVER_MAX_PLAYERS && queue_ch0_to_peer(mut srv, aid, ev, 0u8) {
         sent = true
     }
     if !is_vehicle {
         let vid: u64 = int.widen(target_id)
-        if vid < SERVER_MAX_PLAYERS
+        if vid < gameplay.SERVER_MAX_PLAYERS
             && vid != aid
             && damage > 0i32
             && queue_ch0_to_peer(mut srv, vid, ev, 0u8) {
@@ -3853,7 +3915,7 @@ fn find_nearest_boardable_vehicle(
     py: f32,
     pz: f32,
 ) -> (u32, u64) noalloc {
-    find_nearest_boardable_vehicle_for(srv, SERVER_MAX_PLAYERS, px, py, pz)
+    find_nearest_boardable_vehicle_for(srv, gameplay.SERVER_MAX_PLAYERS, px, py, pz)
 }
 
 fn find_nearest_boardable_vehicle_for(
@@ -3863,8 +3925,8 @@ fn find_nearest_boardable_vehicle_for(
     py: f32,
     pz: f32,
 ) -> (u32, u64) noalloc {
-    let human = pid < SERVER_MAX_PLAYERS && option.is_none(srv.bots[pid])
-    let my_team = if pid < SERVER_MAX_PLAYERS {
+    let human = pid < gameplay.SERVER_MAX_PLAYERS && option.is_none(srv.bots[pid])
+    let my_team = if pid < gameplay.SERVER_MAX_PLAYERS {
         srv.rules.combatants.team[pid]
     } else {
         game_rules.TEAM_NONE_U8
@@ -3889,7 +3951,7 @@ fn find_nearest_boardable_vehicle_for(
                         continue
                     }
                     let oid: u64 = int.widen(occ)
-                    let occ_team = if oid < SERVER_MAX_PLAYERS {
+                    let occ_team = if oid < gameplay.SERVER_MAX_PLAYERS {
                         srv.rules.combatants.team[oid]
                     } else {
                         game_rules.TEAM_NONE_U8
@@ -3904,7 +3966,7 @@ fn find_nearest_boardable_vehicle_for(
                     // A human boarding a friendly vehicle yields the bot's driver/pilot seat.
                     let yieldable = human
                         && k == 0u64
-                        && oid < SERVER_MAX_PLAYERS
+                        && oid < gameplay.SERVER_MAX_PLAYERS
                         && option.is_some(srv.bots[oid])
                     if !yieldable {
                         occ_mask = occ_mask | (1u8 << int.truncate(k))
@@ -3932,7 +3994,7 @@ fn vacate_bot_seat(mut srv: MatchServer, vslot: u32, seat: u64) {
         return
     }
     let oid: u64 = int.widen(occ)
-    if oid >= SERVER_MAX_PLAYERS || option.is_none(srv.bots[oid]) {
+    if oid >= gameplay.SERVER_MAX_PLAYERS || option.is_none(srv.bots[oid]) {
         return
     }
     srv.battlefield.slots[vslot].seats[seat] = vehicles.NO_OCCUPANT
@@ -3944,7 +4006,7 @@ fn vacate_bot_seat(mut srv: MatchServer, vslot: u32, seat: u64) {
         }
     }
     let pos = vehicles.exit_point_m(srv.battlefield, vslot)
-    let yaw = capsule_yaw(srv.peer_yaw[oid])
+    let yaw = gameplay.capsule_yaw(srv.peer_yaw[oid])
     leave_vehicle_at(mut srv, oid, vslot, pos, yaw)
 }
 
@@ -3959,16 +4021,16 @@ pub const EXIT_ROADKILL_GRACE_S: f32 = 0.25f32
 // roadkill grace, and out of a helicopter more than `BAIL_MIN_AGL_M` above the ground they start
 // falling freely toward a chute.
 fn leave_vehicle_at(mut srv: MatchServer, pid: u64, vslot: u32, pos: math3d.Vec3, yaw: f32) {
-    let mut ch = default_player_capsule(pos, yaw)
+    let mut ch = gameplay.default_player_capsule(pos, yaw)
     ch.velocity = vehicles.vehicle_velocity_mps(srv.battlefield, vslot)
     let air = match srv.battlefield.slots[vslot].kind {
-        Heli => air_after_heli_exit(height_above_ground_m(srv.map.world, pos)),
-        Jeep | Tank => AIR_STATE_NONE,
+        Heli => gameplay.air_after_heli_exit(height_above_ground_m(srv.map.world, pos)),
+        Jeep | Tank => gameplay.AIR_STATE_NONE,
     }
-    if air.state != AIR_NONE {
+    if air.state != gameplay.AIR_NONE {
         ch.ground_state = InAir
     }
-    merge_capsule(mut srv, pid, ch, TRAVERSAL_ZERO)
+    merge_capsule(mut srv, pid, ch, gameplay.TRAVERSAL_ZERO)
     srv.peer_air[pid] = air
     if vslot < 8u32 {
         srv.peer_exit_grace_mask[pid] = 1u8 << int.truncate(vslot)
@@ -3994,53 +4056,6 @@ pub fn height_above_ground_m(world: voxel.World, pos: math3d.Vec3) -> f32 noallo
     }
 }
 
-pub fn vehicle_input_from_cmd(
-    bf: vehicles.Battlefield,
-    slot: u32,
-    cmd: netcode.types.InputCmd,
-) -> physics.vehicle.VehicleInput noalloc {
-    let mx_f: f32 = float.from_int(cmd.move_x)
-    let my_f: f32 = float.from_int(cmd.move_y)
-    let steer = std.float.clamp(mx_f / 127.0f32, -1.0f32, 1.0f32)
-    let fwd = std.float.clamp(my_f / 127.0f32, -1.0f32, 1.0f32)
-    let mut inp = physics.vehicle.VEHICLE_INPUT_ZERO
-    match bf.slots[slot].kind {
-        Heli => {
-            inp
-                .collective = vehicles.button_collective(
-                physics.vehicle.get_vehicle(bf.world.vehicles, bf.slots[slot].phys_index).heli,
-                (cmd.buttons & netcode.types.BTN_JUMP) != 0u16,
-                (cmd.buttons & netcode.types.BTN_CROUCH) != 0u16,
-            )
-            inp.pitch = fwd
-            inp.roll = steer
-            inp.yaw = if (cmd.buttons & netcode.types.BTN_LEAN_L) != 0u16 {
-                -1.0f32
-            } else if (cmd.buttons & netcode.types.BTN_LEAN_R) != 0u16 {
-                1.0f32
-            } else {
-                0.0f32
-            }
-        },
-        Jeep | Tank => {
-            let speed = physics.math.v3_dot(
-                vehicles.vehicle_velocity_mps(bf, slot),
-                vehicles.vehicle_forward(bf, slot),
-            )
-            // Brake opposing motion before engaging drive. The 0.1 m/s band absorbs tire creep.
-            if (float.lt(fwd, 0.0f32) && float.gt(speed, 0.1f32))
-                || (float.gt(fwd, 0.0f32) && float.lt(speed, -0.1f32)) {
-                inp.brake = float.abs(fwd)
-            } else {
-                inp.throttle = fwd
-            }
-            inp.handbrake = (cmd.buttons & netcode.types.BTN_JUMP) != 0u16
-            inp.steer = vehicles.keyboard_steer(bf.slots[slot].kind, steer, speed, inp.handbrake)
-        },
-    }
-    inp
-}
-
 // Converts world aim (yaw_q16, pitch_q16) into Tank hull-local turret (yaw_rad, pitch_rad) and
 // slews the turret toward it for one tick of `dt` seconds.
 fn aim_tank_turret_from_cmd(
@@ -4051,7 +4066,7 @@ fn aim_tank_turret_from_cmd(
     pitch_q16: i16,
     dt: f32,
 ) noalloc {
-    let (dx, dy, dz) = yaw_pitch_to_look(yaw_q16, pitch_q16)
+    let (dx, dy, dz) = gameplay.yaw_pitch_to_look(yaw_q16, pitch_q16)
     let xf = vehicles.vehicle_transform_phys(bf, slot)
     let local_d = physics.math.q_inv_rotate(xf.q, math3d.vec3.new(dx, dy, dz))
     let tyaw = physics.math.b3_atan2(local_d.x, local_d.z)
@@ -4068,7 +4083,7 @@ fn place_charge(
     tick: u32,
     eye: math3d.Vec3,
     dir: math3d.Vec3,
-) -> Option[ShotImpact] {
+) -> Option[gameplay.ShotImpact] {
     let placement = charge_placement(srv.map.world, srv.battlefield, eye, dir)
     if let Some(at) = placement {
         let life = srv.rules.combatants.life_sequence[pid]
@@ -4078,20 +4093,20 @@ fn place_charge(
             if on_hull {
                 vehicles.wake_vehicle(mut srv.battlefield, vslot)
             }
-            return Some(ShotImpact(
+            return Some(gameplay.ShotImpact(
                 tick: tick,
                 kind: if on_hull {
-                    SHOT_IMPACT_VEHICLE
+                    gameplay.SHOT_IMPACT_VEHICLE
                 } else {
-                    SHOT_IMPACT_VOXEL
+                    gameplay.SHOT_IMPACT_VOXEL
                 },
                 target: if on_hull {
-                    SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot)
+                    gameplay.SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot)
                 } else {
                     0u16
                 },
                 point_m: point,
-                normal: wire_normal(math3d.vec3.scale(dir, -1.0f32)),
+                normal: gameplay.wire_normal(math3d.vec3.scale(dir, -1.0f32)),
             ))
         }
     }
@@ -4116,7 +4131,7 @@ fn step_charges(mut srv: MatchServer, tick: u32) -> u32 {
         return 0u32
     }
     let mut blasts = 0u32
-    for owner in 0u64 .. SERVER_MAX_PLAYERS {
+    for owner in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         let present = player_present(srv, owner)
         for k in 0u64 .. CHARGES_PER_OWNER {
             let i = owner * CHARGES_PER_OWNER + k
@@ -4207,7 +4222,7 @@ fn broadcast_explosion(mut srv: MatchServer, actor: u16, weapon_id: u8, pos: mat
         srv.server_tick,
         srv.tick_hz,
     )
-    let ev = explosion_event(next_aux_ch0_seq(mut srv), actor, weapon_id, pos)
+    let ev = gameplay.explosion_event(next_aux_ch0_seq(mut srv), actor, weapon_id, pos)
     if queue_ch0_to_active_peers(mut srv, ev, 0u8) > 0u32 {
         srv.stats.ch0_events_broadcast += 1u64
     }
@@ -4231,7 +4246,7 @@ fn apply_explosion_splash(
         hit_pos.z,
         splash_r,
     )
-    for vid in 0u64 .. SERVER_MAX_PLAYERS {
+    for vid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         // Teammates and the shooter are in the blast too: `game_rules.apply_wound` applies the
         // room's friendly-fire rule, and your own explosive always hurts you.
         if !player_present(srv, vid)
@@ -4277,7 +4292,7 @@ fn nearest_revive_target(srv: MatchServer, pid: u64) -> Option[u64] noalloc {
     let pz = srv.rules.combatants.pz[pid]
     let mut best_dist = game_rules.REVIVE_RANGE_M * game_rules.REVIVE_RANGE_M
     let mut best: Option[u64] = None
-    for other in 0u64 .. SERVER_MAX_PLAYERS {
+    for other in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if player_present(srv, other)
             && srv.rules.combatants.life_state[other] == game_rules.LIFE_DOWNED
             && srv.rules.combatants.team[other] == my_team {
@@ -4309,7 +4324,7 @@ fn nearest_bandage_ally(srv: MatchServer, pid: u64, bleeding_only: bool) -> Opti
     let mut best_bleed_d2 = max_d2
     let mut best_hurt: Option[u64] = None
     let mut best_hurt_d2 = max_d2
-    for other in 0u64 .. SERVER_MAX_PLAYERS {
+    for other in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if other == pid
             || !player_present(srv, other)
             || srv.rules.combatants.life_state[other] != game_rules.LIFE_ALIVE
@@ -4361,7 +4376,7 @@ fn bot_revive_mate(srv: MatchServer, pid: u64) -> Option[u64] noalloc {
     let ground = float.from_int(feet) * conquest_map.VOXEL_SIZE_M
     let mut best: Option[u64] = None
     let mut best_d2 = BOT_REVIVE_SEEK_M * BOT_REVIVE_SEEK_M
-    for other in 0u64 .. SERVER_MAX_PLAYERS {
+    for other in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if other == pid
             || !player_present(srv, other)
             || srv.rules.combatants.life_state[other] != game_rules.LIFE_DOWNED
@@ -4412,7 +4427,7 @@ fn bot_wants_ammo_box(srv: MatchServer, pid: u64) -> bool noalloc {
     for k in 0u64 .. n {
         let mate: u64 = int.widen(sq.members[k])
         if mate == pid
-            || mate >= SERVER_MAX_PLAYERS
+            || mate >= gameplay.SERVER_MAX_PLAYERS
             || !player_present(srv, mate)
             || srv.rules.combatants.life_state[mate] != game_rules.LIFE_ALIVE
             || srv.peer_veh_id[mate] != 0u16 {
@@ -4459,7 +4474,7 @@ fn check_revive_prompt(srv: MatchServer, pid: u64) -> (bool, f32) noalloc {
 }
 
 fn duel_delay_ticks() -> f64 noalloc {
-    let duel: f64 = float.from_int(netcode.priority.DELAY_Q8_DUEL)
+    let duel: f64 = float.from_int(netcode.priority.DELAY_Q8_FOCUS)
     duel / 256.0
 }
 
@@ -4467,7 +4482,7 @@ fn duel_delay_ticks() -> f64 noalloc {
 // policy, as a tick and the fraction toward the next one. Without a view yet it is the present.
 fn player_rewind_sample(srv: MatchServer, pid: u64) -> vehicles.RewindSample {
     let tick = srv.battlefield.tick
-    let cfg = ramshoot_net_config(srv.tick_hz)
+    let cfg = gameplay.ramshoot_net_config(srv.tick_hz)
     let view_time = srv.peer_rewind_view[pid]
     if view_time.end_tick == 0u32 {
         return vehicles.RewindSample(
@@ -4580,17 +4595,17 @@ fn probe_any_solid(
 fn shatter_window_ahead(
     mut srv: MatchServer,
     ch: physics.character.Character,
-    motion: TraversalMotion,
-    intent: TraversalIntent,
+    motion: gameplay.TraversalMotion,
+    intent: gameplay.TraversalIntent,
 ) {
     if !ch.active
         || !intent.alive
-        || intent.air != AIR_NONE
+        || intent.air != gameplay.AIR_NONE
         || ch.seated_body_id != physics.contact.BODY_INDEX_STATIC {
         return
     }
-    let upright = character_stance_to_u8(ch.stance) != game_rules.STANCE_PRONE
-        && character_stance_to_u8(intent.input.desired_stance) != game_rules.STANCE_PRONE
+    let upright = gameplay.character_stance_to_u8(ch.stance) != game_rules.STANCE_PRONE
+        && gameplay.character_stance_to_u8(intent.input.desired_stance) != game_rules.STANCE_PRONE
     if !upright {
         return
     }
@@ -4598,7 +4613,7 @@ fn shatter_window_ahead(
         OnGround => true,
         OnSteepGround | InAir | Seated | Vaulting => false,
     }
-    let vaulting = soldier_vaulting(ch)
+    let vaulting = gameplay.soldier_vaulting(ch)
     let stick_x: f32 = float.from_int(intent.input.move_x)
     let stick_y: f32 = float.from_int(intent.input.move_y)
     let stick_mag = float.sqrt(stick_x * stick_x + stick_y * stick_y)
@@ -4623,7 +4638,7 @@ fn shatter_window_ahead(
         } else {
             None
         }
-    } else if let Some(push) = vault_push_dir(intent.input) {
+    } else if let Some(push) = gameplay.vault_push_dir(intent.input) {
         if pushing_forward || wants_jump || !grounded {
             Some(math3d.vec3.new(push.x, 0.0f32, push.z))
         } else {
@@ -4710,8 +4725,15 @@ fn shatter_window_ahead(
     }
 }
 
-fn consume_peer_input(mut srv: MatchServer, pid: u64) -> netcode.input.ConsumedInput noalloc {
-    let cons = netcode.input.consume_server_tick(mut srv.peers[pid].input_ring, srv.server_tick)
+fn consume_peer_input(
+    mut srv: MatchServer,
+    pid: u64,
+) -> netcode.input.ConsumedInput[game_net.InputCmd] {
+    let cons = netcode.input.consume_server_tick(
+        mut srv.peers[pid].input_ring,
+        srv.server_tick,
+        game_net.extrapolate,
+    )
     netcode.clock.record_queue_depth(mut srv.peers[pid].queue_mon, cons.queue_depth_ticks)
     if !cons.starved {
         srv.peer_ack_input_tick[pid] = cons.cmd.tick
@@ -4732,7 +4754,7 @@ fn prepare_movement(mut srv: MatchServer) {
     let tick = srv.server_tick
     let mut occupied = any_vehicle_crew(srv.battlefield)
     // Reset vehicle drive inputs so unoccupied vehicles brake cleanly.
-    for vi in 0u64 .. SERVER_MAX_VEHICLES {
+    for vi in 0u64 .. gameplay.SERVER_MAX_VEHICLES {
         srv.battlefield.veh_inputs[vi] = physics.vehicle.VEHICLE_INPUT_ZERO
     }
     // 1. Consume each active client's InputCmd, handle vehicle boarding/seat-switch/controls,
@@ -4742,7 +4764,7 @@ fn prepare_movement(mut srv: MatchServer) {
     let can_rescue = srv.spec.mode == game_rules.MODE_LAST_CALL && !wave_ended(srv)
     let mut wants_rescue = false
     let mut fresh = [false; 254]
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         srv.movement[pid] = None
         srv.confirms[0][pid] = None
         srv.peer_fired_this_tick[pid] = false
@@ -4751,34 +4773,35 @@ fn prepare_movement(mut srv: MatchServer) {
         srv.picks[pid].swing_allowed = false
         srv.picks[pid].push_forward = false
         let pid16: u16 = int.truncate(pid)
-        let mut press: Option[FireSample] = None
+        let mut press: Option[gameplay.FireSample] = None
         let (cmd, command_fresh) = if srv.peers[pid].active || option.is_some(srv.bots[pid]) {
             let cons = consume_peer_input(mut srv, pid)
-            let dated_row = srv.peer_wave_rows[pid][(int.widen(cons.cmd.tick) : u64) & 63u64]
+            let input = game_net.command(cons.cmd)
+            let dated_row = srv.peer_wave_rows[pid][(int.widen(input.tick) : u64) & 63u64]
             srv.wave[0].rows[
                 pid
-            ] = wave_row_for_tick(dated_row, srv.wave[0].rows[pid], cons.starved, cons.cmd.tick)
+            ] = wave_row_for_tick(dated_row, srv.wave[0].rows[pid], cons.starved, input.tick)
             if !cons.starved {
-                fresh[pid] = dated_row.tick != 0u32 && dated_row.tick == cons.cmd.tick
+                fresh[pid] = dated_row.tick != 0u32 && dated_row.tick == input.tick
                 // The authenticated input ring is reset on each life. Never repeat
                 // a confirm from starvation's held command or a redundant bundle.
-                if let Some(kind) = build_blueprint(cons.cmd.weapon_slot) {
-                    if cons.cmd.buttons
-                        & (BTN_FIRE_PRESS | netcode.types.BTN_FIRE | netcode.types.BTN_USE_SEAT)
+                if let Some(kind) = gameplay.build_blueprint(input.weapon_slot) {
+                    if input.buttons
+                        & (gameplay.BTN_FIRE_PRESS | game_net.BTN_FIRE | game_net.BTN_USE_SEAT)
                         == 0u16 {
                         srv.confirms[0][
                             pid
                         ] = Some(BuildRequest(
                             generation: srv.peer_session[pid],
                             life: srv.rules.combatants.life_sequence[pid],
-                            input_tick: cons.cmd.tick,
-                            sequence: cons.cmd.tick,
+                            input_tick: input.tick,
+                            sequence: input.tick,
                             blueprint: kind,
-                            rotation: build_rotation(cons.cmd.yaw_q16),
+                            rotation: gameplay.build_rotation(input.yaw_q16),
                         ))
                     }
                 }
-                let at = (int.widen(cons.cmd.tick) : u64) & netcode.types.RING_MASK
+                let at = (int.widen(input.tick) : u64) & netcode.types.RING_MASK
                 // The view of the bundle that first delivered this command; a later redundant
                 // bundle never rewrites it.
                 if let Some(end_tick) = cons.bundle_end_tick {
@@ -4790,23 +4813,23 @@ fn prepare_movement(mut srv: MatchServer) {
                         fraction: cons.interp_frac,
                     )
                 }
-                if cons.cmd.buttons & BTN_FIRE_PRESS != 0u16 {
+                if input.buttons & gameplay.BTN_FIRE_PRESS != 0u16 {
                     // A press aimed further from its command than one tick of turn is refused, so
                     // no shot leaves along an aim other players never saw.
                     let dated = srv.peer_press_history[pid][at]
-                    if dated.tick == cons.cmd.tick
+                    if dated.tick == input.tick
                         && game_rules.press_aim_plausible(
                             dated.sample.raw_yaw_q16,
                             dated.sample.raw_pitch_q16,
-                            cons.cmd.yaw_q16,
-                            cons.cmd.pitch_q16,
+                            input.yaw_q16,
+                            input.pitch_q16,
                             srv.tick_hz,
                         ) {
                         press = Some(dated.sample)
                     }
                 }
             }
-            (cons.cmd, !cons.starved)
+            (input, !cons.starved)
         } else {
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
             srv.wave[0].rows[pid] = game_rules.empty_wave_input()
@@ -4817,7 +4840,7 @@ fn prepare_movement(mut srv: MatchServer) {
         srv.peer_cur_buttons[pid] = cmd.buttons
         srv.peer_yaw[pid] = cmd.yaw_q16
         srv.peer_pitch[pid] = cmd.pitch_q16
-        let sampled = option.unwrap_or(press, command_fire_sample(cmd, 255u8))
+        let sampled = option.unwrap_or(press, gameplay.command_fire_sample(cmd, 255u8))
         srv.peer_fire_action[
             pid
         ] = DatedFireAction(
@@ -4836,33 +4859,33 @@ fn prepare_movement(mut srv: MatchServer) {
             || float.to_bits32(cur_pz) != float.to_bits32(srv.peer_last_pz[pid]) {
             srv.peer_chars[
                 pid
-            ] = default_player_capsule(
+            ] = gameplay.default_player_capsule(
                 math3d.vec3.new(cur_px, cur_py, cur_pz),
-                capsule_yaw(cmd.yaw_q16),
+                gameplay.capsule_yaw(cmd.yaw_q16),
             )
             srv.peer_last_px[pid] = cur_px
             srv.peer_last_py[pid] = cur_py
             srv.peer_last_pz[pid] = cur_pz
-            srv.peer_air[pid] = AIR_STATE_NONE
-            srv.peer_motion[pid] = TRAVERSAL_ZERO
+            srv.peer_air[pid] = gameplay.AIR_STATE_NONE
+            srv.peer_motion[pid] = gameplay.TRAVERSAL_ZERO
         }
         let alive = srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
         // A soldier downed or killed mid air falls as a body; the chute goes with them.
         if !alive {
-            srv.peer_air[pid] = AIR_STATE_NONE
+            srv.peer_air[pid] = gameplay.AIR_STATE_NONE
         }
         // Handle rising-edge BTN_USE_SEAT (enter nearest vehicle or exit current vehicle).
-        let use_edge = (cmd.buttons & netcode.types.BTN_USE_SEAT) != 0u16
-            && (prev_btn & netcode.types.BTN_USE_SEAT) == 0u16
+        let use_edge = (cmd.buttons & game_net.BTN_USE_SEAT) != 0u16
+            && (prev_btn & game_net.BTN_USE_SEAT) == 0u16
         let mut seat_changed = false
         // A soldier mid vault is committed to it: no boarding until the climb ends.
-        if alive && use_edge && !soldier_vaulting(srv.peer_chars[pid]) {
+        if alive && use_edge && !gameplay.soldier_vaulting(srv.peer_chars[pid]) {
             let (cur_vs, _) = player_seat(srv.battlefield, pid16, occupied)
             if cur_vs != vehicles.NO_SLOT {
                 if let Some(
                     pos,
                 ) = vehicles.try_exit_seat(mut srv.battlefield, srv.map.world, pid16) {
-                    leave_vehicle_at(mut srv, pid, cur_vs, pos, capsule_yaw(cmd.yaw_q16))
+                    leave_vehicle_at(mut srv, pid, cur_vs, pos, gameplay.capsule_yaw(cmd.yaw_q16))
                     seat_changed = true
                 }
             } else {
@@ -4875,10 +4898,10 @@ fn prepare_movement(mut srv: MatchServer) {
                         vacate_bot_seat(mut srv, nslot, nseat)
                     }
                     if vehicles.enter_seat(mut srv.battlefield, nslot, pid16, nseat) == Seated {
-                        let (seat_req, _) = unpack_embarked_slot(cmd.weapon_slot)
+                        let (seat_req, _) = gameplay.unpack_embarked_slot(cmd.weapon_slot)
                         srv.peer_prev_seat_slot[pid] = seat_req
-                        srv.peer_air[pid] = AIR_STATE_NONE
-                        srv.peer_motion[pid] = TRAVERSAL_ZERO
+                        srv.peer_air[pid] = gameplay.AIR_STATE_NONE
+                        srv.peer_motion[pid] = gameplay.TRAVERSAL_ZERO
                         occupied = true
                         seat_changed = true
                     }
@@ -4892,16 +4915,16 @@ fn prepare_movement(mut srv: MatchServer) {
         // A squad leader on foot and on the ground plants the squad beacon on the press.
         if alive
             && vslot == vehicles.NO_SLOT
-            && (cmd.buttons & BTN_BEACON) != 0u16
-            && (prev_btn & BTN_BEACON) == 0u16
+            && (cmd.buttons & gameplay.BTN_BEACON) != 0u16
+            && (prev_btn & gameplay.BTN_BEACON) == 0u16
             && spawn_supported(srv.map.world, math3d.vec3.new(cur_px, cur_py, cur_pz)) {
             let _ = game_rules.squad_place_beacon(mut srv.rules, pid)
         }
         if alive && vslot != vehicles.NO_SLOT {
-            srv.peer_air[pid] = AIR_STATE_NONE
+            srv.peer_air[pid] = gameplay.AIR_STATE_NONE
             // Seat switch when player explicitly changes the low seat nibble (`0..seat_count-1`).
             // The high nibble carries an optional passenger weapon switch (primary / sidearm).
-            let (seat_req, _) = unpack_embarked_slot(cmd.weapon_slot)
+            let (seat_req, _) = gameplay.unpack_embarked_slot(cmd.weapon_slot)
             let sc_u8 = srv.battlefield.slots[vslot].seat_count
             if seat_req != srv.peer_prev_seat_slot[pid] && seat_req < sc_u8 {
                 let target: u64 = int.widen(seat_req)
@@ -4909,7 +4932,7 @@ fn prepare_movement(mut srv: MatchServer) {
                 if option.is_none(srv.bots[pid])
                     && target_occ != vehicles.NO_OCCUPANT
                     && target_occ != pid16
-                    && int.widen(target_occ) < SERVER_MAX_PLAYERS
+                    && int.widen(target_occ) < gameplay.SERVER_MAX_PLAYERS
                     && option.is_some(srv.bots[int.widen(target_occ)]) {
                     let _ = vehicles.swap_seats(mut srv.battlefield, vslot, vseat, target)
                 } else {
@@ -4921,7 +4944,7 @@ fn prepare_movement(mut srv: MatchServer) {
             if vs2 != vehicles.NO_SLOT {
                 let vkind = srv.battlefield.slots[vs2].kind
                 if seat2 == 0u64 {
-                    let vin = vehicle_input_from_cmd(srv.battlefield, vs2, cmd)
+                    let vin = gameplay.vehicle_input_from_cmd(srv.battlefield, vs2, cmd)
                     let _ = vehicles.set_drive_input(mut srv.battlefield, vs2, pid16, vin)
                 }
                 let is_tank = match vkind {
@@ -4942,7 +4965,7 @@ fn prepare_movement(mut srv: MatchServer) {
             let weapon_cmd = if vs2 != vehicles.NO_SLOT
                 && vehicles.passenger_fires(srv.battlefield.slots[vs2].kind, seat2) {
                 let row = option.unwrap(columns.get(srv.rules.weapons, pid))
-                let mut w = seated_weapon_cmd(row, cmd, option.is_some(press))
+                let mut w = gameplay.seated_weapon_cmd(row, cmd, option.is_some(press))
                 w
                     .fire = w.fire
                     && vehicles.bullet_slot_free(srv.bullets, int.truncate(pid))
@@ -4959,16 +4982,16 @@ fn prepare_movement(mut srv: MatchServer) {
                 bail_ch,
                 bail_input,
                 air,
-            ) = bail_pre_step(
+            ) = gameplay.bail_pre_step(
                 srv.peer_chars[pid],
-                character_input_from_cmd(cmd),
+                gameplay.character_input_from_cmd(cmd),
                 srv.peer_air[pid],
-                soldier_gravity(),
+                gameplay.soldier_gravity(),
                 srv.tick_hz,
                 srv.rules.dt,
             )
             srv.peer_air[pid] = air
-            let intent = traversal_intent_from_cmd(bail_input, cmd, true, air.state)
+            let intent = gameplay.traversal_intent_from_cmd(bail_input, cmd, true, air.state)
             let peer_motion = srv.peer_motion[pid]
             if can_rescue && srv.wave[0].rows[pid].flags & game_rules.WAVE_DRAG != 0u16 {
                 wants_rescue = true
@@ -4983,11 +5006,11 @@ fn prepare_movement(mut srv: MatchServer) {
             } else {
                 game_rules.SWITCH_NONE
             }
-            let weapon = weapon_for_command(
+            let weapon = gameplay.weapon_for_command(
                 option.unwrap(columns.get(srv.rules.weapons, pid)),
                 cmd.weapon_slot,
             )
-            let fire_held = cmd.buttons & netcode.types.BTN_FIRE != 0u16
+            let fire_held = cmd.buttons & game_net.BTN_FIRE != 0u16
             // A bullet or a flown round also needs a free flight slot, so a refused shot spends no
             // ammo.
             let flight_room = if game_rules.weapon_flies_as_round(weapon) {
@@ -5001,11 +5024,12 @@ fn prepare_movement(mut srv: MatchServer) {
             let fire = weapon != game_rules.WPN_PICKAXE
                 && srv.shot_receipts[pid].count < SHOT_RECEIPT_CAPACITY
                 && flight_room
-                && (option.is_some(press) || (fire_held && automatic_weapon(weapon)))
+                && (option.is_some(press) || (fire_held && gameplay.automatic_weapon(weapon)))
             // Mid vault the hands are on the ledge and the weapon is lowered: no shot, no aim, no
             // reload or switch begins, and no ammo box goes down. Falling from a bail or under a
             // chute the weapon stays stowed the same way until the soldier lands.
-            let vaulting = soldier_vaulting(srv.peer_chars[pid]) || air_stows_weapons(air.state)
+            let vaulting = gameplay.soldier_vaulting(srv.peer_chars[pid])
+                || gameplay.air_stows_weapons(air.state)
             let wave_busy = srv.wave[0].rows[pid].flags
                 & (game_rules.WAVE_DISARM | game_rules.WAVE_ROPE | game_rules.WAVE_DRAG)
                 != 0u16
@@ -5014,9 +5038,11 @@ fn prepare_movement(mut srv: MatchServer) {
             srv.picks[pid]
                 .swing_allowed = !vaulting
                 && !wave_busy
-                && (srv.peer_cur_buttons[pid] & BTN_REVIVE) == 0u16
+                && (srv.peer_cur_buttons[pid] & gameplay.BTN_REVIVE) == 0u16
             srv.picks[pid].push_forward = cmd.move_y > 0i8
-            if !vaulting && cmd.buttons & BTN_AMMO_BOX != 0u16 && prev_btn & BTN_AMMO_BOX == 0u16 {
+            if !vaulting
+                && cmd.buttons & gameplay.BTN_AMMO_BOX != 0u16
+                && prev_btn & gameplay.BTN_AMMO_BOX == 0u16 {
                 let _ = place_ammo_box_ahead(mut srv, pid, cmd.yaw_q16)
             }
             let weapon_cmd = if vaulting {
@@ -5024,9 +5050,9 @@ fn prepare_movement(mut srv: MatchServer) {
             } else {
                 game_rules.WeaponCmd(
                     fire: fire,
-                    reload: (cmd.buttons & netcode.types.BTN_RELOAD) != 0u16,
-                    ads: (cmd.buttons & netcode.types.BTN_ADS) != 0u16,
-                    sprint: (cmd.buttons & netcode.types.BTN_SPRINT) != 0u16,
+                    reload: (cmd.buttons & game_net.BTN_RELOAD) != 0u16,
+                    ads: (cmd.buttons & game_net.BTN_ADS) != 0u16,
+                    sprint: (cmd.buttons & game_net.BTN_SPRINT) != 0u16,
                     switch_slot: sw_slot,
                 )
             }
@@ -5035,10 +5061,10 @@ fn prepare_movement(mut srv: MatchServer) {
             let tool_up = srv.rules.weapons.active_slot[pid] == game_rules.SLOT_REPAIR
                 && srv.rules.weapons.switch_cooldown_ticks[pid] == 0u16
                 && game_rules.class_spec(srv.rules.combatants.class_id[pid]).repair_tool
-            let (lx, ly, lz) = yaw_pitch_to_look(cmd.yaw_q16, cmd.pitch_q16)
+            let (lx, ly, lz) = gameplay.yaw_pitch_to_look(cmd.yaw_q16, cmd.pitch_q16)
             let eye = math3d.vec3.new(
                 cur_px,
-                cur_py + stance_eye_height_m(srv.rules.combatants.stance[pid]),
+                cur_py + gameplay.stance_eye_height_m(srv.rules.combatants.stance[pid]),
                 cur_pz,
             )
             // A repair at work counts as firing: others see the sparks, and bots hear it.
@@ -5063,11 +5089,11 @@ fn prepare_movement(mut srv: MatchServer) {
             ] = Some(CapsuleStep(
                 character: srv.peer_chars[pid],
                 motion: srv.peer_motion[pid],
-                intent: traversal_intent_from_cmd(
-                    downed_character_input(srv.peer_chars[pid]),
+                intent: gameplay.traversal_intent_from_cmd(
+                    gameplay.downed_character_input(srv.peer_chars[pid]),
                     cmd,
                     false,
-                    AIR_NONE,
+                    gameplay.AIR_NONE,
                 ),
             ))
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
@@ -5090,7 +5116,7 @@ fn prepare_movement(mut srv: MatchServer) {
 
 // A downed player calls for a medic with a fresh press of Bandage.
 fn step_medic_call(mut srv: MatchServer, pid: u64, prev_buttons: u16, buttons: u16) {
-    if buttons & BTN_BANDAGE != 0u16 && prev_buttons & BTN_BANDAGE == 0u16 {
+    if buttons & gameplay.BTN_BANDAGE != 0u16 && prev_buttons & gameplay.BTN_BANDAGE == 0u16 {
         let _ = game_rules.call_medic(mut srv.rules, pid)
     }
 }
@@ -5100,7 +5126,7 @@ const AMMO_BOX_AHEAD_M: f32 = 0.9f32
 
 // An engineer on foot sets an ammo box down just ahead of their feet, along their look heading.
 fn place_ammo_box_ahead(mut srv: MatchServer, pid: u64, yaw_q16: u16) -> bool {
-    let (ax, _, az) = yaw_pitch_to_look(yaw_q16, 0i16)
+    let (ax, _, az) = gameplay.yaw_pitch_to_look(yaw_q16, 0i16)
     game_rules.place_ammo_box(
         mut srv.rules,
         pid,
@@ -5115,12 +5141,12 @@ fn place_ammo_box_ahead(mut srv: MatchServer, pid: u64, yaw_q16: u16) -> bool {
 // the player went down never gives up.
 fn step_give_up(mut srv: MatchServer, pid: u64, prev_buttons: u16, buttons: u16) {
     if srv.rules.combatants.life_state[pid] != game_rules.LIFE_DOWNED
-        || buttons & netcode.types.BTN_USE_SEAT == 0u16 {
+        || buttons & game_net.BTN_USE_SEAT == 0u16 {
         srv.peer_give_up_ticks[pid] = 0u16
         return
     }
     if srv.peer_give_up_ticks[pid] == 0u16
-        && prev_buttons & (netcode.types.BTN_USE_SEAT | BTN_REVIVE) != 0u16 {
+        && prev_buttons & (game_net.BTN_USE_SEAT | gameplay.BTN_REVIVE) != 0u16 {
         return
     }
     let held = srv.peer_give_up_ticks[pid] + 1u16
@@ -5137,7 +5163,7 @@ fn step_give_up(mut srv: MatchServer, pid: u64, prev_buttons: u16, buttons: u16)
 fn body_yaw_q16(srv: MatchServer, pid: u64) -> u16 noalloc {
     if srv.rules.combatants.life_state[pid] == game_rules.LIFE_DOWNED
         && srv.peer_veh_id[pid] == 0u16 {
-        capsule_yaw_q16(srv.peer_chars[pid])
+        gameplay.capsule_yaw_q16(srv.peer_chars[pid])
     } else {
         srv.peer_yaw[pid]
     }
@@ -5146,7 +5172,7 @@ fn body_yaw_q16(srv: MatchServer, pid: u64) -> u16 noalloc {
 // Every body's replicated yaw in radians, so a downed body's hitboxes lie exactly as it is drawn.
 fn body_yaws(srv: MatchServer) -> Inline[f32, 254] noalloc {
     let mut yaws: Inline[f32, 254] = [0.0f32; 254]
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         let q: f32 = float.from_int(body_yaw_q16(srv, pid))
         yaws[pid] = q * (math3d.TAU / 65536.0f32)
     }
@@ -5157,7 +5183,7 @@ fn merge_capsule(
     mut srv: MatchServer,
     pid: u64,
     next_ch: physics.character.Character,
-    motion: TraversalMotion,
+    motion: gameplay.TraversalMotion,
 ) {
     // Landing damage: a falling capsule that touches down is charged for the drop its fall speed
     // implies (v^2 / 2g). Spawns, seat exits and teleports start at rest, so no stale drop.
@@ -5168,7 +5194,7 @@ fn merge_capsule(
             | (OnGround | OnSteepGround | Seated | Vaulting, _) => false,
     }
     if landed && float.lt(prev.velocity.y, 0.0f32) {
-        let g = -soldier_gravity().y
+        let g = -gameplay.soldier_gravity().y
         let _ = game_rules.apply_fall_damage(
             mut srv.rules,
             pid,
@@ -5190,7 +5216,7 @@ fn merge_capsule(
         next_ch.velocity.x * next_ch.velocity.x + next_ch.velocity.z * next_ch.velocity.z,
     )
     srv.rules.combatants.move_speed_mps[pid] = spd
-    srv.rules.combatants.stance[pid] = character_stance_to_u8(next_ch.stance)
+    srv.rules.combatants.stance[pid] = gameplay.character_stance_to_u8(next_ch.stance)
 }
 
 // No pad for a vehicle slot.
@@ -5233,20 +5259,12 @@ const COLLAPSE_DUST_SEEDS: u64 = 8u64
 // lost the final records still drops its puffs.
 const PLUME_TAIL_SNAPSHOTS: u8 = 30u8
 
-fn voxel_cell_of(p: math3d.Vec3) -> PlumeCell noalloc {
-    PlumeCell(
-        x: conquest_map.meters_to_voxel_floor(p.x),
-        y: conquest_map.meters_to_voxel_floor(p.y),
-        z: conquest_map.meters_to_voxel_floor(p.z),
-    )
-}
-
 // Raises dust where this tick's collapse islands broke away, before their descriptors drain into
 // rubble.
 fn spawn_collapse_dust(mut srv: MatchServer) noalloc {
     let n = order.min(list.len(srv.destruction.collapse_spawns), COLLAPSE_DUST_SEEDS)
     for i in 0u64 .. n {
-        let at = voxel_cell_of(srv.destruction.collapse_spawns[i].pos_m)
+        let at = gameplay.voxel_cell_of(srv.destruction.collapse_spawns[i].pos_m)
         let _ = plumes_spawn_dust(mut srv.plumes, srv.map.world, at, srv.server_tick, srv.tick_hz)
     }
 }
@@ -5260,8 +5278,8 @@ fn step_plumes(mut srv: MatchServer) noalloc {
         let _ = plumes_on_terrain_changed(
             mut srv.plumes,
             srv.map.world,
-            PlumeCell(x: 0i32, y: 0i32, z: 0i32),
-            PlumeCell(
+            gameplay.PlumeCell(x: 0i32, y: 0i32, z: 0i32),
+            gameplay.PlumeCell(
                 x: conquest_map.MAP_SIZE_X - 1i32,
                 y: conquest_map.MAP_SIZE_Y - 1i32,
                 z: conquest_map.MAP_SIZE_Z - 1i32,
@@ -5273,8 +5291,8 @@ fn step_plumes(mut srv: MatchServer) noalloc {
             let _ = plumes_on_terrain_changed(
                 mut srv.plumes,
                 srv.map.world,
-                PlumeCell(x: b.x0, y: b.y0, z: b.z0),
-                PlumeCell(x: b.x1 - 1i32, y: b.y1 - 1i32, z: b.z1 - 1i32),
+                gameplay.PlumeCell(x: b.x0, y: b.y0, z: b.z0),
+                gameplay.PlumeCell(x: b.x1 - 1i32, y: b.y1 - 1i32, z: b.z1 - 1i32),
             )
         }
     }
@@ -5283,42 +5301,42 @@ fn step_plumes(mut srv: MatchServer) noalloc {
 
 // This tick's plume block: changed slots first, then the next active slots in turn, two at most.
 // The block rides every snapshot while a plume is live and for a short tail after.
-fn next_plume_update(mut srv: MatchServer) -> Option[PlumeUpdate] noalloc {
+fn next_plume_update(mut srv: MatchServer) -> Option[gameplay.PlumeUpdate] noalloc {
     if srv.plumes.active_mask == 0u8 {
         if srv.plume_tail == 0u8 {
             return None
         }
         srv.plume_tail -= 1u8
-        return Some(empty_plume_update())
+        return Some(gameplay.empty_plume_update())
     }
     srv.plume_tail = PLUME_TAIL_SNAPSHOTS
-    let mut update = empty_plume_update()
+    let mut update = gameplay.empty_plume_update()
     update.active_mask = srv.plumes.active_mask
     let mut picked = 0u8
-    for i in 0u64 .. PLUME_SLOTS {
+    for i in 0u64 .. gameplay.PLUME_SLOTS {
         if update.count == 2u8 {
             break
         }
         if srv.plumes.slots[i].active && srv.plumes.slots[i].net_dirty {
             update.records[
                 int.widen(update.count)
-            ] = plume_slot_to_wire_record(srv.plumes, i, srv.server_tick)
+            ] = gameplay.plume_slot_to_wire_record(srv.plumes, i, srv.server_tick)
             update.count += 1u8
             picked = picked | (1u8 << int.truncate(i))
             srv.plumes.slots[i].net_dirty = false
         }
     }
-    for k in 0u64 .. PLUME_SLOTS {
+    for k in 0u64 .. gameplay.PLUME_SLOTS {
         if update.count == 2u8 {
             break
         }
-        let i = (int.widen(srv.plume_cursor) + k) % PLUME_SLOTS
+        let i = (int.widen(srv.plume_cursor) + k) % gameplay.PLUME_SLOTS
         if srv.plumes.slots[i].active && picked & (1u8 << int.truncate(i)) == 0u8 {
             update.records[
                 int.widen(update.count)
-            ] = plume_slot_to_wire_record(srv.plumes, i, srv.server_tick)
+            ] = gameplay.plume_slot_to_wire_record(srv.plumes, i, srv.server_tick)
             update.count += 1u8
-            srv.plume_cursor = int.truncate((i + 1u64) % PLUME_SLOTS)
+            srv.plume_cursor = int.truncate((i + 1u64) % gameplay.PLUME_SLOTS)
         }
     }
     Some(update)
@@ -5329,7 +5347,7 @@ fn next_plume_update(mut srv: MatchServer) -> Option[PlumeUpdate] noalloc {
 fn prepare_match_tick(mut srv: MatchServer) {
     if srv.spec.mode == game_rules.MODE_LAST_CALL {
         if let Warmup = srv.rules.conquest.phase {
-            for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
                 if srv.peers[pid].active
                     && srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
                     && (srv.peer_deploy_seq[pid] != 0u8 || srv.peers[pid].input_ring.has_received) {
@@ -5344,7 +5362,7 @@ fn prepare_match_tick(mut srv: MatchServer) {
             srv.server_tick = int.wrapping_add(srv.server_tick, 1u32)
             // Deployment and voting keep the input stream alive. Acknowledge actual
             // commands without applying any of them to the frozen world.
-            for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
                 if srv.peers[pid].active {
                     let _ = consume_peer_input(mut srv, pid)
                 }
@@ -5381,7 +5399,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     step_vehicle_respawns(mut srv)
     vehicles.sync_occupant_positions(srv.battlefield, mut srv.rules)
     let occupied = any_vehicle_crew(srv.battlefield)
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if !occupied {
             break
         }
@@ -5408,7 +5426,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             if srv.rules.weapon_cmds[pid].fire && vehicles.passenger_fires(kind, seat) {
                 let action = srv.peer_fire_action[pid]
                 srv.rules.weapon_cmds[pid]
-                    .fire = seat_look_allowed(
+                    .fire = gameplay.seat_look_allowed(
                     kind,
                     seat,
                     vehicles.vehicle_transform_phys(srv.battlefield, vslot).q,
@@ -5420,7 +5438,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     }
     // Leaving the playable volume is an ordinary death: one death, one ticket, one respawn
     // cooldown. The floor guard means nothing should fall here except through a map defect.
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if !player_present(srv, pid) {
             continue
         }
@@ -5442,7 +5460,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     strike_soldiers_with_hulls(mut srv)
     let yaws = body_yaws(srv)
     vehicles.record_combat_frame(mut srv.combat_bridge, srv.battlefield, srv.rules, yaws)
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if !player_present(srv, pid)
             || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE {
             game_rules.cancel_bandage(mut srv.rules, pid)
@@ -5450,7 +5468,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             continue
         }
         let buttons = srv.peer_cur_buttons[pid]
-        if (buttons & BTN_BANDAGE) == 0u16 {
+        if (buttons & gameplay.BTN_BANDAGE) == 0u16 {
             srv.peer_bandage_hold_used[pid] = false
         }
         let (slot, _) = player_seat(srv.battlefield, int.truncate(pid), occupied)
@@ -5458,7 +5476,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             game_rules.cancel_bandage(mut srv.rules, pid)
             continue
         }
-        if (buttons & BTN_REVIVE) != 0u16 {
+        if (buttons & gameplay.BTN_REVIVE) != 0u16 {
             game_rules.cancel_bandage(mut srv.rules, pid)
             if let Some(target) = nearest_revive_target(srv, pid) {
                 if game_rules.step_revive(mut srv.rules, pid, target) {
@@ -5469,7 +5487,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         }
         // Sprinting or firing interrupts an active bandage immediately.
         let interrupt = (
-            buttons & (netcode.types.BTN_SPRINT | netcode.types.BTN_FIRE | BTN_FIRE_PRESS)
+            buttons & (game_net.BTN_SPRINT | game_net.BTN_FIRE | gameplay.BTN_FIRE_PRESS)
         )
             != 0u16
         if interrupt {
@@ -5477,11 +5495,11 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             continue
         }
         let active = float.gt(srv.rules.combatants.bandage_progress[pid], 0.0f32)
-        let pressed = (buttons & BTN_BANDAGE) != 0u16 && !srv.peer_bandage_hold_used[pid]
+        let pressed = (buttons & gameplay.BTN_BANDAGE) != 0u16 && !srv.peer_bandage_hold_used[pid]
         if active || pressed {
             if let Some(target) = choose_bandage_target(srv, pid) {
                 if game_rules.step_bandage_target(mut srv.rules, pid, target)
-                    && (buttons & BTN_BANDAGE) != 0u16 {
+                    && (buttons & gameplay.BTN_BANDAGE) != 0u16 {
                     srv.peer_bandage_hold_used[pid] = true
                 }
             } else {
@@ -5502,7 +5520,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     let mut explosions_triggered: u32 = 0u32
     let carve_refusal_start = srv.stats.carve_admission_refusals
     replay_deferred_explosions(mut srv)
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if !player_present(srv, pid) {
             continue
         }
@@ -5518,7 +5536,8 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             if is_tank
                 && vseat == 1u64
                 && srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
-                && srv.peer_cur_buttons[pid] & (netcode.types.BTN_FIRE | BTN_FIRE_PRESS) != 0u16 {
+                && srv.peer_cur_buttons[pid] & (game_net.BTN_FIRE | gameplay.BTN_FIRE_PRESS)
+                    != 0u16 {
                 let rewind = player_rewind_sample(srv, pid)
                 if vehicles.fire_tank_cannon(
                     mut srv.battlefield,
@@ -5544,7 +5563,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         let launch = accepted_shot_launch(srv, pid, fire)
         let at = srv.tick_shots.count
         srv.tick_shots.shooter[at] = int.truncate(pid)
-        srv.tick_shots.direction[at] = wire_direction(launch.direction)
+        srv.tick_shots.direction[at] = gameplay.wire_direction(launch.direction)
         srv.tick_shots.count = at + 1u64
         let wpn_id = launch.weapon_id
         let spec = game_rules.weapon_spec(wpn_id)
@@ -5553,14 +5572,18 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             // back and returns the slot to the charge.
             let impact = place_charge(mut srv, pid, tick, launch.origin_m, launch.direction)
             if srv.peers[pid].active {
-                queue_shot_receipt(mut srv.shot_receipts[pid], ShotReceipt(launch, impact), true)
+                queue_shot_receipt(
+                    mut srv.shot_receipts[pid],
+                    gameplay.ShotReceipt(launch, impact),
+                    true,
+                )
             }
         } else if wpn_id == game_rules.WPN_DETONATOR {
             press_detonator(mut srv, pid, tick)
             if srv.peers[pid].active {
                 queue_shot_receipt(
                     mut srv.shot_receipts[pid],
-                    ShotReceipt(launch, impact: None),
+                    gameplay.ShotReceipt(launch, impact: None),
                     true,
                 )
             }
@@ -5584,7 +5607,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             if srv.peers[pid].active {
                 queue_shot_receipt(
                     mut srv.shot_receipts[pid],
-                    ShotReceipt(launch, impact: None),
+                    gameplay.ShotReceipt(launch, impact: None),
                     option.is_none(launched),
                 )
             }
@@ -5610,7 +5633,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             if srv.peers[pid].active {
                 queue_shot_receipt(
                     mut srv.shot_receipts[pid],
-                    ShotReceipt(launch, impact: None),
+                    gameplay.ShotReceipt(launch, impact: None),
                     option.is_none(launched),
                 )
             }
@@ -5668,7 +5691,7 @@ fn last_call_clock(c: game_rules.ConquestState, total_revives: u64) -> u32 noall
         Overtime(left) => (left, true),
         Warmup | Live => (c.round_ticks_remaining, false),
     }
-    pack_last_call_clock((ticks + c.tick_hz - 1u32) / c.tick_hz, overtime, total_revives)
+    gameplay.pack_last_call_clock((ticks + c.tick_hz - 1u32) / c.tick_hz, overtime, total_revives)
 }
 
 fn publish_gameplay(
@@ -5692,19 +5715,19 @@ fn publish_gameplay(
         while idx > 0u64 {
             idx -= 1u64
             if let Some(cev) = game_rules.event_ring_latest(srv.rules.events, idx) {
-                let ctrl_ev = combat_event_to_control_event(cev)
+                let ctrl_ev = gameplay.combat_event_to_control_event(cev)
                 if last_call && cev.kind == game_rules.EvFlagCaptured {
                     offer_bell_thanks(mut srv, cev, idx, emit_n)
                 }
-                rang = rang || ctrl_ev.kind == CH0_EV_FLAG_CAPTURED
-                if ctrl_ev.kind == CH0_EV_SQUAD_ORDER_DONE {
+                rang = rang || ctrl_ev.kind == gameplay.CH0_EV_FLAG_CAPTURED
+                if ctrl_ev.kind == gameplay.CH0_EV_SQUAD_ORDER_DONE {
                     let _ = queue_ch0_to_peer(mut srv, int.widen(ctrl_ev.target_id), ctrl_ev, 0u8)
                 } else {
                     let _ = queue_ch0_to_active_peers(mut srv, ctrl_ev, 0u8)
                 }
                 ch0_emitted += 1u32
                 srv.stats.ch0_events_broadcast += 1u64
-                if ctrl_ev.kind == CH0_EV_DOWNED || ctrl_ev.kind == CH0_EV_KILL {
+                if ctrl_ev.kind == gameplay.CH0_EV_DOWNED || ctrl_ev.kind == gameplay.CH0_EV_KILL {
                     send_death_report(mut srv, ctrl_ev)
                 }
             }
@@ -5718,7 +5741,7 @@ fn publish_gameplay(
     if let Ended(winner) = srv.rules.conquest.phase {
         if !srv.round[0].started {
             let mut eligible = [0u32; 254]
-            for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
                 if srv.peers[pid].active && option.is_none(srv.bots[pid]) {
                     eligible[pid] = srv.round[0].occupant[pid]
                 }
@@ -5811,7 +5834,7 @@ fn publish_gameplay(
         }
         let cq_ev = netcode.types.ControlEvent(
             seq: next_aux_ch0_seq(mut srv),
-            kind: CH0_EV_CONQUEST_SYNC,
+            kind: gameplay.CH0_EV_CONQUEST_SYNC,
             flags: cflags,
             actor_id: ta_u16,
             target_id: tb_u16,
@@ -5830,7 +5853,7 @@ fn publish_gameplay(
         }
     }
     if srv.active_players > 0u16 {
-        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
             publish_rescue_note(mut srv, pid, sim_now_ns)
         }
         if list.len(srv.pick_sounds) != 0u64 {
@@ -5840,9 +5863,9 @@ fn publish_gameplay(
     }
     // Send one full row in rotation so reconnects and missed snapshots converge. A
     // previously used slot sends a TeamNone tombstone after its player disconnects.
-    for _ in 0u64 .. SERVER_MAX_PLAYERS {
+    for _ in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         let pid = srv.score_sync_cursor
-        srv.score_sync_cursor = (pid + 1u64) % SERVER_MAX_PLAYERS
+        srv.score_sync_cursor = (pid + 1u64) % gameplay.SERVER_MAX_PLAYERS
         if srv.peer_incarnation[pid] == 0u8 {
             continue
         }
@@ -5858,7 +5881,7 @@ fn publish_gameplay(
         let ci: u16 = int.truncate(pid)
         let identity = netcode.types.ControlEvent(
             seq: next_aux_ch0_seq(mut srv),
-            kind: CH0_EV_SCORE_DELTA,
+            kind: gameplay.CH0_EV_SCORE_DELTA,
             flags: tm | (cl << 2u8) | (life << 4u8),
             actor_id: ci | (hp << 8u16),
             target_id: (int.widen(srv.rules.combatants.squad_id[pid]) : u16)
@@ -5870,7 +5893,7 @@ fn publish_gameplay(
         let death_low: u16 = int.truncate(deaths & 255u32)
         let totals = netcode.types.ControlEvent(
             seq: next_aux_ch0_seq(mut srv),
-            kind: CH0_EV_SCORE_TOTALS,
+            kind: gameplay.CH0_EV_SCORE_TOTALS,
             flags: int.truncate(deaths >> 24u32),
             actor_id: ci | (death_low << 8u16),
             target_id: int.truncate(deaths >> 8u32),
@@ -5884,13 +5907,13 @@ fn publish_gameplay(
         break
     }
     // Names go round the present players one per tick, behind everything else on Ch 0.
-    for _ in 0u64 .. SERVER_MAX_PLAYERS {
+    for _ in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         let pid = srv.name_sync_cursor
-        srv.name_sync_cursor = (pid + 1u64) % SERVER_MAX_PLAYERS
+        srv.name_sync_cursor = (pid + 1u64) % gameplay.SERVER_MAX_PLAYERS
         if !player_present(srv, pid) {
             continue
         }
-        let named = player_name_event(
+        let named = gameplay.player_name_event(
             next_aux_ch0_seq(mut srv),
             int.truncate(pid),
             srv.peer_name[pid],
@@ -5902,7 +5925,7 @@ fn publish_gameplay(
     let mut has_downed_players = false
     let mut box_owners: Inline[u16, 254] = [0u16; 254]
     let mut box_total: u64 = 0u64
-    for i in 0u64 .. SERVER_MAX_PLAYERS {
+    for i in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if srv.rules.combatants.box_live[i] != 0u8 {
             box_owners[box_total] = int.truncate(i)
             box_total += 1u64
@@ -5910,7 +5933,7 @@ fn publish_gameplay(
     }
     let charge_marks = live_charge_marks(srv.charges, srv.battlefield)
     let mut has_bleeding_players = false
-    for i in 0u64 .. SERVER_MAX_PLAYERS {
+    for i in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if !player_present(srv, i) {
             srv.snapshot.kinematics[i].active = false
             continue
@@ -5925,7 +5948,7 @@ fn publish_gameplay(
         srv.snapshot.entity_limit = order.max(srv.snapshot.entity_limit, i + 1u64)
         let (vslot, vseat) = player_seat(srv.battlefield, int.truncate(i), occupied)
         let vid: u16 = if vslot != vehicles.NO_SLOT {
-            SERVER_VEHICLE_ENTITY_BASE + int.truncate(vslot)
+            gameplay.SERVER_VEHICLE_ENTITY_BASE + int.truncate(vslot)
         } else {
             0u16
         }
@@ -5949,11 +5972,11 @@ fn publish_gameplay(
             let fwd = vehicles.vehicle_forward(srv.battlefield, vslot)
             (fwd.x, fwd.y, fwd.z)
         } else {
-            yaw_pitch_to_look(srv.peer_yaw[i], srv.peer_pitch[i])
+            gameplay.yaw_pitch_to_look(srv.peer_yaw[i], srv.peer_pitch[i])
         }
         srv.snapshot.kinematics[
             i
-        ] = netcode.priority.EntityKinematics(
+        ] = game_net.EntityKinematics(
             pos_x: srv.rules.combatants.px[i],
             pos_y: srv.rules.combatants.py[i],
             pos_z: srv.rules.combatants.pz[i],
@@ -5967,7 +5990,7 @@ fn publish_gameplay(
             squad: srv.rules.combatants.squad_id[i],
             vehicle_id: vid,
             active: true,
-            // Netcode's combat priority flag also bypasses fog of war.
+            // Last Call does not disclose combat activity through fog.
             fired_or_damaged: !(last_call && srv.use_fow)
                 && (srv.peer_fired_this_tick[i] || srv.rules.combatants.in_combat_ticks[i] > 0u16),
             vehicle_changed: veh_changed,
@@ -5979,7 +6002,7 @@ fn publish_gameplay(
         } else {
             int.narrow(srv.rules.combatants.hp[i])
         }
-        let ash = pack_player_ash(
+        let ash = gameplay.pack_player_ash(
             hp_u8,
             srv.rules.combatants.stance[i],
             srv.rules.combatants.life_state[i],
@@ -5987,14 +6010,18 @@ fn publish_gameplay(
             srv.rules.combatants.class_id[i],
         )
         let veh_seat_u16 = if vslot != vehicles.NO_SLOT {
-            pack_soldier_seat(vid, seat_u8, srv.rules.weapons.primary_optic[i])
+            gameplay.pack_soldier_seat(vid, seat_u8, srv.rules.weapons.primary_optic[i])
         } else {
             // On foot the seat carries the bail-out air state, so others see an open chute.
-            pack_soldier_seat(0u16, srv.peer_air[i].state, srv.rules.weapons.primary_optic[i])
+            gameplay.pack_soldier_seat(
+                0u16,
+                srv.peer_air[i].state,
+                srv.rules.weapons.primary_optic[i],
+            )
         }
         // The visual event bit also carries tool motion. Keep a pick swing out of
         // the gunfire flag used for bot hearing, combat and shot accounting.
-        let ev_meta = pack_player_event_meta(
+        let ev_meta = gameplay.pack_player_event_meta(
             srv.peer_fired_this_tick[i] || srv.picks[i].last_swing_tick == Some(srv.server_tick),
             srv.rules.combatants.squad_id[i],
             srv.rules.combatants.bleeding[i] != 0u8
@@ -6005,23 +6032,23 @@ fn publish_gameplay(
             game_rules.active_weapon_id(srv.rules.weapons, i),
         )
         let reload_bit = if srv.rules.weapons.reload_ticks_remaining[i] != 0u16 {
-            PLAYER_EVENT_RELOADING
+            gameplay.PLAYER_EVENT_RELOADING
         } else {
             0u16
         }
         let ground_bit = match srv.peer_chars[i].ground_state {
-            OnGround => PLAYER_EVENT_GROUNDED,
-            Vaulting => PLAYER_EVENT_VAULTING,
+            OnGround => gameplay.PLAYER_EVENT_GROUNDED,
+            Vaulting => gameplay.PLAYER_EVENT_VAULTING,
             OnSteepGround | InAir | Seated => 0u16,
         }
-        let st = netcode.types.NetEntityState(
+        let st = game_net.NetEntityState(
             pos_x_mm: f32_to_mm(srv.rules.combatants.px[i]),
             pos_y_mm: f32_to_mm(srv.rules.combatants.py[i]),
             pos_z_mm: f32_to_mm(srv.rules.combatants.pz[i]),
             vel_x_cms: f32_to_cms(srv.peer_vel_x[i]),
             vel_y_cms: f32_to_cms(srv.peer_vel_y[i]),
             vel_z_cms: f32_to_cms(srv.peer_vel_z[i]),
-            yaw_pitch: netcode.types.pack_yaw_pitch(body_yaw_q16(srv, i), srv.peer_pitch[i]),
+            yaw_pitch: game_net.pack_yaw_pitch(body_yaw_q16(srv, i), srv.peer_pitch[i]),
             anim_stance_health: ash,
             vehicle_seat: veh_seat_u16,
             event_seq_type: ev_meta | reload_bit | ground_bit,
@@ -6029,8 +6056,8 @@ fn publish_gameplay(
         srv.snapshot.entities[i] = st
     }
     // Replicate active Box3D vehicles on Ch 2 entity slots `254..261`!
-    for vi in 0u64 .. SERVER_MAX_VEHICLES {
-        let eid = SERVER_MAX_PLAYERS + vi
+    for vi in 0u64 .. gameplay.SERVER_MAX_VEHICLES {
+        let eid = gameplay.SERVER_MAX_PLAYERS + vi
         let eid16: u16 = int.truncate(eid)
         let si: u32 = int.truncate(vi)
         if si < srv.battlefield.slot_count && srv.battlefield.slots[si].active {
@@ -6046,22 +6073,22 @@ fn publish_gameplay(
                     occ_mask = occ_mask | (1u8 << int.truncate(k))
                 }
             }
-            let kind_u8 = vehicle_kind_to_u8(s.kind)
+            let kind_u8 = gameplay.vehicle_kind_to_u8(s.kind)
             let hp: u16 = if s.hp > 0i32 {
                 int.narrow(s.hp)
             } else {
                 0u16
             }
-            let status = pack_vehicle_status(hp, kind_u8, s.team, s.destroyed)
-            let (rot_lo, rot_hi) = pack_body_rotation(q, occ_mask)
+            let status = gameplay.pack_vehicle_status(hp, kind_u8, s.team, s.destroyed)
+            let (rot_lo, rot_hi) = gameplay.pack_body_rotation(q, occ_mask)
             let art_u16: u16 = match s.kind {
-                Tank => pack_turret_angles(s.turret_yaw, s.turret_pitch),
-                Heli => pack_rotor(s.rotor_angle, s.rotor_rate * srv.rules.dt),
+                Tank => gameplay.pack_turret_angles(s.turret_yaw, s.turret_pitch),
+                Heli => gameplay.pack_rotor(s.rotor_angle, s.rotor_rate * srv.rules.dt),
                 Jeep => 0u16,
             }
             srv.snapshot.kinematics[
                 eid
-            ] = netcode.priority.EntityKinematics(
+            ] = game_net.EntityKinematics(
                 pos_x: pos.x,
                 pos_y: pos.y,
                 pos_z: pos.z,
@@ -6078,7 +6105,7 @@ fn publish_gameplay(
                 fired_or_damaged: occ_mask != 0u8 || s.destroyed,
                 vehicle_changed: false,
             )
-            let vst = netcode.types.NetEntityState(
+            let vst = game_net.NetEntityState(
                 pos_x_mm: f32_to_mm(pos.x),
                 pos_y_mm: f32_to_mm(pos.y),
                 pos_z_mm: f32_to_mm(pos.z),
@@ -6097,7 +6124,7 @@ fn publish_gameplay(
         }
     }
     for ri in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
-        let eid: u64 = SERVER_RUBBLE_ENTITY_BASE + (int.widen(ri) : u64)
+        let eid: u64 = gameplay.SERVER_RUBBLE_ENTITY_BASE + (int.widen(ri) : u64)
         if !srv.battlefield.rubble.live[ri] {
             srv.snapshot.kinematics[eid].active = false
             continue
@@ -6105,8 +6132,8 @@ fn publish_gameplay(
         let id = srv.battlefield.rubble.bodies[ri]
         let xf = physics.body.get_transform(srv.battlefield.world.bodies, id)
         let vel = vehicles.rubble_velocity_mps(srv.battlefield, ri)
-        let (rot_lo, rot_hi) = pack_body_rotation(xf.q, 0u8)
-        let mut kin = netcode.priority.empty_kinematics()
+        let (rot_lo, rot_hi) = gameplay.pack_body_rotation(xf.q, 0u8)
+        let mut kin = game_net.empty_kinematics()
         kin.active = true
         kin.pos_x = xf.p.x
         kin.pos_y = xf.p.y
@@ -6116,7 +6143,7 @@ fn publish_gameplay(
         kin.vel_z = vel.z
         kin.fired_or_damaged = true
         srv.snapshot.kinematics[eid] = kin
-        let state = netcode.types.NetEntityState(
+        let state = game_net.NetEntityState(
             pos_x_mm: f32_to_mm(xf.p.x),
             pos_y_mm: f32_to_mm(xf.p.y),
             pos_z_mm: f32_to_mm(xf.p.z),
@@ -6141,20 +6168,20 @@ fn publish_gameplay(
     srv.snapshot.world.plumes = plume_update
     srv.snapshot.plumes = srv.plumes
     if srv.plumes.has_occupied {
-        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
             srv.snapshot.eyes[
                 pid
             ] = math3d.vec3.new(
                 srv.rules.combatants.px[pid],
                 srv.rules.combatants.py[pid]
-                    + stance_eye_height_m(srv.rules.combatants.stance[pid]),
+                    + gameplay.stance_eye_height_m(srv.rules.combatants.stance[pid]),
                 srv.rules.combatants.pz[pid],
             )
         }
     }
     srv.snapshot.shots = srv.tick_shots
     refresh_wave_actors(mut srv)
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         srv.snapshot.actors[
             pid
         ] = WaveActorRow(row: srv.wave[0].actors[pid], version: srv.wave[0].actor_versions[pid])
@@ -6170,7 +6197,7 @@ fn publish_gameplay(
         }
         srv.squad_actions = take actions
     }
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if !srv.peers[pid].active {
             srv.snapshot.viewers[pid] = None
             continue
@@ -6196,7 +6223,7 @@ fn publish_gameplay(
             OnGround => true,
             OnSteepGround | InAir | Seated | Vaulting => false,
         }
-        let sflags = pack_own_stance_flags(
+        let sflags = gameplay.pack_own_stance_flags(
             srv.rules.combatants.stance[pid],
             srv.rules.combatants.life_state[pid],
             srv.rules.combatants.bleeding[pid] != 0u8,
@@ -6215,8 +6242,8 @@ fn publish_gameplay(
         let mut vvy: i16 = 0i16
         let mut vvz: i16 = 0i16
         let mut vyaw: u16 = 0u16
-        if vid >= SERVER_VEHICLE_ENTITY_BASE {
-            let vslot: u32 = int.widen(vid - SERVER_VEHICLE_ENTITY_BASE)
+        if vid >= gameplay.SERVER_VEHICLE_ENTITY_BASE {
+            let vslot: u32 = int.widen(vid - gameplay.SERVER_VEHICLE_ENTITY_BASE)
             if vslot < srv.battlefield.slot_count {
                 let vp = vehicles.vehicle_position_m(srv.battlefield, vslot)
                 let vv = vehicles.vehicle_velocity_mps(srv.battlefield, vslot)
@@ -6227,11 +6254,11 @@ fn publish_gameplay(
                 vvx = f32_to_cms(vv.x)
                 vvy = f32_to_cms(vv.y)
                 vvz = f32_to_cms(vv.z)
-                vyaw = rad_to_u16_angle(physics.math.b3_atan2(vf.z, vf.x))
+                vyaw = gameplay.rad_to_u16_angle(physics.math.b3_atan2(vf.z, vf.x))
             }
         }
         let entity = srv.snapshot.entities[pid]
-        let own = netcode.types.OwnPlayerState(
+        let own = game_net.OwnPlayerState(
             ack_input_tick: srv.peer_ack_input_tick[pid],
             pos_x_mm: entity.pos_x_mm,
             pos_y_mm: entity.pos_y_mm,
@@ -6241,13 +6268,13 @@ fn publish_gameplay(
             vel_z_cms: entity.vel_z_cms,
             stance_flags: sflags
                 | if srv.rules.weapons.primary_id[pid] == game_rules.WPN_DMR {
-                    OWN_LOADOUT_DMR
+                    gameplay.OWN_LOADOUT_DMR
                 } else {
                     0u16
                 },
             vehicle_id: vid,
             // On foot the seat carries the bail-out air state (`AIR_*`).
-            seat_idx: pack_own_seat(
+            seat_idx: gameplay.pack_own_seat(
                 if vid == 0u16 {
                     srv.peer_air[pid].state
                 } else {
@@ -6289,12 +6316,13 @@ fn publish_gameplay(
             control_count: srv.peers[pid].ch0_count,
             carve: carve,
             own: own,
-            aim: AimBaseline(
+            aim: gameplay.AimBaseline(
                 life: srv.rules.combatants.life_sequence[pid],
                 raw_yaw_q16: srv.peer_yaw[pid],
                 raw_pitch_q16: srv.peer_pitch[pid],
                 weapon_id: game_rules.active_weapon_id(srv.rules.weapons, pid),
-                state: weapon_aim_state(option.unwrap(columns.get(srv.rules.weapons, pid))),
+                state: gameplay
+                    .weapon_aim_state(option.unwrap(columns.get(srv.rules.weapons, pid))),
                 gadget_mag: srv.rules.weapons.gadget_mag[pid],
                 gadget_reserve: srv.rules.weapons.gadget_reserve[pid],
                 primary_reserve: srv.rules.weapons.primary_reserve[pid],
@@ -6305,17 +6333,19 @@ fn publish_gameplay(
             blocks_left: blocks,
             block_material: material,
             bandages_left: srv.rules.combatants.bandages_left[pid],
-            bandage_progress_q8: bandage_progress_to_q8(srv.rules.combatants.bandage_progress[pid]),
+            bandage_progress_q8: gameplay.bandage_progress_to_q8(
+                srv.rules.combatants.bandage_progress[pid],
+            ),
             bandage_ally_prompt: ally_bandage,
             support: support_view(srv, pid, box_owners, box_total, charge_marks),
             vehicle_respawn_s: team_vehicle_respawns(srv, srv.rules.combatants.team[pid]),
         ))
         srv.snapshot.motions[pid] = if vid == 0u16 {
-            Some(owner_motion_of(srv.peer_chars[pid], srv.peer_motion[pid]))
+            Some(gameplay.owner_motion_of(srv.peer_chars[pid], srv.peer_motion[pid]))
         } else {
             None
         }
-        let mut wave = empty_wave_suffix()
+        let mut wave = gameplay.empty_wave_suffix()
         round_viewer_suffix(mut srv.round[0], mut wave, pid, tick, srv.tick_hz)
         let team: u64 = int.widen(srv.rules.combatants.team[pid])
         let roster = if team < 3u64 {
@@ -6451,13 +6481,13 @@ fn empty_hot_tick_report(srv: MatchServer) -> HotTickReport noalloc {
 // One unsharded simulation step: commands are consumed, capsules move, gameplay resolves.
 fn simulate_movement(mut srv: MatchServer) {
     prepare_match_tick(mut srv)
-    let gravity = soldier_gravity()
-    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+    let gravity = gameplay.soldier_gravity()
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if let Some(step) = srv.movement[pid] {
             let (
                 next,
                 motion,
-            ) = step_traversal(
+            ) = gameplay.step_traversal(
                 step.character,
                 step.motion,
                 step.intent,
@@ -6634,7 +6664,7 @@ fn step_shard_movement(
     }
     if ok {
         let merged = bound bytes 0 {
-            for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
                 let row = pid / count
                 let worker = (pid % count + row) % count
                 if let Some(next) = completed[worker][row] {
