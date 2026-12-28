@@ -84,6 +84,14 @@ Both runs built 152,400 packets, peaked at 1,200 bytes and reported zero allocat
 refusals. Shots went from 26,473 to 26,421, hits from 2,802 to 2,822 and carves
 from 355 to 359. Mean entities per packet went from 79 to 74.
 
+Netcode `6319e08` shares a visible entity’s value across viewers while keeping
+each viewer’s acknowledgement history separate. Compared with Ramshoot
+`a05bd51c` on the same x86-64 Linux host with eight shards, all 600 state
+and packet digests matched. Peak RSS fell from 187,948 to 62,416 KiB.
+The 253-bot server run ended with the same nine digest words after 2,400 ticks.
+Peak RSS fell from 243,624 to 115,724 KiB. That workload reserves viewer
+capacity but sends no snapshots. These are single runs for memory comparison.
+
 The two Conquest server references include
 the medic fix in `18112f1` and the traversal change in `14541d8`. Carried momentum and the new
 climb path first change `soldiers` and `replicated` at tick 917 for 64 bots (slot 208 mantles)
