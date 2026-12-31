@@ -92,20 +92,31 @@ The 253-bot server run ended with the same nine digest words after 2,400 ticks.
 Peak RSS fell from 243,624 to 115,724 KiB. That workload reserves viewer
 capacity but sends no snapshots. These are single runs for memory comparison.
 
-The two Conquest server references include
-the medic fix in `18112f1` and the traversal change in `14541d8`. Carried momentum and the new
-climb path first change `soldiers` and `replicated` at tick 917 for 64 bots (slot 208 mantles)
-and tick 916 for 253 bots (slot 235 vaults). Restoring the previous traversal reproduced
-both prior tables exactly. One and eight shards agreed on all nine words for all 2,400 ticks
-with the new movement. Last Call drag is inactive in Conquest.
+The Conquest server references come from Ramshoot `8cee99c3` built with
+Hirsel `3da3a31e` in release mode on x86-64 Linux. For both 64 and 253 bots,
+one and eight shards reproduced all nine full 64-bit words at every tick of
+the 2,400-tick capture. The tables store the upper 32 bits of each word.
 
-The live server tables still need investigation. At `0ff216f1` both runs already
-differed from the recorded `soldiers`, `bots`, `terrain` and `replicated` words on
-tick 1. Compared with that build, the new pins first change `vehicles` on tick 1
-(the battlefield digest includes the physics world hash) and `bots` on tick 43.
-One and eight shards agreed on all nine words for all 2,400 ticks in each new
-run. The older discrepancies remain unexplained, so both server tables are
-unchanged.
+Five sections first differ from `4bb28efd` on tick 1. Swiss Works gained
+buildings, paving, quays and bridge hardware in `9cbaf105` and `2c2c48dc`.
+The bots use the terrain for navigation, and the snapshots reflect the
+resulting player state. Since `645e3da7` the soldier digest also includes
+each player's carried block count, even when zero. A diagnostic build with
+the old hall, watchtower and Swiss Works builders and the old soldier encoding
+reproduced the previous `terrain`, `bots`, `soldiers` and `replicated` words on
+tick 1 for both populations. The remaining difference, `vehicles`, includes
+the physics world hash. Comparing `0ff216f1` with the physics and netcode
+cutover in `1deb95bb` isolated that change from `8e97cd58` to `dc2f549e`
+on the first tick of both matches.
+
+On x86-64 Linux, Hirsel `849f21654c27` diverged from the published
+`3da3a31e` with the same game sources and lock. Both Conquest runs first
+differ at tick 12 in `vehicles` and `replicated`. In the 64-bot run, vehicle
+slots 2 and 5 already have different velocities. The older 254-player
+simulation first differs in `state` at tick 52 and `packets` at tick 53.
+Changing from one to eight shards did not explain these differences.
+Keep the published references for diagnosis. Once the actions differ,
+the timings cannot establish a compiler speedup.
 
 The current source and compiler must reproduce each reference exactly. These matches leave
 human input, connections and rewind, fog of war, the live server's snapshots and voice untested.
