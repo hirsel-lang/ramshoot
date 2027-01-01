@@ -177,6 +177,11 @@ pub type SoldierAnimSample: cross {
     class_id: u8,
     stance: u8,
     life_state: u8,
+    health: u8,
+    team: u8,
+    weapon_id: u8,
+    optic: u8,
+    chute: bool,
     seated: bool,
     // Seated in a jeep or helicopter passenger seat, holding their own gun up.
     armed_seat: bool,
@@ -222,6 +227,11 @@ pub fn remote_soldier_anim_sample(
         class_id: remote.class_id,
         stance: remote.stance,
         life_state: remote.life_state,
+        health: remote.health,
+        team: remote.team,
+        weapon_id: remote.weapon_id,
+        optic: remote.optic,
+        chute: client_core.remote_chute_open(remote),
         seated: remote.vehicle_id != 0u16 || anim_has_seat(seat),
         armed_seat: false,
         seat: seat,
@@ -232,6 +242,19 @@ pub fn remote_soldier_anim_sample(
         pickaxe: remote.weapon_id == game_rules.WPN_PICKAXE,
         grounded: remote.grounded,
     )
+}
+
+// A fall exists only if this slot was seen on its feet. Its clock is the same interpolated
+// time as the body, so a held snapshot never gets an extra frame of gravity.
+type SoldierFall {
+    start_s: f64,
+    height: f32,
+    crouch: f32,
+    contact_s: f32,
+    fatal: bool,
+    side: f32,
+    carry: f32,
+    ankles: Inline[math3d.Vec3, 2],
 }
 
 pub opaque type SoldierAnimState {
@@ -257,11 +280,18 @@ pub opaque type SoldierAnimState {
     reload_time_s: f32,
     vault_time_s: f32,
     life_state: u8,
+    health: u8,
+    seated: bool,
+    descent: Option[f32],
+    hurt: AnimSpring,
+    hurt_side: f32,
+    landing: AnimSpring,
+    fall: Option[SoldierFall],
+    fall_contact: Option[(math3d.Vec3, f32)],
     stance: u8,
     stance_height: f32,
     crouch_blend: f32,
     prone_blend: f32,
-    downed_blend: f32,
     vault_blend: f32,
     fired_prev: bool,
     pick_started_s: Option[f64],
@@ -339,7 +369,7 @@ const SOLDIER_LYING_CLEARANCE_M: f32 = 0.008
 const SOLDIER_BRACE_DROP_M: f32 = 0.017
 
 fn soldier_stance_base_height(life_state: u8, stance: u8) -> f32 noalloc {
-    if life_state == game_rules.LIFE_DOWNED {
+    if life_state != game_rules.LIFE_ALIVE {
         SOLDIER_DOWNED_HEIGHT_M
     } else if stance == game_rules.STANCE_PRONE {
         -0.73f32
@@ -371,11 +401,18 @@ fn empty_soldier_anim_state() -> SoldierAnimState noalloc {
         reload_time_s: 0.0f32,
         vault_time_s: 0.0f32,
         life_state: game_rules.LIFE_DEAD,
+        health: 0u8,
+        seated: false,
+        descent: None,
+        hurt: rest_anim_spring(),
+        hurt_side: 0.0f32,
+        landing: rest_anim_spring(),
+        fall: None,
+        fall_contact: None,
         stance: game_rules.STANCE_STAND,
         stance_height: 0.0f32,
         crouch_blend: 0.0f32,
         prone_blend: 0.0f32,
-        downed_blend: 0.0f32,
         vault_blend: 0.0f32,
         fired_prev: false,
         pick_started_s: None,
@@ -492,8 +529,8 @@ fn soldier_lying_fit(
     )
 }
 
-// How far a downed soldier's thigh pitches forward from hanging straight down so that, with this
-// knee bend and the boot at SOLDIER_DOWNED_BOOT_PITCH, the heel rests on the floor.
+// Solve forward from the hip for the requested knee bend and heel clearance, including
+// while the pelvis is falling and one boot kicks free.
 fn soldier_downed_thigh(
     catalog: RigCatalog,
     model: RigModel,
@@ -501,6 +538,7 @@ fn soldier_downed_thigh(
     pitch: f32,
     height: f32,
     knee: f32,
+    lift: f32,
 ) -> f32 noalloc {
     let first: u64 = int.widen(model.first_joint)
     let hip = catalog.joints[first + index].pivot
@@ -508,7 +546,7 @@ fn soldier_downed_thigh(
     let b = -catalog.joints[first + index + 2u64].pivot.y
     let (sp, cp) = std.float.sin_cos_f32(pitch)
     let hip_y = catalog.joints[first].pivot.y + height + hip.y * cp - hip.z * sp
-    let drop = hip_y - SOLDIER_LYING_CLEARANCE_M - SOLDIER_DOWNED_HEEL_M
+    let drop = hip_y - SOLDIER_LYING_CLEARANCE_M - SOLDIER_DOWNED_HEEL_M - lift
     let (sk, ck) = std.float.sin_cos_f32(knee)
     let reach = float.sqrt(a * a + b * b + 2.0f32 * a * b * ck)
     std.float.acos_f32(anim_clamp(drop / reach, -1.0f32, 1.0f32)) -
@@ -553,7 +591,7 @@ fn soldier_can_swing(sample: SoldierAnimSample) -> bool noalloc {
 
 fn reset_soldier_sample(sample: SoldierAnimSample) -> SoldierAnimState noalloc {
     let phase = anim_footfall_phase(sample.entity_id)
-    let downed = sample.life_state == game_rules.LIFE_DOWNED
+    let downed = sample.life_state != game_rules.LIFE_ALIVE
     let prone = !downed && sample.stance == game_rules.STANCE_PRONE
     let crouch = !downed && sample.stance == game_rules.STANCE_CROUCH
     let seated = sample.seated || anim_has_seat(sample.seat)
@@ -578,6 +616,18 @@ fn reset_soldier_sample(sample: SoldierAnimSample) -> SoldierAnimState noalloc {
         reload_time_s: 0.0f32,
         vault_time_s: 0.0f32,
         life_state: sample.life_state,
+        health: sample.health,
+        seated: seated,
+        descent: if sample.grounded || seated || vaulting || downed {
+            None
+        } else {
+            Some(0.0f32)
+        },
+        hurt: rest_anim_spring(),
+        hurt_side: 0.0f32,
+        landing: rest_anim_spring(),
+        fall: None,
+        fall_contact: None,
         stance: sample.stance,
         stance_height: soldier_stance_base_height(sample.life_state, sample.stance),
         crouch_blend: if crouch {
@@ -586,11 +636,6 @@ fn reset_soldier_sample(sample: SoldierAnimSample) -> SoldierAnimState noalloc {
             0.0f32
         },
         prone_blend: if prone {
-            1.0f32
-        } else {
-            0.0f32
-        },
-        downed_blend: if downed {
             1.0f32
         } else {
             0.0f32
@@ -626,6 +671,135 @@ type PackSpringSteps {
     roll: Option[math3d.spring.Step],
 }
 
+fn soldier_stand_drop(speed: f32, crouch: f32) -> f32 noalloc {
+    (SOLDIER_BRACE_DROP_M + (0.105f32 - SOLDIER_BRACE_DROP_M) * anim_saturate(speed / 1.4f32))
+        * (1.0f32 - crouch)
+}
+
+// Remote health has no hit normal. Let the moving shoulder lead, or yield on the side
+// of the loaded foot when stationary. Never infer a shooter's direction from a hit.
+fn soldier_yield_side(state: SoldierAnimState) -> f32 noalloc {
+    if float.gt(float.abs(state.vel_right), 0.4f32) {
+        anim_clamp(state.vel_right * 0.4f32, -1.0f32, 1.0f32)
+    } else if float.ge(std.float.sin_f32(state.phase), 0.0f32) {
+        0.7f32
+    } else {
+        -0.7f32
+    }
+}
+
+const SOLDIER_FOLLOW_THROUGH_S: f32 = 0.34f32
+
+// Keep the last stride through the loss of support. Store offsets so a medic
+// dragging the casualty during the fall takes the feet along too.
+fn soldier_release_ankle(state: SoldierAnimState, foot: u64) -> math3d.Vec3 noalloc {
+    if let Some(target) = state.planted[foot] {
+        return math3d.vec3.sub(target, state.position)
+    }
+    let (at, swing) = soldier_foot_place(state, foot)
+    let mut ankle = math3d.vec3.sub(at, state.position)
+    if float.ge(swing, 0.0f32) {
+        ankle = math3d.vec3.sub(soldier_swing_point(state, foot, swing), state.position)
+        ankle
+            .y = 0.26f32
+            * anim_saturate(0.30f32 * float.sqrt(state.speed))
+            * std.float.sin_f32(math3d.PI * swing)
+    }
+    ankle.y += 0.09f32
+    ankle
+}
+
+fn soldier_life_edge(mut state: SoldierAnimState, sample: SoldierAnimSample) noalloc {
+    state.fall_contact = None
+    if state.life_state == game_rules.LIFE_ALIVE
+        && sample.life_state != game_rules.LIFE_ALIVE
+        && !state.seated
+        && !sample.seated
+        && !anim_has_seat(sample.seat)
+        && float.lt(state.prone_blend, 0.5f32) {
+        let height = state.stance_height - soldier_stand_drop(state.speed, state.crouch_blend)
+        let drop = std.float.max_f32(0.10f32, height - SOLDIER_DOWNED_HEIGHT_M)
+        state
+            .fall = Some(SoldierFall(
+            start_s: sample.time_s,
+            height: height,
+            crouch: state.crouch_blend,
+            contact_s: float.sqrt(2.0f32 * drop / 9.81f32),
+            fatal: sample.life_state == game_rules.LIFE_DEAD,
+            side: soldier_yield_side(state),
+            carry: anim_saturate(state.speed / 5.5f32),
+            ankles: [soldier_release_ankle(state, 0u64), soldier_release_ankle(state, 1u64)],
+        ))
+    }
+    if let Some(fall) = state.fall {
+        // A fresh crossing may leave a contact mark. Never queue one for a late
+        // snapshot, a held frame or the first sight of someone already down.
+        let contact = fall.start_s + float.widen(fall.contact_s)
+        let dt = sample.time_s - state.time_s
+        if float.lt(state.time_s, contact)
+            && float.ge(sample.time_s, contact)
+            && float.le(dt, 0.125)
+            && float.le(sample.time_s - contact, 1.0 / 15.0) {
+            let t: f32 = float.narrow((contact - state.time_s) / dt)
+            state
+                .fall_contact = Some((
+                math3d.vec3.lerp(state.position, sample.position, t),
+                float.narrow(contact),
+            ))
+        }
+        // Leave the released head and hands at rest for a beat before retirement.
+        let rest = if fall.fatal {
+            0.18f32
+        } else {
+            0.0f32
+        }
+        if float.ge(
+            float.narrow(sample.time_s - fall.start_s),
+            fall.contact_s + SOLDIER_FOLLOW_THROUGH_S + rest,
+        ) {
+            state.fall = None
+        }
+    }
+    state.life_state = sample.life_state
+}
+
+// Integrate first, then apply impulses at the observed sample time. Splitting the next
+// interval into more render frames leaves the same spring displacement at its end.
+fn soldier_impacts(
+    mut state: SoldierAnimState,
+    sample: SoldierAnimSample,
+    step: Option[math3d.spring.Step],
+    vertical_speed: f32,
+) noalloc {
+    let damage = (int.widen(state.health) : i32) - (int.widen(sample.health) : i32)
+    state.health = sample.health
+    state.seated = sample.seated || anim_has_seat(sample.seat)
+    if sample.life_state != game_rules.LIFE_ALIVE || state.seated || sample.vaulting {
+        state.descent = None
+        state.hurt = rest_anim_spring()
+        state.landing = rest_anim_spring()
+        return
+    }
+    if float.gt(state.hurt.value, 0.0f32) || float.gt(state.hurt.velocity, 0.0f32) {
+        anim_spring_step(mut state.hurt, step, 0.0f32, 0.0f32, 1.0f32)
+    }
+    if damage > game_rules.BLEED_DAMAGE_PER_TICK_INTERVAL {
+        let strength = anim_saturate((float.from_int(damage) : f32) / 45.0f32)
+        state.hurt_side = soldier_yield_side(state)
+        state.hurt.velocity = std.float.min_f32(33.0f32, state.hurt.velocity + 33.0f32 * strength)
+    }
+    if float.gt(state.landing.value, 0.0f32) || float.gt(state.landing.velocity, 0.0f32) {
+        anim_spring_step(mut state.landing, step, 0.0f32, 0.0f32, 1.0f32)
+    }
+    if !sample.grounded {
+        state.descent = Some(-vertical_speed)
+    } else if let Some(speed) = state.descent {
+        let impact = std.float.max_f32(speed, -vertical_speed)
+        state.landing.velocity = 33.0f32 * anim_ramp(impact, 2.0f32, 8.0f32)
+        state.descent = None
+    }
+}
+
 fn advance_soldier(
     mut state: SoldierAnimState,
     sample: SoldierAnimSample,
@@ -640,7 +814,7 @@ fn advance_soldier(
         state = reset_soldier_sample(sample)
         return
     }
-    state.life_state = sample.life_state
+    soldier_life_edge(mut state, sample)
     if !soldier_can_swing(sample) {
         state.pick_started_s = None
     }
@@ -696,7 +870,7 @@ fn advance_soldier(
     let stance_alpha = anim_filter(dt, 0.075f32)
     state.stance_height += (target_h - state.stance_height) * stance_alpha
     let h_vel = (state.stance_height - prev_h) / dt
-    let is_downed = sample.life_state == game_rules.LIFE_DOWNED
+    let is_downed = sample.life_state != game_rules.LIFE_ALIVE
     let is_prone = !is_downed && sample.stance == game_rules.STANCE_PRONE
     let is_crouch = !is_downed && sample.stance == game_rules.STANCE_CROUCH
     let is_seated = sample.seated || anim_has_seat(sample.seat)
@@ -723,17 +897,6 @@ fn advance_soldier(
             state.prone_blend
     )
         * anim_filter(dt, 0.11f32)
-    state.downed_blend += (
-        (
-            if is_downed {
-                1.0f32
-            } else {
-                0.0f32
-            }
-        ) -
-            state.downed_blend
-    )
-        * anim_filter(dt, 0.12f32)
     if is_vault {
         state.vault_blend = std.float.min_f32(1.0f32, state.vault_blend + dt / 0.10f32)
         state.vault_time_s += dt
@@ -779,6 +942,7 @@ fn advance_soldier(
         pack.pitch = math3d.spring.step(12.0f32, dt)
         pack.roll = math3d.spring.step(11.0f32, dt)
     }
+    soldier_impacts(mut state, sample, pack.pitch, delta.y / dt)
     anim_spring_step(
         mut state.pack_pitch,
         pack.pitch,
@@ -835,11 +999,13 @@ pub fn prepare_soldier_animation(
 ) noalloc {
     pool.ik_count = 0u64
     let mut pack = PackSpringSteps(dt: 0.0f32, pitch: None, roll: None)
+    let mut present: Inline[bool, 254] = [false; 254]
     for i in 0u64 .. list.len(samples) {
         let sample = samples[i]
         if sample.slot >= RIG_SOLDIER_SLOTS {
             continue
         }
+        present[sample.slot] = true
         advance_soldier(mut pool.states[sample.slot], sample, mut pack)
         if soldier_ik_eligible(sample) {
             let d2 = math3d
@@ -855,6 +1021,9 @@ pub fn prepare_soldier_animation(
         pool.rank[pool.ik[i].slot] = int.narrow(i)
     }
     for i in 0u64 .. RIG_SOLDIER_SLOTS {
+        if !present[i] {
+            pool.states[i].valid = false
+        }
         if pool.rank[i] == 24u8 {
             pool.states[i].planted = [None; 2]
         }
@@ -1456,6 +1625,69 @@ fn pose_soldier_leg(
     }
 }
 
+// The pelvis accelerates to contact. The shoulders trail it, then the loose limbs
+// carry past contact, each for a different length of time. Nothing cycles at rest.
+type SoldierCollapse {
+    height: f32,
+    recline: f32,
+    crouch: f32,
+    twist: f32,
+    fold: f32,
+    reach: f32,
+    catch: f32,
+    kick: f32,
+    slack: f32,
+    side: f32,
+}
+
+fn soldier_collapse(state: SoldierAnimState) -> SoldierCollapse noalloc {
+    let Some(fall) = state.fall else {
+        return SoldierCollapse(
+            height: SOLDIER_DOWNED_HEIGHT_M,
+            recline: 1.0f32,
+            crouch: 0.0f32,
+            twist: 0.0f32,
+            fold: 0.0f32,
+            reach: 0.0f32,
+            catch: 0.0f32,
+            kick: 0.0f32,
+            slack: 0.0f32,
+            side: 0.0f32,
+        )
+    }
+    let elapsed: f32 = float.narrow(state.time_s - fall.start_s)
+    let t = anim_saturate(elapsed / fall.contact_s)
+    let after = elapsed - fall.contact_s
+    let bounce = anim_saturate(after / 0.135f32)
+    let carry = 1.0f32 + 0.35f32 * fall.carry
+    SoldierCollapse(
+        height: fall.height
+            + (SOLDIER_DOWNED_HEIGHT_M - fall.height) * t * t
+            + 0.095f32 * carry * bounce * (1.0f32 - bounce),
+        recline: anim_ramp(t, 0.05f32, 1.0f32),
+        crouch: fall.crouch * (1.0f32 - t),
+        twist: fall.side
+            * carry
+            * anim_ramp(t, 0.0f32, 0.56f32)
+            * (1.0f32 - anim_ramp(t, 0.56f32, 1.0f32)),
+        fold: anim_ramp(t, 0.04f32, 0.77f32) * (1.0f32 - anim_ramp(after, -0.07f32, 0.18f32)),
+        reach: carry
+            * anim_ramp(t, 0.0f32, 0.58f32)
+            * (1.0f32 - anim_ramp(after, -0.10f32, 0.19f32)),
+        catch: anim_ramp(after, -0.035f32, 0.055f32)
+            * (1.0f32 - anim_ramp(after, 0.055f32, 0.24f32)),
+        kick: carry
+            * anim_ramp(after, -0.11f32, 0.07f32)
+            * (1.0f32 - anim_ramp(after, 0.07f32, SOLDIER_FOLLOW_THROUGH_S)),
+        slack: if fall.fatal {
+            anim_ramp(after, -0.035f32, 0.28f32)
+        } else {
+            0.0f32
+        },
+        side: fall.side,
+    )
+}
+
 pub fn soldier_animation_pose(
     mut pool: SoldierAnimPool,
     catalog: RigCatalog,
@@ -1464,7 +1696,7 @@ pub fn soldier_animation_pose(
     origin: math3d.Vec3,
 ) -> Option[AnimatedRigPose] noalloc {
     pool.weapon_root = None
-    if sample.slot >= RIG_SOLDIER_SLOTS || sample.life_state == game_rules.LIFE_DEAD {
+    if sample.slot >= RIG_SOLDIER_SLOTS {
         return None
     }
     let mesh = rig_soldier_model(sample.class_id)?
@@ -1472,34 +1704,39 @@ pub fn soldier_animation_pose(
     let state = pool.states[sample.slot]
     if !state.valid
         || state.entity_id != sample.entity_id
-        || state.generation != sample.generation {
+        || state.generation != sample.generation
+        || (sample.life_state == game_rules.LIFE_DEAD && option.is_none(state.fall)) {
         return None
     }
-    let downed = sample.life_state == game_rules.LIFE_DOWNED
+    let downed = sample.life_state != game_rules.LIFE_ALIVE
+    let falling = downed && option.is_some(state.fall)
+    let collapse = soldier_collapse(state)
     let prone = !downed && sample.stance == game_rules.STANCE_PRONE
     let crouch = !downed && sample.stance == game_rules.STANCE_CROUCH
     let seated = sample.seated || anim_has_seat(sample.seat)
     let vaulting = sample.vaulting && !seated && !downed && !prone
     let walking = !seated && !downed && !prone && !vaulting
     let state_matches = sample.stance == state.stance && sample.life_state == state.life_state
-    let crouch_w = if state_matches {
+    let crouch_w = if downed {
+        collapse.crouch
+    } else if state_matches {
         state.crouch_blend
     } else if crouch {
         1.0f32
     } else {
         0.0f32
     }
-    let prone_w = if state_matches {
+    let prone_w = if downed {
+        0.0f32
+    } else if state_matches {
         state.prone_blend
     } else if prone {
         1.0f32
     } else {
         0.0f32
     }
-    let downed_w = if state_matches {
-        state.downed_blend
-    } else if downed {
-        1.0f32
+    let downed_w = if downed {
+        collapse.recline
     } else {
         0.0f32
     }
@@ -1536,27 +1773,35 @@ pub fn soldier_animation_pose(
     } else {
         soldier_stance_base_height(sample.life_state, sample.stance)
     }
-    let stand_drop = (
-        SOLDIER_BRACE_DROP_M
-            + (0.105f32 - SOLDIER_BRACE_DROP_M) * anim_saturate(state.speed / 1.4f32)
-    )
-        * (1.0f32 - crouch_w)
+    let stand_drop = soldier_stand_drop(state.speed, crouch_w)
+    let hurt = state.hurt.value * ground_w
+    let hit_turn = hurt * state.hurt_side
+    let compression = state.landing.value * ground_w
     let (
         prone_lift,
         downed_pitch,
         downed_height,
     ) = soldier_lying_fit(mut pool, catalog, model, mesh, prone_w, downed_w)
     let downed_lift = downed_w * (downed_height - SOLDIER_DOWNED_HEIGHT_M)
-    let height = if downed || prone {
+    let height = if downed {
+        collapse.height + downed_lift
+    } else if prone {
         base_height + prone_lift + downed_lift
     } else {
-        base_height - stand_drop * ground_w + bob + prone_lift + downed_lift
+        base_height -
+            stand_drop * ground_w
+            + bob
+            + prone_lift
+            + downed_lift -
+            0.095f32 * compression -
+            0.045f32 * hurt
     }
     let vault_p = anim_saturate(state.vault_time_s / 0.55f32)
     let vault_pelvis_pitch = (-0.34f32 * (1.0f32 - anim_ramp(vault_p, 0.55f32, 1.0f32))) * vault_w
-    let pelvis_yaw = -0.085f32 * stride_amp * step * (-move_z)
+    let pelvis_yaw = -0.085f32 * stride_amp * step * (-move_z) + 0.18f32 * collapse.twist
     let pelvis_roll = 0.042f32 * stride_amp * stride
-        + anim_clamp(-state.accel_right * 0.005f32, -0.05f32, 0.05f32) * ground_w
+        + anim_clamp(-state.accel_right * 0.005f32, -0.05f32, 0.05f32) * ground_w -
+        0.10f32 * collapse.twist
     let run_lean = (
         -0.045f32 * anim_saturate(state.speed / 6.5f32) * (-move_z) -
             anim_clamp(state.accel_forward * 0.008f32, -0.06f32, 0.06f32)
@@ -1580,6 +1825,7 @@ pub fn soldier_animation_pose(
     let first: u64 = int.widen(model.first_joint)
     let pelvis_pivot = catalog.joints[first].pivot
     let shift_x = 0.020f32 * stride_amp * stride * (1.0f32 - 0.5f32 * crouch_w)
+        + 0.075f32 * collapse.twist
     let offset = if seated {
         math3d.vec3.scale(pelvis_pivot, -1.0f32)
     } else {
@@ -1597,14 +1843,21 @@ pub fn soldier_animation_pose(
     }
     pose.aux[3] = state.phase
     pose.joints[0].rotation = pelvis
-    let bank = if walking {
-        anim_clamp(-state.yaw_rate * 0.035f32 - state.accel_right * 0.004f32, -0.12f32, 0.12f32)
+    let bank = if downed {
+        -0.17f32 * collapse.twist + 0.06f32 * collapse.side * collapse.catch
+    } else if walking {
+        anim_clamp(-state.yaw_rate * 0.035f32 - state.accel_right * 0.004f32, -0.12f32, 0.12f32) -
+            0.12f32 * hit_turn
     } else if seated {
         anim_clamp(-state.yaw_rate * 0.015f32, -0.06f32, 0.06f32)
     } else {
         0.0f32
     }
-    let aim = if downed || vaulting || (seated && !sample.armed_seat) {
+    let aim = if falling {
+        anim_saturate(sample.aim)
+            * (1.0f32 - anim_ramp(collapse.reach, 0.0f32, 0.9f32))
+            * (1.0f32 - downed_w)
+    } else if downed || vaulting || (seated && !sample.armed_seat) {
         0.0f32
     } else {
         anim_saturate(sample.aim)
@@ -1625,7 +1878,9 @@ pub fn soldier_animation_pose(
     let breath_phase = soldier_entity_phase(state.entity_id)
     let breath_wave = std.float.sin_f32(breath_phase + state.idle_time_s * breath_rate) -
         std.float.sin_f32(breath_phase)
-    let breath_pitch = if seated {
+    let breath_pitch = if sample.life_state == game_rules.LIFE_DEAD {
+        0.0f32
+    } else if seated {
         0.014f32 * breath_wave
     } else if downed {
         0.032f32 * breath_wave
@@ -1640,8 +1895,16 @@ pub fn soldier_animation_pose(
         2.0f32 * prone_lift -
         0.16f32 * crouch_w * ground_w
         + vault_chest_pitch
-    let mut chest_pitch = aim_chest_pitch + breath_pitch + SOLDIER_DOWNED_LUMBAR * downed_w
+    let mut chest_pitch = aim_chest_pitch
+        + breath_pitch
+        + SOLDIER_DOWNED_LUMBAR * downed_w
+        + 0.14f32 * hurt -
+        0.13f32 * compression -
+        0.16f32 * collapse.fold -
+        0.085f32 * collapse.catch
     let mut chest_yaw = -pelvis_yaw * (0.78f32 + 0.22f32 * aim)
+        + 0.20f32 * hit_turn
+        + 0.27f32 * collapse.twist
     let reloading = sample.reloading && !sample.pickaxe && !downed && !vaulting
     let mut weapon_hold = soldier_weapon_hold(
         pitch - aim_chest_pitch + math3d.FRAC_PI_2 * prone_w,
@@ -1672,14 +1935,27 @@ pub fn soldier_animation_pose(
         anim_rot_z(bank),
         math3d.quat.mul(anim_rot_x(chest_pitch), anim_rot_y(chest_yaw)),
     )
-    let head_yaw = -(pelvis_yaw + chest_yaw) * 0.70f32
+    // A casualty keeps their chin raised. After a fatal impact the head
+    // rolls sideways against the pack as the bracing hand lets go.
+    let roll_off = collapse.side * collapse.slack
+    let head_yaw = 0.50f32 * roll_off -
+        (pelvis_yaw + chest_yaw) * 0.70f32
         + anim_clamp(state.yaw_rate * 0.045f32, -0.18f32, 0.18f32) * (1.0f32 - 0.5f32 * aim)
-    let head_roll = -bank * 0.45f32 + 0.06f32 * downed_w
+    let head_roll = -bank * 0.45f32
+        + 0.06f32 * downed_w -
+        0.22f32 * collapse.twist
+        + 0.15f32 * collapse.side * collapse.catch
+        + 0.47f32 * roll_off
     let head_pitch = 0.45f32 * pitch * aim -
         breath_pitch * 0.4f32
         + 0.22f32 * vault_w
         + 0.55f32 * prone_w -
-        0.35f32 * downed_w
+        0.35f32 * downed_w -
+        0.22f32 * hurt
+        + 0.09f32 * compression
+        + 0.20f32 * collapse.fold -
+        0.25f32 * collapse.catch
+        + 0.43f32 * collapse.slack
     pose.joints[2]
         .rotation = math3d.quat.mul(
         anim_rot_y(head_yaw),
@@ -1687,7 +1963,7 @@ pub fn soldier_animation_pose(
     )
     pose.joints[3]
         .rotation = math3d.quat.mul(
-        anim_rot_x(state.pack_pitch.value),
+        anim_rot_x(state.pack_pitch.value - 0.11f32 * hurt + 0.13f32 * compression),
         anim_rot_z(state.pack_roll.value),
     )
     let vault_arm = (1.28f32 - 0.45f32 * anim_ramp(vault_p, 0.55f32, 1.0f32)) * vault_w
@@ -1846,6 +2122,46 @@ pub fn soldier_animation_pose(
         let mut boot = at
         let (hip_x, hip_z, knee, ankle) = if seated {
             (1.45f32, 0.0f32, -1.5f32, 0.0f32)
+        } else if downed {
+            // The near knee gives first. Let the opposite heel leave the ground on
+            // impact and solve the hip again each frame so the support heel stays put.
+            let lead = side * collapse.side
+            let kick = collapse.kick * (0.5f32 - 0.5f32 * lead)
+            let knee = (-0.475f32 + 0.275f32 * side) * downed_w -
+                (0.95f32 + 0.25f32 * lead) * collapse.fold -
+                0.58f32 * kick -
+                1.65f32 * crouch_w
+            let hip = soldier_downed_thigh(
+                catalog,
+                model,
+                index,
+                pelvis_pitch,
+                height,
+                knee,
+                0.036f32 * collapse.fold + 0.15f32 * kick,
+            )
+            let hx = hip - pelvis_pitch
+            let hz = -side * (0.09f32 * downed_w + 0.13f32 * collapse.fold + 0.12f32 * kick)
+            let ankle = SOLDIER_DOWNED_BOOT_PITCH * downed_w - pelvis_pitch + 0.26f32 * kick
+            if falling && float.lt(downed_w, 0.65f32) {
+                let fall = option.unwrap(state.fall)
+                let at = math3d.vec3.add(state.position, fall.ankles[foot])
+                let from = math3d.vec3.sub(
+                    soldier_pelvis_local(at, pelvis_world, pelvis_rotation),
+                    hip_pivot,
+                )
+                let to = soldier_leg_reach(
+                    math3d.quat.mul(anim_rot_x(hx), anim_rot_z(hz)),
+                    anim_rot_x(knee),
+                    thigh,
+                    shin,
+                )
+                let target = math3d.vec3.lerp(from, to, anim_ramp(downed_w, 0.0f32, 0.65f32))
+                let (x, z, bend) = soldier_leg_angles(target, thigh, shin)
+                (x, z, bend, ankle)
+            } else {
+                (hx, hz, knee, ankle)
+            }
         } else {
             // Off their feet the legs keep cycling through the stride they left the ground in.
             let lift = if float.ge(swing, 0.0f32) {
@@ -1894,39 +2210,17 @@ pub fn soldier_animation_pose(
                 shin,
             )
             let walk_ankle = amplitude * arc * (0.12f32 * lift - 0.16f32 * (1.0f32 - lift))
-            // Downed, the bent leg's knee rises and both thighs reach the heels to the floor.
-            let downed_knee = -0.475f32 + 0.275f32 * side
-            let downed_hip = if float.gt(downed_w, 0.0f32) {
-                soldier_downed_thigh(
-                    catalog,
-                    model,
-                    7u64 + foot * 6u64,
-                    downed_pitch,
-                    downed_height,
-                    downed_knee,
-                ) -
-                    downed_pitch
-            } else {
-                0.0f32
-            }
             let hx = walk_hip_x * ground_w
-                + downed_hip * downed_w
                 + (0.05f32 + 0.03f32 * side) * prone_w
                 // A chest propped higher slopes the legs down to the floor.
                 + 1.6f32 * prone_lift
                 + (1.20f32 + 0.25f32 * side * (0.6f32 + 0.4f32 * vault_lead)) * vault_w
             // Lying legs splay outwards: a positive roll moves the foot towards +x, inwards for foot 0.
-            let hz = walk_hip_z * ground_w - 0.09f32 * side * downed_w - 0.07f32 * side * prone_w
-            let kn = walk_knee * ground_w
-                + downed_knee * downed_w -
+            let hz = walk_hip_z * ground_w - 0.07f32 * side * prone_w
+            let kn = walk_knee * ground_w -
                 0.16f32 * prone_w
                 + (-1.70f32 + 0.30f32 * side) * vault_w
-            (
-                hx,
-                hz,
-                kn,
-                walk_ankle * ground_w + (SOLDIER_DOWNED_BOOT_PITCH - downed_pitch) * downed_w,
-            )
+            (hx, hz, kn, walk_ankle * ground_w)
         }
         pose_soldier_arm(
             mut pose.joints,
@@ -1943,6 +2237,39 @@ pub fn soldier_animation_pose(
             seated && !sample.armed_seat,
             reloading,
         )
+        if falling {
+            // One hand opens out, the other folds closer to the body. Wrists trail
+            // their elbows on the way down and catch up as the pack hits.
+            let arm = 4u64 + foot * 6u64
+            let reach = collapse.reach * (0.85f32 + 0.25f32 * side * collapse.side)
+            pose.joints[arm]
+                .rotation = math3d.quat.mul(
+                anim_rot_z(-side * (0.87f32 * reach + 0.25f32 * collapse.catch)),
+                pose.joints[arm].rotation,
+            )
+            pose.joints[arm + 1u64]
+                .rotation = math3d.quat.mul(
+                anim_rot_x(-0.54f32 * reach + 0.31f32 * collapse.catch),
+                pose.joints[arm + 1u64].rotation,
+            )
+            pose.joints[arm + 2u64]
+                .rotation = math3d.quat.mul(
+                anim_rot_z(side * (0.45f32 * reach - 0.34f32 * collapse.catch)),
+                pose.joints[arm + 2u64].rotation,
+            )
+            if float.gt(collapse.slack, 0.0f32) {
+                let outward = -side * (0.50f32 + 0.20f32 * side * collapse.side)
+                let loose = math3d.quat.mul(anim_rot_x(0.42f32), anim_rot_z(outward))
+                pose.joints[arm]
+                    .rotation = math3d.quat.nlerp(pose.joints[arm].rotation, loose, collapse.slack)
+                pose.joints[arm + 1u64]
+                    .rotation = math3d.quat.nlerp(
+                    pose.joints[arm + 1u64].rotation,
+                    anim_rot_x(-0.31f32),
+                    collapse.slack,
+                )
+            }
+        }
         pose_soldier_leg(
             mut pose.joints,
             mut pool.states[sample.slot].planted[foot],

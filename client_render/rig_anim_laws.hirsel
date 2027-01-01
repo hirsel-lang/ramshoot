@@ -11,6 +11,11 @@ fn anim_law_soldier(slot: u64, x: f32, time: f64) -> SoldierAnimSample noalloc {
         class_id: int.narrow(slot % 4u64),
         stance: game_rules.STANCE_STAND,
         life_state: game_rules.LIFE_ALIVE,
+        health: 100u8,
+        team: game_rules.TEAM_A_U8,
+        weapon_id: game_rules.WPN_ASSAULT_RIFLE,
+        optic: 0u8,
+        chute: false,
         seated: false,
         armed_seat: false,
         seat: None,
@@ -3263,6 +3268,349 @@ fn anim_law_pose_contact(
     Ok((anim_law_lowest(lows), anim_law_leg_overlap(catalog, frame, pose), lows))
 }
 
+fn anim_law_body_joint(frame: RigFrame, actor: ActorInstance, joint: u64) -> math3d.Vec3 noalloc {
+    let index = (int.widen(actor.pose_base) : u64) + joint
+    let pose = option.unwrap(unpack_pose_joint(rig_pose_bytes(frame), index * POSE_JOINT_BYTES))
+    law_pose_point(actor.root, law_pose_point(pose, math3d.vec3.zero()))
+}
+
+// Check the actual skinned meshes through the whole fall, including the instant
+// the pack contacts the ground and the free boot is still in the air.
+@test
+fn law_soldier_collapse_keeps_the_pack_and_boots_above_ground() -> Result[(), String] {
+    let catalog = law_rig_catalog()?
+    let mut pool = new_soldier_anim_pool()
+    let mut batch = new_rig_anim_batch()
+    let mut frame = new_rig_frame()
+    for case in 0u64 .. 32u64 {
+        let slot = case % 16u64
+        let fatal = case >= 16u64
+        let mut sample = anim_law_soldier(slot, 0.0f32, 0.0)
+        if slot >= 4u64 && slot < 8u64 {
+            sample.stance = game_rules.STANCE_CROUCH
+        }
+        sample.aim = 1.0f32
+        let _ = anim_law_pose_contact(mut pool, mut batch, mut frame, catalog, sample)?
+        if slot >= 8u64 {
+            for step in 1u64 .. 13u64 {
+                sample.time_s = (float.from_int(step) : f64) / 60.0
+                sample.position.z += if slot < 12u64 {
+                    0.09f32
+                } else {
+                    -0.09f32
+                }
+                let _ = anim_law_pose_contact(mut pool, mut batch, mut frame, catalog, sample)?
+            }
+        }
+        let start = sample.time_s + 1.0 / 60.0
+        let prior = option.unwrap(unpack_actor_instance(rig_instance_bytes(frame), 0u64))
+        let mut last_ankle = [
+            anim_law_body_joint(frame, prior, 9u64),
+            anim_law_body_joint(frame, prior, 15u64),
+        ]
+        sample.life_state = if fatal {
+            game_rules.LIFE_DEAD
+        } else {
+            game_rules.LIFE_DOWNED
+        }
+        sample.health = 0u8
+        let mut supported = false
+        let mut followed = false
+        let mut settled = false
+        let mut opened = false
+        let last = if fatal {
+            48u64
+        } else {
+            60u64
+        }
+        for i in 0u64 ..= last {
+            sample.time_s = start + (float.from_int(i) : f64) / 60.0
+            let (
+                low,
+                inside,
+                lows,
+            ) = anim_law_pose_contact(mut pool, mut batch, mut frame, catalog, sample)?
+            let body = option.unwrap(unpack_actor_instance(rig_instance_bytes(frame), 0u64))
+            for foot in 0u64 .. 2u64 {
+                let ankle = anim_law_body_joint(frame, body, 9u64 + foot * 6u64)
+                let travel = anim_law_offset(ankle, last_ankle[foot])
+                if float.gt(travel, 0.17f32) {
+                    return Error(
+                        "collapse \(slot) frame \(i) foot \(foot) snapped \(anim_law_mm(travel)) mm",
+                    )
+                }
+                last_ankle[foot] = ankle
+            }
+            let hands = anim_law_offset(
+                anim_law_body_joint(frame, body, 6u64),
+                anim_law_body_joint(frame, body, 12u64),
+            )
+            opened = opened || float.gt(hands, 0.92f32)
+            if i == last {
+                require(
+                    float.gt(hands, 1.03f32) == fatal,
+                    "only an unresponsive casualty should release both arms at rest",
+                )?
+            }
+            if inside != 0u64 || float.lt(low, -0.025f32) {
+                let mut joint = 0u64
+                for j in 0u64 .. 16u64 {
+                    if float.lt(lows[j], lows[joint]) {
+                        joint = j
+                    }
+                }
+                return Error(
+                    "collapse \(slot) frame \(i) joint \(joint) at \(anim_law_mm(low)) mm with \(inside) leg intersections",
+                )
+            }
+            if float.lt(lows[0], 0.045f32) {
+                supported = true
+                if float.gt(std.float.max_f32(lows[9], lows[15]), 0.08f32) {
+                    followed = true
+                }
+                settled = float.lt(std.float.max_f32(lows[9], lows[15]), 0.03f32)
+                    && float.lt(lows[3], 0.03f32)
+            }
+            require(
+                option.is_none(soldier_weapon_pose(pool, slot, RIG_WORLD_WEAPON_FIRST)),
+                "a falling soldier kept their weapon",
+            )?
+        }
+        require(
+            opened && supported && followed && settled,
+            "hands must open, the pelvis must land before the boot, then both heels and pack must settle",
+        )?
+    }
+    Ok(())
+}
+
+fn anim_law_body_frame(
+    mut fe: FrameEncoderState,
+    pages: ChunkPagePool,
+    mut scene: SceneBuffers,
+    iv: client_core.InterpView,
+    row: game_rules.WeaponStateRow,
+) -> Result[Option[ActorInstance], String] {
+    let cam = CameraParams(
+        pos_m: point(2.0, 1.65, 4.0),
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        fov_y_deg: 90.0,
+        aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1,
+        z_far: 512.0,
+        cull_widen_rad: 0.08,
+    )
+    fe.scene_time += 1.0f32 / 60.0f32
+    let proof = bound bytes 0 {
+        prepare_scene(mut fe, pages, mut scene, cam, iv, row)
+    }
+    let Ok(Ok(())) = proof else {
+        return Error("body reaction scene allocated or failed to pack")
+    }
+    let span = option.unwrap(rig_draw_span(scene.rig, RIG_ASSAULT))
+    require(
+        span.bucket_count == scene.soldier_count && span.bucket_count <= 1u32,
+        "unexpected soldier draw count",
+    )?
+    if span.bucket_count == 0u32 {
+        return Ok(None)
+    }
+    let off = (int.widen(span.bucket_start) : u64) * ACTOR_INSTANCE_BYTES
+    Ok(unpack_actor_instance(rig_instance_bytes(scene.rig), off))
+}
+
+@test
+fn law_scene_fall_contact_is_one_ground_crossing() -> Result[(), String] {
+    let pages = new_chunk_page_pool(2u32, 1u64)
+    let mut scene = new_scene_buffers()
+    let mut fe = new_frame_encoder(default_resource_ids())
+    let row = client_core
+        .weapon_predictor_row(client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32))
+    let mut iv = client_core.new_interp_view()
+    iv.count = 1u8
+    iv.entities[0].entity_id = 7u16
+    iv.entities[0].team = game_rules.TEAM_A_U8
+    iv.entities[0].class_id = game_rules.CLASS_ASSAULT
+    iv.entities[0].grounded = true
+    iv.entities[0].y = 2.5f32
+    for hz in [60u32, 120u32] {
+        scene.tick_hz = hz
+        for life in [game_rules.LIFE_DOWNED, game_rules.LIFE_DEAD] {
+            iv.entities[0].life_state = game_rules.LIFE_ALIVE
+            iv.entities[0].health = 100u8
+            iv.entities[0].base_tick = hz - 1u32
+            iv.entities[0].x = 0.0f32
+            let _ = anim_law_body_frame(mut fe, pages, mut scene, iv, row)?
+            iv.entities[0].life_state = life
+            iv.entities[0].health = 0u8
+            let mut crossed = false
+            for tick in 0u32 .. hz {
+                iv.entities[0].base_tick = hz + tick
+                iv.entities[0].x = (float.from_int(tick) : f32) / float.from_int(hz)
+                let _ = anim_law_body_frame(mut fe, pages, mut scene, iv, row)?
+                if let Some((at, stamp)) = soldier_fall_contact(scene, 0u64) {
+                    require(
+                        !crossed
+                            && float.gt(stamp, 1.38f32)
+                            && float.lt(stamp, 1.40f32)
+                            && law_near(at.x, stamp - 1.0f32)
+                            && law_near(at.y, 2.5f32),
+                        "fall contact must happen once at the drawn pelvis crossing",
+                    )?
+                    crossed = true
+                    let _ = anim_law_body_frame(mut fe, pages, mut scene, iv, row)?
+                    require(
+                        option.is_none(soldier_fall_contact(scene, 0u64)),
+                        "a held pose repeated its ground contact",
+                    )?
+                }
+                assert(option.is_none(soldier_fall_contact(scene, 7u64)))
+            }
+            require(crossed, "a witnessed fall never contacted the floor")?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_scene_hurt_landing_fatal_fall_and_revival_follow_visible_samples() -> Result[(), String] {
+    let pages = new_chunk_page_pool(2u32, 1u64)
+    let mut scene = new_scene_buffers()
+    let mut fe = new_frame_encoder(default_resource_ids())
+    let row = client_core
+        .weapon_predictor_row(client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32))
+    let mut iv = client_core.new_interp_view()
+    iv.count = 1u8
+    iv.entities[0].entity_id = 7u16
+    iv.entities[0].team = game_rules.TEAM_A_U8
+    iv.entities[0].class_id = game_rules.CLASS_ASSAULT
+    iv.entities[0].grounded = true
+    iv.entities[0].weapon_id = game_rules.WPN_ASSAULT_RIFLE
+    iv.entities[0].life_state = game_rules.LIFE_ALIVE
+    iv.entities[0].health = 100u8
+    let mut baseline = [0.0f32; 24]
+    for hz in [60u32, 120u32] {
+        scene.tick_hz = hz
+        let mut y = [0.0f32; 24]
+        for i in 0u64 .. 24u64 {
+            let ticks = [
+                0u32,
+                2u32,
+                3u32,
+                4u32,
+                9u32,
+                9u32,
+                65u32,
+                71u32,
+                77u32,
+                80u32,
+                85u32,
+                140u32,
+                141u32,
+                153u32,
+                168u32,
+                201u32,
+                202u32,
+                203u32,
+                215u32,
+                265u32,
+                266u32,
+                267u32,
+                268u32,
+                269u32,
+            ]
+            iv.entities[0].base_tick = ticks[i] * (hz / 60u32)
+            iv.entities[0].grounded = i != 7u64 && i != 8u64
+            iv.entities[0].y = if i == 7u64 {
+                1.2f32
+            } else if i == 8u64 {
+                0.4f32
+            } else {
+                0.0f32
+            }
+            iv.entities[0].x = if i >= 15u64 {
+                0.5f32
+            } else {
+                0.0f32
+            }
+            iv.entities[0].life_state = match i {
+                12u64 | 13u64 | 14u64 | 15u64 | 22u64 => game_rules.LIFE_DOWNED,
+                17u64 | 18u64 | 19u64 | 23u64 => game_rules.LIFE_DEAD,
+                _ => game_rules.LIFE_ALIVE,
+            }
+            iv.entities[0].health = if iv.entities[0].life_state != game_rules.LIFE_ALIVE {
+                0u8
+            } else if i == 1u64 {
+                97u8
+            } else if i >= 3u64 && i <= 5u64 {
+                55u8
+            } else {
+                100u8
+            }
+            iv.count = if i == 21u64 {
+                0u8
+            } else {
+                1u8
+            }
+            let actor = anim_law_body_frame(mut fe, pages, mut scene, iv, row)?
+            require(
+                option.is_none(soldier_fall_contact(scene, 0u64)),
+                "a stale or unseen crossing emitted a contact",
+            )?
+            if i == 19u64 || i == 21u64 || i == 23u64 {
+                require(
+                    option.is_none(actor),
+                    "expired, missing or previously downed entity left a phantom body",
+                )?
+                continue
+            }
+            let Some(body) = actor else {
+                return Error("missing packed body at sample \(i)")
+            }
+            y[i] = body.root.rows[7]
+            if i == 15u64 {
+                require(
+                    law_near(body.root.rows[3], 0.5f32),
+                    "dragged body left the current server position",
+                )?
+            }
+            if hz == 60u32 {
+                baseline[i] = y[i]
+            } else {
+                require(law_near(y[i], baseline[i]), "body response changed with tick rate")?
+            }
+        }
+        require(
+            law_near(y[0], y[2])
+                && float.lt(y[4], y[0] - 0.03f32)
+                && law_near(y[4], y[5])
+                && float.lt(float.abs(y[6] - y[0]), 0.002f32),
+            "bleed, healing or duplicate samples replayed a hit, or damage failed to move the body",
+        )?
+        require(
+            float.lt(y[10], y[0] - 0.075f32) && float.lt(float.abs(y[11] - y[0]), 0.002f32),
+            "a hard landing failed to compress and settle",
+        )?
+        require(
+            law_near(y[12], y[0])
+                && float.lt(y[13], y[12] - 0.12f32)
+                && float.gt(y[13], y[14] + 0.3f32)
+                && float.lt(y[15], -0.65f32),
+            "the casualty must accelerate to the floor without snapping",
+        )?
+        require(
+            law_near(y[16], y[0])
+                && law_near(y[17], y[0])
+                && law_near(y[18], y[13])
+                && law_near(y[20], y[0])
+                && law_near(y[22], y[15]),
+            "revival, direct death or a visibility cut carried over the wrong pose",
+        )?
+    }
+    Ok(())
+}
+
 // Shin and boot joints of the two legs, in rest-box slot order.
 fn anim_law_lower_leg_slot(jid: u64) -> Option[u64] noalloc {
     if jid == 8u64 {
@@ -4200,6 +4548,7 @@ fn law_carried_block_on_a_miss_tracks_confirmed_placement_and_clears() -> Result
                 scoped fn(_phase: MatchFramePhase) {},
                 scoped fn(
                     _pool: ChunkPagePool,
+                    _world: voxel.World,
                     _cam: CameraParams,
                     _scene: SceneBuffers,
                     _time: f32,

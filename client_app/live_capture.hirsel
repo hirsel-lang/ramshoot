@@ -1,6 +1,6 @@
 // Record scripted cases using the game's fixed ticks, client hand-off,
 // authoritative snapshots and live Vulkan scene. No synthetic terrain edits.
-fn open_capture_match(spec: game_rules.MatchSpec) -> server.MatchCore {
+fn open_capture_match(spec: game_rules.MatchSpec, fow: bool) -> server.MatchCore {
     server.match_core_open(
         server.MatchServerConfig(
             match_id: MATCH_ID,
@@ -13,12 +13,20 @@ fn open_capture_match(spec: game_rules.MatchSpec) -> server.MatchCore {
             cookie_k0: 0u64,
             cookie_k1: 0u64,
             ticket_key: list.new(),
-            enable_fow: false,
+            enable_fow: fow,
             max_slots_per_source: server.DEFAULT_MAX_SLOTS_PER_SOURCE,
             friendly_fire: game_rules.FriendlyOff,
         ),
         0u64,
     )
+}
+
+fn place_capture_player(mut host: server.MatchCore, pid: u64, feet: math3d.Vec3, yaw: f32) {
+    game_rules.set_player_position(mut host.srv.rules, pid, feet.x, feet.y, feet.z)
+    host.srv.peer_chars[pid] = gameplay.default_player_capsule(feet, yaw)
+    host.srv.peer_last_px[pid] = feet.x
+    host.srv.peer_last_py[pid] = feet.y
+    host.srv.peer_last_pz[pid] = feet.z
 }
 
 fn drive_capture_tick(
@@ -32,7 +40,7 @@ fn drive_capture_tick(
     seat: Option[u8],
     now: u64,
     dt: u64,
-) -> Result[(), String] {
+) -> Result[List[server.LocalDatagram], String] {
     let hand = client_core.control_command(input, true)
     if client_core.take_control_command(mut input, mut prior, hand) {
         client_core.merge_control_command(mut pending, hand)?
@@ -51,7 +59,18 @@ fn drive_capture_tick(
     if !out.report.bound_zero_ok {
         return Error("capture exceeded the tick allocation bound")
     }
-    for datagram in out.packets {
+    receive_capture_tick(mut session, peer, out.packets, now)?
+    let server.CoreTickOutput(packets: take packets, ..) = take out
+    Ok(take packets)
+}
+
+fn receive_capture_tick(
+    mut session: client_core.SessionCore,
+    peer: Addr,
+    packets: List[server.LocalDatagram],
+    now: u64,
+) -> Result[(), String] {
+    for datagram in packets {
         if datagram.to == peer {
             let _ = client_core.session_core_ingest_local_datagram(mut session, datagram.data, now)?
         }
@@ -91,4 +110,322 @@ fn live_capture_scene(
     gpu.scene.timing = client_render.new_held_reload_timing(SOLO_HZ)
     let rgba = client_audio.alloc_zero_bytes((int.widen(w) : u64) * (int.widen(h) : u64) * 4u64)
     Ok((take shown, take pool, take gpu, take rgba))
+}
+
+// This lane has a clear view of the red uniform on the pale path. Measure
+// both halves of the silhouette in the resolved picture. The weapon, feed
+// and scope cannot stand in for the body.
+fn uniform_coverage(rgba: Bytes, y0: u64, y1: u64) -> u64 noalloc {
+    let mut red = 0u64
+    for y in y0 .. y1 {
+        for x in 593u64 .. 704u64 {
+            let at = (y * 1280u64 + x) * 4u64
+            let r = rgba[at]
+            if r >= 60u8 && r / 2u8 > order.max(rgba[at + 1u64], rgba[at + 2u64]) {
+                red += 1u64
+            }
+        }
+    }
+    red
+}
+
+// Look at the actual sorted particle indices submitted for the ground below
+// the victim. Ambient motes, muzzle smoke and the shot overhead do not count.
+fn submitted_scuff(gpu: Gpu, feet: math3d.Vec3) -> u64 noalloc {
+    let mut n = 0u64
+    let first = gpu.encoder.fx_solid_count
+    for j in first .. first + gpu.encoder.fx_alpha_count {
+        let i: u64 = int.widen(gpu.fx.indices[j])
+        let p = view gpu.fx.particles[i]
+        if i < FX_COMBAT
+            && p.kind == FX_DUST
+            && float.lt(math3d.vec3.length_squared(math3d.vec3.sub(p.pos, feet)), 0.09f32)
+            && float.gt(gpu.fx.area[i], 0.0f32) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+// --capture-hero bodies:DIR. The only setup is two starting positions. Shoot
+// through the desktop binding and follow the opponent the client can see.
+fn capture_fall(
+    root: Dir,
+    directory: String,
+    graphics: Foreign[gfx.Gfx],
+    clk: Clock,
+    fatal: bool,
+) -> Result[u64, String] waits {
+    if directory == "" {
+        return Error("capture: bodies: requires an output directory")
+    }
+    let spec = game_rules.default_match_spec(MAP_SEED)
+    let mut host = open_capture_match(spec, true)
+    let peer = net.localhost(41734u16)
+    let player = server.match_core_admit_local(
+        mut host,
+        peer,
+        1u64,
+        game_rules.TEAM_A_U8,
+        if fatal {
+            game_rules.CLASS_RECON
+        } else {
+            game_rules.CLASS_ASSAULT
+        },
+        "Ash",
+        0u64,
+    )
+    let enemy_peer = net.localhost(41735u16)
+    let enemy = server.match_core_admit_local(
+        mut host,
+        enemy_peer,
+        2u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_RECON,
+        "Elm",
+        0u64,
+    )
+    if !player.accepted || !enemy.accepted || player.team == enemy.team {
+        return Error("fall capture could not seat two opponents")
+    }
+    let victim: u64 = int.widen(enemy.client_id)
+    place_capture_player(
+        mut host,
+        int.widen(player.client_id),
+        math3d.vec3.new(124.25f32, 4.0f32, 48.25f32),
+        gameplay.capsule_yaw(32768u16),
+    )
+    let facing = 55100u16
+    let feet = math3d.vec3.new(118.25f32, 4.0f32, 48.25f32)
+    place_capture_player(mut host, victim, feet, gameplay.capsule_yaw(facing))
+    let mut other = client_core.new_session_core(
+        client_core.admission_from_connect_response(enemy),
+        0u64,
+    )?
+    let mut look = game_net.empty_input_cmd(0u32)
+    look.yaw_q16 = facing
+    let mut session = client_core.new_session_core(
+        client_core.admission_from_connect_response(player),
+        0u64,
+    )?
+    let mut revisions = client_core.published_revisions_core(session)
+    let mut packet: Bytes = list.with_capacity(gameplay.SERVER_MAX_DATAGRAM_BYTES)
+    let mut input = client_core.new_controls()
+    input.captured = true
+    input.look.yaw = 32768i64
+    input.look.pitch = int.widen(gameplay.pitch_rad_to_q16(
+        if fatal {
+            0.012f32
+        } else {
+            -0.09f32
+        },
+    ))
+    let mut prior = client_core.neutral_control_command()
+    let mut pending = client_core.neutral_control_command()
+    let (
+        initial,
+        pages,
+        renderer,
+        pixels,
+    ) = live_capture_scene(spec, WINDOW_WIDTH, WINDOW_HEIGHT, graphics)?
+    let mut shown = take initial
+    let mut pool = take pages
+    let mut gpu = take renderer
+    let mut rgba = take pixels
+    let mut hud = client_hud.new_hud_renderer()
+    hud.spawn_hint_seen = true
+    let dt = NS_PER_SECOND / (int.widen(SOLO_HZ) : u64)
+    let mut written = 0u64
+    let mut hurt = 0u64
+    let mut down = 0u64
+    let mut landed = 0u64
+    let mut kill = 0u64
+    let mut puffs = 0u64
+    let mut finished_unreplicated = false
+    let (take orders, take inbox): (Sender[OutputOrder], Receiver[OutputOrder]) = channel.new(4u64)
+    for tick in 1u64 ..= 250u64 {
+        let now = tick * dt
+        if fatal && (tick == 78u64 || tick == 132u64) {
+            client_core.capture_button(
+                mut input,
+                client_core.BIND_MOUSE + 1u16,
+                tick == 78u64,
+                true,
+                None,
+            )
+        }
+        if tick == 131u64 {
+            client_core.capture_button(
+                mut input,
+                client_core.BIND_MOUSE,
+                true,
+                true,
+                Some(now - dt / 2u64),
+            )
+        } else if (down != 0u64 && tick == down + 1u64) || (fatal && tick == 132u64) {
+            client_core.capture_button(mut input, client_core.BIND_MOUSE, false, true, None)
+        }
+        let _ = client_core.session_core_build_local_input(mut other, now, look, None, mut packet)?
+        let _ = server.match_core_ingest_plain(mut host, enemy_peer, packet, now)
+        let replies = drive_capture_tick(
+            mut host,
+            peer,
+            mut session,
+            mut input,
+            mut prior,
+            mut pending,
+            mut packet,
+            None,
+            now,
+            dt,
+        )?
+        receive_capture_tick(mut other, enemy_peer, replies, now)?
+        if tick < 122u64 {
+            continue
+        }
+        let frame = client_core.publish_client_view_core(
+            mut session,
+            client_core.new_view_camera(),
+            mut revisions,
+            now,
+        )
+        adopt_live_view(mut shown, mut gpu, take frame)?
+        if !gfx_result(gpu_begin(mut gpu))? {
+            return Error("fall capture frame unavailable")
+        }
+        draw_match(mut shown, mut gpu, mut pool, mut hud, input, clk, now)?
+        let mut visible = false
+        for i in 0u64 .. list.len(gpu.scene.samples) {
+            let body = gpu.scene.samples[i]
+            if body.slot != victim {
+                continue
+            }
+            visible = true
+            if body.life_state == game_rules.LIFE_ALIVE && body.health < 100u8 && hurt == 0u64 {
+                hurt = tick
+            }
+            if body.life_state == game_rules.LIFE_DOWNED && down == 0u64 {
+                down = tick
+            }
+            if body.life_state == game_rules.LIFE_DEAD && shown.view.iv.count == 0u8 {
+                finished_unreplicated = true
+            }
+            if option.is_some(client_render.soldier_fall_contact(gpu.scene, i)) {
+                if landed != 0u64 {
+                    return Error("one fall hit the floor twice")
+                }
+                landed = tick
+            }
+        }
+        let hit = shown.view.vm.hit_marker
+        if hit.kill && hit.headshot && hit.target_id == enemy.client_id && kill == 0u64 {
+            kill = tick
+        }
+        let scuff = submitted_scuff(gpu, feet)
+        play_fall_contact(mut gpu.fx, shown.presented.replica.map, orders)
+        if tick == landed {
+            let Ok(Play(Cue(cue, _))) = channel.try_receive(inbox) else {
+                return Error("the pack hit the floor in silence")
+            }
+            let Landing = cue.cue else {
+                return Error("unexpected sound at ground contact")
+            }
+            if cue.local
+                || !float.gt(cue.gain, 0.0f32)
+                || !float.lt(cue.gain, 1.0f32)
+                || float.gt(math3d.vec3.length_squared(math3d.vec3.sub(cue.pos_m, feet)), 0.09f32) {
+                return Error("the pack sound did not come from the fallen soldier")
+            }
+            if scuff == 0u64 {
+                return Error("the body landed without a visible scuff")
+            }
+            puffs = scuff
+        }
+        if result.is_ok(channel.try_receive(inbox)) {
+            return Error("unexpected landing sound outside the contact frame")
+        }
+        if scuff > puffs || (landed > 0u64 && tick == landed + 7u64 && scuff == 0u64) {
+            return Error("the scuff started early, repeated or disappeared at impact")
+        }
+        puffs = scuff
+        if fatal && kill > 0u64 && tick <= kill + 33u64 && !visible {
+            return Error("the victim disappeared during a confirmed fall at tick \(tick)")
+        }
+        let end = landed > 0u64 && tick == landed + 36u64
+        let name = if fatal {
+            if tick == 130u64 {
+                "08-scope"
+            } else if tick == kill + 5u64 {
+                "09-release"
+            } else if tick == landed {
+                "10-impact"
+            } else if tick == landed + 12u64 {
+                "11-limp"
+            } else if end {
+                "12-clear"
+            } else {
+                continue
+            }
+        } else if tick == 130u64 {
+            "01-ready"
+        } else if tick == hurt + 4u64 {
+            "02-hit"
+        } else if tick == down + 6u64 {
+            "03-buckle"
+        } else if tick == down + 15u64 {
+            "04-fall"
+        } else if tick == landed {
+            "05-contact"
+        } else if tick == landed + 7u64 {
+            "06-settle"
+        } else if end {
+            "07-rest"
+        } else {
+            continue
+        }
+        read_pixels(mut gpu, mut rgba)?
+        let upper = uniform_coverage(rgba, 316u64, 368u64)
+        let lower = uniform_coverage(rgba, 395u64, 438u64)
+        if fatal {
+            let body = uniform_coverage(rgba, 395u64, 485u64)
+            if (end && (visible || body > 180u64)) || (!end && body < 540u64) {
+                return Error("instant kill at \(name) left \(body) uniform pixels")
+            }
+        } else if (tick == 130u64 && (upper < 420u64 || lower > 350u64))
+            || (tick == down + 15u64 && (upper < 210u64 || lower > 400u64))
+            || (tick >= landed && landed > 0u64 && (upper > 280u64 || lower < 440u64)) {
+            return Error("wrong silhouette at \(name): upper \(upper), lower \(lower)")
+        }
+        write_shot(root, directory, name, WINDOW_WIDTH, WINDOW_HEIGHT, "100", rgba)?
+        written += 1u64
+        if end {
+            break
+        }
+    }
+    let final_life = host.srv.rules.combatants.life_state[victim]
+    let complete = if fatal {
+        written == 5u64
+            && finished_unreplicated
+            && kill > 0u64
+            && down == 0u64
+            && kill < landed
+            && final_life == game_rules.LIFE_DEAD
+    } else {
+        written == 7u64
+            && hurt > 0u64
+            && hurt < down
+            && down < landed
+            && final_life == game_rules.LIFE_DOWNED
+    }
+    if !complete
+        || puffs != 0u64
+        || shown.view.shot_receipts_seen == 0u64
+        || session.stats.bound_refusals != 0u64
+        || other.stats.bound_refusals != 0u64
+        || other.net.input_ring.last_acked_tick == 0u32 {
+        return Error(
+            "incomplete fall: hurt \(hurt), down \(down), kill \(kill), floor \(landed), shots \(shown.view.shot_receipts_seen), scuff \(puffs)",
+        )
+    }
+    Ok(written)
 }

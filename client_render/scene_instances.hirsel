@@ -72,6 +72,7 @@ pub type SceneBuffers {
     block: Option[CarriedBlock],
     timing: HeldReloadTiming,
     samples: List[SoldierAnimSample],
+    spent_kills: Inline[bool, 254],
     soldier_count: u32,
     vehicle_count: u32,
     cabin_sides: u8,
@@ -112,6 +113,7 @@ pub fn new_scene_buffers() -> SceneBuffers {
         block: None,
         timing: new_held_reload_timing(60u32),
         samples: list.with_capacity(RIG_SOLDIER_SLOTS),
+        spent_kills: [false; 254],
         soldier_count: 0u32,
         vehicle_count: 0u32,
         cabin_sides: 0u8,
@@ -146,6 +148,19 @@ pub fn pick_swing_visible(sb: SceneBuffers) -> bool noalloc {
     sb.viewmodel_count == 1u32
         && sb.batch.held_mesh == Some(RIG_PICK)
         && float.gt(option.unwrap_or(sb.pick_phase, 0.0f32), 0.0f32)
+}
+
+// World ground point beneath the pelvis and time in interpolated seconds, only
+// on the frame where the body in scene.samples[index] first hits the ground.
+pub fn soldier_fall_contact(scene: SceneBuffers, index: u64) -> Option[(math3d.Vec3, f32)] noalloc {
+    if index >= list.len(scene.samples) {
+        return None
+    }
+    let slot = scene.samples[index].slot
+    if slot >= RIG_SOLDIER_SLOTS {
+        return None
+    }
+    scene.soldiers.states[slot].fall_contact
 }
 
 type CarriedBlock: cross {
@@ -385,6 +400,71 @@ fn append_cabin(
     append_world_animation(mut sb.batch, sb.catalog, actor, pose, false)
 }
 
+// A kill and the removal of its last visible pose can arrive on different
+// channels. Finish only the fall we actually witnessed. Never read a hidden
+// position or put this short-lived pose back in the gameplay view.
+fn retain_fatal_falls(
+    mut sb: SceneBuffers,
+    iv: client_core.InterpView,
+    vm: client_core.HudViewModel,
+    local_id: u16,
+    now: f32,
+) noalloc {
+    let dt = now - sb.last_time
+    let confirmed = client_core.recent_kills(vm, sb.tick_hz)
+    if option.is_some(vm.replay) || float.lt(dt, 0.0f32) || float.gt(dt, 0.25f32) {
+        list.clear(mut sb.samples)
+        sb.spent_kills = confirmed
+        return
+    }
+    // A kill stays in the feed across several snapshots. It can start one
+    // fall, even if a living soldier reappears in that slot in the meantime.
+    for slot in 0u64 .. RIG_SOLDIER_SLOTS {
+        sb.spent_kills[slot] = sb.spent_kills[slot] && confirmed[slot]
+    }
+    let mut present: Inline[bool, 254] = [false; 254]
+    for i in 0u64 .. (int.widen(iv.count) : u64) {
+        let slot: u64 = int.widen(iv.entities[i].entity_id)
+        if slot < RIG_SOLDIER_SLOTS {
+            present[slot] = true
+        }
+    }
+    let mut n = 0u64
+    for i in 0u64 .. list.len(sb.samples) {
+        let slot = sb.samples[i].slot
+        let dead = sb.samples[i].life_state == game_rules.LIFE_DEAD
+        if dead {
+            sb.spent_kills[slot] = true
+        }
+        if slot == int.widen(local_id)
+            || present[slot]
+            || sb.samples[i].seated
+            || !sb.samples[i].grounded {
+            continue
+        }
+        let ongoing = option.is_some(sb.soldiers.states[slot].fall)
+        if dead {
+            if !ongoing {
+                continue
+            }
+        } else if !confirmed[slot]
+            || sb.spent_kills[slot]
+            || (sb.samples[i].life_state != game_rules.LIFE_ALIVE && !ongoing) {
+            continue
+        }
+        let mut sample = sb.samples[i]
+        sb.spent_kills[slot] = true
+        sample.time_s += float.widen(dt)
+        sample.life_state = game_rules.LIFE_DEAD
+        sample.health = 0u8
+        sample.reloading = false
+        sample.fired = false
+        sb.samples[n] = sample
+        n += 1u64
+    }
+    list.truncate(mut sb.samples, n)
+}
+
 fn scene_animate(
     mut sb: SceneBuffers,
     pool: ChunkPagePool,
@@ -394,7 +474,6 @@ fn scene_animate(
     wpn: game_rules.WeaponStateRow,
 ) -> Result[(), RigPackError] {
     begin_rig_animation(mut sb.batch)
-    list.clear(mut sb.samples)
     list.clear(mut sb.decals)
     sb.soldier_count = 0u32
     sb.vehicle_count = 0u32
@@ -421,16 +500,20 @@ fn scene_animate(
             iv.entities[i]
         }
         let rider = client_core.rider_seat(iv, e.vehicle_id, e.seat_idx)
-        if e.life_state == game_rules.LIFE_DEAD
-            || (!local && cabin != 0u16 && e.vehicle_id == cabin)
-            || client_core.rider_hidden(rider) {
-            let slot: u64 = int.widen(e.entity_id)
-            if slot < RIG_SOLDIER_SLOTS {
-                sb.soldiers.states[slot].valid = false
-            }
+        if (!local && cabin != 0u16 && e.vehicle_id == cabin) || client_core.rider_hidden(rider) {
             continue
         }
         let slot: u64 = int.widen(e.entity_id)
+        if e.life_state == game_rules.LIFE_DEAD {
+            if local || slot >= RIG_SOLDIER_SLOTS || e.vehicle_id != 0u16 {
+                continue
+            }
+            let prior = sb.soldiers.states[slot]
+            if !prior.valid
+                || (prior.life_state != game_rules.LIFE_ALIVE && option.is_none(prior.fall)) {
+                continue
+            }
+        }
         if slot >= RIG_SOLDIER_SLOTS || list.len(sb.samples) == RIG_SOLDIER_SLOTS {
             return Error(RigSoldierOverflow)
         }
@@ -442,7 +525,7 @@ fn scene_animate(
         let mut sample = remote_soldier_anim_sample(
             e,
             slot,
-            0u64,
+            ((int.widen(e.team) : u64) << 8u64) | int.widen(e.class_id),
             sb.tick_hz,
             if local {
                 wpn.ads_blend
@@ -466,49 +549,41 @@ fn scene_animate(
             ground[i].feet[foot] = foot_ground(pool, probes.origins[foot], probes.max_drop_m)
         }
     }
-    let mut index = 0u64
     let mut chutes = 0u64
-    for i in 0u64 .. count + 1u64 {
-        let local = i == count
-        let e = if local {
-            let Some(body) = fe.local_body else {
-                break
-            }
-            body
-        } else {
-            iv.entities[i]
-        }
-        if e.life_state == game_rules.LIFE_DEAD
-            || (!local && cabin != 0u16 && e.vehicle_id == cabin)
-            || client_core.rider_hidden(client_core.rider_seat(iv, e.vehicle_id, e.seat_idx)) {
-            continue
-        }
+    for index in 0u64 .. list.len(sb.samples) {
         let sample = sb.samples[index]
-        index += 1u64
+        let local = if let Some(body) = fe.local_body {
+            sample.slot == int.widen(body.entity_id)
+        } else {
+            false
+        }
         let Some(
             initial,
         ) = soldier_animation_pose(mut sb.soldiers, sb.catalog, sample, ground, origin) else {
+            if sample.life_state == game_rules.LIFE_DEAD {
+                continue
+            }
             return Error(InvalidRigMotion)
         }
         let mut pose = initial
-        pose.aux[2] = (float.from_int(e.health) : f32) / 100.0f32
+        pose.aux[2] = (float.from_int(sample.health) : f32) / 100.0f32
         let glyph = pack_glyph_and_flags(
             rig_backplate_glyph(sample.entity_id),
-            e.class_id,
-            e.team | (e.stance << 2u8),
+            sample.class_id,
+            sample.team | (sample.stance << 2u8),
             0u32,
         )
         let actor = actor_style(
             pose,
             sample.entity_id,
-            soldier_primary_rgba8(e.team),
-            soldier_accent_rgba8(e.class_id),
+            soldier_primary_rgba8(sample.team),
+            soldier_accent_rgba8(sample.class_id),
             glyph,
         )
         append_world_animation(mut sb.batch, sb.catalog, actor, pose, local)?
         sb.soldier_count += 1u32
         // On foot the seat carries the bail-out state: an open chute rides above the soldier.
-        if client_core.remote_chute_open(e) && chutes < MAX_DRAWN_CHUTES {
+        if sample.chute && chutes < MAX_DRAWN_CHUTES {
             append_chute(
                 mut sb.batch,
                 sb.catalog,
@@ -523,7 +598,7 @@ fn scene_animate(
         if local {
             continue
         }
-        let Some(mesh) = rig_world_weapon_model(e.weapon_id, e.optic) else {
+        let Some(mesh) = rig_world_weapon_model(sample.weapon_id, sample.optic) else {
             continue
         }
         if let Some(carried) = soldier_weapon_pose(sb.soldiers, sample.slot, mesh) {

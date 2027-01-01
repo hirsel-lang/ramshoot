@@ -624,7 +624,134 @@ fn quick_ballot(
     Ok(true)
 }
 
+// Switch between the story and team board on a real, still-connected voting client.
+// Change the incoming view between submissions so a second live camera cannot pass by chance.
+fn quick_result_frames(
+    mut lobby: DesktopLobby,
+    graphics: Foreign[gfx.Gfx],
+    clk: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut pool = client_render.new_chunk_page_pool(
+        client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED,
+    )
+    let mut gpu = gfx_result(new_gpu_with_validation(
+        graphics,
+        WINDOW_WIDTH,
+        WINDOW_HEIGHT,
+        true,
+        true,
+        gfx.FLAG_VALIDATION | gfx.FLAG_VALIDATION_INFO,
+        pool,
+    ))?
+    let before = gfx_result(gfx.validation_counts(gpu.ctx))?
+    require(before.info_enabled && list.len(gpu.frames) > 1u64, "need validated Vulkan slots")?
+    let Some(joined) = lobby.game else {
+        return Error("lost the match before drawing its results")
+    }
+    prepare_lobby_match(mut gpu, mut pool, joined)?
+    let mut input = client_core.new_controls()
+    let mut story = client_audio.alloc_zero_bytes(1280u64 * 720u64 * 4u64)
+    let mut actual = client_audio.alloc_zero_bytes(list.len(story))
+    for i in 0u64 .. 5u64 {
+        if i > 0u64 {
+            quick_frame(mut lobby, clk)?
+        }
+        if i == 1u64 || i == 2u64 {
+            let label = if i == 1u64 {
+                "Team stats"
+            } else {
+                "Round story"
+            }
+            let _ = quick_press(mut lobby, label)?
+        }
+        // Force new scene textures while the ballot is still live. The first
+        // frame must rebuild the view and the next slot must use that image.
+        if i == 3u64 {
+            let mut scaled = gpu.encoder.video
+            scaled.samples = 1u32
+            scaled.scale_pct = 80u8
+            gfx_result(apply_video_passes(mut gpu, scaled))?
+        }
+        let _ = law_poster_find(
+            mut lobby.overlay,
+            mut lobby.flow.screen,
+            lobby.flow.model,
+            if i == 1u64 {
+                "Team board"
+            } else {
+                "Team stats"
+            },
+            1280.0f32,
+            720.0f32,
+        )?
+        if let Some(mut game) = lobby.game {
+            let now = host.mono_ns(clk)
+            client_core.turn_look(mut input.look, input.settings, 1.0f32, 1024i64 * 65536i64, 0i64)
+            require(gfx_result(gpu_begin(mut gpu))?, "results frame unavailable")?
+            let camera = deploy_render_camera(
+                mut game,
+                lobby.overlay,
+                lobby.flow.screen,
+                input,
+                gpu.targets.width,
+                gpu.targets.height,
+                now,
+            )
+            render_live_match(
+                mut gpu,
+                mut game.shown,
+                mut pool,
+                lobby.overlay.ctx.draw_list,
+                match_view(lobby.flow.screen, false),
+                clk,
+                camera,
+                now,
+                keep_frame_angles,
+            )?
+        } else {
+            return Error("lost the match while drawing its results")
+        }
+        read_pixels(mut gpu, mut actual)?
+        if i == 0u64 {
+            story = clone(actual)
+            continue
+        }
+        let mut outside = 0u64
+        let mut inside = 0u64
+        for p in 0u64 .. 1280u64 * 720u64 {
+            let a: u32 = list.word_le(story, p * 4u64)
+            let b: u32 = list.word_le(actual, p * 4u64)
+            if a != b {
+                let x = p % 1280u64
+                let y = p / 1280u64
+                if x < 200u64 || x >= 1080u64 || y < 80u64 || y >= 640u64 {
+                    outside += 1u64
+                } else if y >= 160u64 && y < 340u64 {
+                    inside += 1u64
+                }
+            }
+        }
+        let _ = stdout.write(out, "results frame=\(i) changed world=\(outside) story=\(inside)\n")
+        if i == 3u64 {
+            require(outside > 1000u64, "replaced scene textures left stale results")?
+            story = clone(actual)
+            continue
+        }
+        require(outside == 0u64, "scenery moved behind the live ballot")?
+        if i == 1u64 {
+            require(inside > 1000u64, "the story froze over the team board")?
+        } else {
+            require(inside == 0u64, "the board contaminated the restored story")?
+        }
+    }
+    let _ = require_clean_vulkan_frames(gpu.ctx, before)?
+    Ok(())
+}
+
 fn quick_round(
+    graphics: Foreign[gfx.Gfx],
     mut a: QuickClient,
     mut b: QuickClient,
     clk: Clock,
@@ -635,6 +762,7 @@ fn quick_round(
     let deadline = host.mono_ns(clk) + 215000000000u64
     let mut voted_a = false
     let mut voted_b = false
+    let mut checked_result = false
     let mut rang = false
     while host.mono_ns(clk) < deadline {
         quick_frame(mut a.lobby, clk)?
@@ -679,7 +807,13 @@ fn quick_round(
         }
         let ready_a = quick_ballot(mut a, clk, mut voted_a, bank)?
         let ready_b = quick_ballot(mut b, clk, mut voted_b, bank)?
+        // Let the bridge finish drawing into the score before comparing the two stories.
+        if voted_a && !checked_result && a.lobby.flow.model.result_elapsed_ms >= 500u64 {
+            quick_result_frames(mut a.lobby, graphics, clk, out)?
+            checked_result = true
+        }
         if ready_a && ready_b {
+            require(checked_result, "the connected desktop skipped its results frames")?
             let r = a.lobby.flow.model.match_result
             let s = b.lobby.flow.model.match_result
             let Some(ballot) = a.lobby.flow.model.ballot else {
@@ -791,6 +925,7 @@ fn quick_invite(
 type QuickPath: key = PublicSearch | BankInvitation | ListedPass
 
 fn quick_playtest(
+    graphics: Foreign[gfx.Gfx],
     mut a: QuickClient,
     mut b: QuickClient,
     network: Net,
@@ -858,7 +993,7 @@ fn quick_playtest(
         let left = client_core.last_call_seconds(late.shown.view.vm)
         require(left > 0u32 && left <= 177u32, "late join did not receive the running clock")?
     }
-    let next = quick_round(mut a, mut b, clk, out, bank, spec)?
+    let next = quick_round(graphics, mut a, mut b, clk, out, bank, spec)?
     quick_join(mut a, network, clk, rnd, tasks, NextMatch, RoomBank(bank))?
     quick_join(mut b, network, clk, rnd, tasks, NextMatch, RoomBank(bank))?
     quick_deploy(mut a, clk, out, mountain)?
@@ -915,6 +1050,7 @@ fn quick_finish(
 }
 
 fn two_desktops(
+    graphics: Foreign[gfx.Gfx],
     network: Net,
     clk: Clock,
     rnd: Random,
@@ -935,7 +1071,7 @@ fn two_desktops(
             start_lobby_network(network, clk, rnd, tasks, System, law_script_origin(local.port)),
             "Reed",
         )
-        let played = quick_playtest(mut a, mut b, network, clk, rnd, tasks, out, path)
+        let played = quick_playtest(graphics, mut a, mut b, network, clk, rnd, tasks, out, path)
         quick_close(take a, clk)
         quick_close(take b, clk)
         take played
@@ -1116,6 +1252,7 @@ fn law_lobby_admits_desktops_with_independent_clocks(
 
 @test
 fn law_last_call_quick_play_two_desktops(
+    graphics: Foreign[gfx.Gfx],
     network: Net,
     clk: Clock,
     rnd: Random,
@@ -1123,11 +1260,12 @@ fn law_last_call_quick_play_two_desktops(
     out: Stdout,
     err: Stderr,
 ) -> Result[(), String] waits {
-    two_desktops(network, clk, rnd, tasks, out, err, PublicSearch)
+    two_desktops(graphics, network, clk, rnd, tasks, out, err, PublicSearch)
 }
 
 @test
 fn law_last_call_invite_and_stay_two_desktops(
+    graphics: Foreign[gfx.Gfx],
     network: Net,
     clk: Clock,
     rnd: Random,
@@ -1136,11 +1274,12 @@ fn law_last_call_invite_and_stay_two_desktops(
     err: Stderr,
 ) -> Result[(), String] waits {
     quick_clock_between_snapshots()?
-    two_desktops(network, clk, rnd, tasks, out, err, BankInvitation)
+    two_desktops(graphics, network, clk, rnd, tasks, out, err, BankInvitation)
 }
 
 @test
 fn law_knock_pass_listed_room_and_rematch(
+    graphics: Foreign[gfx.Gfx],
     network: Net,
     clk: Clock,
     rnd: Random,
@@ -1148,7 +1287,7 @@ fn law_knock_pass_listed_room_and_rematch(
     out: Stdout,
     err: Stderr,
 ) -> Result[(), String] waits {
-    two_desktops(network, clk, rnd, tasks, out, err, ListedPass)
+    two_desktops(graphics, network, clk, rnd, tasks, out, err, ListedPass)
 }
 
 fn law_lobby_options() -> Result[(), String] {

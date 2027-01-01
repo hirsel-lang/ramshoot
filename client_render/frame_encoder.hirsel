@@ -293,6 +293,8 @@ pub type FrameEncoderState {
     commands: gfx_core.cmd.Encoder,
     profile_gpu: bool,
     gpu_queries: GpuQueries,
+    /// Resolved scene kept across frame slots while only the overlay changes.
+    held_scene: Option[u32],
     // Camera-chunk-relative 48-byte `BlockDesc` array for `cs_voxel_cull`.
     block_desc_bytes: Bytes,
     block_count: u32,
@@ -343,6 +345,7 @@ pub fn new_frame_encoder(res: RenderResourceIds) -> FrameEncoderState {
         commands: gfx_core.cmd.new_encoder(CMD_STREAM_CAP_BYTES),
         profile_gpu: false,
         gpu_queries: [0u32; 6],
+        held_scene: None,
         block_desc_bytes: list.with_capacity(BLOCK_DESC_CAP_BLOCKS * BLOCK_DESC_BYTES),
         block_count: 0u32,
         camera_ubo_f32: [0.0f32; 64],
@@ -706,7 +709,7 @@ fn depth_band(mut enc: gfx_core.cmd.Encoder, w: u16, h: u16, lo: f32, hi: f32) {
 
 /// Upscales the scene target over the whole output, applies the brightness gamma and the screen
 /// grade; the HUD pass then loads this output, so neither touches the HUD.
-fn encode_post_pass(mut fe: FrameEncoderState, render_w: u16, render_h: u16) {
+fn encode_post_pass(mut fe: FrameEncoderState, source: u32, render_w: u16, render_h: u16) {
     let r = fe.res
     gfx_core.cmd.barrier(
         mut fe.commands,
@@ -744,7 +747,7 @@ fn encode_post_pass(mut fe: FrameEncoderState, render_w: u16, render_h: u16) {
     ] = [
         float.to_bits32(fe.grade.bearing_rad),
         fe.grade.dust,
-        r.scene_tex_id,
+        source,
         float.to_bits32(fe.grade.strength),
         float.to_bits32(fe.grade.pulse),
         fe.grade.live,
@@ -955,6 +958,18 @@ pub fn prepare_scene(
     iv: client_core.InterpView,
     wpn: game_rules.WeaponStateRow,
 ) -> Result[(), RigPackError] {
+    list.clear(mut sb.samples)
+    prepare_scene_with_falls(mut fe, pool, mut sb, cam, iv, wpn)
+}
+
+fn prepare_scene_with_falls(
+    mut fe: FrameEncoderState,
+    pool: ChunkPagePool,
+    mut sb: SceneBuffers,
+    cam: CameraParams,
+    iv: client_core.InterpView,
+    wpn: game_rules.WeaponStateRow,
+) -> Result[(), RigPackError] {
     fe.cam_chunk = camera_chunk_for_pos(cam.pos_m)
     fe.cam_chunk_origin_m = chunk_origin_meters(fe.cam_chunk)
     fe
@@ -1037,15 +1052,8 @@ pub fn encode_prepared_frame(
     write_frame(mut fe, sky, layout.meta.has_water, layout.spec, last_call_revives, sb)
     let _ = scene_pack_sdf_decals(mut sb, layout, fe.cam_chunk_origin_m)
     scene_finalize_uploads(mut sb)
-    fe.ui_vertex_count = hud_dl.vertex_count
     // 3. Emit exact `hgfx_frame_encode` binary command stream.
     let r = fe.res
-    let rw_f: f32 = float.from_int(render_w)
-    let rh_f: f32 = float.from_int(render_h)
-    let rw_u32: u32 = int.widen(render_w)
-    let rh_u32: u32 = int.widen(render_h)
-    let rw_i32: i32 = int.widen(render_w)
-    let rh_i32: i32 = int.widen(render_h)
     if fe.profile_gpu {
         gfx_core.cmd.timestamp(mut fe.commands, 0u32)
     }
@@ -1136,7 +1144,11 @@ pub fn encode_prepared_frame(
         0u32,
     )
     // The scene lands in the output unless the post pass scales or grades it from `scene_tex_id`.
-    let post = post_pass_runs(video, fe.grade)
+    // A hit flash or a bleed-out pulse must not last for the entire vote.
+    if option.is_some(fe.held_scene) {
+        fe.grade = no_screen_grade()
+    }
+    let post = option.is_some(fe.held_scene) || post_pass_runs(video, fe.grade)
     let scene_w = client_core.scene_extent(render_w, video.scale_pct)
     let scene_h = client_core.scene_extent(render_h, video.scale_pct)
     let scene_out = if post {
@@ -1247,9 +1259,46 @@ pub fn encode_prepared_frame(
     gfx_core.cmd.end_render(mut fe.commands)
     end_gpu_pass(mut fe, GPU_SCENE, true)
     if post {
-        encode_post_pass(mut fe, render_w, render_h)
+        encode_post_pass(mut fe, r.scene_tex_id, render_w, render_h)
     }
     end_gpu_pass(mut fe, GPU_POST, post)
+    encode_overlay(mut fe, hud_dl, render_w, render_h)
+}
+
+/// Sample the same pre-UI image on every slot. No scene, camera or simulation data is consumed.
+pub fn encode_held_frame(
+    mut fe: FrameEncoderState,
+    source: u32,
+    hud_dl: ui_im.DrawList,
+    render_w: u16,
+    render_h: u16,
+) -> u64 {
+    gfx_core.cmd.reset(mut fe.commands)
+    if fe.profile_gpu {
+        gfx_core.cmd.timestamp(mut fe.commands, 0u32)
+    }
+    end_gpu_pass(mut fe, GPU_CULL, false)
+    end_gpu_pass(mut fe, GPU_SHADOW, false)
+    end_gpu_pass(mut fe, GPU_SCENE, false)
+    encode_post_pass(mut fe, source, render_w, render_h)
+    end_gpu_pass(mut fe, GPU_POST, true)
+    encode_overlay(mut fe, hud_dl, render_w, render_h)
+}
+
+fn encode_overlay(
+    mut fe: FrameEncoderState,
+    hud_dl: ui_im.DrawList,
+    render_w: u16,
+    render_h: u16,
+) -> u64 {
+    let r = fe.res
+    fe.ui_vertex_count = hud_dl.vertex_count
+    let rw_f: f32 = float.from_int(render_w)
+    let rh_f: f32 = float.from_int(render_h)
+    let rw_u32: u32 = int.widen(render_w)
+    let rh_u32: u32 = int.widen(render_h)
+    let rw_i32: i32 = int.widen(render_w)
+    let rh_i32: i32 = int.widen(render_h)
     // 3c. 2D `client_hud` `ui_im` Overlay Pass (`vs_ui` and `fs_ui_srgb`, `UiPush` 20 B).
     let draw_hud = hud_dl.command_count > 0u32 && fe.ui_vertex_count > 0u32
     if draw_hud {

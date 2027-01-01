@@ -188,7 +188,16 @@ frames follow the swing, chipped cell, carried block, invalid target, placement
 preview and repaired wall. The test compares the actual face pixels and checks
 the server journal, held mesh and inventory. To keep the pictures, run
 `ramshoot --headless --null-audio --capture-hero /tmp/blocks:mine` on Linux.
-The Linux release job runs both checks before uploading the archive.
+
+The combat capture seats two opponents with fog of war enabled. Both send
+inputs and receive snapshots. An assault rifle burst downs the target, then
+a separate scoped shot kills an opponent outright. Twelve Vulkan frames show
+the hit, fall, ground contact and aftermath. The test checks the silhouette,
+submitted dust and spatial sound command against the contact frame. It also
+checks that the fatal fall finishes after replication stops and clears away.
+Run `ramshoot --headless --null-audio --capture-hero /tmp/bodies:falls` to
+keep the images under `/tmp/falls`. The Linux release job runs these checks
+before uploading the archive.
 
 ## Releases
 

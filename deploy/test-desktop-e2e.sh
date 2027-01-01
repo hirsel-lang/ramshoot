@@ -173,7 +173,7 @@ start_server() {
 # Run the deterministic terrain capture before the interactive Wayland sessions.
 # It is cheaper and has a narrower failure surface, so a broken shipped input or
 # renderer fails this job before we spend time on the desktop playthroughs.
-shots=$(mktemp -d /tmp/ramshoot-blocks.XXXXXXXX)
+shots=$(mktemp -d /tmp/ramshoot-frames.XXXXXXXX)
 timeout 90s "$bundle/ramshoot-client" --headless --null-audio \
     --capture-hero "/tmp/blocks:${shots##*/}" >"$runtime/blocks.log" 2>&1
 grep -Fxq '7 frames submitted' "$runtime/blocks.log"
@@ -181,6 +181,17 @@ for step in 01-pick 02-swing 03-chip 04-carry 05-blocked 06-preview 07-patch; do
     test -s "$shots/$step-1280x720@100.png"
 done
 echo 'Passed chip, carry, blocked placement, preview and visible repair in the packaged client'
+
+# Both players send input and receive authoritative snapshots. Run with fog
+# enabled so a direct kill really does remove the victim from replication.
+timeout 120s "$bundle/ramshoot-client" --headless --null-audio \
+    --capture-hero "/tmp/bodies:${shots##*/}" >"$runtime/bodies.log" 2>&1
+grep -Fxq '12 frames submitted' "$runtime/bodies.log"
+for step in 01-ready 02-hit 03-buckle 04-fall 05-contact 06-settle 07-rest \
+            08-scope 09-release 10-impact 11-limp 12-clear; do
+    test -s "$shots/$step-1280x720@100.png"
+done
+echo 'Passed hit, collapse, ground contact, settling and scoped kill in the packaged client'
 
 port=$((31000 + $$ % 10000))
 modes=(practice)
