@@ -26,6 +26,9 @@ pub const DAMAGE_FALL: u8 = 31u8
 // Damage source reported for a moving hull striking a soldier on foot.
 pub const DAMAGE_ROADKILL: u8 = 30u8
 
+// Terrain falling from above, including a loose block after its support is cut.
+pub const DAMAGE_COLLAPSE: u8 = 29u8
+
 // A hull closing on a soldier slower than this does no harm.
 pub const ROADKILL_MIN_MPS: f32 = 3.0f32
 
@@ -934,7 +937,7 @@ fn clear_hit_tally(mut m: ConquestMatch, pid: u64) noalloc {
 
 // Counts one wound where it landed: a blast whatever it struck, else the head, a limb or the body.
 fn tally_hit(mut m: ConquestMatch, pid: u64, weapon_id: u8, zone: HitZone) noalloc {
-    if weapon_id == DAMAGE_FALL || weapon_id == DAMAGE_ROADKILL {
+    if weapon_id == DAMAGE_FALL || weapon_id == DAMAGE_ROADKILL || weapon_id == DAMAGE_COLLAPSE {
         return
     }
     if weapon_is_explosive(weapon_id) {
@@ -1247,28 +1250,51 @@ pub fn apply_roadkill(
     victim_id: u16,
     closing_mps: f32,
 ) -> i32 {
-    let vid: u64 = int.widen(victim_id)
-    if vid >= MAX_PLAYERS {
-        return 0i32
-    }
     let dmg = roadkill_damage_hp(closing_mps)
-    if dmg <= 0i32 {
+    let lethal = float.ge(closing_mps, ROADKILL_LETHAL_MPS)
+    apply_crush(mut m, driver_id, victim_id, DAMAGE_ROADKILL, dmg, lethal)
+}
+
+// Crushing strikes skip the revive window only after armor and team rules.
+// A world or self-inflicted fall must also respect the victim's spawn protection.
+pub fn apply_collapse_damage(
+    mut m: ConquestMatch,
+    attacker_id: u16,
+    victim_id: u16,
+    raw: i32,
+    lethal: bool,
+) -> i32 {
+    let vid: u64 = int.widen(victim_id)
+    if vid >= MAX_PLAYERS || m.combatants.spawn_protect_ticks[vid] > 0u16 {
         return 0i32
     }
-    let lethal = float.ge(closing_mps, ROADKILL_LETHAL_MPS)
-    // A downed body is finished only by an opposing driver's lethal strike.
+    apply_crush(mut m, attacker_id, victim_id, DAMAGE_COLLAPSE, raw, lethal)
+}
+
+fn apply_crush(
+    mut m: ConquestMatch,
+    attacker_id: u16,
+    victim_id: u16,
+    cause: u8,
+    dmg: i32,
+    lethal: bool,
+) -> i32 {
+    let vid: u64 = int.widen(victim_id)
+    if vid >= MAX_PLAYERS || dmg <= 0i32 || m.combatants.life_state[vid] == LIFE_DEAD {
+        return 0i32
+    }
     if m.combatants.life_state[vid] == LIFE_DOWNED {
-        return if lethal && driver_id != INVALID_PLAYER_ID {
-            finish_downed(mut m, driver_id, victim_id, DAMAGE_ROADKILL, dmg)
+        return if lethal {
+            finish_downed(mut m, attacker_id, victim_id, cause, dmg)
         } else {
             0i32
         }
     }
-    if driver_id == INVALID_PLAYER_ID {
+    if attacker_id == INVALID_PLAYER_ID {
         m.combatants.last_attacker[vid] = INVALID_PLAYER_ID
         m.combatants.assist_attacker[vid] = INVALID_PLAYER_ID
     }
-    apply_wound(mut m, driver_id, victim_id, DAMAGE_ROADKILL, dmg, HitTorso, false, lethal)
+    apply_wound(mut m, attacker_id, victim_id, cause, dmg, HitTorso, false, lethal)
 }
 
 fn round_hp(hp: f32) -> i32 noalloc {
@@ -1495,7 +1521,7 @@ pub fn step_revive(mut m: ConquestMatch, medic_id: u64, target_id: u64) -> bool 
     m.combatants.revive_held[target_id] = 1u8
     let next_p = m.combatants.revive_progress[target_id] + m.dt / REVIVE_DURATION_S
     if float.ge(next_p, 1.0f32) {
-        complete_revive(mut m, medic_id, target_id)
+        complete_revive(mut m, medic_id, target_id, 0u8)
         m.combatants.score[medic_id] += SCORE_REVIVE
         true
     } else {
@@ -1504,7 +1530,7 @@ pub fn step_revive(mut m: ConquestMatch, medic_id: u64, target_id: u64) -> bool 
     }
 }
 
-fn complete_revive(mut m: ConquestMatch, actor_id: u64, target_id: u64) {
+fn complete_revive(mut m: ConquestMatch, actor_id: u64, target_id: u64, flag_id: u8) {
     m.combatants.life_state[target_id] = LIFE_ALIVE
     m.combatants.hp[target_id] = REVIVE_HP
     m.combatants.bleeding[target_id] = 0u8
@@ -1521,7 +1547,7 @@ fn complete_revive(mut m: ConquestMatch, actor_id: u64, target_id: u64) {
         EvRevive,
         int.truncate(actor_id),
         int.truncate(target_id),
-        0u8,
+        flag_id,
         m.combatants.team[actor_id],
         false,
         false,
@@ -1940,6 +1966,32 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
     }
 }
 
+fn record_fire(mut m: ConquestMatch, pid: u64, outcome: FireOutcome) {
+    if outcome.fired {
+        m.combatants.spawn_protect_ticks[pid] = 0u16
+        m.accepted_fire[pid] = Some(outcome)
+        m.combatants.shot_sequence[pid] = int.wrapping_add(m.combatants.shot_sequence[pid], 1u32)
+        m.fired_this_tick += 1u32
+        m.total_shots_fired = int.wrapping_add(m.total_shots_fired, 1u64)
+    }
+}
+
+// Called only for a physically supported casualty after bleed and revives settle.
+pub fn step_rescue_weapon(mut m: ConquestMatch, pid: u64, press: bool) {
+    if option.is_none(m.conquest.last_call) || m.combatants.life_state[pid] != LIFE_DOWNED {
+        return
+    }
+    let outcome = step_cover_weapon(
+        mut m.weapons,
+        pid,
+        m.combatants.class_id[pid],
+        press,
+        m.tick_hz,
+        m.dt,
+    )
+    record_fire(mut m, pid, outcome)
+}
+
 // A server with additional combat simulation can settle Breakthrough after
 // those final deaths, without re-running capture transitions.
 pub fn step_players_and_flags(mut m: ConquestMatch) {
@@ -1978,15 +2030,7 @@ pub fn step_players_and_flags(mut m: ConquestMatch) {
                 m.tick_hz,
                 m.dt,
             )
-            if outcome.fired {
-                m.combatants.spawn_protect_ticks[pid] = 0u16
-                m.accepted_fire[pid] = Some(outcome)
-                m.combatants.shot_sequence[
-                    pid
-                ] = int.wrapping_add(m.combatants.shot_sequence[pid], 1u32)
-                m.fired_this_tick += 1u32
-                m.total_shots_fired = int.wrapping_add(m.total_shots_fired, 1u64)
-            }
+            record_fire(mut m, pid, outcome)
             // Active bleeding ticks down HP every second until bandaged or clotted at BLEED_FLOOR_HP.
             if m.combatants.bleeding[pid] != 0u8 {
                 m.combatants.bleed_tick_accum[pid] += 1u16

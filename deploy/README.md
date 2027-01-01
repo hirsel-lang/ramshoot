@@ -203,6 +203,18 @@ Run `ramshoot --headless --null-audio --capture-hero /tmp/bodies:falls` to
 keep the images under `/tmp/falls` on Vulkan or Metal. The Linux release job
 runs these checks before uploading the archive.
 
+Run `ramshoot --headless --null-audio --capture-hero /tmp/collapse:pine` to
+follow the four cuts through a Knock Pass pine. Five pictures show the
+tree from the road. Two show the opposing player's view. The test checks
+the moving crown, the stump left in the mesh, the wound on the host and
+the lost health on the rendered bar. All three clients receive the edits.
+
+Run `ramshoot --headless --null-audio --capture-hero /tmp/rescue:pull`
+to see a rescue through the eyes of the casualty. The five pictures cover
+the knockdown, draw, moving pull, return shot and release. A hit must reach
+the opponent and light the reticle. A click after release must spend no ammo.
+The packaged Linux client runs both sequences before the Wayland playthroughs.
+
 ## Releases
 
 1. Run **Build Ramshoot playtest artifact** at the release commit with

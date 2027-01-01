@@ -30,8 +30,16 @@ pub type CollapseOrigin: key + cross {
     generation: u16,
 }
 
+// One physical descent. The initial structural fall is handled by the
+// collapsing columns, and a cube which already struck waits for real sleep.
+pub type RubbleDrop {
+    peak_y: f32,
+    blast_victims: Inline[u64, 4],
+}
+
 pub type RubbleRing {
     origin: Inline[Option[CollapseOrigin], 64],
+    drop: Inline[Option[RubbleDrop], 64],
     sleeping_ticks: Inline[u32, 64],
     bodies: Inline[physics.body.BodyId, 64],
     material: Inline[u8, 64],
@@ -94,6 +102,7 @@ pub fn new_rubble_ring(mut w: physics.World) -> RubbleRing {
     RubbleRing(
         bodies: bodies,
         origin: [None; 64],
+        drop: [None; 64],
         sleeping_ticks: [0u32; 64],
         material: [0u8; 64],
         live: [false; 64],
@@ -122,34 +131,6 @@ fn rubble_surface(mat: u8) -> (f32, f32) noalloc {
     }
 }
 
-// Material for cannon impact rubble. Structural collapse uses the solver's material.
-pub fn sample_rubble_material(grid: voxel.World, pos_m: math3d.Vec3) -> u8 noalloc {
-    let cx = physics.math.floor_to_i32(pos_m.x * 2.0)
-    let cy = physics.math.floor_to_i32(pos_m.y * 2.0)
-    let cz = physics.math.floor_to_i32(pos_m.z * 2.0)
-    let mut r: i32 = 1i32
-    while r <= 3i32 {
-        let mut dy: i32 = 0i32
-        while dy >= -r {
-            let mut dz: i32 = -r
-            while dz <= r {
-                let mut dx: i32 = -r
-                while dx <= r {
-                    let mat = voxel.world_material(grid, cx + dx, cy + dy, cz + dz)
-                    if mat != 0u8 && mat != conquest_map.MAT_GROUND {
-                        return mat
-                    }
-                    dx += 1i32
-                }
-                dz += 1i32
-            }
-            dy -= 1i32
-        }
-        r += 1i32
-    }
-    conquest_map.MAT_CONCRETE
-}
-
 // Cube offsets (map meters) of up to four cubes per collapse spawn.
 fn cube_offset_m(k: u16) -> math3d.Vec3 noalloc {
     if k == 0u16 {
@@ -163,14 +144,16 @@ fn cube_offset_m(k: u16) -> math3d.Vec3 noalloc {
     }
 }
 
-// Admits one cube at `pos_m` with `vel_mps` into the next eligible slot (cursor order) at
-// `tick`. None when the pose is blocked or no retired slot is reusable yet; the request is dropped.
+// Only the first representative of a collapse may fall back to the original cell.
+// The initial pose must clear the same soldier corridors as solid construction.
 pub fn spawn_rubble_cube(
     mut rr: RubbleRing,
     mut w: physics.World,
     grid: voxel.World,
+    corridors: List[math3d.Aabb],
     tick: u32,
-    pos_m: math3d.Vec3,
+    requested: math3d.Vec3,
+    fallback: Option[math3d.Vec3],
     vel_mps: math3d.Vec3,
     mat: u8,
 ) -> Option[u32] noalloc {
@@ -178,7 +161,7 @@ pub fn spawn_rubble_cube(
         rr.total_dropped += 1u64
         return None
     }
-    if !rubble_spawn_clear(w, grid, pos_m) {
+    let Some(pos_m) = rubble_spawn_pose(w, grid, corridors, requested, fallback) else {
         rr.total_dropped += 1u64
         return None
     }
@@ -188,6 +171,7 @@ pub fn spawn_rubble_cube(
     rr.live_count += 1u32
     rr.generation[idx] = int.wrapping_add(rr.generation[idx], 1u16)
     rr.origin[idx] = None
+    rr.drop[idx] = None
     rr.sleeping_ticks[idx] = 0u32
     rr.admitted_tick[idx] = tick
     rr.material[idx] = mat
@@ -208,6 +192,9 @@ pub fn spawn_rubble_cube(
 }
 
 fn reusable_rubble_slot(rr: RubbleRing, tick: u32) -> Option[u32] noalloc {
+    if rr.live_count == MAX_RUBBLE_CUBES {
+        return None
+    }
     for k in 0u32 .. MAX_RUBBLE_CUBES {
         let idx = (rr.cursor + k) % MAX_RUBBLE_CUBES
         if !rr.live[idx] && tick >= rr.reusable_tick[idx] {
@@ -231,6 +218,7 @@ fn outside_map_volume(p: math3d.Vec3) -> bool noalloc {
 fn retire_rubble(mut bf: Battlefield, idx: u32, tick: u32) noalloc {
     park_cube(mut bf.world, bf.rubble.bodies[idx])
     bf.rubble.live[idx] = false
+    bf.rubble.drop[idx] = None
     bf.rubble.live_count -= 1u32
     bf.rubble.reusable_tick[idx] = tick + RUBBLE_REUSE_DELAY_TICKS
 }
@@ -256,6 +244,10 @@ pub fn step_rubble_lifetimes(mut bf: Battlefield, tick: u32, tick_hz: u32) noall
             || outside_map_volume(physics.body.get_transform(bf.world.bodies, id).p) {
             retire_rubble(mut bf, idx, tick)
         } else if physics.body.is_sleeping(bf.world.bodies, id.index) {
+            if bf.rubble.sleeping_ticks[idx] == 0u32 {
+                let at = physics.body.get_transform(bf.world.bodies, id).p
+                bf.rubble.drop[idx] = Some(RubbleDrop(peak_y: at.y, blast_victims: [0u64; 4]))
+            }
             bf.rubble.sleeping_ticks[idx] += 1u32
         } else {
             bf.rubble.sleeping_ticks[idx] = 0u32
@@ -263,9 +255,39 @@ pub fn step_rubble_lifetimes(mut bf: Battlefield, tick: u32, tick_hz: u32) noall
     }
 }
 
-fn rubble_spawn_clear(w: physics.World, grid: voxel.World, pos: math3d.Vec3) -> bool noalloc {
+fn rubble_spawn_pose(
+    w: physics.World,
+    grid: voxel.World,
+    corridors: List[math3d.Aabb],
+    requested: math3d.Vec3,
+    fallback: Option[math3d.Vec3],
+) -> Option[math3d.Vec3] noalloc {
+    if rubble_spawn_clear(w, grid, corridors, requested) {
+        return Some(requested)
+    }
+    let centre = fallback?
+    if rubble_spawn_clear(w, grid, corridors, centre) {
+        Some(centre)
+    } else {
+        None
+    }
+}
+
+fn rubble_spawn_clear(
+    w: physics.World,
+    grid: voxel.World,
+    corridors: List[math3d.Aabb],
+    pos: math3d.Vec3,
+) -> bool noalloc {
     let xf = physics.math.Transform(p: pos, q: physics.math.QUAT_IDENTITY)
-    battlefield_pose_clear(w, grid, rubble_shape().kind, xf, pos, NO_BODY)
+    let kind = rubble_shape().kind
+    let bounds = physics.shape.shape_aabb(kind, xf)
+    for path in corridors {
+        if physics.math.aabb_overlaps(bounds, path) {
+            return false
+        }
+    }
+    battlefield_pose_clear(w, grid, kind, xf, pos, NO_BODY)
 }
 
 // Considers collapse descriptors in solver order and admits representative cubes into eligible
@@ -274,6 +296,7 @@ pub fn spawn_rubble_from_collapse(
     mut rr: RubbleRing,
     mut w: physics.World,
     grid: voxel.World,
+    corridors: List[math3d.Aabb],
     tick: u32,
     mut d: conquest_map.DestructionState,
 ) -> u32 {
@@ -295,14 +318,24 @@ pub fn spawn_rubble_from_collapse(
         let mut k: u16 = 0u16
         while k < cubes && spawned < remaining {
             let p = physics.math.v3_add(s.pos_m, cube_offset_m(k))
-            let at = if k == 0u16 && !rubble_spawn_clear(w, grid, p) {
-                s.pos_m
+            let fallback = if k == 0u16 {
+                Some(s.pos_m)
             } else {
-                p
+                None
             }
             if let Some(
                 idx,
-            ) = spawn_rubble_cube(mut rr, mut w, grid, tick, at, s.vel_mps, s.material_id) {
+            ) = spawn_rubble_cube(
+                mut rr,
+                mut w,
+                grid,
+                corridors,
+                tick,
+                p,
+                fallback,
+                s.vel_mps,
+                s.material_id,
+            ) {
                 rr.origin[
                     idx
                 ] = Some(CollapseOrigin(

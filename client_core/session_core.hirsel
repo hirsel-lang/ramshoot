@@ -90,6 +90,8 @@ pub type SessionCore {
     predictor: MovementPredictor,
     hull: HullPredictor,
     replica: VoxelReplica,
+    // The display starts from this generated map, even if setup already polled the server.
+    initial_chunk_revisions: Inline[u32, 128],
     clock_est: ServerClockEstimate,
     iv: InterpView,
     replay: ReplayCapture,
@@ -98,6 +100,7 @@ pub type SessionCore {
     hud: HudModel,
     voip: VoipHookState,
     audio: AudioEventRing,
+    collapse_cues: CollapseCues,
     local_audio_motion: AudioMotion,
     last_cannon_audio: Option[(u16, u32)],
     remote_audio_motion: Inline[AudioMotion, 254],
@@ -125,7 +128,7 @@ pub type SessionCore {
     wave: List[WaveSessionState],
     connected_ns: u64,
     last_snapshot_age_ms: u64,
-    next_carve_block: u16,
+    terrain_inbox: gameplay.TerrainInbox,
     // Ch 1 first replays the terrain that already existed when we joined.
     join_terrain_revision: u64,
     stats: SessionStats,
@@ -191,6 +194,10 @@ pub fn new_session_core(
     )
     net.client_tick = admission.server_tick
     let replica = new_replica_for_spec(admission.spec)
+    let mut initial_chunk_revisions = [0u32; 128]
+    for i in 0u64 .. conquest_map.MAP_CHUNKS {
+        initial_chunk_revisions[i] = replica.map.world.chunks[i].rev
+    }
     let hud = new_hud_model(
         admission.client_id,
         admission.team,
@@ -211,6 +218,7 @@ pub fn new_session_core(
         predictor: new_movement_predictor(tick_hz, admission.class_id),
         hull: new_hull_predictor(tick_hz),
         replica: take replica,
+        initial_chunk_revisions,
         clock_est: new_server_clock_estimate(tick_hz),
         iv: new_interp_view(),
         replay: new_replay_capture(tick_hz),
@@ -219,6 +227,7 @@ pub fn new_session_core(
         hud: take hud,
         voip: new_voip_hook_state(admission.client_id),
         audio: new_audio_event_ring(),
+        collapse_cues: new_collapse_cues(),
         local_audio_motion: empty_audio_motion(),
         last_cannon_audio: None,
         remote_audio_motion: [empty_audio_motion(); 254],
@@ -245,7 +254,7 @@ pub fn new_session_core(
         wave: take wave,
         connected_ns: connected_ns,
         last_snapshot_age_ms: 0u64,
-        next_carve_block: 1u16,
+        terrain_inbox: gameplay.terrain_inbox(),
         join_terrain_revision: 0u64,
         stats: SessionStats(
             inputs_sent: 0u64,
@@ -385,16 +394,27 @@ fn step_session_input(
             let mut predicted = merged
             if predictor.current.passenger_armed {
                 effective.flags |= wave_taps & game_rules.WAVE_RELOAD_EDGE
+            }
+            if predictor.current.passenger_armed || predictor.current.cover_grip {
                 if let Some(sample) = press {
-                    if game_rules.press_aim_plausible(
-                        sample.raw_yaw_q16,
-                        sample.raw_pitch_q16,
-                        merged.yaw_q16,
-                        merged.pitch_q16,
-                        predictor.tick_hz,
-                    ) {
-                        predicted.yaw_q16 = sample.raw_yaw_q16
-                        predicted.pitch_q16 = sample.raw_pitch_q16
+                    let in_cone = !predictor.current.cover_grip
+                        || gameplay.cover_aim_allowed(
+                            gameplay.capsule_yaw_q16(predictor.current.capsule),
+                            sample.raw_yaw_q16,
+                            sample.raw_pitch_q16,
+                        )
+                    if in_cone
+                        && game_rules.press_aim_plausible(
+                            sample.raw_yaw_q16,
+                            sample.raw_pitch_q16,
+                            merged.yaw_q16,
+                            merged.pitch_q16,
+                            predictor.tick_hz,
+                        ) {
+                        if predictor.current.passenger_armed {
+                            predicted.yaw_q16 = sample.raw_yaw_q16
+                            predicted.pitch_q16 = sample.raw_pitch_q16
+                        }
                     } else {
                         predicted.buttons &= ~gameplay.BTN_FIRE_PRESS
                         accepted = None
@@ -412,6 +432,34 @@ fn step_session_input(
     Ok((seq, cmd, accepted))
 }
 
+// Only the server's own rescue row can free a casualty's hand. A local
+// interact press, a nearby ally or an old actor row is never enough.
+fn confirmed_cover_grip(s: SessionCore, now_ns: u64) -> bool noalloc {
+    if s.spec.mode != game_rules.MODE_LAST_CALL
+        || s.predictor.current.life_state != game_rules.LIFE_DOWNED
+        || s.predictor.current.vehicle_id != 0u16
+        || last_call_seconds(s.hud.vm) == 0u32
+        || float.gt(s.hud.vm.revive_progress, 0.0f32) {
+        return false
+    }
+    let Some(owner) = session_core_wave_owner(s, now_ns) else {
+        return false
+    }
+    owner.flags & game_rules.ACTOR_CASUALTY != 0u8
+        && owner.flags & game_rules.ACTOR_CARRIER == 0u8
+        && owner.partner < 254u8
+        && int.widen(owner.partner) != s.client_id
+}
+
+fn refresh_cover_grip(mut s: SessionCore, now_ns: u64) noalloc {
+    s.predictor.current.cover_grip = confirmed_cover_grip(s, now_ns)
+    if s.predictor.current.cover_grip {
+        // The death report can remain in the panel. Yield the camera and
+        // centre mark to the shooter, even if the helper arrived immediately.
+        s.hud.vm.death.focus_ticks = 0u32
+    }
+}
+
 /// Pure single-tick input step: predicts locally, updates weapon/HUD/audio events, and builds the
 /// complete plaintext dated input payload in `s.net.scratch.plain`.
 pub fn session_core_step_ordered_input(
@@ -420,10 +468,17 @@ pub fn session_core_step_ordered_input(
     raw_cmd: game_net.InputCmd,
     press: Option[gameplay.FireSample],
 ) -> Result[(u32, game_net.InputCmd), String] {
+    refresh_cover_grip(mut s, now_ns)
+    let dated = if s.predictor.current.life_state == game_rules.LIFE_DOWNED
+        && !s.predictor.current.cover_grip {
+        None
+    } else {
+        press
+    }
     let mut input = raw_cmd
     input.subtick_fire = 0u8
     input.buttons &= ~gameplay.BTN_FIRE_PRESS
-    if option.is_some(press) {
+    if option.is_some(dated) {
         input.buttons |= gameplay.BTN_FIRE_PRESS
     }
     let (off, frac) = interp_report_offset(s.iv, int.wrapping_add(s.net.client_tick, 1u32))
@@ -463,7 +518,7 @@ pub fn session_core_step_ordered_input(
         input,
         carrying,
         s.wave[0].controls.taps,
-        press,
+        dated,
         off,
         frac,
     )?
@@ -492,7 +547,7 @@ pub fn session_core_step_ordered_input(
     s.wave[0].controls.taps = 0u16
     s.wave[0].controls.preset_up = false
     s.wave[0].controls.preset_down = false
-    if let Some(sample) = press {
+    if let Some(sample) = dated {
         s.fire_history[
             (int.widen(cmd.tick) : u64) & 63u64
         ] = gameplay.InputFire(tick: cmd.tick, sample: sample)
@@ -540,6 +595,7 @@ pub fn session_core_step_ordered_input(
         mut s.net,
         s.aim_baseline.life,
         s.receipt_ack,
+        s.predictor.terrain.revision,
         s.fire_history,
         s.wave[0].rows,
     ) {
@@ -697,7 +753,10 @@ fn session_ping_target(
     let eye = math3d.vec3.new(
         me.capsule.position.x,
         me.capsule.position.y
-            + gameplay.stance_eye_height_m(gameplay.character_stance_to_u8(me.capsule.stance)),
+            + presented_eye_height_m(
+                me.life_state,
+                gameplay.character_stance_to_u8(me.capsule.stance),
+            ),
         me.capsule.position.z,
     )
     squad_ping_target(s.replica.map.world, s.iv, s.client_id, eye, math3d.vec3.new(lx, ly, lz))
@@ -1212,6 +1271,19 @@ fn apply_plume_update(
     }
 }
 
+fn silence_collapses(mut s: SessionCore) noalloc {
+    cancel_queued_collapses(mut s.audio)
+    s.collapse_cues.count = 0u64
+    s.collapse_cues.silent_through = s.collapse_cues.latest
+    s.replica.detached.count = 0u64
+}
+
+fn collapse_playback_blocked(s: SessionCore) -> bool noalloc {
+    s.replay.history.frozen_count != 0u64
+        || s.hud.vm.life_state == game_rules.LIFE_DEAD
+        || match_round_ended(s.hud.vm)
+}
+
 fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), String] {
     let Some(wave) = gameplay.take_snapshot_wave(mut s.open_plain) else {
         s.stats.decode_failures += 1u64
@@ -1261,6 +1333,13 @@ fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), 
         s.join_terrain_revision = int.widen(world.terrain_revision)
     }
     let life_changed = newest && baseline.life != s.aim_baseline.life
+    s.collapse_cues.latest = order.max(s.collapse_cues.latest, int.widen(world.terrain_revision))
+    if life_changed
+        || s.collapse_cues.resuming
+        || (s.clock_est.valid && session_core_snapshot_age_ms(s, now_ns) >= STALE_WORLD_MS) {
+        silence_collapses(mut s)
+        s.collapse_cues.resuming = !newest
+    }
     voxel.terrain_history_note_snapshot(
         mut s.predictor.terrain,
         snap_hdr.server_tick,
@@ -1321,30 +1400,18 @@ fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), 
     }
     wave_apply_suffix(mut s.wave[0], wave, snap_hdr.server_tick, newest)
     clock_estimate_on_snapshot(mut s.clock_est, snap_hdr.server_tick, now_ns)
-    if s.net.ch1_completed > prior_blocks
-        && s.net.reassembler.active_block_id == s.next_carve_block {
-        let total: u64 = int.widen(s.net.reassembler.total_bytes)
-        let count = total / gameplay.VOXEL_CARVE_WIRE_BYTES
-        if count == 0u64
-            || count > gameplay.CH1_CARVES_PER_BLOCK
-            || total % gameplay.VOXEL_CARVE_WIRE_BYTES != 0u64 {
-            return Error("invalid Ch 1 carve batch size")
-        }
+    if s.net.ch1_completed > prior_blocks {
+        gameplay.buffer_terrain(mut s.terrain_inbox, s.net.reassembler)?
+    }
+    if let Some(batch) = gameplay.next_terrain_block(mut s.terrain_inbox) {
         let mut glass_batch = new_glass_break_batch()
         // A wall stamp may consist of a dozen solid edits. Let its closest
         // changed cell make one sound, and only after the journal catches up.
         let mut placement: Option[AudioEvent] = None
         let mut nearest = 18.0f32 * 18.0f32
-        for i in 0u64 .. count {
-            let Some(
-                cmd,
-            ) = gameplay.decode_voxel_carve_cmd(
-                s.net.reassembler.buf,
-                s.net.reassembler.total_bytes,
-                i * gameplay.VOXEL_CARVE_WIRE_BYTES,
-            ) else {
-                return Error("invalid Ch 1 carve")
-            }
+        for i in 0u64 .. batch.count {
+            let cmd = batch.commands[i]
+            let first = s.replica.detached.count
             let removed = replica_apply_tracked_carve(mut s.replica, mut s.predictor.terrain, cmd)
             s.stats.carves_applied += 1u64
             if removed != 0u32 {
@@ -1372,6 +1439,17 @@ fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), 
                     continue
                 }
                 s.stats.carved_voxels += int.widen(removed)
+                // Journal catch-up reconstructs terrain. Historical cuts must
+                // never start a fresh collapse, dust burst or camera kick.
+                if s.replica.applied_carves <= s.join_terrain_revision {
+                    s.replica.detached.count = 0u64
+                    continue
+                }
+                if s.replica.applied_carves <= s.collapse_cues.silent_through
+                    && (cmd.op == voxel.CMD_BRICK_CLEAR || cmd.op == voxel.CMD_BRICK_MASK_CLEAR) {
+                    s.replica.detached.count = first
+                    continue
+                }
                 if s.replica.last_glass.cells == 0u32 && gameplay.pick_clearance(cmd) {
                     continue
                 }
@@ -1380,9 +1458,12 @@ fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), 
                         carve_batch_audio_events(
                             mut s.audio,
                             mut glass_batch,
+                            mut s.collapse_cues,
                             s.replica,
                             cmd,
                             removed,
+                            first,
+                            now_ns,
                         )
                     }
                 ) {
@@ -1400,7 +1481,6 @@ fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), 
         ) {
             s.stats.bound_refusals += 1u64
         }
-        s.next_carve_block = int.wrapping_add(s.next_carve_block, 1u16)
     }
     // Own-player reconciliation (allocation-free, strictly under `bound bytes 0`).
     // When a command is missing, the server still advances. Replay from the state tick, while
@@ -1477,6 +1557,7 @@ fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), 
     }
     let prior_life = s.hud.vm.life_state
     let prior_health = s.hud.vm.health
+    let prior_bleed_out = s.hud.vm.bleed_out_s
     let previous_team = s.hud.local_team
     let mut rescue: Option[netcode.types.ControlEvent] = None
     while let Some(ev) = netcode.transport.client_next_control_event(mut s.net) {
@@ -1542,16 +1623,12 @@ fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), 
             audio_event_push(mut s.audio, EvSpawnShield(authoritative_position(auth_own)))
         }
         hud_apply_own_state(mut s.hud, auth_own, snap_hdr.server_tick)
+        refresh_cover_grip(mut s, now_ns)
         update_rescue_message(mut s, rescue, life_changed || previous_team != s.hud.local_team)
         if s.hud.local_team != s.wave[0].squad.committed.team {
             wave_side_changed(mut s.wave[0], s.hud.local_team)
         }
-        hud_apply_bandage_state(
-            mut s.hud,
-            world.bandages_left,
-            gameplay.bandage_progress_from_q8(world.bandage_progress_q8),
-            world.bandage_ally_prompt,
-        )
+        hud_apply_aid_state(mut s.hud, world)
         s.hud.vm.blocks_left = world.blocks_left
         s.hud.vm.block_material = world.block_material
         hud_apply_support_state(mut s.hud, world.support)
@@ -1567,6 +1644,10 @@ fn handle_snapshot(mut s: SessionCore, pkt_seq: u32, now_ns: u64) -> Result[(), 
     } else {
         s.hud.vm.life_state = prior_life
         s.hud.vm.health = prior_health
+        s.hud.vm.bleed_out_s = prior_bleed_out
+    }
+    if collapse_playback_blocked(s) {
+        silence_collapses(mut s)
     }
     if s.predictor.seeded {
         s.hud.vm.stance = gameplay.character_stance_to_u8(s.predictor.current.capsule.stance)
@@ -1587,6 +1668,7 @@ pub fn session_core_ingest_opened(
     note_inbound_seq(mut s, pkt_seq)
     if pkt_type == netcode.types.PKT_DISCONNECT {
         reset_replay(mut s.replay)
+        silence_collapses(mut s)
     }
     if pkt_type == gameplay.PKT_VOIP {
         if let Ok(vp) = gameplay.decode_voip_wire(s.open_plain) {
@@ -1702,6 +1784,8 @@ pub fn session_core_ingest_local_datagram(
 /// Pure stall-recovery reset after the host resumes from a pause.
 pub fn session_core_resume_after_stall(mut s: SessionCore, now_ns: u64) noalloc {
     reset_replay(mut s.replay)
+    silence_collapses(mut s)
+    s.collapse_cues.resuming = true
     let snaps = s.net.clock_ctrl.hard_snap_count
     s.net.clock_ctrl = netcode.clock.new_clock_controller(s.tick_hz)
     s.net.clock_ctrl.hard_snap_count = snaps
@@ -1832,6 +1916,7 @@ fn project_instruments(
 /// Pure per-frame interpolation and HUD refresh at `now_ns` (zero host clock calls).
 pub fn session_core_render(mut s: SessionCore, now_ns: u64) {
     s.last_snapshot_age_ms = session_core_snapshot_age_ms(s, now_ns)
+    refresh_cover_grip(mut s, now_ns)
     if let Some(message) = s.hud.vm.rescue_message {
         if s.last_snapshot_age_ms >= STALE_WORLD_MS
             || !rescue_message_valid(s, message, clock_elapsed_server_tick(s.clock_est, now_ns)) {
@@ -1852,6 +1937,16 @@ pub fn session_core_render(mut s: SessionCore, now_ns: u64) {
     if let Error(_) = (
         bound bytes 0 {
             advance_replay(mut s, now_ns)
+            if s.last_snapshot_age_ms >= STALE_WORLD_MS || collapse_playback_blocked(s) {
+                silence_collapses(mut s)
+            } else {
+                flush_collapse_cues(
+                    mut s.audio,
+                    mut s.collapse_cues,
+                    s.replica.applied_carves,
+                    now_ns,
+                )
+            }
         }
     ) {
         s.stats.bound_refusals += 1u64
@@ -1865,7 +1960,10 @@ pub fn session_core_render(mut s: SessionCore, now_ns: u64) {
     let me_eye = math3d.vec3.new(
         me.capsule.position.x,
         me.capsule.position.y
-            + gameplay.stance_eye_height_m(gameplay.character_stance_to_u8(me.capsule.stance)),
+            + presented_eye_height_m(
+                me.life_state,
+                gameplay.character_stance_to_u8(me.capsule.stance),
+            ),
         me.capsule.position.z,
     )
     hud_update_mend_target(mut s.hud, me_eye, math3d.vec3.new(lx, ly, lz), s.iv)

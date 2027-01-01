@@ -1,0 +1,718 @@
+// Feed the actual terrain publication, remesh, scene builder and command encoder.
+// Read the instances that go to the GPU instead of predicting the animation here.
+fn fall_law_frame(
+    mut shown: client_core.ShownMatch,
+    mut pages: ChunkPagePool,
+    mut scene: SceneBuffers,
+    mut encoder: FrameEncoderState,
+    hud: client_hud.HudRenderer,
+    eye: math3d.Vec3,
+    tick: f64,
+) -> Result[RigDrawSpan, String] {
+    shown.view.iv.server_est_tick = tick
+    let mut cam = anim_law_body_camera()
+    cam.pos_m = eye
+    cam.yaw_rad = -math3d.FRAC_PI_2
+    client_core.schedule_pending_chunks(mut shown.presented)
+    let proof = bound bytes 0 {
+        step_match_frame(
+            mut encoder,
+            mut pages,
+            mut scene,
+            mut shown.presented.replica,
+            shown.view.own,
+            shown.view.vm,
+            shown.view.iv,
+            shown.view.client_id,
+            60u32,
+            hud.ctx.draw_list,
+            true,
+            cam,
+            1280u16,
+            720u16,
+            scoped fn(_phase: MatchFramePhase) {},
+            scoped fn(
+                _pool: ChunkPagePool,
+                _world: voxel.World,
+                _cam: CameraParams,
+                _scene: SceneBuffers,
+                _time: f32,
+            ) -> (u32, u32, u32) {
+                (0u32, 0u32, 0u32)
+            },
+        )
+    }
+    let Ok(Ok(_)) = proof else {
+        return Error("collapse frame allocated or failed to encode")
+    }
+    let span = option.unwrap(rig_draw_span(scene.rig, RIG_FALLING))
+    let mut at = 0u64
+    let mut pso = 0u32
+    let mut visible = 0u32
+    let mut shadows = 0u32
+    let mut fades = 0u32
+    while at < list.len(encoder.commands.buf) {
+        let op: u16 = list.word_le(encoder.commands.buf, at)
+        let size: u16 = list.word_le(encoder.commands.buf, at + 2u64)
+        if op == gfx_core.cmd.OP_BIND_GRAPHICS {
+            pso = list.word_le(encoder.commands.buf, at + 4u64)
+        } else if op == gfx_core.cmd.OP_DRAW_INDEXED
+            && (list.word_le(encoder.commands.buf, at + 12u64) : u32) == span.first_index {
+            let count: u32 = list.word_le(encoder.commands.buf, at + 8u64)
+            if pso == encoder.res.pso_fading_mesh {
+                fades += count
+            } else if pso == encoder.res.pso_mesh_sun {
+                shadows += count
+            } else if pso == encoder.res.pso_instanced_mesh {
+                visible += count
+            }
+        }
+        at += int.widen(size)
+    }
+    require(
+        visible == span.bucket_count - span.fading_count
+            && shadows == visible
+            && fades == 2u32 * span.fading_count,
+        "a fading part was missing from depth or colour, or cast a solid shadow",
+    )?
+    Ok(span)
+}
+
+fn fall_law_actor(scene: SceneBuffers, span: RigDrawSpan, i: u32) -> ActorInstance {
+    let at = (int.widen(span.bucket_start + i) : u64) * ACTOR_INSTANCE_BYTES
+    option.unwrap(unpack_actor_instance(rig_instance_bytes(scene.rig), at))
+}
+
+fn fall_law_pose(scene: SceneBuffers, span: RigDrawSpan, index: u32) -> PoseJoint {
+    let actor = fall_law_actor(scene, span, index / 2u32)
+    let at = (int.widen(actor.pose_base + index % 2u32) : u64) * POSE_JOINT_BYTES
+    option.unwrap(unpack_pose_joint(rig_pose_bytes(scene.rig), at))
+}
+
+// Reconstruct the transferred cells from the packed, unrotated first frame.
+// Every one must be a distinct, newly empty cell with the right palette colour.
+fn fall_law_shape(
+    scene: SceneBuffers,
+    span: RigDrawSpan,
+    origin: math3d.Vec3,
+    mut before: voxel.World,
+    after: voxel.World,
+    pages: ChunkPagePool,
+    expected: u8,
+) -> Result[u64, String] {
+    let mut palette = 0u8
+    let mut count = 0u64
+    for i in 0u32 .. span.bucket_count * 2u32 {
+        let actor = fall_law_actor(scene, span, i / 2u32)
+        let m = fall_law_pose(scene, span, i).rows
+        let c = math3d.vec3.add(origin, law_pose_point(actor.root, point(m[3], m[7], m[11])))
+        // Sample cell centres. The last panel may straddle the join between
+        // two boxes, in which case exactly one half owns each centre.
+        let x0 = conquest_map.meters_to_voxel_floor(c.x - 0.5f32 * m[0] + 0.25f32)
+        let y0 = conquest_map.meters_to_voxel_floor(c.y - 0.5f32 * m[5] + 0.25f32)
+        let z0 = conquest_map.meters_to_voxel_floor(c.z - 0.5f32 * m[10] + 0.25f32)
+        let x1 = conquest_map.meters_to_voxel_floor(c.x + 0.5f32 * m[0] + 0.25f32)
+        let y1 = conquest_map.meters_to_voxel_floor(c.y + 0.5f32 * m[5] + 0.25f32)
+        let z1 = conquest_map.meters_to_voxel_floor(c.z + 0.5f32 * m[10] + 0.25f32)
+        require(
+            actor.joint_count == 2u32
+                && actor.mesh_id == RIG_FALLING
+                && float.eq(actor.aux3, 1.0f32)
+                && float.gt(m[0], 0.0f32)
+                && float.gt(m[5], 0.0f32)
+                && float.gt(m[10], 0.0f32),
+            "missing or degenerate falling box",
+        )?
+        let palette_color = if i % 2u32 == 0u32 {
+            actor.primary_rgba
+        } else {
+            actor.accent_rgba
+        }
+        for x in x0 .. x1 {
+            for y in y0 .. y1 {
+                for z in z0 .. z1 {
+                    let mat = voxel.world_material(before, x, y, z)
+                    require(
+                        mat != voxel.MAT_AIR
+                            && palette_color == material_gfx_rgba8(mat)
+                            && !voxel.world_is_solid(after, x, y, z)
+                            && !pool_l0_is_solid(
+                                pages,
+                                x,
+                                y,
+                                z,
+                            ), "duplicate, recoloured, stale or invented cell at \(x),\(y),\(z)",
+                    )?
+                    let _ = voxel.world_set_voxel(mut before, x, y, z, voxel.MAT_AIR)
+                    if mat == conquest_map.MAT_WOOD {
+                        palette |= 1u8
+                    } else if mat == conquest_map.MAT_SNOW {
+                        palette |= 2u8
+                    } else if mat == conquest_map.MAT_PINE_BOUGH {
+                        palette |= 4u8
+                    } else if mat == conquest_map.MAT_COBALT_WALKWAY {
+                        palette |= 8u8
+                    }
+                    count += 1u64
+                }
+            }
+        }
+    }
+    require(palette == expected, "the fallen shape lost a material")?
+    Ok(count)
+}
+
+@test
+fn law_falling_knock_pass_pine_keeps_its_shape_until_impact(out: Stdout) -> Result[(), String] {
+    fall_law_pine(out, 84i16, 11i16, 5i16)?
+    fall_law_pine(out, 48i16, 10i16, 52i16)?
+    fall_law_pine(out, 232i16, 11i16, 8i16)
+}
+
+fn fall_law_pine(out: Stdout, x: i16, y: i16, z: i16) -> Result[(), String] waits {
+    let eye = conquest_map.voxel_to_meters(
+        int.widen(x) + 1i32,
+        int.widen(y) + 4i32,
+        int.widen(z) + 18i32,
+    )
+    let spec = game_rules.knock_pass_spec(20270104u64)
+    let mut map = conquest_map.generate_map_for_spec(spec)
+    let mut d = conquest_map.new_destruction_state(map.world, map.mats)
+    let mut field = vehicles.new_battlefield()
+    let mut before = clone(map.world)
+    let mut cuts: List[voxel.VoxelCarveCmd] = list.new()
+    let mut clears: List[voxel.VoxelCarveCmd] = list.new()
+    for (dx, dz) in [(1i16, 0i16), (1i16, 1i16), (0i16, 0i16), (0i16, 1i16)] {
+        let cut = voxel.make_box_carve_cmd(
+            x + dx,
+            y,
+            z + dz,
+            1u8,
+            1u8,
+            1u8,
+            int.narrow(list.len(cuts)),
+        )
+        let edit = conquest_map.apply_terrain_edit(mut map.world, mut d, map.mats, cut)
+        require(edit.carved && edit.voxels_removed == 1u32, "missed the town pine")?
+        let _ = conquest_map.apply_map_carve(mut before, cut)
+        list.push(mut cuts, cut)
+        for _ in 0u64 .. 256u64 {
+            let step = conquest_map.step_destruction(
+                mut map.world,
+                mut d,
+                conquest_map.DEFAULT_COLLAPSE_STEP_BUDGET,
+            )
+            let _ = vehicles.spawn_rubble_from_collapse(
+                mut field.rubble,
+                mut field.world,
+                map.world,
+                list.new(),
+                field.tick,
+                mut d,
+            )
+            for cmd in d.out_carves {
+                list.push(mut clears, cmd)
+            }
+            if step.converged {
+                break
+            }
+        }
+        require(list.len(cuts) == 4u64 || list.is_empty(clears), "a partial cut dropped the pine")?
+    }
+    let total = d.total_collapsed_voxels
+    require(
+        d.support_converged
+            && total > 100u64
+            && list.len(clears)
+                > 8u64, "solver did not detach the crown (\(total) cells in \(list.len(clears)) commands)",
+    )?
+    let cubes = field.rubble.live_count
+    require(cubes > 0u32, "pine solve produced no physical rubble")?
+    let now = 1000000000u64
+    let mut session = client_core.new_session_core(
+        client_core.SessionAdmission(
+            match_epoch: 14141u64,
+            tick_hz: 60u32,
+            life_sequence: 1u32,
+            client_id: 0u16,
+            conn_id: 9u16,
+            server_tick: 0u32,
+            spec,
+            team: game_rules.TEAM_A_U8,
+            class_id: game_rules.CLASS_ENGINEER,
+        ),
+        now,
+    )?
+    let mut revisions = client_core.published_revisions_core(session)
+    let mut shown = client_core
+        .new_shown_match(client_core.publish_client_view_core(
+        mut session,
+        client_core.new_view_camera(),
+        mut revisions,
+        now,
+    ))
+    let mut pages = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    let n = pool_mesh_all_world_chunks(
+        mut pages,
+        shown.presented.replica.map.world,
+        shown.presented.replica.map.mats,
+        false,
+    )
+    require(n == 128u32, "incomplete initial terrain")?
+    let mut scene = new_scene_buffers()
+    let mut encoder = new_frame_encoder(default_resource_ids())
+    let hud = client_hud.new_hud_renderer()
+    for cut in cuts {
+        let _ = client_core.replica_apply_carve(mut session.replica, cut)
+        require(session.replica.detached.count == 0u64, "direct pick launched a collapse")?
+    }
+    let mut at = 0u64
+    let mut tick = 0.0f64
+    let mut span = option.unwrap(rig_draw_span(scene.rig, RIG_FALLING))
+    while at < list.len(clears) {
+        for _ in 0u64 .. 8u64 {
+            if at == list.len(clears) {
+                break
+            }
+            let _ = client_core.replica_apply_carve(mut session.replica, clears[at])
+            at += 1u64
+        }
+        tick += 1.0f64
+        let publication = client_core.publish_client_view_core(
+            mut session,
+            client_core.new_view_camera(),
+            mut revisions,
+            now + at * 2000000u64,
+        )
+        client_core.adopt_client_view(mut shown, take publication)
+        // Include all physical cubes from the same structural failure.
+        for i in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
+            if field.rubble.live[i] {
+                let p = vehicles.rubble_position_m(field, i)
+                let v = vehicles.rubble_velocity_mps(field, i)
+                shown.view.iv.rubble[
+                    i
+                ] = client_core.RubbleRender(
+                    live: true,
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    vx: v.x,
+                    vy: v.y,
+                    vz: v.z,
+                    material: field.rubble.material[i],
+                    rotation: math3d.quat.identity(),
+                )
+            }
+        }
+        shown.view.iv.rubble_count = int.narrow(cubes)
+        span = fall_law_frame(mut shown, mut pages, mut scene, mut encoder, hud, eye, tick)?
+        require(scene.rubble_count == cubes, "the silhouette displaced a real cube")?
+        require(
+            session.replica.detached.count == 0u64
+                && shown.presented.replica.detached.count == 0u64,
+            "a publication was not consumed exactly once",
+        )?
+    }
+    let parts = span.bucket_count
+    let _ = stdout.write(
+        out, "Knock Pass pine at \(x),\(z): \(total) cells in \(list.len(clears)) commands, \(parts) instances, \(cubes) live cubes\n",
+    )
+    require(parts > 2u32 && parts + cubes <= vehicles.MAX_RUBBLE_CUBES, "crown never rendered")?
+    let mut at_release = clone(before)
+    let seen = fall_law_shape(
+        scene,
+        span,
+        encoder.cam_chunk_origin_m,
+        mut before,
+        map.world,
+        pages,
+        7u8,
+    )?
+    require(seen == total, "only \(seen) of \(total) detached cells survived packing")?
+    // A connected component can have a different submission order once
+    // assigned to its pivot. Verify continuity at the cell level.
+    span = fall_law_frame(mut shown, mut pages, mut scene, mut encoder, hud, eye, tick + 4.0f64)?
+    let released = fall_law_shape(
+        scene,
+        span,
+        encoder.cam_chunk_origin_m,
+        mut at_release,
+        map.world,
+        pages,
+        7u8,
+    )?
+    require(released == total && span.bucket_count == parts, "jumped at release")?
+    let mut heights: List[f32] = list.new()
+    for i in 0u32 .. parts * 2u32 {
+        list.push(mut heights, fall_law_pose(scene, span, i).rows[7])
+    }
+    // Repeat a tick and sample the interpolated clock between ticks.
+    for delta in [13.5f64, 13.5f64, 24.0f64, 31.0f64, 96.0f64, 190.0f64] {
+        let drawn = fall_law_frame(
+            mut shown,
+            mut pages,
+            mut scene,
+            mut encoder,
+            hud,
+            eye,
+            tick + delta,
+        )?
+        if float.lt(delta, 28.0f64) {
+            require(
+                drawn.bucket_count == parts && drawn.fading_count == 0u32,
+                "broke up in mid-air",
+            )?
+            let mut low = 100.0f32
+            let mut high = -100.0f32
+            for i in 0u32 .. parts * 2u32 {
+                let drop = heights[i] - fall_law_pose(scene, drawn, i).rows[7]
+                low = std.float.min_f32(low, drop)
+                high = std.float.max_f32(high, drop)
+            }
+            if float.lt(delta, 20.0f64) {
+                require(
+                    float.gt(low, 0.3f32) && float.lt(high - low, 0.001f32),
+                    "crown split before contact",
+                )?
+            } else {
+                require(float.gt(high - low, 0.4f32), "crown did not break on impact")?
+            }
+        } else if float.lt(delta, 60.0f64) {
+            require(drawn.fading_count > 0u32, "settled fragments did not enter the fade pass")?
+            let actor = fall_law_actor(scene, drawn, 0u32)
+            require(
+                float.gt(actor.aux3, 0.0f32) && float.lt(actor.aux3, 1.0f32),
+                "bad fade opacity",
+            )?
+        } else if float.lt(delta, 100.0f64) {
+            // At the old expiry a high branch may still be descending or
+            // fading. Grounded pieces must leave on their own deadline.
+            for piece in scene.falling.moving {
+                require(
+                    float.lt(encoder.scene_time - piece.started, piece.ground_s + 0.49f32),
+                    "a settled fragment outlived its fade",
+                )?
+            }
+        } else {
+            require(
+                drawn.bucket_count == 0u32 && pool_check_conservation(pages),
+                "stale or replayed fragments",
+            )?
+        }
+    }
+    Ok(())
+}
+
+// A through-cut touching two chunks. Two masks can share a sequence.
+// Reapplying either must not add another panel or touch its neighbour.
+@test
+fn law_falling_mask_seam_staging_refill_and_live_rubble_priority() -> Result[(), String] {
+    let mut replica = client_core.new_voxel_replica(LAW_SEED)
+    for x in 94i32 ..= 96i32 {
+        let _ = voxel.world_set_voxel(
+            mut replica.map.world,
+            x,
+            52i32,
+            100i32,
+            conquest_map.MAT_WOOD,
+        )
+    }
+    let _ = voxel.world_set_voxel(
+        mut replica.map.world,
+        95i32,
+        52i32,
+        101i32,
+        conquest_map.MAT_BRICK,
+    )
+    let _ = voxel.world_set_voxel(
+        mut replica.map.world,
+        96i32,
+        52i32,
+        101i32,
+        conquest_map.MAT_GLASS,
+    )
+    let mut pages = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    let _ = pool_mesh_all_world_chunks(mut pages, replica.map.world, replica.map.mats, false)
+    let a = voxel.make_brick_mask_clear_cmd(2i16, 1i16, 3i16, 111u16, 1u8, 0x10u8, 5u16)
+    let b = voxel.make_brick_mask_clear_cmd(2i16, 1i16, 3i16, 111u16, 1u8, 0x01u8, 5u16)
+    let c = voxel.make_brick_clear_cmd(3i16, 1i16, 3i16, 104u16, 6u16)
+    let mut scene = new_scene_buffers()
+    let mut cam = anim_law_body_camera()
+    cam.pos_m = point(47.0f32, 26.0f32, 56.0f32)
+    let _ = pool_begin_frame(mut pages)
+    require(
+        client_core.replica_apply_carve(mut replica, a) == 1u32
+            && client_core.replica_apply_carve(mut replica, a) == 0u32
+            && client_core.replica_apply_carve(mut replica, b) == 1u32
+            && client_core.replica_apply_carve(mut replica, c) == 2u32
+            && replica.detached.count == 3u64
+            && replica.last_glass.cells == 1u32,
+        "a mask, neighbour, repeated delivery or glass clear leaked into the silhouette",
+    )?
+    let refused = bound bytes 0 {
+        collect_falling(mut scene.falling, mut replica.detached, pages, cam.pos_m, 0.0f32, false)
+        let n = pool_prepare_replica_dirty(mut pages, mut replica, false, 0u64, 1u64)
+        advance_falling(mut scene.falling, pages, replica.map.world, 0.0f32)
+        n
+    }
+    require(
+        result.unwrap_or(refused, 1u32) == 0u32
+            && list.is_empty(scene.falling.intact)
+            && list.len(scene.falling.waiting) == 3u64
+            && pool_l0_is_solid(pages, 95i32, 52i32, 100i32),
+        "visible terrain and a detached copy coexisted",
+    )?
+    let ready = bound bytes 0 {
+        let _ = pool_drain_replica_dirty(mut pages, mut replica, false)
+        advance_falling(mut scene.falling, pages, replica.map.world, 0.016f32)
+        list.len(scene.falling.intact)
+    }
+    require(
+        result.unwrap_or(ready, 0u64) == 1u64
+            && pool_l0_is_solid(pages, 95i32, 52i32, 101i32)
+            && scene.falling.intact[0].bounds.x0 == 94i32
+            && scene.falling.intact[0].bounds.x1 == 97i32,
+        "the panel did not bridge the seam or the solid mask survivor was lost",
+    )?
+    let fill = voxel.make_voxel_set_cmd(95i16, 52i16, 100i16, conquest_map.MAT_BRICK, 7u16)
+    let _ = client_core.replica_apply_carve(mut replica, fill)
+    let _ = pool_begin_frame(mut pages)
+    let _ = pool_drain_replica_dirty(mut pages, mut replica, false)
+    advance_falling(mut scene.falling, pages, replica.map.world, 0.032f32)
+    advance_falling(mut scene.falling, pages, replica.map.world, 0.1f32)
+    require(
+        list.len(scene.falling.moving) == 2u64 && pool_l0_is_solid(pages, 95i32, 52i32, 100i32),
+        "repair occupied the same space as falling debris",
+    )?
+    let mut iv = build_254_interp_view(replica.map.layout)
+    for i in 12u64 .. 64u64 {
+        iv.rubble[i] = iv.rubble[0]
+    }
+    iv.rubble_count = 64u8
+    let mut fe = new_frame_encoder(default_resource_ids())
+    fe.scene_time = 0.12f32
+    let row = client_core
+        .weapon_predictor_row(client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32))
+    let proof = bound bytes 0 {
+        prepare_scene(mut fe, pages, mut scene, cam, iv, row)
+    }
+    let Ok(Ok(())) = proof else {
+        return Error("decorative panels crowded out a real player or active rubble")
+    }
+    require(
+        option.unwrap(rig_draw_span(scene.rig, RIG_RUBBLE)).bucket_count == 64u32
+            && option.unwrap(rig_draw_span(scene.rig, RIG_FALLING)).bucket_count == 0u32
+            && list.is_empty(scene.falling.moving),
+        "a saturated frame retained a detached silhouette",
+    )?
+    let _ = client_core.replica_apply_carve(mut replica, a)
+    require(replica.detached.count == 1u64, "new mask did not remove the repaired brick")?
+    collect_falling(mut scene.falling, mut replica.detached, pages, cam.pos_m, 0.13f32, true)
+    let _ = pool_begin_frame(mut pages)
+    let _ = pool_drain_replica_dirty(mut pages, mut replica, false)
+    advance_falling(mut scene.falling, pages, replica.map.world, 0.14f32)
+    require(
+        replica.detached.count == 0u64
+            && list.is_empty(scene.falling.waiting)
+            && list.is_empty(scene.falling.intact)
+            && list.is_empty(scene.falling.moving),
+        "a replay cut left a fresh collapse waiting in the live world",
+    )
+}
+
+@test
+fn law_falling_swiss_walkway_crosses_two_chunks_and_does_not_replay() -> Result[(), String] {
+    let mut shown = law_camera_fixture(1000000000u64)
+    let mut m = conquest_map.generate_map_for_spec(shown.view.spec)
+    let mut d = conquest_map.new_destruction_state(m.world, m.mats)
+    let mut pages = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    let _ = pool_mesh_all_world_chunks(mut pages, m.world, m.mats, false)
+    // Remove the two real bearings of the blue walkway, leaving the full
+    // span, both parapets and the gap under the deck to the solver.
+    for x in [141i16, 112i16] {
+        let cut = voxel.make_box_carve_cmd(x, 14i16, 36i16, 3u8, 5u8, 4u8, 0u16)
+        let edit = conquest_map.apply_terrain_edit(mut m.world, mut d, m.mats, cut)
+        require(edit.carved, "missed a walkway bearing")?
+        let _ = client_core.replica_apply_carve(mut shown.presented.replica, cut)
+    }
+    let mut before = clone(m.world)
+    for _ in 0u64 .. 256u64 {
+        let step = conquest_map.step_destruction(
+            mut m.world,
+            mut d,
+            conquest_map.DEFAULT_COLLAPSE_STEP_BUDGET,
+        )
+        for cmd in d.out_carves {
+            let _ = client_core.replica_apply_carve(mut shown.presented.replica, cmd)
+        }
+        if step.converged {
+            break
+        }
+    }
+    require(
+        d.support_converged
+            && d.total_collapsed_voxels > 100u64
+            && !voxel.world_is_solid(m.world, 128i32, 16i32, 38i32),
+        "walkway did not detach",
+    )?
+    let mut scene = new_scene_buffers()
+    let mut encoder = new_frame_encoder(default_resource_ids())
+    let hud = client_hud.new_hud_renderer()
+    let eye = point(64.0f32, 7.0f32, 28.0f32)
+    let mut tick = 0.0f64
+    let mut span = option.unwrap(rig_draw_span(scene.rig, RIG_FALLING))
+    for _ in 0u64 .. 12u64 {
+        tick += 1.0f64
+        span = fall_law_frame(mut shown, mut pages, mut scene, mut encoder, hud, eye, tick)?
+        if list.is_empty(scene.falling.waiting) {
+            break
+        }
+    }
+    let seen = fall_law_shape(
+        scene,
+        span,
+        encoder.cam_chunk_origin_m,
+        mut before,
+        m.world,
+        pages,
+        8u8,
+    )?
+    require(seen == d.total_collapsed_voxels, "a deck or parapet vanished at the seam")?
+    let _ = fall_law_frame(mut shown, mut pages, mut scene, mut encoder, hud, eye, tick + 4.0f64)?
+    let moving = fall_law_frame(
+        mut shown,
+        mut pages,
+        mut scene,
+        mut encoder,
+        hud,
+        eye,
+        tick + 15.0f64,
+    )?
+    require(moving.bucket_count > 0u32, "walkway did not descend")?
+    let pose = client_core.ReplayPose(
+        x_mm: 64000i32,
+        y_mm: 7000i32,
+        z_mm: 28000i32,
+        orientation: 0u32,
+    )
+    shown.view.vm.replay = Some(client_core.ReplayCamera(pose, follow: false, death_tick: 10u32))
+    let clip = fall_law_frame(
+        mut shown,
+        mut pages,
+        mut scene,
+        mut encoder,
+        hud,
+        eye,
+        tick + 16.0f64,
+    )?
+    shown.view.vm.replay = None
+    let live = fall_law_frame(
+        mut shown,
+        mut pages,
+        mut scene,
+        mut encoder,
+        hud,
+        eye,
+        tick + 17.0f64,
+    )?
+    require(clip.bucket_count == 0u32 && live.bucket_count == 0u32, "the bridge fell twice")
+}
+
+// A high walkway falls across a raised stop and a lower street. An
+// engineer places a second ledge during flight and removes it after
+// impact. Read the actual joints sent to the mesh and fade passes.
+@test
+fn law_falling_high_span_reaches_each_floor_before_fading() -> Result[(), String] {
+    let mut shown = law_camera_fixture(1000000000u64)
+    let mut w = voxel.world_new()
+    for x in 68i32 ..= 71i32 {
+        assert(voxel.world_set_voxel(mut w, x, 56i32, 68i32, conquest_map.MAT_WOOD))
+        assert(voxel.world_set_voxel(mut w, x, 7i32, 68i32, conquest_map.MAT_GROUND))
+        if x < 70i32 {
+            assert(voxel.world_set_voxel(mut w, x, 39i32, 68i32, conquest_map.MAT_CONCRETE))
+        }
+    }
+    shown.presented.replica.map.world = take w
+    let mut pages = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    let _ = pool_mesh_all_world_chunks(
+        mut pages,
+        shown.presented.replica.map.world,
+        shown.presented.replica.map.mats,
+        false,
+    )
+    let mut scene = new_scene_buffers()
+    let mut encoder = new_frame_encoder(default_resource_ids())
+    let hud = client_hud.new_hud_renderer()
+    let eye = point(35.0f32, 16.0f32, 44.0f32)
+    let clear = voxel.make_brick_clear_cmd(2i16, 1i16, 2i16, 113u16, 1u16)
+    require(
+        client_core.replica_apply_carve(mut shown.presented.replica, clear) == 4u32,
+        "missed the four-cell high span",
+    )?
+    let first = fall_law_frame(mut shown, mut pages, mut scene, mut encoder, hud, eye, 1.0f64)?
+    let start = fall_law_frame(mut shown, mut pages, mut scene, mut encoder, hud, eye, 5.0f64)?
+    require(
+        first.bucket_count == 1u32
+            && start.bucket_count == 1u32
+            && list.len(scene.falling.moving) == 2u64
+            && float.eq(scene.falling.moving[0].height, 8.0f32)
+            && float.eq(scene.falling.moving[1].height, 24.0f32),
+        "the raised stop held up the open half of the span",
+    )?
+    for x in [70i16, 71i16] {
+        let fill = voxel.make_voxel_set_cmd(x, 23i16, 68i16, conquest_map.MAT_BRICK, 2u16)
+        assert(client_core.replica_apply_carve(mut shown.presented.replica, fill) == 1u32)
+    }
+    let _ = fall_law_frame(mut shown, mut pages, mut scene, mut encoder, hud, eye, 35.0f64)?
+    require(
+        float.eq(scene.falling.moving[1].height, 16.0f32),
+        "a new ledge did not catch the descending piece",
+    )?
+    // 1.5 s after release is past the former hardcoded visual lifetime.
+    let later = fall_law_frame(mut shown, mut pages, mut scene, mut encoder, hud, eye, 95.0f64)?
+    require(
+        later.bucket_count >= 1u32 && later.bucket_count > later.fading_count,
+        "the long drop vanished before the new floor",
+    )?
+    // One opaque and one fading actor. Each occupies a pair of
+    // half-height joints, whose shared seam is the panel centre.
+    require(later.bucket_count == 2u32 && later.fading_count == 1u32, "wrong panel split")?
+    for i in 0u32 .. later.bucket_count {
+        if float.eq(fall_law_actor(scene, later, i).aux3, 1.0f32) {
+            let a = fall_law_pose(scene, later, 2u32 * i)
+            let b = fall_law_pose(scene, later, 2u32 * i + 1u32)
+            let y = 0.5f32 * (a.rows[7] + b.rows[7]) + encoder.cam_chunk_origin_m.y
+            let expected = 28.25f32 - conquest_map.fall_distance(1.5f32)
+            require(
+                float.lt(
+                    float.abs(y - expected),
+                    0.001f32,
+                ), "the submitted panel at \(y) should follow the strike height \(expected)",
+            )?
+        }
+    }
+    let _ = fall_law_frame(mut shown, mut pages, mut scene, mut encoder, hud, eye, 108.0f64)?
+    let ledge = voxel.make_box_carve_cmd(70i16, 23i16, 68i16, 2u8, 1u8, 1u8, 3u16)
+    assert(client_core.replica_apply_carve(mut shown.presented.replica, ledge) == 2u32)
+    let fade = fall_law_frame(mut shown, mut pages, mut scene, mut encoder, hud, eye, 122.0f64)?
+    require(
+        fade.bucket_count == 1u32
+            && fade.fading_count == 1u32
+            && float.eq(scene.falling.moving[0].height, 16.0f32),
+        "already landed debris resumed falling or skipped the fade",
+    )?
+    let clear_frame = fall_law_frame(
+        mut shown,
+        mut pages,
+        mut scene,
+        mut encoder,
+        hud,
+        eye,
+        165.0f64,
+    )?
+    require(
+        clear_frame.bucket_count == 0u32 && pool_check_conservation(pages),
+        "the last fragment leaked",
+    )
+}

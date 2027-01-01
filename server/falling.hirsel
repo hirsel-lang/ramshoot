@@ -1,0 +1,397 @@
+// The underside of each solid column can strike someone. A half-metre
+// of travel is free, so chips and the final settle never chew through HP.
+// Load is damage per metre. Stacks add weight up to a crushing slab.
+const STONE_LOAD: u8 = 36u8
+
+const TIMBER_LOAD: u8 = 18u8
+
+const LIGHT_LOAD: u8 = 6u8
+
+const SNOW_LOAD: u8 = 3u8
+
+fn falling_load(material: u8) -> u8 noalloc {
+    if material == conquest_map.MAT_GLASS {
+        0u8
+    } else if material == conquest_map.MAT_SNOW {
+        SNOW_LOAD
+    } else if material == conquest_map.MAT_PINE_BOUGH {
+        LIGHT_LOAD
+    } else if material == conquest_map.MAT_WOOD || material == conquest_map.MAT_SANDBAG {
+        TIMBER_LOAD
+    } else {
+        STONE_LOAD
+    }
+}
+
+const CRUSH_DAMAGE: i32 = 130i32
+
+fn falling_damage(load: u8, drop_m: f32) -> i32 noalloc {
+    let fall = float.max_f32(0.0f32, drop_m - conquest_map.VOXEL_SIZE_M)
+    let energy = (float.from_int(load) : f32) * fall
+    let amount: Result[i32, FloatError] = float.to_int(float.round(float.min_f32(240.0f32, energy)))
+    result.unwrap_or(amount, 0i32)
+}
+
+fn falling_hitbox(srv: MatchServer, pid: u64) -> (math3d.Capsule, math3d.Capsule) noalloc {
+    let c = view srv.rules.combatants
+    let feet = math3d.vec3.new(c.px[pid], c.py[pid], c.pz[pid])
+    if c.life_state[pid] == game_rules.LIFE_DOWNED {
+        let q: f32 = float.from_int(body_yaw_q16(srv, pid))
+        return vehicles.downed_hitbox_capsules(feet, q * (math3d.TAU / 65536.0f32))
+    }
+    let body = vehicles.soldier_capsule_m(feet, c.stance[pid])
+    (body, body)
+}
+
+// A solver pass can split a single roof between ticks and network packets.
+// Gather its exact vertical runs until the pass closes. A hole in the roof
+// stays a hole, and the 64 decorative/physical cubes do not limit its reach.
+const FALL_COLUMNS: u64 = 256u64 * 256u64
+
+// Every face-connected island shares one hit per soldier, even when it
+// spans many strips. Unrelated awnings released together hit independently.
+type FallingGroup: cross {
+    struck: Inline[u64, 4],
+    source: Option[CollapseSource],
+    remaining: u32,
+}
+
+type FallColumn: cross {
+    stone: u64,
+    timber: u64,
+    light: u64,
+    snow: u64,
+}
+
+const EMPTY_FALL_COLUMN: FallColumn = FallColumn(stone: 0u64, timber: 0u64, light: 0u64, snow: 0u64)
+
+type FallingStrip: cross {
+    column: u64,
+    y: i32,
+    load: u8,
+    start: u32,
+    group: u32,
+    landed: bool,
+    above: f32,
+    below: f32,
+    next: u64,
+}
+
+type FallingTerrain {
+    columns: List[FallColumn],
+    touched: List[u64],
+    strips: List[FallingStrip],
+    // One-based head of the moving undersides at this map coordinate.
+    head: List[u64],
+    groups: List[FallingGroup],
+    free: List[u32],
+    // One-based group for each face-connected root during release.
+    by_root: List[u32],
+    overflow: u64,
+}
+
+fn new_falling_terrain() -> FallingTerrain {
+    let mut columns: List[FallColumn] = list.with_capacity(FALL_COLUMNS)
+    list.fill(mut columns, FALL_COLUMNS, EMPTY_FALL_COLUMN)
+    let mut head: List[u64] = list.with_capacity(FALL_COLUMNS)
+    list.fill(mut head, FALL_COLUMNS, 0u64)
+    let mut by_root: List[u32] = list.with_capacity(COLLAPSE_CREDIT_LIMIT + 1u64)
+    list.fill(mut by_root, COLLAPSE_CREDIT_LIMIT + 1u64, 0u32)
+    FallingTerrain(
+        columns: take columns,
+        touched: list.with_capacity(FALL_COLUMNS),
+        strips: list.with_capacity(FALL_COLUMNS),
+        head: take head,
+        groups: list.with_capacity(FALL_COLUMNS),
+        free: list.with_capacity(FALL_COLUMNS),
+        by_root: take by_root,
+        overflow: 0u64,
+    )
+}
+
+fn falling_column(x: i32, z: i32) -> u64 noalloc {
+    int.narrow(256i32 * z + x)
+}
+
+fn gather_falling(mut f: FallingTerrain, cells: List[voxel.DebrisSpawnCmd]) noalloc {
+    for cell in cells {
+        let load = falling_load(cell.material_id)
+        if load == 0u8 {
+            continue
+        }
+        let i = falling_column(int.widen(cell.x), int.widen(cell.z))
+        let mut col = f.columns[i]
+        if (col.stone | col.timber | col.light | col.snow) == 0u64 {
+            assert(list.push_within(mut f.touched, i))
+        }
+        let bit = 1u64 << (int.narrow(cell.y) : u64)
+        if load == STONE_LOAD {
+            col.stone |= bit
+        } else if load == TIMBER_LOAD {
+            col.timber |= bit
+        } else if load == LIGHT_LOAD {
+            col.light |= bit
+        } else {
+            col.snow |= bit
+        }
+        f.columns[i] = col
+    }
+}
+
+fn falling_group(mut srv: MatchServer, x: i32, y: i32, z: i32) -> u32 {
+    // When the graph is exhausted, keep the full footprint but resolve
+    // untraceable pieces together with a world source.
+    let key: u64 = if let Some(root) = collapse_island(srv.collapse_credit, x, y, z) {
+        int.widen(root)
+    } else {
+        list.len(srv.collapse_credit.rows)
+    }
+    if srv.falling.by_root[key] == 0u32 {
+        let group = FallingGroup(
+            struck: [0u64; 4],
+            source: collapse_source(srv, x, y, z),
+            remaining: 0u32,
+        )
+        let id = if let Some(reuse) = list.pop(mut srv.falling.free) {
+            srv.falling.groups[reuse] = group
+            reuse
+        } else {
+            let at: u32 = int.narrow(list.len(srv.falling.groups))
+            assert(list.push_within(mut srv.falling.groups, group))
+            at
+        }
+        srv.falling.by_root[key] = id + 1u32
+    }
+    let id = srv.falling.by_root[key] - 1u32
+    srv.falling.groups[id].remaining += 1u32
+    id
+}
+
+fn retire_falling_strip(mut f: FallingTerrain, id: u32) noalloc {
+    f.groups[id].remaining -= 1u32
+    if f.groups[id].remaining == 0u32 {
+        assert(list.push_within(mut f.free, id))
+    }
+}
+
+fn release_falling(mut srv: MatchServer) {
+    if list.is_empty(srv.falling.touched) {
+        return
+    }
+    for i in 0u64 ..= list.len(srv.collapse_credit.rows) {
+        srv.falling.by_root[i] = 0u32
+    }
+    // Give the first terrain delivery and its mesh handoff a tenth of a second.
+    let start = int.wrapping_add(srv.server_tick, srv.tick_hz / 10u32)
+    for k in 0u64 .. list.len(srv.falling.touched) {
+        let i = srv.falling.touched[k]
+        let x: i32 = int.narrow(i % 256u64)
+        let z: i32 = int.narrow(i / 256u64)
+        let col = srv.falling.columns[i]
+        srv.falling.columns[i] = EMPTY_FALL_COLUMN
+        let mut bits = col.stone | col.timber | col.light | col.snow
+        while bits != 0u64 {
+            let y: i32 = int.narrow(int.trailing_zeros(bits))
+            let mut bit = 1u64 << (int.narrow(y) : u64)
+            let mut load = 0u8
+            while (bits & bit) != 0u64 {
+                let weight = if (col.stone & bit) != 0u64 {
+                    STONE_LOAD
+                } else if (col.timber & bit) != 0u64 {
+                    TIMBER_LOAD
+                } else if (col.light & bit) != 0u64 {
+                    LIGHT_LOAD
+                } else {
+                    SNOW_LOAD
+                }
+                load = order.min(90u8, load + weight)
+                bits &= ~bit
+                bit = bit << 1u64
+            }
+            if y <= 1i32 || voxel.world_is_solid(srv.map.world, x, y - 1i32, z) {
+                continue
+            }
+            if list.len(srv.falling.strips) == FALL_COLUMNS {
+                srv.falling.overflow += 1u64
+                continue
+            }
+            let group = falling_group(mut srv, x, y, z)
+            let h = float.from_int(y) * conquest_map.VOXEL_SIZE_M
+            let strip = FallingStrip(
+                column: i,
+                y,
+                load,
+                start,
+                group,
+                landed: false,
+                above: h,
+                below: h,
+                next: 0u64,
+            )
+            assert(list.push_within(mut srv.falling.strips, strip))
+        }
+    }
+    list.clear(mut srv.falling.touched)
+}
+
+// Keep the sweep above the first solid cell crossed, including new cover.
+// An already arrested piece never starts again if that cover is later cut.
+fn sweep_falling(mut f: FallingTerrain, w: voxel.World, tick: u32, dt: f32) noalloc {
+    for strip in f.strips {
+        f.head[strip.column] = 0u64
+    }
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(f.strips) {
+        let mut s = f.strips[i]
+        let age = int.wrapping_sub(tick, s.start)
+        if age > 0x7fffffffu32 {
+            f.strips[kept] = s
+            kept += 1u64
+            continue
+        }
+        let x: i32 = int.narrow(s.column % 256u64)
+        let z: i32 = int.narrow(s.column / 256u64)
+        if s.landed {
+            retire_falling_strip(mut f, s.group)
+            continue
+        }
+        s.above = s.below
+        let t = (float.from_int(age + 1u32) : f32) * dt
+        let base = (float.from_int(s.y) : f32) * conquest_map.VOXEL_SIZE_M
+        s.below = base - conquest_map.fall_distance(t)
+        let lo = conquest_map.meters_to_voxel_floor(s.below)
+        let hi = conquest_map.meters_to_voxel_floor(s.above)
+        let mut row = hi
+        while row >= lo {
+            if row < 0i32 || voxel.world_is_solid(w, x, row, z) {
+                s.below = float.from_int(row + 1i32) * conquest_map.VOXEL_SIZE_M
+                s.landed = true
+                break
+            }
+            row -= 1i32
+        }
+        if !float.lt(s.below, s.above) {
+            retire_falling_strip(mut f, s.group)
+            continue
+        }
+        s.next = f.head[s.column]
+        f.strips[kept] = s
+        kept += 1u64
+        f.head[s.column] = kept
+    }
+    list.truncate(mut f.strips, kept)
+}
+
+type FallingHit: cross {
+    raw: i32,
+    group: u32,
+    at: math3d.Vec3,
+    source: Option[CollapseSource],
+}
+
+// The swept lower face is a box from the previous height to the new one.
+// Use the actual hit capsule, including the angled torso and feet of a casualty.
+fn swept_fall_hit(f: FallingTerrain, pid: u64, cap: math3d.Capsule, mut best: FallingHit) noalloc {
+    let pad = math3d.vec3.splat(cap.radius)
+    let lo = math3d.vec3.sub(physics.math.v3_min(cap.a, cap.b), pad)
+    let hi = math3d.vec3.add(physics.math.v3_max(cap.a, cap.b), pad)
+    let x0 = order.max(0i32, conquest_map.meters_to_voxel_floor(lo.x))
+    let z0 = order.max(0i32, conquest_map.meters_to_voxel_floor(lo.z))
+    let x1 = order.min(255i32, conquest_map.meters_to_voxel_floor(hi.x))
+    let z1 = order.min(255i32, conquest_map.meters_to_voxel_floor(hi.z))
+    let size = conquest_map.VOXEL_SIZE_M
+    let half = 0.5f32 * size
+    for z in z0 ..= z1 {
+        for x in x0 ..= x1 {
+            let mut cursor = f.head[falling_column(x, z)]
+            while cursor > 0u64 {
+                let s = f.strips[cursor - 1u64]
+                cursor = s.next
+                if float.gt(s.below, hi.y)
+                    || float.lt(s.above, lo.y)
+                    || (f.groups[s.group].struck[pid / 64u64] & (1u64 << (pid % 64u64))) != 0u64 {
+                    continue
+                }
+                let base = (float.from_int(s.y) : f32) * size
+                // Evaluate the drop at the body, independent of how far the
+                // step overshot it. Pieces already brushing a head are harmless.
+                let raw = falling_damage(s.load, base - hi.y)
+                if raw <= best.raw {
+                    continue
+                }
+                let centre = math3d.vec3.new(
+                    float.from_int(x) * size + half,
+                    (s.above + s.below) * 0.5f32,
+                    float.from_int(z) * size + half,
+                )
+                let local = physics.math.Transform(
+                    p: physics.math.v3_neg(centre),
+                    q: physics.math.QUAT_IDENTITY,
+                )
+                let extents = math3d.vec3.new(half, 0.5f32 * (s.above - s.below), half)
+                let hit = physics.narrowphase.collide_box_capsule(extents, cap, local)
+                if !float.lt(hit.normal.y, 0.0f32) {
+                    continue
+                }
+                // A face can report both capsule ends, feet first.
+                for k in 0u32 .. hit.point_count {
+                    if float.le(hit.points[k].separation, 0.0f32) {
+                        best = FallingHit(
+                            raw,
+                            group: s.group,
+                            at: centre,
+                            source: f.groups[s.group].source,
+                        )
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn strike_soldiers_with_terrain(mut srv: MatchServer) {
+    if list.is_empty(srv.falling.strips) {
+        return
+    }
+    sweep_falling(mut srv.falling, srv.map.world, srv.server_tick, srv.rules.dt)
+    let crew = any_vehicle_crew(srv.battlefield)
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
+        if !player_present(srv, pid)
+            || srv.rules.combatants.life_state[pid] == game_rules.LIFE_DEAD {
+            continue
+        }
+        let (vehicle, _) = player_seat(srv.battlefield, int.truncate(pid), crew)
+        if vehicle != vehicles.NO_SLOT {
+            continue
+        }
+        let (cap, legs) = falling_hitbox(srv, pid)
+        let mut hit = FallingHit(raw: 0i32, group: 0u32, at: math3d.vec3.zero(), source: None)
+        swept_fall_hit(srv.falling, pid, cap, mut hit)
+        if srv.rules.combatants.life_state[pid] == game_rules.LIFE_DOWNED {
+            swept_fall_hit(srv.falling, pid, legs, mut hit)
+        }
+        if hit.raw > 0i32 {
+            srv.falling.groups[hit.group].struck[pid / 64u64] |= 1u64 << (pid % 64u64)
+            let _ = hurt_by_collapse(
+                mut srv,
+                hit.source,
+                pid,
+                hit.raw,
+                hit.raw >= CRUSH_DAMAGE,
+                hit.at,
+            )
+        }
+    }
+}
+
+fn launch_terrain(mut srv: MatchServer, converged: bool) {
+    if !list.is_empty(srv.destruction.out_debris) {
+        prepare_collapse_sources(mut srv)
+        gather_falling(mut srv.falling, srv.destruction.out_debris)
+    }
+    if converged {
+        release_falling(mut srv)
+        finish_collapse_sources(mut srv)
+    }
+}

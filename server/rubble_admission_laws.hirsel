@@ -1,0 +1,223 @@
+// The lower cell of each two-cell column can be cut independently.
+fn rubble_trial(hz: u32) -> MatchCore {
+    let mut cfg = default_test_server_cfg(7302u64, 19u64, false)
+    cfg.tick_hz = hz
+    let mut core = match_core_open(cfg, 0u64)
+    let joined = match_core_admit_local(
+        mut core,
+        net.localhost(41003u16),
+        1u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT,
+        "Pip",
+        0u64,
+    )
+    assert(joined.accepted && joined.client_id == 0u16)
+    let mut w = voxel.world_new()
+    placement_ground(mut w, 12i32, 52i32, 8i32, 16i32, 25i32)
+    for x in [20i32, 32i32, 44i32] {
+        movement_fill(mut w, x, x + 1i32, 8i32, 10i32, 20i32, 21i32)
+    }
+    core
+        .srv
+        .destruction = conquest_map.new_destruction_state_with_nodes(w, core.srv.map.mats, 8192u64)
+    core.srv.map.world = take w
+    placement_drain(mut core.srv)
+    take core
+}
+
+fn rubble_trial_cut(mut srv: MatchServer, x: i32, impact: ImpactRubble) {
+    let cmd = match impact {
+        NoImpactRubble => voxel.make_voxel_set_cmd(int.narrow(x), 8i16, 20i16, voxel.MAT_AIR, 0u16),
+        TankImpact(..)
+            | RpgImpact(..) => voxel.make_sphere_carve_cmd(int.narrow(x), 8i16, 20i16, 2u8, 0u16),
+    }
+    let outcome = conquest_map.apply_terrain_edit(
+        mut srv.map.world,
+        mut srv.destruction,
+        srv.map.mats,
+        cmd,
+    )
+    assert(outcome.carved && outcome.voxels_removed > 0u32)
+    record_explosion(mut srv, outcome, impact)
+}
+
+@test
+fn law_rubble_admission_after_cut_preserves_player_and_slot() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut core = rubble_trial(hz)
+        // The shifted cube clips the soldier, then both poses do, then neither does.
+        for (x, gap) in [(20i32, 0.8f32), (32i32, 0.62f32), (44i32, 2.0f32)] {
+            let cx = float.from_int(x) * 0.5f32 + 0.25f32
+            place_trial_soldier(mut core.srv, 0u64, cx - gap, 9.95f32, 0u16)
+            let feet = core.srv.peer_chars[0].position
+            let slot = core.srv.battlefield.rubble.cursor
+            let cut = bound bytes 0 {
+                rubble_trial_cut(mut core.srv, x, NoImpactRubble)
+            }
+            require(result.is_ok(cut), "rubble trial cut allocated")?
+            let tick = match_core_step_tick(mut core, 0u64)
+            let eid = gameplay.SERVER_RUBBLE_ENTITY_BASE + (int.widen(slot) : u64)
+            require(
+                tick.report.bound_zero_ok
+                    && !voxel.world_is_solid(core.srv.map.world, x, 9i32, 20i32)
+                    && core.srv.snapshot.kinematics[eid].active == (x != 32i32)
+                    && core.srv.rules.combatants.life_state[0] == game_rules.LIFE_ALIVE,
+                "cut did not detach the column or published the wrong rubble",
+            )?
+            if x == 32i32 {
+                require(
+                    !core.srv.battlefield.rubble.live[slot]
+                        && core.srv.battlefield.rubble.cursor == slot
+                        && core.srv.battlefield.rubble.generation[slot] == 0u16
+                        && core.srv.battlefield.rubble.total_dropped == 1u64,
+                    "a blocked centre must drop a cube without reserving the slot",
+                )?
+            } else {
+                let p = vehicles.rubble_position_m(core.srv.battlefield, slot)
+                let offset = if x == 20i32 {
+                    0.0f32
+                } else {
+                    -0.3f32
+                }
+                require(
+                    core.srv.battlefield.rubble.live[slot]
+                        && option.is_some(core.srv.battlefield.rubble.origin[slot])
+                        && float.eq(p.x, cx + offset)
+                        && float.eq(p.z, 10.25f32 + offset),
+                    "the soldier must force the centred fallback only when the offset is blocked",
+                )?
+            }
+            let next = match_core_step_tick(mut core, 0u64)
+            let after = core.srv.peer_chars[0].position
+            let obstacle = core.srv.obstacle_set.items[vehicles.OBSTACLE_HULLS + slot]
+            require(
+                next.report.bound_zero_ok
+                    && (obstacle.kind == vehicles.OBSTACLE_RUBBLE_CUBE) == (x != 32i32)
+                    && float.lt(math3d.vec3.length(math3d.vec3.sub(after, feet)), 0.02f32),
+                "new movement obstacles must match published debris and leave a stationary player still",
+            )?
+        }
+        require(
+            core.srv.stats.rubble_cubes_spawned == 2u64
+                && core.srv.battlefield.rubble.total_spawned == 2u64
+                && core.srv.battlefield.rubble.live_count == 2u32,
+            "blocked and admitted rubble must keep matching ring and server counts",
+        )?
+    }
+    Ok(())
+}
+
+@test
+fn law_rubble_admission_leaves_the_next_step_clear() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut core = rubble_trial(hz)
+        // The near cube clears a stationary player by half a stride. Only a
+        // player sprinting towards the blast needs that space next tick.
+        let gap = if hz == 60u32 {
+            0.77f32
+        } else {
+            0.68f32
+        }
+        for (x, speed) in [(20i32, 0.0f32), (32i32, 6.8f32), (44i32, -6.8f32)] {
+            let cx = float.from_int(x) * 0.5f32 + 0.25f32
+            place_trial_soldier(mut core.srv, 0u64, cx - 0.6f32 - gap, 10.25f32, 0u16)
+            core.srv.peer_chars[0].velocity.x = speed
+            let first = core.srv.battlefield.rubble.cursor
+            let shot = bound bytes 0 {
+                rubble_trial_cut(
+                    mut core.srv,
+                    x,
+                    TankImpact(
+                        math3d.vec3.new(cx, 4.0f32, 10.25f32),
+                        conquest_map.MAT_CONCRETE,
+                        [0u64; 4],
+                    ),
+                )
+            }
+            let p = vehicles.rubble_position_m(core.srv.battlefield, first)
+            let expected = if x == 32i32 {
+                cx
+            } else {
+                cx - 0.6f32
+            }
+            require(
+                result.is_ok(shot) && float.eq(p.x, expected),
+                "debris must respect the direction of travel",
+            )?
+        }
+        require(
+            core.srv.stats.rubble_cubes_spawned == 8u64
+                && core.srv.battlefield.rubble.total_dropped == 1u64,
+            "only one incoming sprint should displace a tank cube",
+        )?
+    }
+    Ok(())
+}
+
+@test
+fn law_rubble_admission_impact_respects_downed_legs_and_vaults() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut core = rubble_trial(hz)
+        // The first tank cube lies beyond a standing capsule, across the downed player's feet.
+        place_trial_soldier(mut core.srv, 0u64, 8.75f32, 10.25f32, 0u16)
+        core.srv.rules.combatants.life_state[0] = game_rules.LIFE_DOWNED
+        let tank = bound bytes 0 {
+            rubble_trial_cut(
+                mut core.srv,
+                20i32,
+                TankImpact(
+                    math3d.vec3.new(10.25f32, 4.0f32, 10.25f32),
+                    conquest_map.MAT_CONCRETE,
+                    [0u64; 4],
+                ),
+            )
+        }
+        require(
+            result.is_ok(tank)
+                && core.srv.battlefield.rubble.total_dropped == 1u64
+                && core.srv.battlefield.rubble.live_count == 2u32
+                && float.eq(vehicles.rubble_position_m(core.srv.battlefield, 0u32).x, 10.25f32),
+            "tank debris must clear the full length of a downed body",
+        )?
+        core.srv.rules.combatants.life_state[0] = game_rules.LIFE_ALIVE
+        place_trial_soldier(mut core.srv, 0u64, 14.25f32, 9.85f32, 0u16)
+        core.srv.peer_chars[0].ground_state = Vaulting
+        core.srv.peer_chars[0].vault_start = core.srv.peer_chars[0].position
+        core.srv.peer_chars[0].vault_end = math3d.vec3.new(15.65f32, 4.0f32, 9.85f32)
+        let rpg = bound bytes 0 {
+            rubble_trial_cut(
+                mut core.srv,
+                32i32,
+                RpgImpact(
+                    math3d.vec3.new(16.25f32, 4.5f32, 10.25f32),
+                    math3d.vec3.new(0.0f32, 0.0f32, 1.0f32),
+                    conquest_map.MAT_CONCRETE,
+                    [0u64; 4],
+                ),
+            )
+        }
+        let n = core.srv.battlefield.rubble.live_count
+        require(result.is_ok(rpg) && n > 2u32 && n < 10u32, "RPG must leave room for a vault")?
+        for i in 2u32 .. n {
+            let p = vehicles.rubble_position_m(core.srv.battlefield, i)
+            require(float.gt(p.x, 16.25f32), "a solid appeared across the vault landing")?
+        }
+        place_trial_soldier(mut core.srv, 0u64, 22.25f32, 10.25f32, 0u16)
+        core.srv.rules.combatants.life_state[0] = game_rules.LIFE_DEAD
+        rubble_trial_cut(
+            mut core.srv,
+            44i32,
+            TankImpact(
+                math3d.vec3.new(22.25f32, 4.0f32, 10.25f32),
+                conquest_map.MAT_CONCRETE,
+                [0u64; 4],
+            ),
+        )
+        require(
+            core.srv.battlefield.rubble.live_count == n + 3u32,
+            "a dead player must not consume debris clearance",
+        )?
+    }
+    Ok(())
+}

@@ -1,0 +1,108 @@
+// Packet budget stays at one 96-byte batch per snapshot. Keep the end of
+// each submitted batch so a single reply can confirm a contiguous prefix.
+// The same block id always names the same edits, even as the journal grows.
+type CarveCursor {
+    applied: u64,
+    block_id: u16,
+    ends: Inline[u32, 16],
+    sent: u16,
+    retry: u16,
+    staged_end: u32,
+}
+
+fn new_carve_cursor() -> CarveCursor noalloc {
+    CarveCursor(
+        applied: 0u64,
+        block_id: 1u16,
+        ends: [0u32; 16],
+        sent: 0u16,
+        retry: 0u16,
+        staged_end: 0u32,
+    )
+}
+
+fn carve_endpoint(c: CarveCursor, offset: u16) -> u64 noalloc {
+    if offset == 0u16 {
+        c.applied
+    } else {
+        let id = int.wrapping_add(c.block_id, offset - 1u16)
+        int.widen(c.ends[id % gameplay.TERRAIN_WINDOW])
+    }
+}
+
+fn acknowledge_carves(mut cursor: CarveCursor, revision: u32) noalloc {
+    if int.widen(revision) <= cursor.applied {
+        return
+    }
+    for n in 0u16 .. cursor.sent {
+        let consumed = n + 1u16
+        if carve_endpoint(cursor, consumed) == int.widen(revision) {
+            cursor.applied = int.widen(revision)
+            cursor.block_id = int.wrapping_add(cursor.block_id, consumed)
+            cursor.sent -= consumed
+            cursor.retry = order.max(cursor.retry, consumed) - consumed
+            return
+        }
+    }
+}
+
+fn prepare_carve_block(mut srv: MatchServer, pid: u64) -> Option[ViewerCarve] {
+    let c = srv.carve_cursors[pid]
+    let total = list.len(srv.carve_journal)
+    if c.applied == total {
+        return None
+    }
+    let frontier = carve_endpoint(c, c.sent)
+    let fresh = frontier < total && c.sent < gameplay.TERRAIN_WINDOW
+    let offset = if fresh {
+        c.sent
+    } else {
+        c.retry
+    }
+    let first = carve_endpoint(c, offset)
+    let end = if fresh {
+        order.min(total, first + gameplay.CH1_CARVES_PER_BLOCK)
+    } else {
+        carve_endpoint(c, offset + 1u16)
+    }
+    srv.carve_cursors[pid].staged_end = if fresh {
+        int.narrow(end)
+    } else {
+        0u32
+    }
+    let mut commands: Inline[Inline[u8, 12], 8] = [[0u8; 12]; 8]
+    for i in first .. end {
+        commands[i - first] = gameplay.encode_voxel_carve_cmd(srv.carve_journal[i])
+    }
+    Some(ViewerCarve(
+        block_id: int.wrapping_add(c.block_id, offset),
+        count: end - first,
+        commands: commands,
+    ))
+}
+
+// Only an accepted datagram can extend the window or advance retransmission.
+// A viewer with no datagram still has an output row, so use the packet index.
+fn accept_carve_sends(
+    mut cursors: Inline[CarveCursor, 254],
+    viewers: List[ViewerOutput],
+    count: u64,
+    sent: u64,
+) noalloc {
+    for i in 0u64 .. count {
+        let v = viewers[i]
+        if v.carve_packet == 0u64 || v.carve_packet > sent {
+            continue
+        }
+        let mut c = cursors[v.id]
+        if c.staged_end > 0u32 {
+            let id = int.wrapping_add(c.block_id, c.sent)
+            c.ends[id % gameplay.TERRAIN_WINDOW] = c.staged_end
+            c.sent += 1u16
+            c.staged_end = 0u32
+        } else {
+            c.retry = (c.retry + 1u16) % c.sent
+        }
+        cursors[v.id] = c
+    }
+}

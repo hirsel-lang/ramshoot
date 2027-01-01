@@ -1,87 +1,118 @@
-// The presentation side's voxel replica: the world as rebuilt from published terrain changes,
-// and the chunks still waiting for a mesh rebuild. Each change dirties its chunk and the six face
-// neighbours, whose boundary faces it can expose or hide. Present a changed
-// cell before spending the next frames on the faces of adjacent chunks.
-type PendingMesh: key = MeshReady | MeshNeighbour | MeshEdited
-
+// All work lives in replica.dirty, in order of first change. Repeated changes
+// update the world in place without moving a waiting chunk to the back.
 pub type PresentedReplica {
     replica: VoxelReplica,
-    pending_chunks: List[PendingMesh],
+    edited: Inline[bool, 128],
+    bypasses: u8,
 }
 
 pub fn new_presented_replica(spec: game_rules.MatchSpec) -> PresentedReplica {
-    let replica = new_replica_for_spec(spec)
-    let mut pending_chunks: List[
-        PendingMesh,
-    ] = list.with_capacity(voxel.world_chunk_count(replica.map.world))
-    for _ in 0u64 .. voxel.world_chunk_count(replica.map.world) {
-        list.push(mut pending_chunks, MeshReady)
-    }
-    PresentedReplica(replica: take replica, pending_chunks: take pending_chunks)
+    PresentedReplica(replica: new_replica_for_spec(spec), edited: [false; 128], bypasses: 0u8)
 }
 
-fn mark_pending_chunk(world: voxel.World, mut pending: List[PendingMesh], coord: voxel.ChunkCoord) {
-    if let Some(slot) = voxel.world_chunk_slot(world, coord) {
-        if pending[slot] == MeshReady {
-            pending[slot] = MeshNeighbour
+// The mesher samples a one-cell halo. The face neighbours cull shared
+// surfaces. Edge and corner neighbours also sample it for ambient occlusion.
+fn mark_mesh_neighbours(
+    world: voxel.World,
+    mut dirty: conquest_map.DirtyChunks,
+    cc: voxel.ChunkCoord,
+    touches: scoped fn(i32, i32, i32) -> bool,
+) {
+    for dy in -1i32 ..= 1i32 {
+        for dx in -1i32 ..= 1i32 {
+            for dz in -1i32 ..= 1i32 {
+                if (dx == 0i32 && dy == 0i32 && dz == 0i32) || !touches(dx, dy, dz) {
+                    continue
+                }
+                let near = voxel.ChunkCoord(x: cc.x + dx, y: cc.y + dy, z: cc.z + dz)
+                if let Some(slot) = voxel.world_chunk_slot(world, near) {
+                    if world.chunks[slot].occ_l2 != 0u8 {
+                        let _ = conquest_map.dirty_insert(mut dirty, near)
+                    }
+                }
+            }
         }
     }
+}
+
+fn mesh_border(delta: i32) -> (u64, u64) noalloc {
+    if delta < 0i32 {
+        (0u64, 1u64)
+    } else if delta > 0i32 {
+        (31u64, 32u64)
+    } else {
+        (0u64, 32u64)
+    }
+}
+
+// Compare the actual published cells. Several masked clears and a placement
+// can share one picture, leaving a nominally touched seam unchanged.
+fn border_changed(old: voxel.Chunk, next: voxel.Chunk, dx: i32, dy: i32, dz: i32) -> bool noalloc {
+    let (x0, x1) = mesh_border(dx)
+    let (y0, y1) = mesh_border(dy)
+    let (z0, z1) = mesh_border(dz)
+    for y in y0 .. y1 {
+        for x in x0 .. x1 {
+            for z in z0 .. z1 {
+                if voxel.chunk_material(old, x, y, z) != voxel.chunk_material(next, x, y, z) {
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn apply_terrain_changes(mut presented: PresentedReplica, take changes: List[TerrainChange]) {
     for take change in take changes {
         let TerrainChange(coord, chunk: take chunk) = take change
-        let slot = voxel.world_set_chunk(mut presented.replica.map.world, coord, take chunk)
-        if slot == list.len(presented.pending_chunks) {
-            list.push(mut presented.pending_chunks, MeshEdited)
-        } else {
-            presented.pending_chunks[slot] = MeshEdited
-        }
-        let neighbor_steps: Inline[
-            (i32, i32, i32),
-            6,
-        ] = [
-            (1i32, 0i32, 0i32),
-            (-1i32, 0i32, 0i32),
-            (0i32, 1i32, 0i32),
-            (0i32, -1i32, 0i32),
-            (0i32, 0i32, 1i32),
-            (0i32, 0i32, -1i32),
-        ]
-        for (x, y, z) in neighbor_steps {
-            mark_pending_chunk(
-                presented.replica.map.world,
-                mut presented.pending_chunks,
-                voxel.ChunkCoord(x: coord.x + x, y: coord.y + y, z: coord.z + z),
-            )
-        }
+        let r = view presented.replica.map.world
+        let slot = option.unwrap(voxel.world_chunk_slot(r, coord))
+        let _ = conquest_map.dirty_insert(mut presented.replica.dirty, coord)
+        presented.edited[slot] = true
+        mark_mesh_neighbours(
+            r,
+            mut presented.replica.dirty,
+            coord,
+            scoped fn(dx: i32, dy: i32, dz: i32) -> bool {
+                border_changed(r.chunks[slot], chunk, dx, dy, dz)
+            },
+        )
+        let _ = voxel.world_set_chunk(mut presented.replica.map.world, coord, take chunk)
     }
 }
 
-// The renderer consumes one mesh per frame. Leave the rest here so an
-// incoming edit can promote a waiting neighbour, even during a long burst.
+// The renderer pops the last entry and puts a refused replacement back there.
+// Select the oldest edit while preserving everyone else's order. After two
+// bypasses the oldest seam or retry gets the next frame, even under steady fire.
 pub fn schedule_pending_chunks(mut presented: PresentedReplica) {
-    if int.widen(replica_dirty_count(presented.replica)) == conquest_map.MAX_DIRTY_CHUNKS {
+    let n: u64 = int.widen(presented.replica.dirty.count)
+    if n == 0u64 {
         return
     }
-    let mut next: Option[u64] = None
-    for i in 0u64 .. list.len(presented.pending_chunks) {
-        let pending = presented.pending_chunks[i]
-        if pending == MeshEdited {
-            next = Some(i)
-            break
-        }
-        if pending == MeshNeighbour && option.is_none(next) {
-            next = Some(i)
+    let mut next = 0u64
+    if presented.bypasses < 2u8 {
+        for i in 0u64 .. n {
+            let cc = presented.replica.dirty.coords[i]
+            let slot = option.unwrap(voxel.world_chunk_slot(presented.replica.map.world, cc))
+            if presented.edited[slot] {
+                next = i
+                break
+            }
         }
     }
-    if let Some(i) = next {
-        let _ = conquest_map.mark_chunk_dirty(
-            mut presented.replica.dirty,
-            presented.replica.map.world.coords[i],
-        )
-        presented.pending_chunks[i] = MeshReady
+    if next == 0u64 {
+        presented.bypasses = 0u8
+    } else {
+        presented.bypasses += 1u8
     }
+    let coord = presented.replica.dirty.coords[next]
+    let slot = option.unwrap(voxel.world_chunk_slot(presented.replica.map.world, coord))
+    presented.edited[slot] = false
+    for i in next .. n - 1u64 {
+        presented.replica.dirty.coords[i] = presented.replica.dirty.coords[i + 1u64]
+    }
+    presented.replica.dirty.coords[n - 1u64] = coord
 }
 
 // A local edit cue for the dust and audio consumers. Index by set bit,

@@ -1,7 +1,7 @@
 fn settlement_fixture() -> Box[MatchServer] {
     let mut srv = placement_fixture()
     let mut w = voxel.world_new()
-    movement_fill(mut w, 10i32, 24i32, 0i32, 2i32, 114i32, 132i32)
+    placement_ground(mut w, 10i32, 24i32, 2i32, 114i32, 132i32)
     srv.destruction = conquest_map.new_destruction_state_with_nodes(w, srv.map.mats, 8192u64)
     srv.map.world = take w
     placement_drain(mut srv)
@@ -9,11 +9,15 @@ fn settlement_fixture() -> Box[MatchServer] {
 }
 
 fn sleep_patch(mut srv: MatchServer, y: i32, z: i32, n: u16) {
+    sleep_patch_at(mut srv, 16i32, y, z, n)
+}
+
+fn sleep_patch_at(mut srv: MatchServer, x: i32, y: i32, z: i32, n: u16) {
     let start = srv.battlefield.rubble.cursor
     let spawn = conquest_map.CollapseSpawn(
         occurrence_epoch: 2u32,
         cluster_occurrence: int.widen(start) + 1u64,
-        pos_m: math3d.vec3.new(10.0f32, 5.0f32, 60.0f32),
+        pos_m: conquest_map.voxel_to_meters(x + 1i32, y + 2i32, z + 1i32),
         vel_mps: math3d.vec3.zero(),
         approx_bricks: n,
         material_id: conquest_map.MAT_BRICK,
@@ -23,6 +27,7 @@ fn sleep_patch(mut srv: MatchServer, y: i32, z: i32, n: u16) {
         mut srv.battlefield.rubble,
         mut srv.battlefield.world,
         srv.map.world,
+        list.new(),
         srv.server_tick,
         mut srv.destruction,
     )
@@ -36,11 +41,7 @@ fn sleep_patch(mut srv: MatchServer, y: i32, z: i32, n: u16) {
                 && origin.occurrence == spawn.cluster_occurrence
                 && origin.generation == srv.battlefield.rubble.generation[i],
         )
-        let p = conquest_map.voxel_to_meters(
-            16i32 + int.narrow(k % 2u32),
-            y,
-            z + int.narrow(k / 2u32),
-        )
+        let p = conquest_map.voxel_to_meters(x + int.narrow(k % 2u32), y, z + int.narrow(k / 2u32))
         physics.body.set_transform(
             mut srv.battlefield.world.bodies,
             id,
@@ -49,6 +50,174 @@ fn sleep_patch(mut srv: MatchServer, y: i32, z: i32, n: u16) {
         )
         physics.sleep_body(mut srv.battlefield.world, id)
     }
+}
+
+@test
+fn law_settlement_real_cut_falls_and_rejoins_the_alpine_road() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut cfg = default_test_server_cfg(14298u64, 19u64, false)
+        cfg.spec = game_rules.select_map(cfg.spec, game_rules.MAP_ALPINE_VIADUCT)
+        cfg.tick_hz = hz
+        let mut srv = result.unwrap(new_match_core_for_viewers(cfg, 0u64, 1u64))
+        let mut replica = clone(srv.map.world)
+        let mut a = new_placement_arbiter()
+        for y in [18i32, 19i32] {
+            let tick = step_core_tick_plain(mut srv, 0u64)
+            require(tick.bound_zero_ok && srv.destruction.support_converged, "pillar support")?
+            let shape = gameplay.build_shape(
+                32i32,
+                y,
+                38i32,
+                ReclaimedBlock(conquest_map.MAT_CONCRETE),
+                0u8,
+            )
+            let r = arbitrate_placement(mut srv, mut a, Some(shape), None)
+            require(r.build == Accepted, "could not place reclaimed pillar")?
+        }
+        let tick = step_core_tick_plain(mut srv, 0u64)
+        require(
+            tick.bound_zero_ok && list.len(srv.carve_journal) == 2u64,
+            "pillar collapsed early",
+        )?
+        let cut = voxel.make_box_carve_cmd(
+            32i16,
+            18i16,
+            38i16,
+            1u8,
+            1u8,
+            1u8,
+            srv.destruction.next_seq,
+        )
+        require(commit_pick_cut(mut srv, 0u64, Some(cut)), "pillar cut failed")?
+        let fall = step_core_tick_plain(mut srv, 0u64)
+        require(
+            fall.bound_zero_ok
+                && srv.battlefield.rubble.live_count == 1u32
+                && !voxel.world_is_solid(srv.map.world, 32i32, 19i32, 38i32),
+            "missing falling block",
+        )?
+        let before = list.len(srv.carve_journal)
+        for _ in 0u32 .. 5u32 * hz {
+            let next = step_core_tick_plain(mut srv, 0u64)
+            require(next.bound_zero_ok, "falling block allocated")?
+            if srv.battlefield.rubble.live_count == 0u32 {
+                break
+            }
+        }
+        require(
+            srv.battlefield.rubble.live_count == 0u32
+                && list.len(srv.carve_journal) == before + 1u64
+                && srv.placements[0].arbiter.settles_left == PLACEMENT_SOURCE_LIMIT - 1u64,
+            "falling block never became stable cover",
+        )?
+        let landed = srv.carve_journal[before]
+        require(
+            landed.op == voxel.CMD_VOXEL_SET
+                && landed.param == conquest_map.MAT_CONCRETE
+                && landed.y == 18i16,
+            "rubble materialized off grade",
+        )?
+        for cmd in srv.carve_journal {
+            assert(conquest_map.apply_map_carve(mut replica, cmd) > 0u32)
+        }
+        let x: i32 = int.widen(landed.x)
+        let z: i32 = int.widen(landed.z)
+        require(
+            !voxel.world_is_solid(replica, 32i32, 19i32, 38i32)
+                && voxel.world_material(replica, x, 18i32, z) == conquest_map.MAT_CONCRETE
+                && voxel.world_material(srv.map.world, x, 18i32, z) == conquest_map.MAT_CONCRETE,
+            "replaying a collapse did not reproduce the new cover",
+        )?
+    }
+    Ok(())
+}
+
+@test
+fn law_settlement_contact_uses_the_generated_floor() -> Result[(), String] {
+    for (
+        id,
+        x,
+        y,
+        z,
+        msg,
+    ) in [
+        (game_rules.MAP_SWISS_WORKS, 32i32, 2i32, 128i32, "reserved Swiss exit"),
+        (game_rules.MAP_ALPINE_VIADUCT, 32i32, 6i32, 128i32, "Alpine lower road"),
+        (game_rules.MAP_KNOCK_PASS, 132i32, 8i32, 115i32, "Knock Pass station"),
+        (game_rules.MAP_ALPINE_VIADUCT, 32i32, 18i32, 38i32, "Alpine upper road"),
+    ] {
+        let mut srv = placement_map(id)
+        let mut state = new_placement_state()
+        let proof = bound bytes 0 {
+            sleep_patch_at(mut srv, x, y, z, 4u16)
+            sleep_ticks(mut srv, srv.tick_hz / 4u32)
+            let r = step_placements(mut srv, mut state, [None; 254])
+            if id == game_rules.MAP_SWISS_WORKS {
+                r.result.settle == Blocked
+                    && list.len(srv.carve_journal) == 0u64
+                    && srv.battlefield.rubble.live_count == 4u32
+                    && state.arbiter.settles_left == PLACEMENT_SOURCE_LIMIT
+            } else {
+                r.result.settle == Accepted
+                    && list.len(srv.carve_journal) == 4u64
+                    && srv.battlefield.rubble.live_count == 0u32
+                    && state.arbiter.settles_left == PLACEMENT_SOURCE_LIMIT - 4u64
+                    && voxel.world_material(srv.map.world, x, y, z) == conquest_map.MAT_CONCRETE
+                    && voxel.world_material(srv.map.world, x + 1i32, y, z + 1i32)
+                        == conquest_map.MAT_CONCRETE
+            }
+        }
+        require(result.unwrap_or(proof, false), msg)?
+    }
+    Ok(())
+}
+
+@test
+fn law_settlement_alpine_cut_keeps_only_supported_neighbours() -> Result[(), String] {
+    let mut srv = placement_map(game_rules.MAP_ALPINE_VIADUCT)
+    let mut state = new_placement_state()
+    let proof = bound bytes 0 {
+        for y in [18i32, 19i32] {
+            sleep_patch_at(mut srv, 32i32, y, 38i32, 4u16)
+            sleep_ticks(mut srv, srv.tick_hz / 4u32)
+            let r = step_placements(mut srv, mut state, [None; 254])
+            assert(r.result.settle == Accepted)
+            placement_drain(mut srv)
+        }
+        sleep_patch_at(mut srv, 32i32, 20i32, 38i32, 1u16)
+        sleep_ticks(mut srv, srv.tick_hz / 4u32)
+        assert(!option.is_some(settlement_candidate(srv, mut state.rubble_cursor)))
+        let cut = voxel.make_box_carve_cmd(
+            32i16,
+            15i16,
+            38i16,
+            1u8,
+            1u8,
+            1u8,
+            srv.destruction.next_seq,
+        )
+        assert(commit_pick_cut(mut srv, 0u64, Some(cut)))
+        list.len(srv.carve_journal) == 9u64
+            && state.arbiter.settles_left == PLACEMENT_SOURCE_LIMIT - 8u64
+    }
+    require(result.unwrap_or(proof, false), "elevated rubble exceeded its two layers")?
+    let tick = step_core_tick_plain(mut srv, 0u64)
+    require(tick.bound_zero_ok && tick.carves_emitted == 2u32, "lost direct rubble clears")?
+    for i in 0u64 .. 2u64 {
+        let y = 18i32 + int.narrow(i)
+        let c = srv.carve_journal[9u64 + i]
+        require(
+            c.op == voxel.CMD_VOXEL_SET
+                && c.param == voxel.MAT_AIR
+                && c.x == 32i16
+                && int.widen(c.y) == y
+                && c.z == 38i16
+                && !voxel.world_is_solid(srv.map.world, 32i32, y, 38i32)
+                && voxel.world_is_solid(srv.map.world, 33i32, y, 38i32),
+            "a suspended cube stayed up or a supported neighbour vanished",
+        )?
+    }
+    Ok(())
 }
 
 fn sleep_ticks(mut srv: MatchServer, ticks: u32) noalloc {
@@ -158,8 +327,10 @@ fn impact_cube(mut srv: MatchServer) -> u32 noalloc {
         mut srv.battlefield.rubble,
         mut srv.battlefield.world,
         srv.map.world,
+        list.new(),
         srv.server_tick,
         math3d.vec3.new(9.25f32, 1.25f32, 61.25f32),
+        None,
         math3d.vec3.zero(),
         conquest_map.MAT_CONCRETE,
     ))

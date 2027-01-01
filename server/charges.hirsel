@@ -28,28 +28,22 @@ const CHARGE_HULL_PROBE_M: f32 = 0.05f32
 
 const CHARGE_HULL_PROBES: u32 = 40u32
 
+pub type ChargeSite: cross =
+    ChargeTerrain(math3d.Vec3, voxel.VoxelCoord)
+    | ChargeFalling(math3d.Vec3, f32)
+    | ChargeHull(math3d.Vec3, u32, u8)
+
 // Every placed charge, `CHARGES_PER_OWNER` slots per soldier (slot `owner * 2 + k`).
 pub type PlacedCharges: cross {
-    live: Inline[bool, 508],
+    site: Inline[Option[ChargeSite], 508],
     // The owner's life the charge was placed in: a new life removes it.
     life: Inline[u32, 508],
-    // World point, or the hull-local point while `vehicle` names a slot.
-    point: Inline[math3d.Vec3, 508],
-    vehicle: Inline[u32, 508],
-    vehicle_generation: Inline[u8, 508],
     // Server tick at which an owner's detonator click sets their charges off (0: none pending).
     detonate_tick: Inline[u32, 254],
 }
 
 pub fn new_placed_charges() -> PlacedCharges noalloc {
-    PlacedCharges(
-        live: [false; 508],
-        life: [0u32; 508],
-        point: [math3d.vec3.zero(); 508],
-        vehicle: [vehicles.NO_SLOT; 508],
-        vehicle_generation: [0u8; 508],
-        detonate_tick: [0u32; 254],
-    )
+    PlacedCharges(site: [None; 508], life: [0u32; 508], detonate_tick: [0u32; 254])
 }
 
 // Where a charge sits now: on the world, or riding its hull. None once its hull slot holds another
@@ -59,30 +53,32 @@ pub fn charge_world_point(
     bf: vehicles.Battlefield,
     i: u64,
 ) -> Option[math3d.Vec3] noalloc {
-    if !charges.live[i] {
+    let Some(site) = charges.site[i] else {
         return None
     }
-    let vslot = charges.vehicle[i]
-    if vslot == vehicles.NO_SLOT {
-        return Some(charges.point[i])
+    match site {
+        ChargeTerrain(p, _) => Some(p),
+        ChargeFalling(p, _) => Some(p),
+        ChargeHull(local, vslot, generation) => {
+            if vslot >= bf.slot_count
+                || !bf.slots[vslot].active
+                || bf.slots[vslot].generation != generation {
+                return None
+            }
+            let xf = vehicles.vehicle_transform_phys(bf, vslot)
+            Some(physics.math.v3_add(xf.p, physics.math.q_rotate(xf.q, local)))
+        },
     }
-    if vslot >= bf.slot_count
-        || !bf.slots[vslot].active
-        || bf.slots[vslot].generation != charges.vehicle_generation[i] {
-        return None
-    }
-    let xf = vehicles.vehicle_transform_phys(bf, vslot)
-    Some(physics.math.v3_add(xf.p, physics.math.q_rotate(xf.q, charges.point[i])))
 }
 
 // The surface a charge would stick to along `dir` from `eye`: the nearer of the first voxel and
-// the first vehicle hull within reach, as (world point, vehicle slot or NO_SLOT, hull-local point).
+// the first vehicle hull within reach, as (world point, vehicle slot or NO_SLOT, attachment).
 pub fn charge_placement(
     world: voxel.World,
     bf: vehicles.Battlefield,
     eye: math3d.Vec3,
     dir: math3d.Vec3,
-) -> Option[(math3d.Vec3, u32, math3d.Vec3)] noalloc {
+) -> Option[(math3d.Vec3, u32, ChargeSite)] noalloc {
     let reach = game_rules.CHARGE_PLACE_REACH_M
     let ray = math3d.Ray(origin: eye, dir: dir)
     let hit = physics.voxel_collide.raycast_voxels(world, conquest_map.VOXEL_SIZE_M, ray, reach)
@@ -106,12 +102,19 @@ pub fn charge_placement(
             let xf = vehicles.vehicle_transform_phys(bf, vslot)
             if float.le(vehicles.hull_surface_distance_m(v.kind, xf, p), 0.0f32) {
                 let local = physics.math.q_inv_rotate(xf.q, physics.math.v3_sub(p, xf.p))
-                return Some((p, vslot, local))
+                return Some((p, vslot, ChargeHull(local, vslot, v.generation)))
             }
         }
     }
     if hit.hit {
-        Some((hit.point, vehicles.NO_SLOT, hit.point))
+        let support = voxel.VoxelCoord(x: hit.vx, y: hit.vy, z: hit.vz)
+        // Keep the drop on the exposed side of a wall, including its negative faces.
+        let p = math3d.vec3.new(
+            hit.point.x + hit.normal.x * 0.001f32,
+            hit.point.y,
+            hit.point.z + hit.normal.z * 0.001f32,
+        )
+        Some((p, vehicles.NO_SLOT, ChargeTerrain(p, support)))
     } else {
         None
     }
@@ -121,41 +124,90 @@ pub fn charge_placement(
 // owner already has `CHARGES_PER_OWNER` out.
 pub fn add_charge(
     mut charges: PlacedCharges,
-    bf: vehicles.Battlefield,
     owner: u64,
     life: u32,
-    placement: (math3d.Vec3, u32, math3d.Vec3),
+    placement: ChargeSite,
 ) -> bool noalloc {
-    let (_, vslot, local) = placement
     for k in 0u64 .. CHARGES_PER_OWNER {
         let i = owner * CHARGES_PER_OWNER + k
-        if charges.live[i] {
+        if option.is_some(charges.site[i]) {
             continue
         }
-        charges.live[i] = true
+        charges.site[i] = Some(placement)
         charges.life[i] = life
-        charges.vehicle[i] = vslot
-        charges.point[i] = local
-        charges.vehicle_generation[i] = if vslot == vehicles.NO_SLOT {
-            0u8
-        } else {
-            bf.slots[vslot].generation
-        }
         return true
     }
     false
 }
 
+// Traverse every cell top crossed by the point, even when it falls several layers in a tick.
+fn drop_charge(
+    world: voxel.World,
+    p: math3d.Vec3,
+    vy: f32,
+    gravity_y: f32,
+    dt: f32,
+) -> ChargeSite noalloc {
+    let next_vy = vy + gravity_y * dt
+    let next_y = p.y + (vy + next_vy) * (0.5f32 * dt)
+    let x = order.clamp(
+        conquest_map.meters_to_voxel_floor(p.x),
+        0i32,
+        conquest_map.MAP_SIZE_X - 1i32,
+    )
+    let z = order.clamp(
+        conquest_map.meters_to_voxel_floor(p.z),
+        0i32,
+        conquest_map.MAP_SIZE_Z - 1i32,
+    )
+    let mut y = order.min(conquest_map.meters_to_voxel_floor(p.y), conquest_map.MAP_SIZE_Y - 1i32)
+    while y >= 0i32 {
+        let top = float.from_int(y + 1i32) * conquest_map.VOXEL_SIZE_M
+        if float.lt(top, next_y) {
+            break
+        }
+        if voxel.world_is_solid(world, x, y, z) {
+            return ChargeTerrain(math3d.vec3.new(p.x, top, p.z), voxel.VoxelCoord(x, y, z))
+        }
+        y -= 1i32
+    }
+    ChargeFalling(math3d.vec3.new(p.x, next_y, p.z), next_vy)
+}
+
+fn step_charge_support(
+    mut charges: PlacedCharges,
+    world: voxel.World,
+    gravity_y: f32,
+    dt: f32,
+) noalloc {
+    for i in 0u64 .. CHARGE_SLOTS {
+        let Some(site) = charges.site[i] else {
+            continue
+        }
+        let (p, vy) = match site {
+            ChargeHull(..) => continue,
+            ChargeTerrain(point, support) => {
+                if voxel.world_is_solid(world, support.x, support.y, support.z) {
+                    continue
+                }
+                (point, 0.0f32)
+            },
+            ChargeFalling(point, velocity) => (point, velocity),
+        }
+        charges.site[i] = Some(drop_charge(world, p, vy, gravity_y, dt))
+    }
+}
+
 // Removes every charge `owner` has placed and any pending detonation.
 pub fn clear_owner_charges(mut charges: PlacedCharges, owner: u64) noalloc {
     for k in 0u64 .. CHARGES_PER_OWNER {
-        charges.live[owner * CHARGES_PER_OWNER + k] = false
+        charges.site[owner * CHARGES_PER_OWNER + k] = None
     }
     charges.detonate_tick[owner] = 0u32
 }
 
 pub fn clear_all_charges(mut charges: PlacedCharges) noalloc {
-    charges.live = [false; 508]
+    charges.site = [None; 508]
     charges.detonate_tick = [0u32; 254]
 }
 
@@ -163,7 +215,7 @@ pub fn clear_all_charges(mut charges: PlacedCharges) noalloc {
 pub fn owner_charges_live(charges: PlacedCharges, owner: u64) -> u64 noalloc {
     let mut n = 0u64
     for k in 0u64 .. CHARGES_PER_OWNER {
-        if charges.live[owner * CHARGES_PER_OWNER + k] {
+        if option.is_some(charges.site[owner * CHARGES_PER_OWNER + k]) {
             n += 1u64
         }
     }

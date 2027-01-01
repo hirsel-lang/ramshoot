@@ -313,10 +313,12 @@ pub type AudioEventRing {
     head: u64,
     count: u64,
     dropped: u64,
+    // Only queued structural cues. Direct impacts use the same event type.
+    structural: u64,
 }
 
 pub fn new_audio_event_ring() -> AudioEventRing noalloc {
-    AudioEventRing(slots: [None; 64], head: 0u64, count: 0u64, dropped: 0u64)
+    AudioEventRing(slots: [None; 64], head: 0u64, count: 0u64, dropped: 0u64, structural: 0u64)
 }
 
 fn empty_glass_break() -> GlassBreak noalloc {
@@ -382,8 +384,149 @@ pub fn new_glass_break_batch() -> GlassBreakBatch noalloc {
     GlassBreakBatch(items: [empty_glass_break(); 8], count: 0u64)
 }
 
-// Records one carve's collapse event immediately and merges its removed glass into `batch` so a
-// multi-command pane shatter (explosion + follow-up pane or L-pane) emits one rich burst per pane.
+// The support solver sends clears in chunk order, with up to eight in a
+// delivery. A single failure can straddle chunks, packets and pictures.
+type CollapseCue {
+    bounds: conquest_map.CellBox,
+    sum: math3d.Vec3,
+    cells: u32,
+    start_ns: u64,
+    last_ns: u64,
+    through: u64,
+    played: bool,
+}
+
+type CollapseCues {
+    items: Inline[CollapseCue, 16],
+    count: u64,
+    latest: u64,
+    silent_through: u64,
+    resuming: bool,
+}
+
+fn new_collapse_cues() -> CollapseCues noalloc {
+    let empty = CollapseCue(
+        bounds: conquest_map.CellBox(x0: 0i32, x1: 0i32, y0: 0i32, y1: 0i32, z0: 0i32, z1: 0i32),
+        sum: math3d.vec3.zero(),
+        cells: 0u32,
+        start_ns: 0u64,
+        last_ns: 0u64,
+        through: 0u64,
+        played: false,
+    )
+    CollapseCues(
+        items: [empty; 16],
+        count: 0u64,
+        latest: 0u64,
+        silent_through: 0u64,
+        resuming: false,
+    )
+}
+
+fn stage_collapse(
+    mut cues: CollapseCues,
+    r: VoxelReplica,
+    cmd: voxel.VoxelCarveCmd,
+    cells: u32,
+    first: u64,
+    now_ns: u64,
+) noalloc {
+    let mut bounds = conquest_map.brick_clear_bounds(cmd)
+    let mut sum = math3d.vec3.zero()
+    // Masked clears can be a single twig on the edge of a brick. Use the
+    // exact solids the replica lost, even when frames are published mid-fall.
+    if r.detached.count - first == int.widen(cells) {
+        for j in first .. r.detached.count {
+            let c = r.detached.cells[j]
+            let corner = conquest_map.voxel_to_meters(
+                int.widen(c.x),
+                int.widen(c.y),
+                int.widen(c.z),
+            )
+            sum = math3d.vec3.add(
+                sum,
+                math3d.vec3.add(corner, math3d.vec3.splat(0.5f32 * conquest_map.VOXEL_SIZE_M)),
+            )
+        }
+    } else {
+        // The visual staging buffer can fill between pictures.
+        sum = math3d.vec3.scale(collapse_origin(cmd), float.from_int(cells))
+    }
+    let mut cue = CollapseCue(
+        bounds,
+        sum,
+        cells,
+        start_ns: now_ns,
+        last_ns: now_ns,
+        through: cues.latest,
+        played: false,
+    )
+    let mut i = 0u64
+    while i < cues.count {
+        let other = cues.items[i]
+        let b = other.bounds
+        if bounds.x1 < b.x0
+            || b.x1 < bounds.x0
+            || bounds.y1 < b.y0
+            || b.y1 < bounds.y0
+            || bounds.z1 < b.z0
+            || b.z1 < bounds.z0 {
+            i += 1u64
+            continue
+        }
+        bounds.x0 = order.min(bounds.x0, b.x0)
+        bounds.x1 = order.max(bounds.x1, b.x1)
+        bounds.y0 = order.min(bounds.y0, b.y0)
+        bounds.y1 = order.max(bounds.y1, b.y1)
+        bounds.z0 = order.min(bounds.z0, b.z0)
+        bounds.z1 = order.max(bounds.z1, b.z1)
+        cue.sum = math3d.vec3.add(cue.sum, other.sum)
+        cue.cells += other.cells
+        cue.start_ns = order.min(cue.start_ns, other.start_ns)
+        cue.played = cue.played || other.played
+        cues.count -= 1u64
+        cues.items[i] = cues.items[cues.count]
+        // A later brick can join two earlier groups.
+        i = 0u64
+    }
+    if cues.count < 16u64 {
+        cue.bounds = bounds
+        cues.items[cues.count] = cue
+        cues.count += 1u64
+    }
+}
+
+fn flush_collapse_cues(
+    mut ring: AudioEventRing,
+    mut cues: CollapseCues,
+    applied: u64,
+    now_ns: u64,
+) noalloc {
+    let mut kept = 0u64
+    for i in 0u64 .. cues.count {
+        let mut c = cues.items[i]
+        let age = order.max(now_ns, c.start_ns) - c.start_ns
+        let quiet = order.max(now_ns, c.last_ns) - c.last_ns >= 32000000u64
+        let done = applied >= c.through && quiet
+        // Don't wait indefinitely for a missing acknowledgement. Keep the
+        // played group until its journal drains so the tail stays silent.
+        if !c.played && (done || age >= 150000000u64) {
+            if age < STALE_WORLD_MS * 1000000u64 && ring.count < AUDIO_EVENT_CAPACITY {
+                let centre = math3d.vec3.scale(c.sum, 1.0f32 / float.from_int(c.cells))
+                let slot = (ring.head + ring.count) % AUDIO_EVENT_CAPACITY
+                audio_event_push(mut ring, EvVoxelCollapse(centre, c.cells))
+                ring.structural |= 1u64 << slot
+            }
+            c.played = true
+        }
+        if !done {
+            cues.items[kept] = c
+            kept += 1u64
+        }
+    }
+    cues.count = kept
+}
+
 // A support collapse is encoded in chunk and brick coordinates. Treating the
 // chunk number as a cell made entire roof falls sound like the map corner.
 fn collapse_origin(cmd: voxel.VoxelCarveCmd) -> math3d.Vec3 noalloc {
@@ -394,12 +537,17 @@ fn collapse_origin(cmd: voxel.VoxelCarveCmd) -> math3d.Vec3 noalloc {
     conquest_map.voxel_to_meters(int.widen(cmd.x), int.widen(cmd.y), int.widen(cmd.z))
 }
 
-pub fn carve_batch_audio_events(
+// Merge shattering panes within one block, and structural clears across
+// blocks. Direct carves retain their immediate impact sound.
+fn carve_batch_audio_events(
     mut ring: AudioEventRing,
     mut batch: GlassBreakBatch,
+    mut cues: CollapseCues,
     r: VoxelReplica,
     cmd: voxel.VoxelCarveCmd,
     removed: u32,
+    first: u64,
+    now_ns: u64,
 ) noalloc {
     if removed == 0u32 {
         return
@@ -425,8 +573,12 @@ pub fn carve_batch_audio_events(
         }
     }
     if removed > glass.cells {
-        let origin = collapse_origin(cmd)
-        audio_event_push(mut ring, EvVoxelCollapse(origin, removed - glass.cells))
+        let cells = removed - glass.cells
+        if cmd.op == voxel.CMD_BRICK_CLEAR || cmd.op == voxel.CMD_BRICK_MASK_CLEAR {
+            stage_collapse(mut cues, r, cmd, cells, first, now_ns)
+        } else {
+            audio_event_push(mut ring, EvVoxelCollapse(collapse_origin(cmd), cells))
+        }
     }
 }
 
@@ -465,6 +617,7 @@ fn audio_event_push(mut ring: AudioEventRing, event: AudioEvent) noalloc {
         ring.dropped += 1u64
     }
     let tail = (ring.head + ring.count) % AUDIO_EVENT_CAPACITY
+    ring.structural = ring.structural & ~(1u64 << tail)
     ring.slots[tail] = Some(event)
     ring.count += 1u64
 }
@@ -474,10 +627,28 @@ pub fn audio_event_pop(mut ring: AudioEventRing) -> Option[AudioEvent] noalloc {
         return None
     }
     let event = ring.slots[ring.head]
+    ring.structural = ring.structural & ~(1u64 << ring.head)
     ring.slots[ring.head] = None
     ring.head = (ring.head + 1u64) % AUDIO_EVENT_CAPACITY
     ring.count -= 1u64
     event
+}
+
+// Ticks run independently of picture demand. A cut to a replay or a host
+// pause must also cancel falls that were already mixed into an unsent picture.
+fn cancel_queued_collapses(mut ring: AudioEventRing) noalloc {
+    if ring.structural == 0u64 {
+        return
+    }
+    let count = ring.count
+    for _ in 0u64 .. count {
+        let keep = ring.structural & (1u64 << ring.head) == 0u64
+        if let Some(event) = audio_event_pop(mut ring) {
+            if keep {
+                audio_event_push(mut ring, event)
+            }
+        }
+    }
 }
 
 type AudioMotion {
@@ -667,12 +838,9 @@ fn audio_local_input(
             } else {
                 ears
             }
-            let source = if next.passenger_armed && next.vehicle_kind == 2u8 {
-                math3d.vec3.new(muzzle.x, muzzle.y - gameplay.stance_eye_height_m(stance), muzzle.z)
-            } else {
-                pos
-            }
-            audio_event_push(mut s.audio, EvLocalShot(weapon, source, dir))
+            // Capture the muzzle now. A delayed frame can already have changed
+            // stance, dropped the rescue grip or left the seat.
+            audio_event_push(mut s.audio, EvLocalShot(weapon, muzzle, dir))
             let left = weapon_row_active_mag(after)
             if low_ammo_click(weapon, left) {
                 audio_event_push(mut s.audio, EvLowAmmo(weapon, left, pos))
@@ -682,7 +850,7 @@ fn audio_local_input(
     }
     // A trigger pulled on an empty magazine clicks.
     if next.cmd.buttons & gameplay.BTN_FIRE_PRESS != 0u16
-        && next.life_state == game_rules.LIFE_ALIVE
+        && (next.life_state == game_rules.LIFE_ALIVE || covering(next))
         && (next.vehicle_id == 0u16 || next.passenger_armed)
         && weapon <= game_rules.WPN_RPG7
         && weapon_row_active_mag(before) == 0u16
@@ -767,7 +935,7 @@ fn audio_remote_snapshot(mut s: SessionCore, tick: u32, shots: gameplay.RemoteSh
         if let Some(dir) = shot {
             let mut muzzle = math3d.vec3.new(
                 pos.x,
-                pos.y + gameplay.stance_eye_height_m(stance),
+                pos.y + presented_eye_height_m(life, stance),
                 pos.z,
             )
             let id_vehicle: u64 = int.widen(vehicle)

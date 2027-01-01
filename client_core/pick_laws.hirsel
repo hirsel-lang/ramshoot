@@ -652,3 +652,848 @@ fn law_pickaxe_v18_bindings_preserve_other_actions_and_profile() -> Result[(), S
     }
     Ok(())
 }
+
+// A player on the shipped Knock Pass seed. Only the starting feet and
+// look direction are staged. Each subsequent click uses the same input,
+// prediction, server, terrain delivery and presentation path as practice.
+type VillagePlayer {
+    addr: Addr,
+    session: Box[SessionCore],
+    keys: ControlState,
+    prior: ControlCommand,
+    pending: ControlCommand,
+    revisions: List[u32],
+    packet: Bytes,
+    // Optional transit time in ticks on each leg, using the actual encoded datagrams.
+    one_way: u64,
+    outbound: List[Bytes],
+    inbound: List[Bytes],
+    fallen: u64,
+    wood: u64,
+    snow: u64,
+    boughs: u64,
+    stone: u64,
+}
+
+fn village_join(
+    mut host: server.MatchCore,
+    id: u16,
+    team: u8,
+    name: String,
+    now: u64,
+) -> Result[VillagePlayer, String] {
+    let addr = net.localhost(41878u16 + id)
+    let reply = server.match_core_admit_local(
+        mut host,
+        addr,
+        2001u64 + int.widen(id),
+        team,
+        game_rules.CLASS_ASSAULT,
+        name,
+        now,
+    )
+    require(reply.accepted && reply.client_id == id, "village admission refused")?
+    let s = new_session_core(admission_from_connect_response(reply), now)?
+    let revisions = published_revisions_core(s)
+    let mut keys = new_controls()
+    keys.captured = true
+    Ok(VillagePlayer(
+        addr,
+        session: take s,
+        keys: take keys,
+        prior: neutral_control_command(),
+        pending: neutral_control_command(),
+        revisions: take revisions,
+        packet: list.with_capacity(gameplay.SERVER_MAX_DATAGRAM_BYTES),
+        one_way: 0u64,
+        outbound: list.new(),
+        inbound: list.new(),
+        fallen: 0u64,
+        wood: 0u64,
+        snow: 0u64,
+        boughs: 0u64,
+        stone: 0u64,
+    ))
+}
+
+fn village_send(
+    mut host: server.MatchCore,
+    mut player: VillagePlayer,
+    now: u64,
+    dt: u64,
+    click: bool,
+) -> Result[(), String] {
+    if click {
+        capture_button(mut player.keys, BIND_MOUSE, true, true, Some(now - dt / 2u64))
+        capture_button(mut player.keys, BIND_MOUSE, false, true, None)
+    }
+    let hand = control_command(player.keys, true)
+    if take_control_command(mut player.keys, mut player.prior, hand) {
+        merge_control_command(mut player.pending, hand)?
+    }
+    session_core_set_wave_controls(
+        mut player.session,
+        take_wave_controls(mut player.pending),
+        NoInteract,
+    )
+    let (cmd, press) = tick_command(mut player.pending, player.session.hud.vm, now - dt, now, now)
+    let (
+        _,
+        sent,
+    ) = session_core_build_local_input(mut player.session, now, cmd, press, mut player.packet)?
+    if click {
+        require(
+            sent.buttons & gameplay.BTN_FIRE_PRESS != 0u16
+                && sent.weapon_slot == game_rules.SLOT_PICKAXE
+                && player.session.hud.vm.pick.equipped,
+            "a village strike did not leave the client as pickaxe input",
+        )?
+    }
+    if player.one_way == 0u64 {
+        let _ = server.match_core_ingest_plain(mut host, player.addr, player.packet, now)
+    } else {
+        list.push(mut player.outbound, clone(player.packet))
+        let n = list.len(player.outbound)
+        if n > player.one_way {
+            let _ = server.match_core_ingest_plain(
+                mut host,
+                player.addr,
+                player.outbound[n - 1u64 - player.one_way],
+                now,
+            )
+        }
+    }
+    Ok(())
+}
+
+fn village_receive(
+    mut player: VillagePlayer,
+    out: server.CoreTickOutput,
+    now: u64,
+) -> Result[(), String] {
+    if player.one_way == 0u64 {
+        for packet in out.packets {
+            if packet.to == player.addr {
+                let _ = session_core_ingest_local_datagram(mut player.session, packet.data, now)?
+            }
+        }
+    } else {
+        list.push(mut player.inbound, terrain_packet(out, player.addr)?)
+        let n = list.len(player.inbound)
+        if n > player.one_way {
+            let _ = session_core_ingest_local_datagram(
+                mut player.session,
+                player.inbound[n - 1u64 - player.one_way],
+                now,
+            )?
+        }
+    }
+    session_core_render(mut player.session, now)
+    if player.session.replica.detached.count > 0u64 {
+        let frame = publish_client_view_core(
+            mut player.session,
+            new_view_camera(),
+            mut player.revisions,
+            now,
+        )
+        let Some(cells) = frame.detached else {
+            return Error("the terrain publication dropped a witnessed collapse")
+        }
+        require(
+            player.session.replica.detached.count == 0u64 && list.len(frame.terrain) > 0u64,
+            "silhouettes must move with the corresponding changed chunks exactly once",
+        )?
+        for i in 0u64 .. cells.count {
+            let c = cells.cells[i]
+            require(
+                !voxel.world_is_solid(
+                    player.session.replica.map.world,
+                    int.widen(c.x),
+                    int.widen(c.y),
+                    int.widen(c.z),
+                ),
+                "the publication detached a cell that was still solid",
+            )?
+            if c.material == conquest_map.MAT_WOOD {
+                player.wood += 1u64
+            } else if c.material == conquest_map.MAT_PINE_BOUGH {
+                player.boughs += 1u64
+            } else if c.material == conquest_map.MAT_SNOW {
+                player.snow += 1u64
+            } else if c.material == conquest_map.MAT_SHALE {
+                player.stone += 1u64
+            }
+        }
+        player.fallen += cells.count
+    }
+    Ok(())
+}
+
+fn village_agrees(host: server.MatchCore, player: VillagePlayer) -> Result[(), String] {
+    let s = view player.session
+    let n = list.len(host.srv.carve_journal)
+    require(
+        s.replica.applied_carves == n
+            && s.stats.carves_applied == n
+            && int.widen(s.predictor.terrain.revision) == n
+            && s.stats.bound_refusals == 0u64
+            && s.stats.decode_failures == 0u64
+            && s.stats.max_wire_bytes <= gameplay.SERVER_MAX_DATAGRAM_BYTES
+            && same_voxel_occupancy(host.srv.map.world, s.replica.map.world),
+        "a miner or new arrival has a different solid world or journal position",
+    )?
+    for z in 43i32 ..= 65i32 {
+        for x in 38i32 ..= 64i32 {
+            for y in 7i32 .. 42i32 {
+                if voxel.world_material(host.srv.map.world, x, y, z)
+                    != voxel.world_material(s.replica.map.world, x, y, z) {
+                    return Error("the village materials disagree at \(x),\(y),\(z)")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn village_cut(out: Stdout, hz: u32, pine: bool, lag: bool) -> Result[(), String] waits {
+    let mut cfg = e2e_cfg(73000120u64)
+    cfg.spec = game_rules.knock_pass_spec(0x52414d53484f4f54u64)
+    cfg.tick_hz = hz
+    let mut host = server.match_core_open(cfg, 0u64)
+    let mut a = village_join(mut host, 0u16, game_rules.TEAM_A_U8, "Ash", 0u64)?
+    let mut b = village_join(mut host, 1u16, game_rules.TEAM_B_U8, "Elm", 0u64)?
+    if lag {
+        b.one_way = int.widen(hz / 20u32)
+    }
+    if pine {
+        e2e_place(mut host.srv, 0u64, 26.25f32, 4.0f32, 26.50f32)
+        e2e_place(mut host.srv, 1u64, 23.25f32, 4.0f32, 26.50f32)
+        input_key(mut b.keys, 29u32, true)
+    } else {
+        e2e_place(mut host.srv, 0u64, 30.75f32, 4.0f32, 28.50f32)
+        e2e_place(mut host.srv, 1u64, 31.00f32, 4.0f32, 30.50f32)
+    }
+    let strikes = if pine {
+        [
+            (34491i64, -4063i64, 49i16, 10i16, 52i16),
+            (31045i64, -4063i64, 49i16, 10i16, 53i16),
+            (34065i64, -3082i64, 48i16, 10i16, 52i16),
+            (31471i64, -3082i64, 48i16, 10i16, 53i16),
+        ]
+    } else {
+        [
+            (23775i64, 1806i64, 58i16, 11i16, 60i16),
+            (21799i64, -3082i64, 59i16, 10i16, 60i16),
+            (21799i64, 6973i64, 59i16, 12i16, 60i16),
+            (30709i64, 3246i64, 59i16, 11i16, 61i16),
+        ]
+    }
+    let dt = host.srv.tick_dt_ns
+    let mut now = 0u64
+    let mut n = 0u64
+    let mut struck = 0u32
+    let mut dropped = 0u32
+    let mut arrived = 0u32
+    let mut at_hit = 0u64
+    for tick in 1u32 ..= hz * 5u32 {
+        now += dt
+        if tick == hz / 4u32 {
+            input_wheel(mut a.keys, -65536i64)
+            if !pine {
+                input_wheel(mut b.keys, -65536i64)
+            }
+        }
+        let click = tick >= hz && tick < 3u32 * hz && tick % (hz / 2u32) == 0u32
+        let other = !pine && n == 3u64
+        if click {
+            let (yaw, pitch, _, _, _) = strikes[n]
+            if other {
+                b.keys.look.yaw = yaw
+                b.keys.look.pitch = pitch
+            } else {
+                a.keys.look.yaw = yaw
+                a.keys.look.pitch = pitch
+            }
+            n += 1u64
+        }
+        village_send(mut host, mut a, now, dt, click && !other)?
+        village_send(mut host, mut b, now, dt, click && other)?
+        let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+        let step = server.match_core_step_tick(mut host, now)
+        require(step.report.bound_zero_ok, "the village collapse allocated on a match tick")?
+        village_receive(mut a, step, now)?
+        village_receive(mut b, step, now)?
+        if tick >= hz && tick < 3u32 * hz && tick % (hz / 2u32) == hz / 2u32 - 1u32 {
+            let (_, _, x, y, z) = strikes[n - 1u64]
+            if list.len(host.srv.carve_journal) < n {
+                let p = host.srv.peer_chars[0].position
+                return Error(
+                    "missing strike \(n) at \(x),\(y),\(z) from \(p.x),\(p.y),\(p.z) in \(hz) Hz",
+                )
+            }
+            let hit = host.srv.carve_journal[n - 1u64]
+            require(
+                hit.x == x
+                    && hit.y == y
+                    && hit.z
+                        == z, "strike \(n) landed at \(hit.x),\(hit.y),\(hit.z) instead of \(x),\(y),\(z)",
+            )?
+            if n < 4u64 {
+                require(
+                    host.srv.destruction.total_collapsed_voxels == 0u64
+                        && a.fallen == 0u64
+                        && b.fallen == 0u64,
+                    "the last face was still attached when the structure fell",
+                )?
+            }
+        }
+        if host.srv.destruction.total_collapsed_voxels > 0u64 && dropped == 0u32 {
+            dropped = tick
+        }
+        if b.fallen == 542u64 && arrived == 0u32 {
+            arrived = tick
+        }
+        if host.srv.rules.combatants.hp[1] < 100i32 && struck == 0u32 {
+            struck = tick
+            at_hit = b.fallen
+            // At this spawn the lowest bough is directly overhead at y=12
+            // half-metre cells. Its underside must cross the top of the
+            // crouched player's capsule during this very step at either rate.
+            let start = dropped + hz / 10u32
+            let stance = host.srv.rules.combatants.stance[1]
+            require(
+                pine && dropped > 0u32 && tick >= start && stance == game_rules.STANCE_CROUCH,
+                "unexpected hit before the bough started falling",
+            )?
+            let cap = vehicles.soldier_capsule_m(host.srv.peer_chars[1].position, stance)
+            let reach = float.max_f32(cap.a.y, cap.b.y) + cap.radius
+            let t = float.from_int(tick - start) * host.srv.rules.dt
+            require(
+                float.gt(6.0f32 - conquest_map.fall_distance(t), reach)
+                    && float.le(6.0f32 - conquest_map.fall_distance(t + host.srv.rules.dt), reach),
+                "the bough hit before or after it crossed the crouched helmet",
+            )?
+        }
+    }
+    let nrows = list.len(host.srv.carve_journal)
+    let hp = host.srv.rules.combatants.hp[1]
+    let _ = stdout.write(
+        out, "Hz \(hz) rows \(nrows) wood \(a.wood) boughs \(a.boughs) snow \(a.snow) shale \(a.stone) drop \(dropped) contact \(struck) HP \(hp)\n",
+    )
+    require(
+        host.srv.destruction.total_carved_voxels == 4u64
+            && host.srv.rules.total_shots_fired == 0u64
+            && dropped > 0u32,
+        "four clicks should make four direct edits, then a collapse",
+    )?
+    for player in [0u64, 1u64] {
+        let p = if player == 0u64 {
+            (a.fallen, a.wood, a.boughs, a.snow, a.stone)
+        } else {
+            (b.fallen, b.wood, b.boughs, b.snow, b.stone)
+        }
+        let expected = if pine {
+            (542u64, 60u64, 392u64, 90u64, 0u64)
+        } else {
+            (1u64, 0u64, 0u64, 0u64, 1u64)
+        }
+        require(
+            p == expected && a.fallen == host.srv.destruction.total_collapsed_voxels,
+            "one player missed, duplicated or recoloured a falling piece",
+        )?
+    }
+    if pine {
+        let _ = stdout.write(
+            out, "transit \(b.one_way) ticks each way, complete \(arrived), cells at contact \(at_hit)\n",
+        )
+        require(
+            arrived > 0u32
+                && arrived < struck
+                && at_hit
+                    == 542u64, "the strike outran the visible fall, \(at_hit)/542 cells at impact, complete tick \(arrived), impact \(struck)",
+        )?
+        require(
+            voxel.world_material(host.srv.map.world, 49i32, 9i32, 52i32) == conquest_map.MAT_WOOD
+                && voxel.world_material(host.srv.map.world, 50i32, 38i32, 60i32)
+                    == conquest_map.MAT_SNOW
+                && !voxel.world_is_solid(host.srv.map.world, 50i32, 12i32, 52i32),
+            "lost the stump, lost the other tree, or left the old crown floating",
+        )?
+        require(
+            struck > dropped
+                && hp == 90i32
+                && int.widen(b.session.hud.vm.health) == hp
+                && host.srv.rules.combatants.last_hit_weapon[1] == game_rules.DAMAGE_COLLAPSE
+                && host.srv.rules.combatants.last_attacker[1] == 0u16,
+            "a crouching player under the pine did not see the attributed wound",
+        )?
+    } else {
+        require(
+            !voxel.world_is_solid(host.srv.map.world, 59i32, 11i32, 60i32) && struck == 0u32,
+            "the isolated shale hovered or struck its miner at a distance",
+        )?
+    }
+    village_agrees(host, a)?
+    village_agrees(host, b)?
+    let mut late = village_join(mut host, 2u16, game_rules.TEAM_A_U8, "Rowan", now)?
+    for _ in 0u32 .. hz {
+        now += dt
+        village_send(mut host, mut a, now, dt, false)?
+        village_send(mut host, mut b, now, dt, false)?
+        village_send(mut host, mut late, now, dt, false)?
+        let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+        let step = server.match_core_step_tick(mut host, now)
+        require(step.report.bound_zero_ok, "late arrival exceeded tick allocation")?
+        village_receive(mut a, step, now)?
+        village_receive(mut b, step, now)?
+        village_receive(mut late, step, now)?
+    }
+    village_agrees(host, late)?
+    require(
+        late.fallen == 0u64 && server.server_max_pending_ch1(host.srv) == 0u64,
+        "a late join repeated or stalled the village collapse",
+    )
+}
+
+@test
+fn law_village_pick_fells_the_real_north_pine(out: Stdout) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        village_cut(out, hz, true, false)?
+    }
+    Ok(())
+}
+
+@test
+fn law_village_pick_releases_the_single_shale_cube(out: Stdout) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        village_cut(out, hz, false, false)?
+    }
+    Ok(())
+}
+
+@test
+fn law_village_pick_100ms_link_delivers_the_fall_before_contact(
+    out: Stdout,
+) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        village_cut(out, hz, true, true)?
+    }
+    Ok(())
+}
+
+// Both loading bays connect the gallery to the bell. An opposing rifle
+// downs the third player after the pick has opened the walk.
+// Nobody is moved, healed or wounded by the test after the initial spawn.
+fn loading_bay_rescue(out: Stdout, hz: u32, north: bool) -> Result[(), String] waits {
+    let mut cfg = e2e_cfg(73000121u64)
+    cfg.spec = game_rules.knock_pass_spec(0x52414d53484f4f54u64)
+    cfg.tick_hz = hz
+    let mut host = server.match_core_open(cfg, 0u64)
+    let side = if north {
+        game_rules.TEAM_A_U8
+    } else {
+        game_rules.TEAM_B_U8
+    }
+    let other = if north {
+        game_rules.TEAM_B_U8
+    } else {
+        game_rules.TEAM_A_U8
+    }
+    let mut miner = village_join(mut host, 0u16, side, "Ash", 0u64)?
+    let mut rival = village_join(mut host, 1u16, other, "Elm", 0u64)?
+    let mut mate = village_join(mut host, 2u16, side, "Rowan", 0u64)?
+    let z = if north {
+        61.50f32
+    } else {
+        66.50f32
+    }
+    let row = if north {
+        122i32
+    } else {
+        133i32
+    }
+    e2e_place(mut host.srv, 0u64, 72.25f32, 4.0f32, z)
+    e2e_place(
+        mut host.srv,
+        1u64,
+        73.90f32,
+        4.0f32,
+        if north {
+            64.50f32
+        } else {
+            63.50f32
+        },
+    )
+    e2e_place(mut host.srv, 2u64, 73.90f32, 4.0f32, z)
+    rival.keys.look.yaw = if north {
+        49152i64
+    } else {
+        16384i64
+    }
+    rival.keys.look.pitch = -3700i64
+    miner.keys.look.yaw = if north {
+        34065i64
+    } else {
+        31471i64
+    }
+    miner.keys.look.pitch = 2063i64
+    let bindings = default_bindings()
+    let drag: u32 = int.widen(action_primary_binding(bindings, ACT_CONTEXT))
+    let forward: u32 = int.widen(action_primary_binding(bindings, ACT_FORWARD))
+    let fire = action_primary_binding(bindings, ACT_FIRE)
+    let dt = host.srv.tick_dt_ns
+    let mut down = 0u32
+    let mut crossing = 0u32
+    let mut delivered = 0u32
+    let mut confirmed = false
+    let mut stopped = false
+    for tick in 1u32 ..= hz * 13u32 {
+        let now = int.widen(tick) * dt
+        if tick == hz / 4u32 {
+            input_wheel(mut miner.keys, -65536i64)
+        }
+        let second = hz + hz / 2u32
+        if tick == second {
+            require(
+                !voxel.world_is_solid(host.srv.map.world, 140i32, 11i32, row)
+                    && voxel.world_is_solid(host.srv.map.world, 140i32, 9i32, row)
+                    && list.len(host.srv.carve_journal) == 1u64,
+                "the first swing must open the eye line and leave waist cover",
+            )?
+            miner.keys.look.pitch = -7882i64
+        }
+        if tick == hz * 2u32 {
+            require(
+                list.len(host.srv.carve_journal) == 2u64
+                    && !voxel.world_is_solid(host.srv.map.world, 140i32, 9i32, row)
+                    && !voxel.world_is_solid(mate.session.replica.map.world, 140i32, 9i32, row)
+                    && host.srv.rules.combatants.hp[2] == game_rules.MAX_HP,
+                "the second swing must open the walk for the whole crew",
+            )?
+            miner.keys.look.yaw = 32768i64
+            miner.keys.look.pitch = 0i64
+        }
+        if tick == hz * 2u32 + hz / 5u32 {
+            capture_button(mut rival.keys, fire, true, true, Some(now - dt / 2u64))
+        }
+        if down > 0u32 {
+            if tick == down + 1u32 {
+                capture_button(mut rival.keys, fire, false, true, None)
+            } else if tick == down + hz / 5u32 {
+                capture_key(mut miner.keys, drag, true, true)
+            } else if tick == down + hz / 3u32 {
+                capture_key(mut miner.keys, forward, true, true)
+            }
+            if !stopped && float.lt(host.srv.peer_chars[0].position.x, 66.6f32) {
+                capture_key(mut miner.keys, forward, false, true)
+                stopped = true
+            }
+        }
+        village_send(mut host, mut miner, now, dt, tick == hz || tick == second)?
+        village_send(mut host, mut rival, now, dt, false)?
+        village_send(mut host, mut mate, now, dt, false)?
+        let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+        let step = server.match_core_step_tick(mut host, now)
+        require(step.report.bound_zero_ok, "the loading bay rescue allocated on the host")?
+        village_receive(mut miner, step, now)?
+        village_receive(mut rival, step, now)?
+        village_receive(mut mate, step, now)?
+        let life = host.srv.rules.combatants.life_state[2]
+        let a = host.srv.peer_chars[0].position
+        let b = host.srv.peer_chars[2].position
+        let paired = host.srv.wave[0].rescue.partner[0] == 2u8
+        if down == 0u32 && life == game_rules.LIFE_DOWNED {
+            require(
+                host.srv.rules.combatants.last_attacker[2] == 1u16,
+                "a casualty was lost without a shot from the gallery",
+            )?
+            down = tick
+        }
+        if paired
+            && covering(mate.session.predictor.current)
+            && miner.session.predictor.current.wave.flags & game_rules.WAVE_DRAG != 0u16 {
+            confirmed = true
+        }
+        if paired && crossing == 0u32 && float.lt(a.x, 69.5f32) {
+            crossing = tick
+        }
+        if paired && delivered == 0u32 && float.lt(b.x, 68.0f32) {
+            delivered = tick
+        }
+        if down != 0u32 && life == game_rules.LIFE_ALIVE {
+            let _ = stdout.write(
+                out, "north \(north) Hz \(hz) down \(down) through \(crossing) delivered \(delivered) bell \(tick) x \(a.x) mate \(b.x)\n",
+            )
+            let owner = host.srv.rules.conquest.points[game_rules.LAST_CALL_FLAG].owner
+            require(
+                confirmed
+                    && !paired
+                    && crossing > down
+                    && delivered > crossing
+                    && delivered < tick
+                    && host.srv.rules.combatants.revives[0] == 1u32
+                    && host.srv.rules.combatants.hp[2] == game_rules.REVIVE_HP
+                    && host.srv.destruction.total_carved_voxels == 2u64
+                    && (
+                        (north && owner == game_rules.TeamA)
+                            || (!north && owner == game_rules.TeamB)
+                    ),
+                "the crew did not make the two-cut pull and ring together",
+            )?
+            village_agrees(host, miner)?
+            village_agrees(host, rival)?
+            return village_agrees(host, mate)
+        }
+    }
+    let a = host.srv.peer_chars[0].position
+    let b = host.srv.peer_chars[2].position
+    let c = host.srv.peer_chars[1].position
+    Error(
+        "north \(north) Hz \(hz) down \(down) through \(crossing) delivered \(delivered) miner \(a.x),\(a.z) mate \(b.x),\(b.z) HP \(host.srv.rules.combatants.hp[2]) gun \(c.x),\(c.z)",
+    )
+}
+
+@test
+fn law_village_pick_opens_both_live_loading_bay_rescues(out: Stdout) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        for north in [false, true] {
+            loading_bay_rescue(out, hz, north)?
+        }
+    }
+    Ok(())
+}
+
+// These are the four actual work lights, including the ones over the rail
+// and mine approaches. No test terrain or combat events are injected.
+fn station_cut(
+    out: Stdout,
+    hz: u32,
+    north: bool,
+    west: bool,
+    dodge: bool,
+    on_edge: bool,
+) -> Result[(), String] waits {
+    let mut cfg = e2e_cfg(73000122u64)
+    cfg.spec = game_rules.knock_pass_spec(0x52414d53484f4f54u64)
+    cfg.tick_hz = hz
+    let mut host = server.match_core_open(cfg, 0u64)
+    let mut cutter = village_join(mut host, 0u16, game_rules.TEAM_A_U8, "Ash", 0u64)?
+    let mut runner = village_join(mut host, 1u16, game_rules.TEAM_B_U8, "Elm", 0u64)?
+    runner.one_way = int.widen(hz / 20u32)
+    let base = if west {
+        122i32
+    } else {
+        132i32
+    }
+    let post = if north {
+        111i32
+    } else {
+        144i32
+    }
+    let x = if west {
+        119i32
+    } else {
+        136i32
+    }
+    let z = if north {
+        114i32
+    } else {
+        141i32
+    }
+    let lamp = conquest_map.voxel_to_meters(x, 8i32, z)
+    // The cutter stands on the projecting arm's edge or 45 cm clear.
+    let gap = if on_edge {
+        0.0f32
+    } else {
+        0.45f32
+    }
+    let arm_x = float.from_int(base + 1i32) * 0.5f32
+    e2e_place(
+        mut host.srv,
+        0u64,
+        arm_x,
+        4.0f32,
+        if north {
+            57.5f32 + gap
+        } else {
+            70.5f32 - gap
+        },
+    )
+    e2e_place(mut host.srv, 1u64, lamp.x + 0.25f32, lamp.y, lamp.z + 0.25f32)
+    runner.keys.look.yaw = if north {
+        16384i64
+    } else {
+        49152i64
+    }
+    let binding: u32 = int.widen(action_primary_binding(default_bindings(), ACT_FORWARD))
+    let dt = host.srv.tick_dt_ns
+    let mut release = 0u32
+    let mut seen = 0u32
+    let mut struck = 0u32
+    let mut clipped = 0u32
+    for tick in 1u32 ..= hz * 4u32 {
+        let now = int.widen(tick) * dt
+        if tick == hz / 4u32 {
+            input_wheel(mut cutter.keys, -65536i64)
+        }
+        let first = tick == hz
+        let last = tick == hz * 5u32 / 2u32
+        if first || last {
+            let turn = if on_edge {
+                1480i64
+            } else {
+                1180i64
+            }
+            let facing = if north {
+                49152i64
+            } else {
+                16384i64
+            }
+            cutter.keys.look.yaw = if first == north {
+                facing - turn
+            } else {
+                facing + turn
+            }
+            cutter.keys.look.pitch = if on_edge {
+                -1753i64
+            } else {
+                -1405i64
+            }
+        }
+        if last {
+            require(
+                list.len(host.srv.carve_journal) == 1u64
+                    && !voxel.world_is_solid(host.srv.map.world, base, 10i32, post)
+                    && voxel.world_is_solid(host.srv.map.world, base + 1i32, 10i32, post)
+                    && voxel.world_material(host.srv.map.world, x, 17i32, z)
+                        == conquest_map.MAT_LAMP_WARM
+                    && cutter.fallen == 0u64
+                    && runner.fallen == 0u64,
+                "the first pick must leave a visible support and the lamp in place",
+            )?
+        }
+        if dodge && seen > 0u32 && tick == seen + hz / 6u32 {
+            input_key(mut runner.keys, binding, true)
+        }
+        village_send(mut host, mut cutter, now, dt, first || last)?
+        village_send(mut host, mut runner, now, dt, false)?
+        let _ = server.match_core_step_fow(mut host, now / 1000000u64)
+        let step = server.match_core_step_tick(mut host, now)
+        require(step.report.bound_zero_ok, "the station drop allocated on a match tick")?
+        village_receive(mut cutter, step, now)?
+        village_receive(mut runner, step, now)?
+        if host.srv.destruction.total_collapsed_voxels > 0u64 && release == 0u32 {
+            release = tick
+        }
+        if runner.fallen > 0u64 && seen == 0u32 {
+            seen = tick
+        }
+        if host.srv.rules.combatants.hp[0] < 100i32 && clipped == 0u32 {
+            clipped = tick
+            // Rigid fragments can shove the cutter. Check the actual rounded
+            // helmet against the lower edge of the arm at the instant of impact.
+            let p = host.srv.peer_chars[0].position
+            let r = physics.character.CHAR_RADIUS
+            let dx = float.max_f32(0.0f32, float.abs(p.x - arm_x) - 0.5f32)
+            let dz = float.max_f32(0.0f32, float.abs(p.z - (lamp.z + 0.25f32)) - 0.25f32)
+            let head = r * r - dx * dx - dz * dz
+            let start = release + hz / 10u32
+            require(tick >= start && float.ge(head, 0.0f32), "the cutter was clear of the arm")?
+            let reach = p.y + physics.character.CHAR_STAND_HEIGHT - r + float.sqrt(head)
+            let t = float.from_int(tick - start) * host.srv.rules.dt
+            require(
+                float.gt(7.5f32 - conquest_map.fall_distance(t), reach)
+                    && float.le(7.5f32 - conquest_map.fall_distance(t + host.srv.rules.dt), reach),
+                "the cutter was struck before or after helmet contact",
+            )?
+        }
+        if host.srv.rules.combatants.hp[1] < 100i32 && struck == 0u32 {
+            struck = tick
+        }
+    }
+    let fallen = host.srv.destruction.total_collapsed_voxels
+    let c = view host.srv.rules.combatants
+    let _ = stdout.write(
+        out, "station \(x),\(z) Hz \(hz) dodge \(dodge) release \(release) seen \(seen) strike \(struck) HP \(c.hp[1]) cells \(fallen) delivered \(cutter.fallen),\(runner.fallen) cutter tick \(clipped) HP \(c.hp[0]) shots \(host.srv.rules.total_shots_fired) lamp \(voxel.world_is_solid(host.srv.map.world, x, 17i32, z)) mirror \(voxel.world_is_solid(host.srv.map.world, x, 17i32, 255i32 - z)) across \(voxel.world_is_solid(host.srv.map.world, 255i32 - x, 17i32, z))\n",
+    )
+    require(
+        release > 0u32
+            && seen > release
+            && fallen == 51u64
+            && cutter.fallen == fallen
+            && runner.fallen == fallen
+            && host.srv.rules.total_shots_fired == 0u64
+            && !voxel.world_is_solid(host.srv.map.world, x, 17i32, z)
+            && voxel.world_is_solid(host.srv.map.world, x, 17i32, 255i32 - z)
+            && voxel.world_is_solid(host.srv.map.world, 255i32 - x, 17i32, z),
+        "two picks must release only the light over this lane",
+    )?
+    if on_edge {
+        require(
+            clipped > seen
+                && clipped < struck
+                && c.hp[0] == 24i32
+                && c.last_hit_weapon[0] == game_rules.DAMAGE_COLLAPSE,
+            "the projecting arm missed the cutter or struck more than once",
+        )?
+    } else {
+        require(clipped == 0u32 && c.hp[0] == 100i32, "the lamp struck outside its footprint")?
+    }
+    if dodge {
+        require(
+            struck == 0u32
+                && c.hp[1] == 100i32
+                && c.kills[0] == 0u32
+                && float.gt(float.abs(c.pz[1] - lamp.z - 0.25f32), 1.0f32),
+            "there was no time to escape after seeing the light come loose",
+        )?
+    } else {
+        require(
+            struck > seen + hz / 2u32
+                && struck < seen + hz
+                && c.life_state[1] == game_rules.LIFE_DEAD
+                && c.kills[0] == 1u32
+                && c.deaths[1] == 1u32
+                && runner.session.hud.vm.life_state == game_rules.LIFE_DEAD,
+            "a stationary player was not killed by the falling light on contact",
+        )?
+        let feed = cutter.session.hud.vm.killfeed[0]
+        require(
+            cutter.session.hud.vm.killfeed_count == 1u8
+                && feed.valid
+                && feed.kind == gameplay.CH0_EV_KILL
+                && feed.actor_id == 0u16
+                && feed.target_id == 1u16
+                && feed.weapon_id == game_rules.DAMAGE_COLLAPSE,
+            "the cutter did not receive exactly one attributed collapse in the live feed",
+        )?
+    }
+    village_agrees(host, cutter)?
+    village_agrees(host, runner)
+}
+
+@test
+fn law_village_pick_timed_station_kill_and_escape(out: Stdout) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        for north in [true, false] {
+            for west in [true, false] {
+                station_cut(out, hz, north, west, west == north, false)?
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_village_pick_station_arm_strikes_the_cutter_on_every_edge(
+    out: Stdout,
+) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        for north in [true, false] {
+            for west in [true, false] {
+                station_cut(out, hz, north, west, false, true)?
+            }
+        }
+    }
+    Ok(())
+}

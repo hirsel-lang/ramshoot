@@ -1,0 +1,446 @@
+fn terrain_peer(
+    mut host: server.MatchCore,
+    addr: Addr,
+    nonce: u64,
+    now: u64,
+) -> Result[Box[SessionCore], String] {
+    let reply = server.match_core_admit_local(
+        mut host,
+        addr,
+        nonce,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ENGINEER,
+        "Bridge",
+        now,
+    )
+    require(reply.accepted, "terrain observer was refused")?
+    new_session_core(admission_from_connect_response(reply), now)
+}
+
+fn terrain_packet(out: server.CoreTickOutput, addr: Addr) -> Result[Bytes, String] {
+    for packet in out.packets {
+        if packet.to == addr && packet.data[0] == netcode.types.PKT_SNAPSHOT {
+            return Ok(clone(packet.data))
+        }
+    }
+    Error("missing snapshot in terrain delivery exercise")
+}
+
+fn terrain_stamp(
+    mut host: server.MatchCore,
+    mut arbiter: server.PlacementArbiter,
+    material: u8,
+) -> Result[conquest_map.Stamp, String] {
+    let mut stamp = conquest_map.empty_stamp(conquest_map.Build)
+    stamp.count = conquest_map.STAMP_LIMIT
+    for z in 16i32 .. 240i32 {
+        for i in 0u64 .. stamp.count {
+            stamp.cells[
+                i
+            ] = conquest_map.StampCell(
+                x: 236i32 + int.narrow(i),
+                y: conquest_map.GROUND_TOP_Y,
+                z,
+                material,
+            )
+        }
+        let accepted = server.arbitrate_placement(mut host.srv, mut arbiter, Some(stamp), None)
+        if accepted.build == server.Accepted {
+            return Ok(stamp)
+        }
+    }
+    Error("could not place a full stamp through the server arbiter")
+}
+
+fn check_terrain_delivery(host: server.MatchCore, s: SessionCore) -> Result[(), String] {
+    let count = list.len(host.srv.carve_journal)
+    require(
+        s.replica.applied_carves == count
+            && s.stats.carves_applied == count
+            && int.widen(s.predictor.terrain.revision) == count
+            && same_voxel_occupancy(host.srv.map.world, s.replica.map.world),
+        "replica missed, duplicated or misapplied terrain",
+    )?
+    require(
+        s.stats.bound_refusals == 0u64
+            && s.stats.decode_failures == 0u64
+            && s.stats.max_wire_bytes <= gameplay.SERVER_MAX_DATAGRAM_BYTES,
+        "terrain replication exceeded the datagram or allocation budget",
+    )
+}
+
+fn check_terrain_peer(
+    host: server.MatchCore,
+    s: SessionCore,
+    stamps: Inline[conquest_map.Stamp, 2],
+) -> Result[(), String] {
+    check_terrain_delivery(host, s)?
+    for stamp in stamps {
+        for i in 0u64 .. stamp.count {
+            let c = stamp.cells[i]
+            require(
+                voxel.world_material(s.replica.map.world, c.x, c.y, c.z) == c.material,
+                "received a different material from the one placed",
+            )?
+        }
+    }
+    Ok(())
+}
+
+// Hold complete input datagrams on the return path while snapshots keep arriving.
+// The fast observer must drain independently. Each late join uses the same server slot.
+fn exercise_terrain_delivery(hz: u32) -> Result[(), String] {
+    let mut cfg = e2e_cfg(73000091u64)
+    cfg.tick_hz = hz
+    let mut host = server.match_core_open(cfg, 0u64)
+    let dt = host.srv.tick_dt_ns
+    let mut now = 0u64
+    let a = net.localhost(41871u16)
+    let b = net.localhost(41872u16)
+    let mut fast = terrain_peer(mut host, a, 1u64, now)?
+    let mut arbiter = server.new_placement_arbiter()
+    for _ in 0u32 .. hz {
+        now += dt
+        e2e_send(mut host, mut fast, a, now, true)?
+        let out = server.match_core_step_tick(mut host, now)
+        let _ = session_core_ingest_local_datagram(mut fast, terrain_packet(out, a)?, now)?
+        if host.srv.destruction.support_converged {
+            break
+        }
+    }
+    let first = terrain_stamp(mut host, mut arbiter, conquest_map.MAT_WOOD)?
+    for _ in 0u32 .. 2u32 * hz {
+        now += dt
+        e2e_send(mut host, mut fast, a, now, true)?
+        let out = server.match_core_step_tick(mut host, now)
+        let _ = session_core_ingest_local_datagram(mut fast, terrain_packet(out, a)?, now)?
+    }
+    let second = terrain_stamp(mut host, mut arbiter, conquest_map.MAT_SANDBAG)?
+    let stamps = [first, second]
+    let total = list.len(host.srv.carve_journal)
+    require(total == 24u64, "need exactly three full terrain batches")?
+    let mut old_input: Bytes = list.new()
+    let mut slot: Option[u16] = None
+    for delay in [31u64, 32u64, 40u64] {
+        let mut slow = terrain_peer(mut host, b, delay, now)?
+        if let Some(id) = slot {
+            require(slow.client_id == id, "the returning observer did not reuse the slot")?
+        }
+        slot = Some(slow.client_id)
+        let mut inputs: List[Bytes] = list.new()
+        let mut duplicate: Bytes = list.new()
+        for tick in 0u64 .. 4u64 * (delay + 1u64) {
+            now += dt
+            e2e_send(mut host, mut fast, a, now, true)?
+            let mut input: Bytes = list.new()
+            let _ = session_core_build_local_input(mut slow, now, e2e_idle_cmd(), None, mut input)?
+            require(
+                list.len(input) + netcode.types.AEAD_TAG_BYTES
+                    <= gameplay.SERVER_MAX_DATAGRAM_BYTES,
+                "terrain acknowledgement exceeded the sealed datagram budget",
+            )?
+            list.push(mut inputs, take input)
+            if tick == 1u64 && list.len(old_input) > 0u64 {
+                // A valid first-batch acknowledgement from the prior occupant.
+                let _ = server.match_core_ingest_plain(mut host, b, old_input, now)
+            }
+            if tick >= delay {
+                let sent = tick - delay
+                // The longest link drops its first valid receipt and reorders a pair.
+                if delay != 40u64 || (sent != 2u64 && sent != 6u64) {
+                    let _ = server.match_core_ingest_plain(mut host, b, inputs[sent], now)
+                }
+                if delay == 40u64 && sent == 7u64 {
+                    let _ = server.match_core_ingest_plain(mut host, b, inputs[6], now)
+                    let _ = server.match_core_ingest_plain(mut host, b, inputs[7], now)
+                }
+            }
+            let out = server.match_core_step_tick(mut host, now)
+            require(out.report.bound_zero_ok, "terrain publication allocated")?
+            let _ = session_core_ingest_local_datagram(mut fast, terrain_packet(out, a)?, now)?
+            let packet = terrain_packet(out, b)?
+            if tick == 1u64 {
+                duplicate = clone(packet)
+            }
+            if delay != 40u64 || tick != 0u64 {
+                let _ = session_core_ingest_local_datagram(mut slow, packet, now)?
+            }
+            if tick == 3u64 {
+                let _ = session_core_ingest_local_datagram(mut slow, duplicate, now)?
+                check_terrain_peer(host, fast, stamps)?
+            }
+            if tick == delay {
+                require(
+                    slow.replica.applied_carves == total
+                        && server.server_max_pending_ch1(host.srv) == total,
+                    "the forward path stalled, or an earlier session advanced the terrain cursor",
+                )?
+            }
+        }
+        if server.server_max_pending_ch1(host.srv) != 0u64 {
+            return Error(
+                "terrain stalled at \(slow.replica.applied_carves)/\(total) edits with \(delay) outstanding packets at \(hz) Hz",
+            )
+        }
+        check_terrain_peer(host, slow, stamps)?
+        old_input = clone(inputs[2])
+        wave_send_raw(mut host, mut slow, b, netcode.types.PKT_DISCONNECT, list.new(), now)
+    }
+    Ok(())
+}
+
+@test
+fn law_terrain_delivery_past_ack_window() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        exercise_terrain_delivery(hz)?
+    }
+    Ok(())
+}
+
+// A blast after movement at T removes the ground for T+1. Withhold the
+// T datagram until several further commands have predicted an intact floor.
+fn delayed_blast(hz: u32, corrected: bool) -> Result[(), String] {
+    let mut cfg = e2e_cfg(73000092u64)
+    cfg.tick_hz = hz
+    let mut host = server.match_core_open(cfg, 0u64)
+    let dt = host.srv.tick_dt_ns
+    let mut now = 0u64
+    let owner = server.match_core_admit_local(
+        mut host,
+        net.localhost(41873u16),
+        1u64,
+        game_rules.TEAM_A_U8,
+        game_rules.CLASS_ENGINEER,
+        "Charge",
+        now,
+    )
+    let other = server.match_core_admit_local(
+        mut host,
+        net.localhost(41874u16),
+        2u64,
+        game_rules.TEAM_B_U8,
+        game_rules.CLASS_ENGINEER,
+        "Other",
+        now,
+    )
+    let addr = net.localhost(41875u16)
+    let mut s = terrain_peer(mut host, addr, 3u64, now)?
+    let pid: u64 = int.widen(s.client_id)
+    let oid: u64 = int.widen(owner.client_id)
+    assert(owner.accepted && other.accepted && host.srv.rules.combatants.team[pid] == owner.team)
+    let (x, _, y, z) = e2e_line(host.srv)?
+    e2e_place(mut host.srv, pid, x, y, z)
+    for _ in 0u32 .. 10u32 {
+        now += dt
+        e2e_send(mut host, mut s, addr, now, true)?
+        let out = server.match_core_step_tick(mut host, now)
+        let _ = session_core_ingest_local_datagram(mut s, terrain_packet(out, addr)?, now)?
+    }
+    let cut = host.srv.server_tick + 1u32
+    let ground = voxel.VoxelCoord(x: 236i32, y: conquest_map.GROUND_TOP_Y - 1i32, z: 96i32)
+    assert(server.add_charge(
+        mut host.srv.charges,
+        oid,
+        owner.life_sequence,
+        server.ChargeTerrain(math3d.vec3.new(x, y, z), ground),
+    ))
+    host.srv.charges.detonate_tick[oid] = cut
+    if corrected {
+        e2e_place(mut host.srv, pid, x + 0.125f32, y, z)
+    }
+    let target = cut + hz / 6u32
+    let mut delayed: Bytes = list.new()
+    let mut observed: List[physics.character.Character] = list.new()
+    for tick in cut ..= target {
+        now += dt
+        if s.net.client_tick < target {
+            e2e_send(mut host, mut s, addr, now, true)?
+        }
+        let out = server.match_core_step_tick(mut host, now)
+        assert(out.report.bound_zero_ok && out.report.server_tick == tick)
+        if tick == cut {
+            delayed = terrain_packet(out, addr)?
+            require(
+                out.report.explosions_triggered == 1u32
+                    && !voxel.world_is_solid(host.srv.map.world, ground.x, ground.y, ground.z)
+                    && host.srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE,
+                "friendly blast did not remove the floor under a live player",
+            )?
+        }
+        list.push(mut observed, host.srv.peer_chars[pid])
+    }
+    let prior = option.unwrap(history_get(s.predictor.history, cut))
+    let error = dist3(prior.capsule.position, observed[0].position)
+    require(
+        s.net.client_tick == target
+            && float.gt(error, RECONCILE_EPSILON_M) == corrected
+            && float.gt(
+                s.predictor.current.capsule.position.y,
+                host.srv.peer_chars[pid].position.y + 0.05f32,
+            ),
+        "the old prediction must stand over a real drop with the intended correction",
+    )?
+    let resets = s.predictor.stats.hard_resets
+    let _ = session_core_ingest_local_datagram(mut s, delayed, now)?
+    let revision = s.predictor.terrain.revision
+    require(
+        revision > 0u32
+            && voxel.terrain_revision_at(s.predictor.terrain, cut) == Some(revision)
+            && !voxel.world_is_solid(s.replica.map.world, ground.x, ground.y, ground.z)
+            && s.predictor.stats.hard_resets == resets
+            && s.stats.bound_refusals == 0u64,
+        "delayed blast must apply and replay without resetting",
+    )?
+    for tick in cut + 1u32 ..= target {
+        let rec = option.unwrap(history_get(s.predictor.history, tick))
+        let actual = observed[tick - cut]
+        if rec.terrain_revision != revision
+            || float.gt(dist3(rec.capsule.position, actual.position), 0.001f32)
+            || float.gt(dist3(rec.capsule.velocity, actual.velocity), 0.001f32)
+            || gameplay.on_foot_ground(rec.capsule) != gameplay.on_foot_ground(actual) {
+            return Error(
+                "delayed blast at \(hz) Hz, corrected=\(corrected), tick \(tick) replayed revision \(rec.terrain_revision) instead of \(revision), y=\(rec.capsule.position.y), expected \(actual.position.y)",
+            )
+        }
+    }
+    require(
+        s.predictor.current.tick == target
+            && float.lt(s.predictor.current.capsule.position.y, y - 0.05f32),
+        "visible prediction stayed on the missing floor",
+    )
+}
+
+@test
+fn law_terrain_delayed_blast_matching_pose() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        delayed_blast(hz, false)?
+    }
+    Ok(())
+}
+
+@test
+fn law_terrain_delayed_blast_corrected_pose() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        delayed_blast(hz, true)?
+    }
+    Ok(())
+}
+
+// Both engineers detonate their two charges. Lose the first two snapshots,
+// reorder a pair and lose another packet while a later window is in flight.
+// The return path is delayed by more than the entire terrain window.
+@test
+fn law_terrain_delivery_four_pines_across_lost_windows() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut cfg = e2e_cfg(73000094u64)
+        cfg.spec = game_rules.knock_pass_spec(20270104u64)
+        cfg.tick_hz = hz
+        let mut host = server.match_core_open(cfg, 0u64)
+        let dt = host.srv.tick_dt_ns
+        let mut now = 0u64
+        let a = net.localhost(41884u16)
+        let b = net.localhost(41885u16)
+        let mut fast = terrain_peer(mut host, a, 11u64, now)?
+        let mut slow = terrain_peer(mut host, b, 12u64, now)?
+        for _ in 0u32 .. hz {
+            now += dt
+            e2e_send(mut host, mut fast, a, now, true)?
+            e2e_send(mut host, mut slow, b, now, true)?
+            let sent = server.match_core_step_tick(mut host, now)
+            let _ = session_core_ingest_local_datagram(mut fast, terrain_packet(sent, a)?, now)?
+            let _ = session_core_ingest_local_datagram(mut slow, terrain_packet(sent, b)?, now)?
+            if host.srv.destruction.support_converged {
+                break
+            }
+        }
+        assert(host.srv.destruction.support_converged && list.is_empty(host.srv.carve_journal))
+        for owner in [0u64, 1u64] {
+            let life = host.srv.rules.combatants.life_sequence[owner]
+            for (x, north) in [(84i32, 4i32), (232i32, 7i32)] {
+                let z = if owner == 0u64 {
+                    north
+                } else {
+                    255i32 - north
+                }
+                let pos = math3d.vec3.add(
+                    conquest_map.voxel_to_meters(x, 8i32, z),
+                    math3d.vec3.new(0.25f32, 0.0f32, 0.25f32),
+                )
+                let support = voxel.VoxelCoord(x, y: 7i32, z)
+                assert(voxel.world_is_solid(host.srv.map.world, x, 7i32, z))
+                assert(server.add_charge(
+                    mut host.srv.charges,
+                    owner,
+                    life,
+                    server.ChargeTerrain(pos, support),
+                ))
+            }
+            host.srv.charges.detonate_tick[owner] = host.srv.server_tick + 1u32
+        }
+        let mut back: List[Bytes] = list.new()
+        let mut held: Bytes = list.new()
+        let mut drained = 0u64
+        let mut advanced = 0u64
+        let delay = 21u64
+        for tick in 0u64 .. 220u64 {
+            now += dt
+            e2e_send(mut host, mut fast, a, now, true)?
+            let mut input: Bytes = list.new()
+            let _ = session_core_build_local_input(mut slow, now, e2e_idle_cmd(), None, mut input)?
+            list.push(mut back, take input)
+            if tick >= delay && tick % 9u64 != 0u64 {
+                let _ = server.match_core_ingest_plain(mut host, b, back[tick - delay], now)
+            }
+            let sent = server.match_core_step_tick(mut host, now)
+            require(sent.report.bound_zero_ok, "the host grew terrain storage in the tick")?
+            if tick == 0u64 {
+                require(
+                    sent.report.explosions_triggered == 4u32,
+                    "expected four actual detonations",
+                )?
+            }
+            let _ = session_core_ingest_local_datagram(mut fast, terrain_packet(sent, a)?, now)?
+            let p = terrain_packet(sent, b)?
+            if tick == 6u64 {
+                held = clone(p)
+            } else if tick > 1u64 && tick != 41u64 && tick != 42u64 {
+                let _ = session_core_ingest_local_datagram(mut slow, p, now)?
+                if tick == 7u64 {
+                    let _ = session_core_ingest_local_datagram(mut slow, held, now)?
+                    let _ = session_core_ingest_local_datagram(mut slow, p, now)?
+                }
+            }
+            let progress = slow.replica.applied_carves
+            if tick == 15u64 {
+                require(
+                    progress == 0u64 && fast.replica.applied_carves > 0u64,
+                    "the gap leaked edits or blocked the other observer",
+                )?
+            }
+            require(
+                progress >= advanced && progress <= advanced + gameplay.CH1_CARVES_PER_BLOCK,
+                "a gap replay rewound the journal or exceeded one terrain batch",
+            )?
+            advanced = progress
+            let count = list.len(host.srv.carve_journal)
+            session_core_render(mut fast, now)
+            session_core_render(mut slow, now)
+            if host.srv.destruction.support_converged
+                && progress == count
+                && server.server_max_pending_ch1(host.srv) == 0u64 {
+                drained = tick
+                break
+            }
+        }
+        let n = list.len(host.srv.carve_journal)
+        require(
+            n > int.widen(gameplay.TERRAIN_WINDOW) * gameplay.CH1_CARVES_PER_BLOCK
+                && host.srv.destruction.total_collapsed_voxels > 1800u64,
+            "four trees did not fill more than one terrain window",
+        )?
+        require(drained > 0u64, "terrain delivery stalled after packet loss")?
+        check_terrain_delivery(host, fast)?
+        check_terrain_delivery(host, slow)?
+    }
+    Ok(())
+}

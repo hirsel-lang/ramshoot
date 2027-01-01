@@ -1,0 +1,161 @@
+// Movement has already placed soldiers against the previous snapshot. Sweep
+// each falling body from its exact pre-solve pose to its actual post-solve pose.
+fn step_vehicles_and_rubble(mut srv: MatchServer) {
+    let before = capture_rubble_motion(srv)
+    vehicles.step_match_vehicles(mut srv.battlefield, srv.map.world, srv.rules.dt, None)
+    resolve_rubble_motion(mut srv, before)
+}
+
+fn capture_rubble_motion(srv: MatchServer) -> Inline[Option[physics.math.Transform], 64] noalloc {
+    let mut before: Inline[Option[physics.math.Transform], 64] = [None; 64]
+    if srv.battlefield.rubble.live_count == 0u32 {
+        return before
+    }
+    for i in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
+        let r = view srv.battlefield.rubble
+        if r.live[i]
+            && option.is_some(r.drop[i])
+            && !physics.body.is_sleeping(srv.battlefield.world.bodies, r.bodies[i].index) {
+            before[i] = Some(physics.body.get_transform(srv.battlefield.world.bodies, r.bodies[i]))
+        }
+    }
+    before
+}
+
+fn resolve_rubble_motion(mut srv: MatchServer, before: Inline[Option[physics.math.Transform], 64]) {
+    if srv.battlefield.rubble.live_count == 0u32 {
+        return
+    }
+    vehicles.step_rubble_lifetimes(mut srv.battlefield, srv.server_tick, srv.rules.tick_hz)
+    for i in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
+        if let Some(start) = before[i] {
+            if srv.battlefield.rubble.live[i] && srv.battlefield.rubble.sleeping_ticks[i] == 0u32 {
+                strike_with_rubble(mut srv, i, start)
+            }
+        }
+    }
+}
+
+fn strike_with_rubble(mut srv: MatchServer, i: u32, start: physics.math.Transform) {
+    let Some(saved) = srv.battlefield.rubble.drop[i] else {
+        return
+    }
+    let mut drop = saved
+    let id = srv.battlefield.rubble.bodies[i]
+    let end = physics.body.get_transform(srv.battlefield.world.bodies, id)
+    let descent = start.p.y - end.p.y
+    if float.le(descent, 0.0f32) {
+        drop.peak_y = end.p.y
+        srv.battlefield.rubble.drop[i] = Some(drop)
+        return
+    }
+    let load = falling_load(srv.battlefield.rubble.material[i])
+    if load == 0u8 {
+        return
+    }
+    let motion = physics.narrowphase.Sweep(
+        local_center: physics.math.VEC3_ZERO,
+        c0: start.p,
+        c1: end.p,
+        q0: start.q,
+        q1: end.q,
+    )
+    let kind = srv.battlefield.world.bodies.shapes[int.widen(id.index)].kind
+    let Some((pid, hit)) = first_rubble_contact(srv, kind, motion) else {
+        return
+    }
+    // A soft first touch also spends the drop. Otherwise depenetration can
+    // briefly separate the shapes and the same cube hits harder a tick later.
+    srv.battlefield.rubble.drop[i] = None
+    if !hit.hit
+        || float.le(hit.fraction, 0.0f32)
+        || (drop.blast_victims[pid >> 6u64] & (1u64 << (pid & 63u64))) != 0u64 {
+        return
+    }
+    // Both distance and vertical speed must carry the load. A long roll
+    // down a slope and a fast initial shove cannot count as a free fall.
+    let speed = descent / srv.rules.dt
+    let energy_height = speed * speed / (2.0f32 * vehicles.GRAVITY_MPS2)
+    let travel = drop.peak_y - start.p.y + hit.fraction * descent
+    let raw = falling_damage(load, float.min_f32(travel, energy_height))
+    let _ = hurt_by_collapse(mut srv, None, pid, raw, raw >= CRUSH_DAMAGE, hit.point)
+}
+
+fn first_rubble_contact(
+    srv: MatchServer,
+    kind: physics.shape.ShapeKind,
+    motion: physics.narrowphase.Sweep,
+) -> Option[(u64, physics.narrowphase.ToiOutput)] noalloc {
+    // The cube's half-diagonal bounds every rotation, including turns
+    // which put a corner outside the endpoint boxes.
+    let span = physics.math.aabb_inflate(
+        math3d.Aabb(
+            min: physics.math.v3_min(motion.c0, motion.c1),
+            max: physics.math.v3_max(motion.c0, motion.c1),
+        ),
+        0.5f32 * vehicles.RUBBLE_CUBE_M * float.sqrt(3.0f32),
+    )
+    let delta = physics.math.v3_sub(motion.c1, motion.c0)
+    let nearby = physics.math.aabb_inflate(span, physics.character.CHAR_STAND_HEIGHT)
+    let mut first: Option[(u64, physics.narrowphase.ToiOutput)] = None
+    let mut closest = 2.0f32
+    for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
+        let c = view srv.rules.combatants
+        let life = c.life_state[pid]
+        if life == game_rules.LIFE_DEAD
+            || float.lt(c.px[pid], nearby.min.x)
+            || float.gt(c.px[pid], nearby.max.x)
+            || float.lt(c.pz[pid], nearby.min.z)
+            || float.gt(c.pz[pid], nearby.max.z)
+            || float.lt(c.py[pid], nearby.min.y)
+            || float.gt(c.py[pid], nearby.max.y)
+            || !player_present(srv, pid) {
+            continue
+        }
+        let (body, legs) = falling_hitbox(srv, pid)
+        let parts = if life == game_rules.LIFE_DOWNED {
+            2u64
+        } else {
+            1u64
+        }
+        for part in 0u64 .. parts {
+            let cap = if part == 0u64 {
+                body
+            } else {
+                legs
+            }
+            let bounds = physics.math.aabb_inflate(
+                math3d.Aabb(
+                    min: physics.math.v3_min(cap.a, cap.b),
+                    max: physics.math.v3_max(cap.a, cap.b),
+                ),
+                cap.radius,
+            )
+            if !physics.math.aabb_overlaps(span, bounds) {
+                continue
+            }
+            let (seat, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(pid))
+            if seat != vehicles.NO_SLOT {
+                break
+            }
+            let hit = physics.narrowphase.time_of_impact(
+                Capsule(cap),
+                physics.math.TRANSFORM_IDENTITY,
+                kind,
+                motion,
+                1.0f32,
+            )
+            if float.le(hit.fraction, 0.0f32) {
+                return Some((pid, hit))
+            }
+            if hit.hit
+                && float.lt(hit.fraction, closest)
+                && float.gt(hit.normal.y, 0.25f32)
+                && float.lt(physics.math.v3_dot(delta, hit.normal), 0.0f32) {
+                first = Some((pid, hit))
+                closest = hit.fraction
+            }
+        }
+    }
+    first
+}

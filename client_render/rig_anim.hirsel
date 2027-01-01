@@ -173,6 +173,7 @@ pub type SoldierAnimSample: cross {
     position: math3d.Vec3,
     yaw: f32,
     pitch: f32,
+    cover_yaw: Option[f32],
     aim: f32,
     class_id: u8,
     stance: u8,
@@ -223,6 +224,7 @@ pub fn remote_soldier_anim_sample(
         position: point(remote.x, remote.y, remote.z),
         yaw: yaw_q16_to_rad(remote.yaw_q16),
         pitch: pitch_q16_to_rad(remote.pitch_q16),
+        cover_yaw: client_core.remote_cover_yaw(remote),
         aim: aim,
         class_id: remote.class_id,
         stance: remote.stance,
@@ -313,6 +315,10 @@ pub opaque type SoldierAnimState {
     crouch_blend: f32,
     prone_blend: f32,
     vault_blend: f32,
+    // Keep the last aim while an empty arm settles back onto the casualty's coat.
+    cover_draw: f32,
+    cover_yaw: f32,
+    cover_pitch: f32,
     fired_prev: bool,
     pick_started_s: Option[f64],
     recoil_flinch: f32,
@@ -435,6 +441,9 @@ fn empty_soldier_anim_state() -> SoldierAnimState noalloc {
         crouch_blend: 0.0f32,
         prone_blend: 0.0f32,
         vault_blend: 0.0f32,
+        cover_draw: 0.0f32,
+        cover_yaw: 0.0f32,
+        cover_pitch: 0.0f32,
         fired_prev: false,
         pick_started_s: None,
         recoil_flinch: 0.0f32,
@@ -610,6 +619,17 @@ fn soldier_can_swing(sample: SoldierAnimSample) -> bool noalloc {
         && !sample.vaulting
 }
 
+fn soldier_cover_yaw(sample: SoldierAnimSample) -> Option[f32] noalloc {
+    if sample.life_state == game_rules.LIFE_DOWNED
+        && sample.weapon_id == game_rules.WPN_SIDEARM
+        && !sample.seated
+        && !anim_has_seat(sample.seat) {
+        sample.cover_yaw
+    } else {
+        None
+    }
+}
+
 fn reset_soldier_sample(sample: SoldierAnimSample) -> SoldierAnimState noalloc {
     let phase = anim_footfall_phase(sample.entity_id)
     let downed = sample.life_state != game_rules.LIFE_ALIVE
@@ -667,6 +687,13 @@ fn reset_soldier_sample(sample: SoldierAnimSample) -> SoldierAnimState noalloc {
         } else {
             0.0f32
         },
+        cover_draw: if option.is_some(soldier_cover_yaw(sample)) {
+            1.0f32
+        } else {
+            0.0f32
+        },
+        cover_yaw: option.unwrap_or(sample.cover_yaw, 0.0f32),
+        cover_pitch: sample.pitch,
         fired_prev: sample.fired,
         pick_started_s: if sample.fired && soldier_can_swing(sample) {
             Some(sample.time_s)
@@ -1040,6 +1067,24 @@ fn advance_soldier(
     }
     state.stance = sample.stance
     let action_edge = sample.fired && !state.fired_prev
+    if let Some(yaw) = soldier_cover_yaw(sample) {
+        // The network sends twelve-degree increments. Follow a turn between them
+        // without dragging the soldier's hips around or restarting the draw.
+        let turn = if !action_edge && float.gt(state.cover_draw, 0.0f32) {
+            anim_filter(dt, 0.035f32)
+        } else {
+            1.0f32
+        }
+        state.cover_yaw += (yaw - state.cover_yaw) * turn
+        state.cover_pitch = sample.pitch
+        state.cover_draw = if action_edge {
+            1.0f32
+        } else {
+            std.float.min_f32(1.0f32, state.cover_draw + dt / 0.16f32)
+        }
+    } else if float.gt(state.cover_draw, 0.0f32) {
+        state.cover_draw = std.float.max_f32(0.0f32, state.cover_draw - dt / 0.19f32)
+    }
     if action_edge && soldier_can_swing(sample) {
         state.pick_started_s = Some(sample.time_s)
     } else if let Some(start) = state.pick_started_s {
@@ -1497,6 +1542,7 @@ fn pose_soldier_arm(
     arm: u64,
     aim: f32,
     hold: SoldierWeaponHold,
+    sidearm: bool,
     swing: f32,
     fold: f32,
     run_speed_w: f32,
@@ -1563,7 +1609,10 @@ fn pose_soldier_arm(
         joints[arm + 2u64].rotation = base_hand
         return
     }
-    let base_wrist = if left {
+    let base_wrist = if left && sidearm {
+        // Wrap the support hand around the trigger fist, behind the muzzle.
+        math3d.vec3.add(soldier_trigger_wrist(), point(-0.080f32, -0.025f32, -0.035f32))
+    } else if left {
         soldier_support_wrist()
     } else {
         soldier_trigger_wrist()
@@ -1606,7 +1655,12 @@ fn pose_soldier_arm(
         -catalog.joints[first + arm + 2u64].pivot.y,
     )
     let aim_rotation = math3d.quat.mul(math3d.quat.conjugate(shoulder.rest_rot), limb.upper)
-    let aim_hand = if left {
+    let aim_hand = if sidearm && !left {
+        math3d.quat.mul(
+            math3d.quat.conjugate(math3d.quat.mul(limb.upper, limb.lower)),
+            hold.rotation,
+        )
+    } else if left {
         math3d.quat.mul(
             anim_rot_x(-0.22f32 + 0.30f32 * hold.reload_reach),
             anim_rot_z(0.18f32 - 0.25f32 * hold.reload_reach),
@@ -1617,6 +1671,79 @@ fn pose_soldier_arm(
     joints[arm].rotation = math3d.quat.nlerp(base_upper, aim_rotation, arm_weight)
     joints[arm + 1u64].rotation = math3d.quat.nlerp(base_lower, limb.lower, arm_weight)
     joints[arm + 2u64].rotation = math3d.quat.nlerp(base_hand, aim_hand, arm_weight)
+}
+
+// Shoot one-handed from a moving, reclined shoulder. The muzzle follows the
+// sight line in the body's heading frame. The elbow folds on recoil and the
+// wrist takes the last part of the turn, keeping the arm clear of the face.
+fn pose_cover_arm(
+    mut joints: Inline[JointMotion, 16],
+    catalog: RigCatalog,
+    first: u64,
+    state: SoldierAnimState,
+    weight: f32,
+) noalloc {
+    let shoulder = catalog.joints[first + 10u64]
+    let chest_inverse = math3d
+        .quat
+        .conjugate(math3d.quat.mul(joints[0].rotation, joints[1].rotation))
+    let kick = state.recoil_flinch
+    let sweep = math3d.quat.mul(
+        chest_inverse,
+        math3d.quat.mul(
+            anim_rot_y(-0.72f32 * state.cover_yaw),
+            anim_rot_x(0.78f32 * state.cover_pitch),
+        ),
+    )
+    let arm = anim_two_bone(
+        math3d.quat.rotate_vec3(
+            sweep,
+            point(-0.065f32, 0.064f32 + 0.028f32 * kick, -0.508f32 + 0.05f32 * kick),
+        ),
+        math3d.quat.rotate_vec3(sweep, point(0.6f32, -0.8f32, 0.0f32)),
+        -catalog.joints[first + 11u64].pivot.y,
+        -catalog.joints[first + 12u64].pivot.y,
+    )
+    let aim = math3d.quat.mul(
+        anim_rot_y(-state.cover_yaw),
+        math3d.quat.mul(
+            anim_rot_x(state.cover_pitch + 0.22f32 * kick),
+            anim_rot_z(0.15f32 + 0.045f32 * kick),
+        ),
+    )
+    let hand = math3d.quat.mul(
+        math3d.quat.conjugate(math3d.quat.mul(arm.upper, arm.lower)),
+        math3d.quat.mul(chest_inverse, aim),
+    )
+    let lift = math3d.quat.mul(math3d.quat.conjugate(shoulder.rest_rot), arm.upper)
+    joints[10].rotation = math3d.quat.nlerp(joints[10].rotation, lift, weight)
+    joints[11].rotation = math3d.quat.nlerp(joints[11].rotation, arm.lower, weight)
+    joints[12].rotation = math3d.quat.nlerp(joints[12].rotation, hand, weight)
+}
+
+// Attach the pistol to the solved hand, including the in-between frames of
+// the draw. A reach limit or a change of stance cannot pull the grip loose.
+fn sidearm_in_hand(
+    joints: Inline[JointMotion, 16],
+    catalog: RigCatalog,
+    first: u64,
+) -> math3d.Mat4 noalloc {
+    let shoulder = catalog.joints[first + 10u64]
+    let upper = math3d.quat.mul(shoulder.rest_rot, joints[10].rotation)
+    let reach = soldier_limb_reach(
+        upper,
+        joints[11].rotation,
+        -catalog.joints[first + 11u64].pivot.y,
+        -catalog.joints[first + 12u64].pivot.y,
+    )
+    let wrist = math3d.vec3.add(shoulder.pivot, reach)
+    let turn = math3d.quat.mul(upper, math3d.quat.mul(joints[11].rotation, joints[12].rotation))
+    let grip = point(0.014f32, -0.050f32, firearm_profile(RIG_SIDEARM).grip_z)
+    math3d.mat4.from_trs(
+        math3d.vec3.sub(wrist, math3d.quat.rotate_vec3(turn, grip)),
+        turn,
+        math3d.vec3.one(),
+    )
 }
 
 type SoldierLegPose {
@@ -2269,6 +2396,14 @@ pub fn soldier_animation_pose(
     let mut chest_yaw = -pelvis_yaw * (0.78f32 + 0.22f32 * aim)
         + 0.20f32 * hit_turn
         + 0.27f32 * collapse.twist
+    let cover = if sample.life_state == game_rules.LIFE_DOWNED && !seated {
+        anim_smooth(state.cover_draw)
+    } else {
+        0.0f32
+    }
+    let sidearm = sample.weapon_id == game_rules.WPN_SIDEARM
+    chest_pitch += (-0.14f32 + 0.052f32 * state.recoil_flinch) * cover
+    chest_yaw -= 0.18f32 * state.cover_yaw * cover
     let reloading = sample.reloading && !sample.pickaxe && !downed && !vaulting
     let mut weapon_hold = soldier_weapon_hold(
         pitch - aim_chest_pitch + math3d.FRAC_PI_2 * prone_w,
@@ -2278,6 +2413,9 @@ pub fn soldier_animation_pose(
         reloading,
         state.reload_time_s,
     )
+    if sidearm && !downed {
+        weapon_hold.shift = math3d.vec3.add(weapon_hold.shift, point(-0.035f32, 0.09f32, -0.080f32))
+    }
     // Load the shoulders first. The grip frame drives both wrists and the tool.
     if let Some(start) = state.pick_started_s {
         let phase = float.narrow(sample.time_s - start) / client_core.pick_swing_duration_s()
@@ -2302,7 +2440,8 @@ pub fn soldier_animation_pose(
     // A casualty keeps their chin raised. After a fatal impact the head
     // rolls sideways against the pack as the bracing hand lets go.
     let roll_off = collapse.side * collapse.slack
-    let head_yaw = 0.50f32 * roll_off
+    let head_yaw = -0.64f32 * state.cover_yaw * cover
+        + 0.50f32 * roll_off
         + 0.47f32 * collapse.side * prone_release -
         (pelvis_yaw + chest_yaw) * 0.70f32
         + anim_clamp(state.yaw_rate * 0.045f32, -0.18f32, 0.18f32)
@@ -2314,7 +2453,8 @@ pub fn soldier_animation_pose(
         + 0.15f32 * collapse.side * collapse.catch
         + 0.47f32 * roll_off -
         0.38f32 * collapse.side * prone_release
-    let head_pitch = 0.45f32 * pitch * aim -
+    let head_pitch = (0.50f32 * state.cover_pitch - 0.10f32) * cover
+        + 0.45f32 * pitch * aim -
         breath_pitch * 0.4f32
         + 0.22f32 * vault_w
         + 0.55f32 * prone_w -
@@ -2605,6 +2745,7 @@ pub fn soldier_animation_pose(
             4u64 + foot * 6u64,
             aim,
             weapon_hold,
+            sidearm && !downed,
             -side * step * (0.30f32 + 0.42f32 * run_speed_w) * stride_amp * (-move_z),
             fold,
             run_speed_w,
@@ -2666,9 +2807,14 @@ pub fn soldier_animation_pose(
             pose_rest_impulse(mut pose, catalog, first, blast, state.time_s)
         }
     }
-    // The weapon follows the chest and the aim pitch the arms reach along.
+    if float.gt(cover, 0.0f32) {
+        pose_cover_arm(mut pose.joints, catalog, first, state, cover)
+    }
+    // The grip disappears immediately on release, even as the arm settles.
     pool.weapon_slot = sample.slot
-    pool.weapon_root = if float.gt(aim, 0.0f32) && (!seated || sample.armed_seat) && !downed {
+    pool
+        .weapon_root = if option.is_some(soldier_cover_yaw(sample))
+        || (float.gt(aim, 0.0f32) && (!seated || sample.armed_seat) && !downed) {
         let one = math3d.vec3.one()
         let pelvis_spec = catalog.joints[first]
         let chest_spec = catalog.joints[first + 1u64]
@@ -2683,12 +2829,16 @@ pub fn soldier_animation_pose(
             math3d.quat.mul(chest_spec.rest_rot, pose.joints[1].rotation),
             one,
         )
-        let w_origin = math3d.vec3.add(soldier_weapon_origin(), weapon_hold.shift)
-        let hold_m = math3d.mat4.from_trs(
-            math3d.quat.rotate_vec3(weapon_hold.rotation, w_origin),
-            weapon_hold.rotation,
-            one,
-        )
+        let hold_m = if sidearm {
+            sidearm_in_hand(pose.joints, catalog, first)
+        } else {
+            let w_origin = math3d.vec3.add(soldier_weapon_origin(), weapon_hold.shift)
+            math3d.mat4.from_trs(
+                math3d.quat.rotate_vec3(weapon_hold.rotation, w_origin),
+                weapon_hold.rotation,
+                one,
+            )
+        }
         Some(rig_affine(math3d.mat4.mul(
             root_m,
             math3d.mat4.mul(pelvis_m, math3d.mat4.mul(chest_m, hold_m)),
@@ -2811,6 +2961,7 @@ pub fn scope_sway_rad(
 pub type HeldAnimInput: cross {
     generation: u64,
     weapon_id: u8,
+    covering: bool,
     // The optic on the weapon in hand; the stock sight for anything but a primary.
     optic: u8,
     class_id: u8,
@@ -3789,6 +3940,15 @@ fn held_pose_rules(
         state.shot_sequence = input.shot_sequence
     }
     let shot = edge && firearm
+    let covering = input.covering && mesh == RIG_SIDEARM
+    if covering && (switched || shot) {
+        // Reach from the coat. A first shot catches the hand at full extension.
+        state.equip_t = if shot {
+            0.0f32
+        } else {
+            0.68f32
+        }
+    }
     if edge && !switched {
         let started = if mesh == RIG_GRENADE {
             HELD_ACTION_THROW
@@ -3921,7 +4081,11 @@ fn held_pose_rules(
     let obstruction = anim_smooth(anim_ramp(wall, 0.62f32, 0.82f32))
     let ads = game_rules.aim_phase_blend(input.ads_blend) * (1.0f32 - obstruction)
     let hip_weight = 1.0f32 - ads
-    let hip = point(0.22f32, -0.20f32, -0.45f32)
+    let hip = if covering {
+        point(0.145f32, -0.163f32, -0.419f32)
+    } else {
+        point(0.22f32, -0.20f32, -0.45f32)
+    }
     let mut position = hip
     let mut ads_rotation = math3d.quat.identity()
     if let Some(rear_socket) = model.sockets.rear_sight {
@@ -4137,6 +4301,11 @@ fn held_pose_rules(
         + 0.25f32 * equip
         + sprint_r * sprint
         + sprint_sway_roll
+    if covering {
+        // A single wrist yields more than the normal two-handed grip.
+        roll += (0.15f32 + 0.55f32 * state.recoil_pitch.value) * hip_weight
+        pitch += 0.4f32 * state.recoil_pitch.value * hip_weight
+    }
     let throw = held_throw_pose(
         if state.action == HELD_ACTION_THROW {
             state.action_s
@@ -4305,6 +4474,10 @@ fn held_pose_rules(
     let mut left_target = math3d.vec3.lerp(rest_grips[1], mag_grip, reload.left_to_mag)
     left_target = math3d.vec3.lerp(left_target, left_action_grip, reload.left_to_action)
     left_target = math3d.vec3.add(left_target, reload.left_extra)
+    if covering {
+        // The free hand stays down by the coat, clear of the view.
+        left_target = point(-0.26f32, -0.72f32, 0.035f32)
+    }
     if mesh == RIG_GRENADE && state.action == HELD_ACTION_THROW {
         let pin_pull = throw.pin
         let clear_hand = throw.clear

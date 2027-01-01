@@ -10,6 +10,10 @@ Choose **Knock Pass** in Practice or run `ramshoot --solo --map knock-pass`. Two
 
 Climb over the saddle, take a longer trail around either shoulder of the ridge, follow the blue railway underground, or head into the mine under the amber lamps. At the gold seam, swing your pickaxe as you walk into the wall. Each hit clears another half metre of passage. Anyone can hear you coming and use the hole you leave behind.
 
+At the station, look for daylight between the planks of the loading bay on either approach. Cut the top plank for a shot at the bell. Cut the one below it to pull a teammate through. Anyone on the far side can shoot back.
+
+**Watch what you stand under.** Cut all the way through a trunk and its snow-covered crown comes down. A beam can hang from the other end. Sever the last support and anyone underneath has a moment to move. A light branch can hurt. A slab falling from a roof can kill. You can catch a falling piece on solid cover or stand in a gap in its path.
+
 Every class carries a pickaxe. Scroll through your weapons or press **Q** to cycle. **Mouse 4** (the thumb button) selects it directly. Click **Mouse 1** to swing once or hold to keep swinging. You can step or turn into a hit during the downswing. The first thing you hit stops the strike, so you can chip a block or hit someone in reach. Press **1** to go back to your primary.
 
 **Take the wall with you.** Each successful swing at a breakable block gives you one piece, up to six per life. Press **Q** once from the pickaxe or **6** from any weapon to draw the stack. Aim at a face within three metres. A green outline shows the exact spot. Click **Mouse 1** to place one half-metre block. Your newest piece goes first. When your hands are empty, the pickaxe comes back.
@@ -32,7 +36,9 @@ Follow the red truss to the middle of Rivet Field on Swiss Works. One player can
 - **Hold it.** The ring revives your downed teammates inside. From then on, each second your crew occupies the circle alone earns **one point**. Empty or contested time earns nothing. Kills don't score for the team.
 - **Steal it back.** Stepping in stops the other crew scoring. Clear them out and hold for three seconds to change ownership and ring your own crew back. Walking out and back into a circle you already own won't revive anyone.
 
-First to **60 points** wins. After three minutes, the trailing crew gets one 15-second extension if they're in the circle and can still tie, including time to take it. A tie with someone inside also goes to overtime. Higher score wins at the final horn. A tie stands.
+**Cover the pull.** When a teammate drags you, your pistol comes up. Click once per shot and use the rounds still in the magazine. Your rescuer chooses where you go. You can look and fire in a limited arc, and your bleed-out clock keeps running. The pistol goes away as soon as the pull ends.
+
+First to **90 points** wins. After four minutes, the trailing crew gets one 15-second extension if they're in the circle and can still tie, including time to take it. A tie with someone inside also goes to overtime. Higher score wins at the final horn. A tie stands.
 
 ### Keyboard and mouse
 
@@ -42,7 +48,7 @@ First to **60 points** wins. After three minutes, the trailing crew gets one 15-
 | Shoot | Hold **right mouse** to aim, **left mouse** to fire. **R** reloads, **1** and **2** select primary and sidearm. Tap **middle mouse** to ping. |
 | Pickaxe | Cycle with the **wheel** or **Q**, or equip with **Mouse 4**. **Left mouse** swings. Walk into the gold seam while swinging to tunnel. |
 | Blocks | **6** or cycle once past the pickaxe with **Q** or the wheel. **Left mouse** places one, **right mouse** puts it away. Engineers can press **6** again to cycle through a wall, ramp and walkway. |
-| Rescue | Within 2 m of a downed teammate, hold **F** and move to drag them. Release to let go. As a Medic, hold **E** at the revive prompt for 2.5 seconds. After a save, tap **K** at the prompt to thank your rescuer. |
+| Rescue | Within 2 m of a downed teammate, hold **F** and move to drag them. Release to let go. While being pulled, click **left mouse** to fire your pistol. As a Medic, hold **E** at the revive prompt for 2.5 seconds. After a save, tap **K** at the prompt to thank your rescuer. |
 | Get help | Hold **H** to bandage. When down, tap **H** to call a medic. Hold **E** to give up. |
 | Look up controls | Hold **F1** for controls or **Tab** for scores. **Esc** opens the menu. Online play continues. |
 
@@ -117,7 +123,7 @@ The lobby checks for new releases in the background. Click the **Update** notice
 
 Use `ramshoot --version` to check your version. Run `ramshoot --update` or repeat the install command to update without opening the game. Run `ramshoot` to play. Current builds use the same updater as the in-game button. The installer checks `SHA256SUMS.txt` on first install and when upgrading older builds.
 
-Online play needs a matching client and server. Update both to v0.16.0-alpha for the new terrain. To uninstall, run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall`.
+Online play needs a matching client and server. Update both to v0.17.0-alpha for the new terrain and match rules. To uninstall, run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall`.
 
 ## Benchmarks
 

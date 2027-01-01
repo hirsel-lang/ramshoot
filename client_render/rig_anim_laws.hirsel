@@ -7,6 +7,7 @@ fn anim_law_soldier(slot: u64, x: f32, time: f64) -> SoldierAnimSample noalloc {
         position: point(x, 0.0f32, 0.0f32),
         yaw: 0.0f32,
         pitch: 0.0f32,
+        cover_yaw: None,
         aim: 0.0f32,
         class_id: int.narrow(slot % 4u64),
         stance: game_rules.STANCE_STAND,
@@ -293,6 +294,7 @@ fn anim_law_held_input(weapon_id: u8) -> HeldAnimInput noalloc {
     HeldAnimInput(
         generation: 1u64,
         weapon_id: weapon_id,
+        covering: false,
         optic: game_rules.OPTIC_STOCK,
         class_id: game_rules.CLASS_MEDIC,
         dt_s: 1.0f32 / 120.0f32,
@@ -5673,6 +5675,259 @@ fn law_remote_pickaxe_raises_strikes_and_recovers_without_gun_recoil() -> Result
             }
             prepare_soldier_animation(mut pool, samples, eye)
             assert(option.is_none(pool.states[0].pick_started_s))
+        }
+    }
+    Ok(())
+}
+
+fn law_single_mesh(frame: RigFrame, mesh: u32) -> Result[ActorInstance, String] {
+    let span = option.unwrap(rig_draw_span(frame, mesh))
+    if span.bucket_count != 1u32 {
+        return Error("expected a single actor in bucket \(mesh)")
+    }
+    let off = (int.widen(span.bucket_start) : u64) * ACTOR_INSTANCE_BYTES
+    Ok(option.unwrap(unpack_actor_instance(rig_instance_bytes(frame), off)))
+}
+
+// Drive the real interpolation view through the scene packer. Read the arm and
+// gun back independently from the two GPU buffers, including during the draw.
+@test
+fn law_cover_fire_tracks_the_wrist_across_the_drag_and_drops_on_release() -> Result[(), String] {
+    let pages = new_chunk_page_pool(2u32, 1u64)
+    let mut scene = new_scene_buffers()
+    let mut fe = new_frame_encoder(default_resource_ids())
+    fe.draw_viewmodel = false
+    let row = client_core
+        .weapon_predictor_row(client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32))
+    let mut iv = client_core.new_interp_view()
+    iv.count = 1u8
+    let mut casualty = client_core.empty_remote_render()
+    casualty.entity_id = 7u16
+    casualty.team = game_rules.TEAM_A_U8
+    casualty.grounded = true
+    casualty.weapon_id = game_rules.WPN_SIDEARM
+    casualty.yaw_q16 = 8192u16
+    let camera = anim_law_body_camera()
+    for class_id in 0u8 .. game_rules.CLASS_COUNT {
+        casualty.class_id = class_id
+        let model = option.unwrap(rig_soldier_model(class_id))
+        let mut resting = math3d.vec3.zero()
+        for i in 0u32 .. 12u32 {
+            casualty
+                .base_tick += if i == 1u32 || i == 5u32 || i == 7u32 || i == 9u32 || i == 10u32 {
+                1u32
+            } else {
+                22u32
+            }
+            casualty.x += 0.015f32
+            casualty.seat_idx = if i == 0u32 || i == 7u32 || i == 8u32 {
+                0u8
+            } else if i <= 2u32 {
+                4u8
+            } else if i == 3u32 {
+                14u8
+            } else {
+                9u8
+            }
+            casualty.pitch_q16 = if i <= 2u32 {
+                -5461i16
+            } else if i == 3u32 {
+                12743i16
+            } else {
+                0i16
+            }
+            casualty.life_state = if i == 10u32 {
+                game_rules.LIFE_DEAD
+            } else if i == 11u32 {
+                game_rules.LIFE_ALIVE
+            } else {
+                game_rules.LIFE_DOWNED
+            }
+            casualty.fired = i == 5u32 || i == 9u32
+            iv.entities[0] = casualty
+            fe.scene_time = (float.from_int(casualty.base_tick) : f32) / 60.0f32
+            let proof = bound bytes 0 {
+                prepare_scene(mut fe, pages, mut scene, camera, iv, row)
+            }
+            let Ok(Ok(())) = proof else {
+                return Error("supported fire scene allocated or failed to pack")
+            }
+            let span = option.unwrap(rig_draw_span(scene.rig, RIG_WORLD_SIDEARM))
+            let body = law_single_mesh(scene.rig, model)?
+            let shoulder = anim_law_body_joint(scene.rig, body, 10u64)
+            let wrist = anim_law_body_joint(scene.rig, body, 12u64)
+            let reach = math3d.vec3.sub(wrist, shoulder)
+            if i == 0u32 || i == 7u32 || i == 8u32 || i == 10u32 {
+                require(span.bucket_count == 0u32, "unsupported or fatal body retained the pistol")?
+                if i == 0u32 {
+                    resting = reach
+                } else if i == 8u32 {
+                    require(
+                        float.lt(anim_law_offset(resting, reach), 0.035f32),
+                        "released arm did not settle",
+                    )?
+                }
+                continue
+            }
+            let pistol = law_single_mesh(scene.rig, RIG_WORLD_SIDEARM)?
+            let grip = law_pose_point(pistol.root, point(0.014f32, -0.050f32, 0.038f32))
+            require(
+                pistol.pose_base == 0u32
+                    && pistol.entity_id == body.entity_id
+                    && float.lt(anim_law_offset(grip, wrist), 0.001f32),
+                "pistol left its soldier's wrist",
+            )?
+            if i == 1u32 {
+                require(
+                    float.lt(anim_law_offset(resting, reach), 0.10f32),
+                    "arm snapped to full extension",
+                )?
+            } else if i == 11u32 {
+                let support = anim_law_body_joint(scene.rig, body, 6u64)
+                require(
+                    float.lt(anim_law_offset(support, wrist), 0.11f32)
+                        && float.gt(shoulder.y, 1.0f32),
+                    "living soldier kept the one-handed rescue pose",
+                )?
+            } else {
+                let yaw = math3d.PI / 4.0f32
+                    + if i == 2u32 {
+                        -math3d.PI / 3.0f32
+                    } else if i == 3u32 {
+                        math3d.PI / 3.0f32
+                    } else {
+                        0.0f32
+                    }
+                let pitch = pitch_q16_to_rad(casualty.pitch_q16)
+                let (sp, cp) = std.float.sin_cos_f32(pitch)
+                let (sy, cy) = std.float.sin_cos_f32(yaw)
+                let aim = point(cp * cy, sp, cp * sy)
+                let bore = math3d.vec3.sub(
+                    law_pose_point(pistol.root, anim_neg_z()),
+                    law_pose_point(pistol.root, math3d.vec3.zero()),
+                )
+                require(float.gt(math3d.vec3.dot(reach, aim), 0.40f32), "arm fell across the coat")?
+                if casualty.fired {
+                    require(float.gt(bore.y, 0.15f32), "shot did not lift the muzzle")?
+                } else {
+                    require(
+                        float.gt(math3d.vec3.dot(bore, aim), 0.999f32),
+                        "muzzle left the aim ray",
+                    )?
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_cover_fire_uses_the_real_held_pass_and_clears_the_last_shot() -> Result[(), String] {
+    let now = 1000000000u64
+    let mut shown = law_camera_fixture(now)
+    let mut scene = new_scene_buffers()
+    let mut encoder = new_frame_encoder(default_resource_ids())
+    let mut pages = new_chunk_page_pool(2u32, 1u64)
+    let hud = client_hud.new_hud_renderer()
+    let input = client_core.new_controls()
+    let mut own = shown.view.own
+    own.capsule.position = point(24.0, 40.0, 24.0)
+    own.weapon.gadget_id = game_rules.WPN_FRAG_GRENADE
+    own.weapon.gadget_mag = 1u16
+    own.weapon.secondary_id = game_rules.WPN_SIDEARM
+    own.weapon.secondary_mag = 2u16
+    for i in 0u64 .. 12u64 {
+        shown.view.iv.server_est_tick = float.from_int(i)
+        own.tick = int.narrow(i)
+        own.life_state = if i <= 1u64 || i == 11u64 {
+            game_rules.LIFE_ALIVE
+        } else if i == 10u64 {
+            game_rules.LIFE_DEAD
+        } else {
+            game_rules.LIFE_DOWNED
+        }
+        own.weapon.active_slot = if i <= 1u64 {
+            game_rules.SLOT_GADGET
+        } else {
+            game_rules.SLOT_SECONDARY
+        }
+        own.cover_grip = (i >= 3u64 && i <= 6u64) || i >= 8u64
+        if i == 1u64 {
+            own.weapon.gadget_mag = 0u16
+            scene.shot_sequence = Some(41u32)
+        } else if i == 5u64 {
+            own.weapon.secondary_mag = 1u16
+            scene.shot_sequence = Some(42u32)
+        }
+        shown.view.own = own
+        let cam = match_camera(mut shown, input, 1280u16, 720u16, now + i * 16666667u64)
+        let proof = bound bytes 0 {
+            step_match_frame(
+                mut encoder,
+                mut pages,
+                mut scene,
+                mut shown.presented.replica,
+                own,
+                shown.view.vm,
+                shown.view.iv,
+                shown.view.client_id,
+                60u32,
+                hud.ctx.draw_list,
+                i != 9u64,
+                cam,
+                1280u16,
+                720u16,
+                scoped fn(_phase: MatchFramePhase) {},
+                scoped fn(
+                    _pool: ChunkPagePool,
+                    _world: voxel.World,
+                    _cam: CameraParams,
+                    _scene: SceneBuffers,
+                    _time: f32,
+                ) -> (u32, u32, u32) {
+                    (0u32, 0u32, 0u32)
+                },
+            )
+        }
+        let Ok(Ok(_)) = proof else {
+            return Error("cover fire frame allocated or failed to encode")
+        }
+        if i <= 1u64 {
+            require(scene.batch.held_mesh == Some(RIG_GRENADE), "setup lost the throw")?
+        } else if i == 2u64 || i == 7u64 || i == 9u64 || i == 10u64 {
+            require(
+                scene.viewmodel_count == 0u32 && option.is_none(held_muzzle_view(scene)),
+                "unsupported, dead or hidden player retained a gun",
+            )?
+        } else {
+            let pistol = law_single_mesh(scene.rig, RIG_SIDEARM)?
+            let Some(muzzle) = held_muzzle_view(scene) else {
+                return Error("supported pistol missing muzzle")
+            }
+            let left = anim_law_body_joint(scene.rig, pistol, 11u64)
+            require(
+                scene.batch.held_mesh == Some(RIG_SIDEARM)
+                    && scene.viewmodel_count == 1u32
+                    && float.lt(muzzle.z, -0.3f32)
+                    && float.eq(pistol.aux2, 0.0f32),
+                "supported handoff retained a throw, lost the pistol or started a reload",
+            )?
+            if i == 11u64 {
+                require(float.gt(left.y, -0.5f32), "revived soldier lost the support hand")?
+            } else {
+                require(float.lt(left.y, -0.6f32), "free hand followed the rescue pistol")?
+            }
+            if i == 5u64 || i == 6u64 {
+                require(
+                    float.gt(pistol.aux0, 0.001f32) && float.gt(pistol.aux3, 0.0f32),
+                    "accepted shot did not kick and flash",
+                )?
+            } else {
+                require(
+                    float.eq(pistol.aux0, 0.0f32) && float.eq(pistol.aux3, 0.0f32),
+                    "a stale shot replayed on handoff",
+                )?
+            }
         }
     }
     Ok(())

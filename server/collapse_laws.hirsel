@@ -1,0 +1,261 @@
+@test
+fn law_collapse_first_input_builds_on_untouched_terrain() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut cfg = default_test_server_cfg(14291u64, 19u64, false)
+        cfg.tick_hz = hz
+        let mut core = match_core_open(cfg, 0u64)
+        let join = match_core_admit_local(
+            mut core,
+            net.localhost(41291u16),
+            1u64,
+            game_rules.TEAM_A_U8,
+            game_rules.CLASS_ENGINEER,
+            "Ada",
+            0u64,
+        )
+        assert(join.accepted && join.class_id == game_rules.CLASS_ENGINEER)
+        let mut client = netcode.transport.new_net_client(
+            gameplay.ramshoot_net_config(hz),
+            join.client_id,
+            join.conn_id,
+            game_net.codec(),
+        )
+        let mut replica = clone(core.srv.map.world)
+        let pid: u64 = int.widen(join.client_id)
+        law_place_at(mut core.srv, pid, math3d.vec3.new(8.25f32, 4.0f32, 6.7f32))
+        let mut cmd = game_net.empty_input_cmd(0u32)
+        cmd.yaw_q16 = 16384u16
+        cmd.pitch_q16 = -16384i16
+        cmd.weapon_slot = gameplay.build_slot(SandbagWall)
+        let (bundle, aim) = bot_input_packet(core.srv, pid, cmd, 0u32)
+        assert(deliver_input(mut core.srv, pid, bundle, aim))
+        assert(core.srv.server_tick == 0u32 && core.srv.destruction.total_edits == 0u64)
+        let first = bell_step(mut core)
+        require(first.report.carves_emitted == 6u32, "the opening wall needed a prior carve")?
+        check_build_cells(core.srv, core.srv.placements[0], 0u64, SandbagWall, 0u8)
+        assert(conquest_map.collapse_active(core.srv.destruction))
+        let _ = bell_receive(core.srv, first, mut client)
+        replay_picks(mut core.srv, mut client, mut replica)
+        pick_replica(core.srv, replica)
+        for _ in 0u32 .. 3u32 {
+            let next = bell_step(mut core)
+            require(
+                next.report.carves_emitted == 0u32
+                    && core.srv.destruction.support_converged
+                    && !conquest_map.collapse_active(core.srv.destruction)
+                    && list.len(core.srv.carve_journal) == 6u64,
+                "the grounded wall never settled or its journal was repeated",
+            )?
+        }
+        pick_replica(core.srv, replica)
+    }
+    Ok(())
+}
+
+fn collapse_pillar_cut(mut srv: MatchServer, mut replica: voxel.World, y: i16) -> bool {
+    let cmd = voxel.make_voxel_set_cmd(16i16, y, 16i16, voxel.MAT_AIR, srv.destruction.next_seq)
+    srv.destruction.next_seq += 1u16
+    let start = list.len(srv.carve_journal)
+    let bounded = bound bytes 0 {
+        let outcome = conquest_map.apply_terrain_edit(
+            mut srv.map.world,
+            mut srv.destruction,
+            srv.map.mats,
+            cmd,
+        )
+        assert(!outcome.refused && !outcome.deferred)
+        record_explosion(mut srv, outcome, NoImpactRubble)
+        outcome.carved
+    }
+    let Ok(changed) = bounded else {
+        fail("the live terrain edit allocated")
+    }
+    if changed {
+        assert(list.len(srv.carve_journal) == start + 1u64)
+        assert(conquest_map.apply_map_carve(mut replica, srv.carve_journal[start]) == 1u32)
+    } else {
+        assert(list.len(srv.carve_journal) == start)
+    }
+    pick_replica(srv, replica)
+    changed
+}
+
+fn collapse_pillar_tick(mut srv: MatchServer, mut replica: voxel.World) -> u32 {
+    let start = list.len(srv.carve_journal)
+    let tick = srv.server_tick
+    let report = step_core_tick_plain(mut srv, 0u64)
+    assert(report.bound_zero_ok && srv.stats.bound_zero_refusals == 0u64)
+    assert(srv.server_tick == tick + 1u32 && srv.stats.carve_admission_refusals == 0u64)
+    assert(list.len(srv.carve_journal) == start + int.widen(report.carves_emitted))
+    for i in start .. list.len(srv.carve_journal) {
+        assert(conquest_map.apply_map_carve(mut replica, srv.carve_journal[i]) > 0u32)
+    }
+    pick_replica(srv, replica)
+    assert(
+        list.len(srv.destruction.out_carves) == 0u64
+            && list.len(srv.destruction.out_debris) == 0u64
+            && list.len(srv.destruction.collapse_spawns) == 0u64
+            && !srv.destruction.support_capacity_exhausted,
+    )
+    report.carves_emitted
+}
+
+@test
+fn law_collapse_capacity_recovery_preserves_live_edits() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        for nodes in [0u64, 5u64, 32u64] {
+            let mut cfg = default_test_server_cfg(14292u64, 19u64, false)
+            cfg.tick_hz = hz
+            let mut srv = result.unwrap(new_match_core(cfg, 0u64))
+            let mut w = voxel.world_new()
+            movement_fill(mut w, 16i32, 17i32, 0i32, 20i32, 16i32, 17i32)
+            srv.destruction = conquest_map.new_destruction_state_with_nodes(w, srv.map.mats, nodes)
+            srv.map.world = take w
+            let mut replica = clone(srv.map.world)
+            assert(collapse_pillar_tick(mut srv, mut replica) == 0u32)
+            if nodes == 0u64 {
+                assert(
+                    srv.destruction.solver_nodes >= 5u64
+                        && srv.destruction.occurrence_epoch == 1u32,
+                )
+                assert(collapse_pillar_tick(mut srv, mut replica) == 0u32)
+            }
+            assert(
+                srv.destruction.support_converged && !conquest_map.collapse_active(srv.destruction),
+            )
+            // Both cuts split an occupied brick before this tick's solve.
+            let epoch = srv.destruction.occurrence_epoch
+            assert(collapse_pillar_cut(mut srv, mut replica, 13i16))
+            assert(collapse_pillar_cut(mut srv, mut replica, 18i16))
+            let count = collapse_pillar_tick(mut srv, mut replica)
+            if nodes == 5u64 {
+                require(
+                    count == 0u32
+                        && list.len(srv.carve_journal) == 2u64
+                        && srv.destruction.occurrence_epoch == epoch + 1u32
+                        && conquest_map.collapse_active(srv.destruction)
+                        && voxel.world_is_solid(srv.map.world, 16i32, 19i32, 16i32),
+                    "pool exhaustion lost a cut or published a partial collapse",
+                )?
+            }
+            if conquest_map.collapse_active(srv.destruction) {
+                assert(collapse_pillar_tick(mut srv, mut replica) > 0u32)
+            }
+            assert(srv.destruction.total_collapsed_voxels == 5u64)
+            assert(!conquest_map.collapse_active(srv.destruction))
+            assert(!collapse_pillar_cut(mut srv, mut replica, 13i16))
+            assert(collapse_pillar_tick(mut srv, mut replica) == 0u32)
+            assert(!conquest_map.collapse_active(srv.destruction))
+            assert(collapse_pillar_cut(mut srv, mut replica, 9i16))
+            assert(collapse_pillar_tick(mut srv, mut replica) > 0u32)
+            assert(collapse_pillar_tick(mut srv, mut replica) == 0u32)
+            require(
+                srv.destruction.total_collapsed_voxels == 8u64
+                    && srv.destruction.total_carved_voxels == 3u64
+                    && srv.destruction.support_converged
+                    && !conquest_map.collapse_active(srv.destruction),
+                "a later cut failed to restart and finish support maintenance",
+            )?
+            for y in 0i32 .. 20i32 {
+                assert(voxel.world_is_solid(srv.map.world, 16i32, y, 16i32) == (y < 9i32))
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_collapse_native_recovery_precedes_next_budget(
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        for shards in [1u64, DEFAULT_MATCH_SHARDS] {
+            let mut cfg = default_test_server_cfg(14293u64, 19u64, false)
+            cfg.tick_hz = hz
+            cfg.shards = shards
+            let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+            srv
+                .destruction = conquest_map.new_destruction_state_with_nodes(
+                srv.map.world,
+                srv.map.mats,
+                1u64,
+            )
+            let first = server_step_tick(mut srv, 0u64, Some(clk))
+            let resumed = first.bound_zero_ok
+                && first.carves_emitted == 0u32
+                && srv.destruction.occurrence_epoch == 1u32
+                && srv.destruction.solver_nodes
+                    >= srv.destruction.node_bound + conquest_map.ADDITION_LIMIT
+                && conquest_map.collapse_active(srv.destruction)
+            let next = server_step_tick_at(mut srv, 0u64)
+            let settled = next.bound_zero_ok
+                && srv.stats.bound_zero_refusals == 0u64
+                && srv.destruction.occurrence_epoch == 1u32
+                && srv.destruction.support_converged
+                && !conquest_map.collapse_active(srv.destruction)
+                && list.len(srv.carve_journal) == 0u64
+            close_match_server(take srv)
+            require(resumed && settled, "native support recovery refused or repeated a tick")?
+        }
+    }
+    Ok(())
+}
+
+// Limit the real carrier to one datagram with two observers. The skipped
+// observer must still start at the first block after the queue recovers.
+@test
+fn law_terrain_window_honours_partial_egress_and_confirmed_endpoints() -> Result[(), String] {
+    let mut core = drop_trial(60u32, 22i32, conquest_map.MAT_WOOD, 4i32, 2i32)
+    core.egress = new_local_queue(1u64)
+    ingress_cut(mut core.srv, 20i16, 9i16)
+    let step = match_core_step_tick(mut core, 0u64)
+    require(
+        step.report.bound_zero_ok
+            && list.len(step.packets) == 1u64
+            && core.egress.dropped == 1u64
+            && list.len(core.srv.carve_journal) > 8u64,
+        "expected the second observer to run out of carrier space",
+    )?
+    let first = if step.packets[0].to == core.srv.peers[0].peer_addr {
+        0u64
+    } else {
+        1u64
+    }
+    let missed = 1u64 - first
+    let proof = bound bytes 0 {
+        assert(
+            core.srv.carve_cursors[first].sent == 1u16
+                && core.srv.carve_cursors[missed].sent == 0u16,
+        )
+        let end: u32 = int.narrow(gameplay.CH1_CARVES_PER_BLOCK)
+        acknowledge_carves(mut core.srv.carve_cursors[first], end - 1u32)
+        acknowledge_carves(mut core.srv.carve_cursors[first], end + 1u32)
+        acknowledge_carves(mut core.srv.carve_cursors[missed], end)
+        core.srv.carve_cursors[first].applied == 0u64
+            && core.srv.carve_cursors[missed].applied == 0u64
+    }
+    require(result.unwrap_or(proof, false), "a partial or unsent block was acknowledged")?
+    core.egress = new_local_queue(2u64)
+    let now = core.srv.tick_dt_ns
+    let next = match_core_step_tick(mut core, now)
+    require(
+        next.report.bound_zero_ok
+            && list.len(next.packets) == 2u64
+            && core.srv.carve_cursors[first].sent == 2u16
+            && core.srv.carve_cursors[missed].sent == 1u16
+            && carve_endpoint(core.srv.carve_cursors[missed], 1u16)
+                == gameplay.CH1_CARVES_PER_BLOCK,
+        "the skipped peer did not resume at the first edit",
+    )?
+    let end: u32 = int.narrow(carve_endpoint(core.srv.carve_cursors[first], 2u16))
+    acknowledge_carves(mut core.srv.carve_cursors[first], end)
+    acknowledge_carves(mut core.srv.carve_cursors[first], int.narrow(gameplay.CH1_CARVES_PER_BLOCK))
+    require(
+        core.srv.carve_cursors[first].sent == 0u16
+            && core.srv.carve_cursors[first].applied == int.widen(end)
+            && core.srv.carve_cursors[missed].applied == 0u64,
+        "out-of-order receipts rewound a submitted prefix or changed the other observer",
+    )
+}

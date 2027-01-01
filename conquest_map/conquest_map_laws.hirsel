@@ -653,6 +653,7 @@ fn disconnected_cluster_fixture() -> voxel.World {
         let z = 1i32 + 4i32 * (i / 17i32)
         let _ = voxel.world_set_voxel(mut world, x, 17i32, z, MAT_CONCRETE)
     }
+    let _ = voxel.world_set_voxel(mut world, 0i32, 0i32, 0i32, MAT_GROUND)
     let _ = voxel.world_set_voxel(mut world, 0i32, 1i32, 0i32, MAT_GROUND)
     take world
 }
@@ -737,7 +738,7 @@ fn law_collapse_resumes_inside_a_cluster_before_an_intervening_edit() -> Result[
             d.out_carves[i] == reference.out_carves[i],
             "first carve prefix must keep uninterrupted solver order",
         )?
-        let _ = voxel.apply_carve_cmd(mut replica, d.out_carves[i])
+        let _ = apply_map_carve(mut replica, d.out_carves[i])
     }
     let offset = list.len(d.out_carves)
     let resumed = bound bytes 0 {
@@ -770,7 +771,7 @@ fn law_collapse_resumes_inside_a_cluster_before_an_intervening_edit() -> Result[
             d.out_carves[i] == reference.out_carves[i + offset],
             "resumed carve commands must keep uninterrupted solver order",
         )?
-        let _ = voxel.apply_carve_cmd(mut replica, d.out_carves[i])
+        let _ = apply_map_carve(mut replica, d.out_carves[i])
     }
     let applied = apply_terrain_edit(mut world, mut d, mats, deferred.cmd)
     require(
@@ -780,7 +781,14 @@ fn law_collapse_resumes_inside_a_cluster_before_an_intervening_edit() -> Result[
             && !voxel.world_is_solid(world, 0i32, 1i32, 0i32),
         "the retained edit must apply once",
     )?
-    let _ = voxel.apply_carve_cmd(mut replica, applied.cmd)
+    // Use the same bedrock-clipped replay as the live replica. The blast at y=1
+    // touches y=0, which the raw voxel operation would also carve.
+    require(
+        apply_map_carve(mut replica, applied.cmd) == applied.voxels_removed
+            && voxel.world_is_solid(replica, 0i32, 0i32, 0i32)
+            && voxel.world_is_solid(world, 0i32, 0i32, 0i32),
+        "replaying a floor impact damaged bedrock or changed its yield",
+    )?
     for i in 0u64 .. voxel.world_chunk_count(world) {
         require(
             world.chunks[i].occ_l0 == replica.chunks[i].occ_l0
@@ -873,7 +881,7 @@ fn law_collapse_refuses_an_edit_after_occurrence_exhaustion() -> Result[(), Stri
             && !out.carved
             && out.cmd == edit
             && d.total_edits == 0u64
-            && d.dirty_count == 0u8
+            && dirty_chunk_count(d) == 0u8
             && voxel.world_is_solid(world, 0i32, 1i32, 0i32),
         "occurrence exhaustion must refuse the edit without changing the anchored cell",
     )
@@ -893,6 +901,72 @@ fn same_cells(a: voxel.World, b: voxel.World) -> bool {
         }
     }
     true
+}
+
+// A cut and three chips to the same disconnected cap can fill the detached queue with
+// recycled IDs even though the number of live components stays below the node limit.
+@test
+fn law_collapse_recycled_candidates_recover_without_losing_support() -> Result[(), String] {
+    let mats = conquest_material_table()
+    let mut w = voxel.world_new()
+    for y in 0i32 .. 7i32 {
+        assert(voxel.world_set_voxel(mut w, 16i32, y, 16i32, MAT_CONCRETE))
+    }
+    for x in 16i32 .. 20i32 {
+        for z in 16i32 .. 20i32 {
+            assert(voxel.world_set_voxel(mut w, x, 7i32, z, MAT_CONCRETE))
+        }
+    }
+    let mut replica = clone(w)
+    let mut d = new_destruction_state_with_nodes(w, mats, 3u64)
+    assert(step_destruction(mut w, mut d, 1u64).converged)
+    for (
+        x,
+        y,
+        z,
+    ) in [(16i16, 4i16, 16i16), (19i16, 7i16, 19i16), (18i16, 7i16, 19i16), (17i16, 7i16, 19i16)] {
+        let cmd = voxel.make_voxel_set_cmd(x, y, z, voxel.MAT_AIR, d.next_seq)
+        d.next_seq += 1u16
+        let edit = apply_terrain_edit(mut w, mut d, mats, cmd)
+        assert(edit.carved && apply_map_carve(mut replica, edit.cmd) == 1u32)
+        assert(d.node_bound == 2u64 && d.node_bound == world_nodes(w))
+    }
+    let bounded = bound bytes 0 {
+        step_destruction(mut w, mut d, 1u64)
+    }
+    let Ok(pass) = bounded else {
+        return Error("the exhausted detached queue grew inside a bounded step")
+    }
+    require(
+        pass.support_capacity_exhausted
+            && !pass.converged
+            && same_cells(w, replica)
+            && list.len(d.out_carves) == 0u64
+            && list.len(d.collapse_spawns) == 0u64,
+        "exhausting recycled candidates must preserve the admitted prefix",
+    )?
+    recover_destruction_capacity(w, mut d)
+    for _ in 0u32 .. 8u32 {
+        if !collapse_active(d) {
+            break
+        }
+        let res = step_destruction(mut w, mut d, 1u64)
+        assert(res.work_used <= 1u64 && !res.support_capacity_exhausted)
+        for cmd in d.out_carves {
+            assert(apply_map_carve(mut replica, cmd) > 0u32)
+        }
+        assert(same_cells(w, replica))
+    }
+    require(
+        d.support_converged
+            && d.occurrence_epoch == 1u32
+            && d.total_collapsed_voxels == 15u64
+            && d.node_bound == 1u64
+            && d.node_bound == world_nodes(w)
+            && voxel.world_is_solid(w, 16i32, 3i32, 16i32)
+            && !voxel.world_is_solid(w, 16i32, 5i32, 16i32),
+        "the cold recovery must only detach the unsupported cap",
+    )
 }
 
 // Cuts the support layer under the north wings (DIAG-PLAYTEST-1 trial: x 80..176, y 8,
@@ -917,14 +991,35 @@ fn drain_practice_wing_cut(
     )
     let edit = apply_terrain_edit(mut world, mut d, mats, cut)
     require(edit.carved, "the wing cut must remove the support layer")?
-    let _ = voxel.apply_carve_cmd(mut replica, cut)
+    let _ = apply_map_carve(mut replica, cut)
     let mut steps: u64 = 0u64
     let mut converged = false
     while !converged && steps < 100000u64 {
-        let res = step_destruction(mut world, mut d, budget)
-        require(!res.support_capacity_exhausted, "an exhausted pass must be rebuilt, not returned")?
+        let bounded = bound bytes 0 {
+            step_destruction(mut world, mut d, budget)
+        }
+        let Ok(res) = bounded else {
+            return Error("the support pass allocated inside its tick")
+        }
+        require(res.work_used <= budget, "support recovery reset the tick's work budget")?
+        if res.support_capacity_exhausted {
+            require(
+                !res.converged
+                    && res.cleared_voxels == 0u32
+                    && list.len(d.out_carves) == 0u64
+                    && list.len(d.out_debris) == 0u64
+                    && same_cells(world, replica),
+                "an exhausted support pass published a partial collapse",
+            )?
+            let before = d.solver_nodes
+            recover_destruction_capacity(world, mut d)
+            require(
+                d.solver_nodes > before && !d.support_capacity_exhausted && collapse_active(d),
+                "recovery must grow the pool and keep the pending solve awake",
+            )?
+        }
         for i in 0u64 .. list.len(d.out_carves) {
-            let _ = voxel.apply_carve_cmd(mut replica, d.out_carves[i])
+            let _ = apply_map_carve(mut replica, d.out_carves[i])
         }
         converged = res.converged
         steps += 1u64
@@ -1255,9 +1350,21 @@ fn replay_edit_with_glass(
     if !outcome.carved {
         return
     }
+    // The attribution trace must be exactly the occupied cells this replay removes.
+    assert(list.len(d.cut_cells) == int.widen(outcome.voxels_removed))
+    for i in 0u64 .. list.len(d.cut_cells) {
+        let c = d.cut_cells[i]
+        assert(voxel.world_is_solid(replica, c.x, c.y, c.z))
+        for j in 0u64 .. i {
+            assert(d.cut_cells[j] != c)
+        }
+    }
     let _ = apply_map_carve(mut replica, outcome.cmd)
     for i in 0u64 .. list.len(d.glass_carves) {
         let _ = apply_map_carve(mut replica, d.glass_carves[i])
+    }
+    for c in d.cut_cells {
+        assert(!voxel.world_is_solid(replica, c.x, c.y, c.z))
     }
 }
 

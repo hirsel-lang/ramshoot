@@ -174,25 +174,34 @@ start_server() {
 # It is cheaper and has a narrower failure surface, so a broken shipped input or
 # renderer fails this job before we spend time on the desktop playthroughs.
 shots=$(mktemp -d /tmp/ramshoot-frames.XXXXXXXX)
-timeout 90s "$bundle/ramshoot-client" --headless --null-audio \
-    --capture-hero "/tmp/blocks:${shots##*/}" >"$runtime/blocks.log" 2>&1
-grep -Fxq '7 frames submitted' "$runtime/blocks.log"
-for step in 01-pick 02-swing 03-chip 04-carry 05-blocked 06-preview 07-patch; do
-    test -s "$shots/$step-1280x720@100.png"
-done
+capture_sequence() {
+    local sequence=$1 limit=$2 step
+    shift 2
+    timeout "$limit" "$bundle/ramshoot-client" --headless --null-audio \
+        --capture-hero "/tmp/$sequence:${shots##*/}" >"$runtime/$sequence.log" 2>&1
+    grep -Fxq "$# frames submitted" "$runtime/$sequence.log"
+    for step in "$@"; do
+        test -s "$shots/$step-1280x720@100.png"
+    done
+}
+capture_sequence blocks 90s \
+    01-pick 02-swing 03-chip 04-carry 05-blocked 06-preview 07-patch
 echo 'Passed chip, carry, blocked placement, preview and visible repair in the packaged client'
 
 # Both players send input and receive authoritative snapshots. Run with fog
 # enabled so a direct kill really does remove the victim from replication.
-timeout 120s "$bundle/ramshoot-client" --headless --null-audio \
-    --capture-hero "/tmp/bodies:${shots##*/}" >"$runtime/bodies.log" 2>&1
-grep -Fxq '19 frames submitted' "$runtime/bodies.log"
-for step in 01-ready 02-hit 03-buckle 04-fall 05-contact 06-settle 07-rest \
-            08-scope 09-release 10-impact 11-limp 12-still 13-held 14-soften 15-fade 16-clear \
-            17-grenade 18-lift 19-return; do
-    test -s "$shots/$step-1280x720@100.png"
-done
+capture_sequence bodies 120s \
+    01-ready 02-hit 03-buckle 04-fall 05-contact 06-settle 07-rest \
+    08-scope 09-release 10-impact 11-limp 12-still 13-held 14-soften 15-fade 16-clear \
+    17-grenade 18-lift 19-return
 echo 'Passed hit, collapse, ground contact, scoped kill, two seconds at rest, fade and nearby grenade in the packaged client'
+
+capture_sequence collapse 180s \
+    01-standing 02-last-strip 03-descending 04-breakup 05-stump 06-sheltered 07-wounded
+echo 'Passed the four-cut Knock Pass pine, witnessed fall, surviving stump and visible impact damage'
+
+capture_sequence rescue 120s 01-downed 02-draw 03-cover 04-return-fire 05-release
+echo 'Passed downing, draw, return fire and release through the eyes of the casualty'
 
 port=$((31000 + $$ % 10000))
 modes=(practice)

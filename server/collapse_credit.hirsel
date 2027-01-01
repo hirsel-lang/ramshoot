@@ -1,0 +1,258 @@
+// A falling piece can land several ticks after a cut. A slot alone would hand the
+// next occupant, life or team a kill for somebody else's work.
+pub type CollapseSource: key + cross {
+    player: u8,
+    generation: u64,
+    life: u32,
+    team: u8,
+}
+
+fn collapse_actor(srv: MatchServer, pid: u64) -> Option[CollapseSource] noalloc {
+    if pid >= gameplay.SERVER_MAX_PLAYERS || !player_present(srv, pid) {
+        return None
+    }
+    let who = utility_owner(srv, pid)
+    Some(CollapseSource(
+        player: who.player,
+        generation: who.generation,
+        life: who.life,
+        team: who.team,
+    ))
+}
+
+fn projectile_actor(srv: MatchServer, owner: u16, tag: u64) -> Option[CollapseSource] noalloc {
+    let source = collapse_actor(srv, int.widen(owner))
+    if let Some(who) = source {
+        if who.life != (int.truncate(tag >> 32u64) : u32) {
+            return None
+        }
+    }
+    source
+}
+
+fn live_collapse_actor(
+    srv: MatchServer,
+    source: Option[CollapseSource],
+) -> Option[CollapseSource] noalloc {
+    if let Some(who) = source {
+        if collapse_actor(srv, int.widen(who.player)) == source {
+            return source
+        }
+    }
+    None
+}
+
+// Cut cells (size zero) seed adjacent fragments. Only detached cells join one
+// another. Sharing a blast, brick or debris output batch never joins islands.
+const COLLAPSE_CREDIT_LIMIT: u64 = 16384u64
+
+type CreditNode {
+    cell: voxel.VoxelCoord,
+    parent: u16,
+    size: u16,
+    source: Option[CollapseSource],
+    ambiguous: bool,
+}
+
+type CollapseCredit {
+    rows: List[CreditNode],
+    index: Map[voxel.VoxelCoord, u16],
+    overflowed: bool,
+}
+
+fn new_collapse_credit() -> CollapseCredit {
+    let mut index: Map[voxel.VoxelCoord, u16] = map.new()
+    // Reserve room to compact the index in place, including after a full pass.
+    map.reserve(mut index, 2u64 * COLLAPSE_CREDIT_LIMIT)
+    CollapseCredit(
+        rows: list.with_capacity(COLLAPSE_CREDIT_LIMIT),
+        index: take index,
+        overflowed: false,
+    )
+}
+
+fn credit_cell(
+    mut credit: CollapseCredit,
+    cell: voxel.VoxelCoord,
+    size: u16,
+    source: Option[CollapseSource],
+) -> u16 {
+    let i: u16 = int.narrow(list.len(credit.rows))
+    assert(list.push_within(
+        mut credit.rows,
+        CreditNode(
+            cell: cell,
+            parent: i,
+            size: size,
+            source: source,
+            ambiguous: size == 0u16 && option.is_none(source),
+        ),
+    ))
+    map.insert(mut credit.index, cell, i)
+    i
+}
+
+fn remember_collapse_cut(mut srv: MatchServer, source: Option[CollapseSource], removed: u32) {
+    if removed == 0u32 || srv.collapse_credit.overflowed {
+        return
+    }
+    let n = list.len(srv.destruction.cut_cells)
+    if n != (int.widen(removed) : u64)
+        || n + list.len(srv.collapse_credit.rows) > COLLAPSE_CREDIT_LIMIT {
+        srv.collapse_credit.overflowed = true
+        return
+    }
+    for i in 0u64 .. n {
+        let c = srv.destruction.cut_cells[i]
+        if std.map.contains(srv.collapse_credit.index, c) {
+            // A cut cannot be reused until support has converged and a placement was admitted.
+            srv.collapse_credit.overflowed = true
+            return
+        }
+        let _ = credit_cell(mut srv.collapse_credit, c, 0u16, source)
+    }
+}
+
+fn credit_root(credit: CollapseCredit, row: u16) -> u16 noalloc {
+    let mut i = row
+    while credit.rows[i].parent != i {
+        i = credit.rows[i].parent
+    }
+    i
+}
+
+fn credit_neighbor(mut credit: CollapseCredit, row: u16, cell: voxel.VoxelCoord) noalloc {
+    let j = std.map.get_or(credit.index, cell, 65535u16)
+    if j == 65535u16 {
+        return
+    }
+    let mut a = credit_root(credit, row)
+    let mut b = credit_root(credit, j)
+    if a == b {
+        return
+    }
+    // Joining by size bounds root walks by log2(COLLAPSE_CREDIT_LIMIT).
+    if credit.rows[a].size < credit.rows[b].size {
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    let other = credit.rows[b]
+    if other.size > 0u16 {
+        credit.rows[b].parent = a
+        credit.rows[a].size += other.size
+    }
+    let prior = credit.rows[a].source
+    if other.ambiguous
+        || (option.is_some(prior) && option.is_some(other.source) && prior != other.source) {
+        credit.rows[a].ambiguous = true
+    } else if option.is_none(prior) {
+        credit.rows[a].source = other.source
+    }
+}
+
+// Across suspended solves, keep the already visited faces until convergence.
+// If the evidence is incomplete, the hit still happens with a world source.
+fn prepare_collapse_sources(mut srv: MatchServer) {
+    if srv.collapse_credit.overflowed {
+        return
+    }
+    let n = list.len(srv.destruction.out_debris)
+    if n + list.len(srv.collapse_credit.rows) > COLLAPSE_CREDIT_LIMIT {
+        srv.collapse_credit.overflowed = true
+        return
+    }
+    for i in 0u64 .. n {
+        let debris = srv.destruction.out_debris[i]
+        let x: i32 = int.widen(debris.x)
+        let y: i32 = int.widen(debris.y)
+        let z: i32 = int.widen(debris.z)
+        let cell = voxel.VoxelCoord(x: x, y: y, z: z)
+        if std.map.contains(srv.collapse_credit.index, cell) {
+            srv.collapse_credit.overflowed = true
+            return
+        }
+        let row = credit_cell(mut srv.collapse_credit, cell, 1u16, None)
+        for side in [-1i32, 1i32] {
+            credit_neighbor(mut srv.collapse_credit, row, voxel.VoxelCoord(x: x + side, y: y, z: z))
+            credit_neighbor(mut srv.collapse_credit, row, voxel.VoxelCoord(x: x, y: y + side, z: z))
+            credit_neighbor(mut srv.collapse_credit, row, voxel.VoxelCoord(x: x, y: y, z: z + side))
+        }
+    }
+}
+
+fn collapse_island(credit: CollapseCredit, x: i32, y: i32, z: i32) -> Option[u16] noalloc {
+    if credit.overflowed {
+        return None
+    }
+    let row = std.map.get_or(credit.index, voxel.VoxelCoord(x: x, y: y, z: z), 65535u16)
+    if row == 65535u16 {
+        return None
+    }
+    let id = credit_root(credit, row)
+    if credit.rows[id].size == 0u16 {
+        return None
+    }
+    Some(id)
+}
+
+fn collapse_source(srv: MatchServer, x: i32, y: i32, z: i32) -> Option[CollapseSource] noalloc {
+    let Some(id) = collapse_island(srv.collapse_credit, x, y, z) else {
+        return None
+    }
+    let root = srv.collapse_credit.rows[id]
+    if root.ambiguous {
+        return None
+    }
+    live_collapse_actor(srv, root.source)
+}
+
+fn finish_collapse_sources(mut srv: MatchServer) noalloc {
+    for i in 0u64 .. list.len(srv.collapse_credit.rows) {
+        let c = srv.collapse_credit.rows[i].cell
+        let _ = map.remove(mut srv.collapse_credit.index, c)
+    }
+    list.clear(mut srv.collapse_credit.rows)
+    srv.collapse_credit.overflowed = false
+}
+
+fn hurt_by_collapse(
+    mut srv: MatchServer,
+    source: Option[CollapseSource],
+    victim: u64,
+    raw: i32,
+    lethal: bool,
+    at: math3d.Vec3,
+) -> i32 {
+    if victim >= gameplay.SERVER_MAX_PLAYERS
+        || !player_present(srv, victim)
+        || raw <= 0i32
+        || srv.rules.combatants.spawn_protect_ticks[victim] > 0u16 {
+        return 0i32
+    }
+    let actor: u16 = if let Some(who) = live_collapse_actor(srv, source) {
+        int.widen(who.player)
+    } else {
+        game_rules.INVALID_PLAYER_ID
+    }
+    let target: u16 = int.narrow(victim)
+    let alive = srv.rules.combatants.life_state[victim] == game_rules.LIFE_ALIVE
+    let damage = game_rules.apply_collapse_damage(mut srv.rules, actor, target, raw, lethal)
+    if damage > 0i32 || alive {
+        let bearing = physics.math.b3_atan2(
+            at.z - srv.rules.combatants.pz[victim],
+            at.x - srv.rules.combatants.px[victim],
+        )
+        emit_hit_damage_event(
+            mut srv,
+            actor,
+            target,
+            game_rules.DAMAGE_COLLAPSE,
+            damage,
+            false,
+            false,
+            bearing,
+        )
+    }
+    damage
+}

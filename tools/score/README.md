@@ -24,12 +24,28 @@ the 20 ms overlap. It omits the pre-roll, guard tail and game volume controls.
 target/score assets/music.rsopus 6 tools/score/Last-Ferry.wav 24 41680 24 -17 target/title.rsopus --preview
 ```
 
-The sole new master is the original OpenAI Sound PCM WAV,
+The Last Ferry master is the original OpenAI Sound PCM WAV,
 SHA-256 `906af1da41558f1ba65e088b90623131b690f60578bbc5933f732e3da0faa847`.
 Only `assets/music.rsopus` ships. The existing pack supplies every other
 track. Rebuilding always takes slot 6 from the WAV, so repeated edits avoid
 lossy transcoding. The original slot 6 is available in the pack at
 `702bd2c`.
+
+## Rebuild After Hours
+
+The results screen and the draw cue share slot 8. With the same tool,
+run this from the checkout root to replace that track alone.
+
+```sh
+target/score assets/music.rsopus 8 tools/score/After-Hours.wav 4040 41379 120 -17 assets/music.rsopus
+```
+
+The original OpenAI Sound master has SHA-256
+`7045621a9952f22484c72e9d48eba4dca8d3c69ec250d22a97c8b5402df934c0`.
+The cut starts just before the bass comes in. Twenty bars at 116 BPM
+fit the 41.2 s loop with a 0.43% speed increase. The last metal taps
+lead back into the pickup. At the end of a fight, the existing win or
+loss cue still plays first. The live match keeps its own mix.
 
 ## Replace a loop
 
@@ -46,7 +62,7 @@ score BASE.rsopus SLOT SOURCE.wav START_MS SPAN_MS BLEND_MS LUFS OUT.rsopus [--p
 | 4, 5 | Victory and defeat stingers, always preserved |
 | 6 | Title and lobby |
 | 7 | Deploy overview |
-| 8 | Post-match and draw excerpt |
+| 8 | Post-match and draw excerpt, After Hours |
 
 - Use a 48 kHz stereo signed PCM16 RIFF/WAVE file up to 64 MiB. All paths
   are relative to the working directory. Supply whole numbers.

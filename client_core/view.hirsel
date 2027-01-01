@@ -8,11 +8,7 @@ const CAMERA_HALF_LIFE_NS: f32 = 40000000.0f32
 
 /// The presented eye height above the feet for a life state and stance.
 pub fn presented_eye_height_m(life: u8, stance: u8) -> f32 noalloc {
-    if life == game_rules.LIFE_DOWNED {
-        gameplay.DOWNED_EYE_HEIGHT_M
-    } else {
-        gameplay.stance_eye_height_m(stance)
-    }
+    gameplay.soldier_eye_height_m(life, stance)
 }
 
 /// The slow breathing sway a downed view drifts through, in radians of yaw and pitch, from the
@@ -140,7 +136,7 @@ pub fn own_view_aim(
     yaw_q16: u16,
     pitch_q16: i16,
 ) -> (f32, f32) noalloc {
-    if frame.life_state == game_rules.LIFE_DOWNED {
+    if frame.life_state == game_rules.LIFE_DOWNED && !covering(frame) {
         let (sway_yaw, sway_pitch) = downed_view_sway_rad(frame.tick, hz)
         let yaw: f32 = float.from_int(yaw_q16)
         let pitch: f32 = float.from_int(pitch_q16)
@@ -338,7 +334,7 @@ pub fn poll_session_view(
     mut camera: ViewCamera,
     clk: Clock,
     timeout_ns: u64,
-) -> Result[u64, String] {
+) -> Result[u64, String] waits {
     let before = camera_checkpoint(session)
     let polled = session_poll(mut session, clk, timeout_ns)?
     camera_reconcile(mut camera, before, camera_checkpoint(session), host.mono_ns(clk))
@@ -517,6 +513,7 @@ pub type ClientView: send {
     audio: AudioEventRing,
     voip: VoipHookState,
     terrain: List[TerrainChange],
+    detached: Option[DetachedCells],
     /// The round's next-map ballot with the vote this client queued; None until the round ends.
     ballot: Option[BallotView],
     /// The newest career receipt the server sent this session; None until one arrives. It stays
@@ -533,11 +530,12 @@ pub type ClientView: send {
     light: LightView,
 }
 
-/// One chunk revision per world slot, as last published.
+/// A new consumer starts from the generated map. Include edits that arrived
+/// during setup in its first publication, then send only subsequent changes.
 pub fn published_revisions_core(session: SessionCore) -> List[u32] {
-    let mut revisions: List[u32] = list.with_capacity(list.len(session.replica.map.world.chunks))
-    for chunk in session.replica.map.world.chunks {
-        list.push(mut revisions, chunk.rev)
+    let mut revisions: List[u32] = list.with_capacity(conquest_map.MAP_CHUNKS)
+    for rev in session.initial_chunk_revisions {
+        list.push(mut revisions, rev)
     }
     revisions
 }
@@ -844,6 +842,13 @@ pub fn publish_client_view_core(
             revisions[i] = c.rev
         }
     }
+    let detached = if session.replica.detached.count == 0u64 {
+        None
+    } else {
+        let batch = session.replica.detached
+        session.replica.detached.count = 0u64
+        Some(batch)
+    }
     let receipts = if list.is_empty(session.shot_receipts) {
         list.new()
     } else {
@@ -888,6 +893,7 @@ pub fn publish_client_view_core(
         audio: replace(mut session.audio, new_audio_event_ring()),
         voip: session.voip,
         terrain: take terrain,
+        detached: detached,
         ballot: session_core_ballot(session),
         career: session_core_career(session),
         squads: session_core_squads(session),
@@ -962,7 +968,15 @@ pub fn new_shown_match(take first: ClientView) -> ShownMatch {
     let mut first = take first
     voip_filter_near(mut first.voip, first.iv, first.own.life_state, first.vm.local_team)
     first.vm.talkers = first.voip.talkers
-    let presented = new_presented_replica(first.spec)
+    let mut presented = new_presented_replica(first.spec)
+    // The renderer seeds all pages from this world, so no old pages need
+    // replacing and there is no prior silhouette to detach.
+    let initial = replace(mut first.terrain, list.new())
+    for take change in take initial {
+        let TerrainChange(coord, chunk: take chunk) = take change
+        let _ = voxel.world_set_chunk(mut presented.replica.map.world, coord, take chunk)
+    }
+    first.detached = None
     let mut playback = new_interp_view()
     if let Some(frame) = first.replay_sample {
         if let Some(camera) = first.vm.replay {
@@ -1067,6 +1081,20 @@ pub fn adopt_client_view(mut shown: ShownMatch, take incoming: ClientView) {
     let mut next = take incoming
     let changes = replace(mut next.terrain, list.new())
     apply_terrain_changes(mut shown.presented, take changes)
+    // Keep an edit across multiple publications in one frame. A replay
+    // consumes the terrain but never carries its effects back into play.
+    if option.is_some(next.vm.replay) || option.is_some(shown.view.vm.replay) {
+        shown.presented.replica.detached.count = 0u64
+    } else if let Some(batch) = next.detached {
+        let offset = shown.presented.replica.detached.count
+        if offset + batch.count <= MAX_DETACHED_CELLS {
+            for i in 0u64 .. batch.count {
+                shown.presented.replica.detached.cells[offset + i] = batch.cells[i]
+            }
+            shown.presented.replica.detached.count += batch.count
+        }
+    }
+    next.detached = None
     if next.own.life_state != shown.view.own.life_state
         || next.vm.local_team != shown.view.vm.local_team {
         let squad = shown.view.voip.squad_channel
@@ -1100,13 +1128,7 @@ pub fn adopt_client_view(mut shown: ShownMatch, take incoming: ClientView) {
     )
     if let Some(frame) = next.replay_sample {
         if let Some(camera) = next.vm.replay {
-            let mut ready = replica_dirty_count(shown.presented.replica) == 0u8
-            for pending in shown.presented.pending_chunks {
-                if pending != MeshReady {
-                    ready = false
-                }
-            }
-            if ready {
+            if replica_dirty_count(shown.presented.replica) == 0u8 {
                 replay_scene(mut shown.replay_iv, frame, camera.follow)
             } else {
                 next.vm.replay = None

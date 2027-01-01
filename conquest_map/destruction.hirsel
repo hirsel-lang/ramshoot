@@ -8,6 +8,20 @@ pub const DEFAULT_COLLAPSE_MAX_NODES: u64 = 32768u64
 
 const COLLAPSE_CLUSTER_BRICKS: u64 = 8u64
 
+// Shared by rigid debris, descending pieces on screen and the server's impact sweep.
+pub const FALL_GRAVITY: f32 = 9.81f32
+
+pub const FALL_INITIAL_MPS: f32 = 1.5f32
+
+pub fn fall_distance(seconds: f32) -> f32 noalloc {
+    FALL_INITIAL_MPS * seconds + 0.5f32 * FALL_GRAVITY * seconds * seconds
+}
+
+pub fn fall_duration(height: f32) -> f32 noalloc {
+    let v = FALL_INITIAL_MPS
+    (float.sqrt(v * v + 2.0f32 * FALL_GRAVITY * height) - v) / FALL_GRAVITY
+}
+
 fn collapse_spawn_capacity(max_nodes: u64) -> u64 noalloc {
     (max_nodes + COLLAPSE_CLUSTER_BRICKS - 1u64) / COLLAPSE_CLUSTER_BRICKS
 }
@@ -24,22 +38,21 @@ fn collapse_debris_list(max_nodes: u64) -> List[voxel.DebrisSpawnCmd] {
     list.with_capacity(max_nodes * 64u64)
 }
 
-// A support node waits in at most one level bucket at a time, so a bucket as large as the node
-// pool never overflows. Only the node pool can run out; `step_destruction` then rebuilds.
+// Node IDs can be reused before stale queue entries drain. Both pools can need recovery.
 pub const DEFAULT_COLLAPSE_BUCKET_CAP: u64 = DEFAULT_COLLAPSE_MAX_NODES
 
 // Edits recorded for the rigid-body world between two physics steps. Overflow wakes the whole map.
 pub const MAX_PENDING_TERRAIN_EDITS: u64 = 256u64
 
 // A bullet contact counts toward removing a wall cell. Glass breaks on its first contact; every
-// other destructible material on the fourth. Grounded materials are protected.
+// other destructible material on the fourth. Soil, asphalt and shale resist small arms.
 pub const CHIP_CONTACTS_TO_REMOVE: u8 = 4u8
 
 // Maximum 6-connected `MAT_GLASS` voxels shattered together in one pane break (`bound bytes 0`).
 pub const GLASS_SHATTER_MAX_VOXELS: u64 = 48u64
 
-// Maximum carve footprint volume scanned for adjacent glass seeds on a sphere/box carve.
-const GLASS_SEED_SCAN_MAX_VOXELS: i64 = 4096i64
+// Maximum footprint scanned for removed material and adjacent glass in a sphere or box cut.
+const CUT_SCAN_MAX_VOXELS: i64 = 4096i64
 
 pub const DEFAULT_COLLAPSE_STEP_BUDGET: u64 = 200000u64
 
@@ -86,22 +99,24 @@ pub type DestructionState: send {
     node_bound: u64,
     // Only a completed pass proves that no detached work remains.
     support_converged: bool,
+    support_capacity_exhausted: bool,
     low_additions: List[StampCell],
     check_low_support: bool,
-    low_clears: List[voxel.VoxelCarveCmd],
     // Increments on every rebuild. A cluster's identity is (epoch, occurrence).
     occurrence_epoch: u32,
     collapse_occurrence_exhausted: bool,
     last_collapse_occurrence: u64,
     collapse_rubble_spawned: u32,
-    dirty_chunks: Inline[voxel.ChunkCoord, 128],
-    dirty_count: u8,
+    dirty: DirtyChunks,
     collapse_spawns: List[CollapseSpawn],
     out_carves: List[voxel.VoxelCarveCmd],
     out_debris: List[voxel.DebrisSpawnCmd],
     // Follow-up Ch 1 carve commands emitted by connected glass-pane shattering during the
     // most recent `apply_terrain_edit` / `apply_weapon_explosion` / `chip_cell`.
     glass_carves: List[voxel.VoxelCarveCmd],
+    // Occupied cells removed by this direct edit, including attached glass. The server
+    // accepts a trace only when the count agrees with the admitted edit's removal count.
+    cut_cells: List[voxel.VoxelCoord],
     air_scratch: voxel.AirFloodScratch,
     mesher_scratch: voxel.MesherScratch,
     pending_edits: List[CellBox],
@@ -122,24 +137,34 @@ fn zero_chunk_coord() -> voxel.ChunkCoord {
 }
 
 pub fn new_destruction_state(w: voxel.World, mats: voxel.MaterialTable) -> DestructionState {
-    new_destruction_state_with_nodes(w, mats, DEFAULT_COLLAPSE_MAX_NODES)
+    let live = world_nodes(w)
+    let nodes = order.max(DEFAULT_COLLAPSE_MAX_NODES, live + ADDITION_LIMIT)
+    init_destruction_state(w, mats, nodes, live)
 }
 
 const CHIP_CELLS: u64 = 256u64 * 64u64 * 256u64
 
-// `max_nodes` sizes the support solver's node pool (and its buckets). The node pool doubles on
-// exhaustion, so a smaller pool only moves the cost to the first rebuild.
+// Reserve at least one node so a zero-sized request can still grow on exhaustion.
 pub fn new_destruction_state_with_nodes(
     w: voxel.World,
     mats: voxel.MaterialTable,
     max_nodes: u64,
 ) -> DestructionState {
+    init_destruction_state(w, mats, order.max(1u64, max_nodes), world_nodes(w))
+}
+
+fn init_destruction_state(
+    w: voxel.World,
+    mats: voxel.MaterialTable,
+    nodes: u64,
+    live: u64,
+) -> DestructionState {
     let solver = voxel.collapse_solver_new(
         w,
-        GROUND_ANCHOR_Y,
+        BEDROCK_Y,
         DEFAULT_COLLAPSE_MAX_DEPTH,
-        max_nodes,
-        max_nodes,
+        nodes,
+        nodes,
         mats,
     )
     let mut chip_counts: List[u8] = list.with_capacity(CHIP_CELLS / 4u64)
@@ -147,23 +172,25 @@ pub fn new_destruction_state_with_nodes(
     DestructionState(
         solver: solver,
         solver_mats: clone(mats),
-        solver_nodes: max_nodes,
-        node_bound: world_nodes(w),
+        solver_nodes: nodes,
+        node_bound: live,
         support_converged: false,
+        support_capacity_exhausted: false,
         low_additions: list.with_capacity(ADDITION_LIMIT),
         check_low_support: false,
-        low_clears: list.with_capacity(ADDITION_LIMIT),
         occurrence_epoch: 0u32,
         collapse_occurrence_exhausted: false,
         last_collapse_occurrence: 0u64,
         collapse_rubble_spawned: 0u32,
-        dirty_chunks: [zero_chunk_coord(); 128],
-        dirty_count: 0u8,
+        dirty: new_dirty_chunks(),
         // A step can start partway through a cluster and emit its first cleared brick.
-        collapse_spawns: list.with_capacity(collapse_spawn_capacity(max_nodes) + 1u64),
-        out_carves: collapse_carve_list(max_nodes),
-        out_debris: collapse_debris_list(max_nodes),
+        collapse_spawns: list.with_capacity(collapse_spawn_capacity(nodes) + 1u64),
+        out_carves: collapse_carve_list(nodes),
+        out_debris: collapse_debris_list(nodes),
         glass_carves: list.with_capacity(GLASS_SHATTER_MAX_VOXELS),
+        cut_cells: list.with_capacity(
+            (int.narrow(CUT_SCAN_MAX_VOXELS) : u64) + GLASS_SHATTER_MAX_VOXELS,
+        ),
         air_scratch: voxel.air_flood_scratch_new(),
         mesher_scratch: voxel.mesher_scratch_new(),
         pending_edits: list.with_capacity(MAX_PENDING_TERRAIN_EDITS),
@@ -201,35 +228,53 @@ pub fn weapon_explosive_carve_cmd(
     ))
 }
 
-// Marks a chunk coordinate dirty in the preallocated `Inline[ChunkCoord, 64]` list (deduplicated).
-// Returns true if newly inserted.
-pub fn mark_chunk_dirty(mut d: DestructionState, coord: voxel.ChunkCoord) -> bool {
-    let count: u64 = int.widen(d.dirty_count)
-    for i in 0u64 .. count {
-        if d.dirty_chunks[i] == coord {
-            return false
+// At most one entry per materialized map chunk. Keep this independent of
+// the support solver so replicas can consume the same bounded work list.
+pub type DirtyChunks: send {
+    coords: Inline[voxel.ChunkCoord, 128],
+    count: u8,
+}
+
+pub fn new_dirty_chunks() -> DirtyChunks {
+    DirtyChunks(coords: [zero_chunk_coord(); 128], count: 0u8)
+}
+
+pub fn dirty_contains(d: DirtyChunks, coord: voxel.ChunkCoord) -> bool noalloc {
+    for i in 0u64 .. int.widen(d.count) {
+        if d.coords[i] == coord {
+            return true
         }
     }
-    if count >= MAX_DIRTY_CHUNKS {
+    false
+}
+
+pub fn dirty_insert(mut d: DirtyChunks, coord: voxel.ChunkCoord) -> bool noalloc {
+    if int.widen(d.count) == MAX_DIRTY_CHUNKS || dirty_contains(d, coord) {
         return false
     }
-    d.dirty_chunks[count] = coord
-    d.dirty_count += 1u8
+    d.coords[d.count] = coord
+    d.count += 1u8
     true
 }
 
-pub fn dirty_chunk_count(d: DestructionState) -> u8 {
-    d.dirty_count
-}
-
-// Pops the next dirty chunk coordinate for remeshing (LIFO, zero allocation).
-pub fn pop_dirty_chunk(mut d: DestructionState) -> Option[voxel.ChunkCoord] {
-    if d.dirty_count == 0u8 {
+pub fn dirty_pop(mut d: DirtyChunks) -> Option[voxel.ChunkCoord] noalloc {
+    if d.count == 0u8 {
         return None
     }
-    d.dirty_count -= 1u8
-    let idx: u64 = int.widen(d.dirty_count)
-    Some(d.dirty_chunks[idx])
+    d.count -= 1u8
+    Some(d.coords[d.count])
+}
+
+pub fn mark_chunk_dirty(mut d: DestructionState, coord: voxel.ChunkCoord) -> bool {
+    dirty_insert(mut d.dirty, coord)
+}
+
+pub fn dirty_chunk_count(d: DestructionState) -> u8 {
+    d.dirty.count
+}
+
+pub fn pop_dirty_chunk(mut d: DestructionState) -> Option[voxel.ChunkCoord] {
+    dirty_pop(mut d.dirty)
 }
 
 fn mark_box_chunks_dirty_and_refresh_air(
@@ -406,8 +451,7 @@ fn direct_edit_bounds(cmd: voxel.VoxelCarveCmd) -> CellBox noalloc {
 // The map floor (voxel layer y = 0) is indestructible. It anchors the A2 support forest, so a
 // crater can never open a hole into the void. Every carve path -- authoritative edits, deferred
 // replay, movement shards and client replicas -- applies this function, so all four agree on the
-// withheld voxels. Collapse commands only clear bricks that already detached; the anchored base
-// brick cannot detach.
+// withheld voxels. A detached fragment in a brick containing bedrock is cleared by mask.
 pub fn apply_map_carve(mut w: voxel.World, cmd: voxel.VoxelCarveCmd) -> u32 {
     let x: i32 = int.widen(cmd.x)
     let y: i32 = int.widen(cmd.y)
@@ -636,11 +680,7 @@ fn encode_glass_pane_cmds(
     let sy = y1 - y0 + 1i32
     let sz = z1 - z0 + 1i32
     let vol: i64 = int.widen(sx) * int.widen(sy) * int.widen(sz)
-    if y0 >= 1i32
-        && sx <= 255i32
-        && sy <= 255i32
-        && sz <= 255i32
-        && vol <= GLASS_SEED_SCAN_MAX_VOXELS {
+    if y0 >= 1i32 && sx <= 255i32 && sy <= 255i32 && sz <= 255i32 && vol <= CUT_SCAN_MAX_VOXELS {
         let mut solid_in_box: u64 = 0u64
         for y in y0 ..= y1 {
             for z in z0 ..= z1 {
@@ -788,63 +828,70 @@ fn cmd_carves_cell(cmd: voxel.VoxelCarveCmd, x: i32, y: i32, z: i32) -> bool noa
     false
 }
 
-// Finds surviving `MAT_GLASS` cells immediately adjacent to `MAT_GLASS` cells that a sphere or box
-// carve is about to remove, so the rest of any clipped window pane shatters in the same tick.
-fn collect_carve_adjacent_glass_seeds(
+// Inspect a box or sphere once before carving. Record occupied cells and find the
+// surviving glass next to a clipped pane so the whole pane can shatter together.
+fn trace_direct_cut(
     w: voxel.World,
+    mut cells: List[voxel.VoxelCoord],
     cmd: voxel.VoxelCarveCmd,
     b: CellBox,
 ) -> GlassPane noalloc {
     let mut seeds = empty_glass_pane()
     let vol: i64 = int.widen(b.x1 - b.x0) * int.widen(b.y1 - b.y0) * int.widen(b.z1 - b.z0)
-    if vol <= 0i64 || vol > GLASS_SEED_SCAN_MAX_VOXELS {
+    if vol <= 0i64 || vol > CUT_SCAN_MAX_VOXELS {
         return seeds
     }
-    let y_start = order.max(b.y0, 1i32)
-    let mut y = y_start
-    while y < b.y1 && seeds.count < GLASS_SHATTER_MAX_VOXELS {
-        let mut z = b.z0
-        while z < b.z1 && seeds.count < GLASS_SHATTER_MAX_VOXELS {
-            let mut x = b.x0
-            while x < b.x1 && seeds.count < GLASS_SHATTER_MAX_VOXELS {
-                if voxel.world_material(w, x, y, z) == MAT_GLASS && cmd_carves_cell(cmd, x, y, z) {
-                    let neighbors: Inline[
-                        GlassCell,
-                        6,
-                    ] = [
-                        GlassCell(x: x + 1i32, y: y, z: z),
-                        GlassCell(x: x - 1i32, y: y, z: z),
-                        GlassCell(x: x, y: y + 1i32, z: z),
-                        GlassCell(x: x, y: y - 1i32, z: z),
-                        GlassCell(x: x, y: y, z: z + 1i32),
-                        GlassCell(x: x, y: y, z: z - 1i32),
-                    ]
-                    for ni in 0u64 .. 6u64 {
-                        if seeds.count >= GLASS_SHATTER_MAX_VOXELS {
-                            break
-                        }
-                        let n = neighbors[ni]
-                        if n.x < 0i32
-                            || n.y < 1i32
-                            || n.z < 0i32
-                            || n.x >= MAP_SIZE_X
-                            || n.y >= MAP_SIZE_Y
-                            || n.z >= MAP_SIZE_Z {
-                            continue
-                        }
-                        if voxel.world_material(w, n.x, n.y, n.z) == MAT_GLASS
-                            && !cmd_carves_cell(cmd, n.x, n.y, n.z) {
-                            glass_pane_try_push(mut seeds, n.x, n.y, n.z)
-                        }
+    for y in order.max(b.y0, 1i32) .. b.y1 {
+        for z in b.z0 .. b.z1 {
+            for x in b.x0 .. b.x1 {
+                let material = voxel.world_material(w, x, y, z)
+                if material == voxel.MAT_AIR || !cmd_carves_cell(cmd, x, y, z) {
+                    continue
+                }
+                assert(list.push_within(mut cells, voxel.VoxelCoord(x: x, y: y, z: z)))
+                if material != MAT_GLASS || seeds.count >= GLASS_SHATTER_MAX_VOXELS {
+                    continue
+                }
+                let neighbors: Inline[
+                    GlassCell,
+                    6,
+                ] = [
+                    GlassCell(x: x + 1i32, y: y, z: z),
+                    GlassCell(x: x - 1i32, y: y, z: z),
+                    GlassCell(x: x, y: y + 1i32, z: z),
+                    GlassCell(x: x, y: y - 1i32, z: z),
+                    GlassCell(x: x, y: y, z: z + 1i32),
+                    GlassCell(x: x, y: y, z: z - 1i32),
+                ]
+                for ni in 0u64 .. 6u64 {
+                    if seeds.count >= GLASS_SHATTER_MAX_VOXELS {
+                        break
+                    }
+                    let n = neighbors[ni]
+                    if n.x < 0i32
+                        || n.y < 1i32
+                        || n.z < 0i32
+                        || n.x >= MAP_SIZE_X
+                        || n.y >= MAP_SIZE_Y
+                        || n.z >= MAP_SIZE_Z {
+                        continue
+                    }
+                    if voxel.world_material(w, n.x, n.y, n.z) == MAT_GLASS
+                        && !cmd_carves_cell(cmd, n.x, n.y, n.z) {
+                        glass_pane_try_push(mut seeds, n.x, n.y, n.z)
                     }
                 }
-                x += 1i32
             }
-            z += 1i32
         }
-        y += 1i32
     }
     seeds
+}
+
+fn trace_pane(mut cells: List[voxel.VoxelCoord], pane: GlassPane) noalloc {
+    for i in 0u64 .. pane.count {
+        let c = pane.cells[i]
+        assert(list.push_within(mut cells, voxel.VoxelCoord(x: c.x, y: c.y, z: c.z)))
+    }
 }
 
 fn apply_single_carve(
@@ -870,7 +917,7 @@ fn apply_single_carve(
     }
     d.node_bound = d.node_bound - before + box_nodes(w, b)
     d.support_converged = false
-    if b.y0 <= GROUND_ANCHOR_Y && removed > 0u32 {
+    if removed > 0u32 && list.len(d.low_additions) > 0u64 {
         d.check_low_support = true
     }
     let dirty_added = mark_box_chunks_dirty_and_refresh_air(mut w, mut d, b)
@@ -894,6 +941,7 @@ pub fn apply_terrain_edit(
     cmd: voxel.VoxelCarveCmd,
 ) -> TerrainEditOutcome {
     list.clear(mut d.glass_carves)
+    list.clear(mut d.cut_cells)
     // Replica replay uses apply_map_carve. Authority must reserve every air-to-solid
     // transition through the arbiter. Preserve explicit floor material replacements.
     let fill = cmd.op == voxel.CMD_VOXEL_SET && cmd.param != voxel.MAT_AIR
@@ -935,6 +983,7 @@ pub fn apply_terrain_edit(
             let mut seed_pane = empty_glass_pane()
             glass_pane_try_push(mut seed_pane, vx, vy, vz)
             let mut pane = flood_connected_glass(w, mut seed_pane)
+            trace_pane(mut d.cut_cells, pane)
             let batch = encode_glass_pane_cmds(w, mut pane, cmd.seq, mut d)
             let primary = batch.cmds[0u64]
             let (
@@ -963,7 +1012,7 @@ pub fn apply_terrain_edit(
     }
     let mut follow_seeds = empty_glass_pane()
     if !fill && (cmd.op == voxel.CMD_SPHERE_CARVE || cmd.op == voxel.CMD_BOX_CARVE) {
-        follow_seeds = collect_carve_adjacent_glass_seeds(w, cmd, b)
+        follow_seeds = trace_direct_cut(w, mut d.cut_cells, cmd, b)
     }
     let (changed, dirty_added0) = apply_single_carve(mut w, mut d, mats, cmd, fill)
     let mut dirty_added = dirty_added0
@@ -975,6 +1024,9 @@ pub fn apply_terrain_edit(
         0u32
     } else {
         changed
+    }
+    if !fill && cmd.op == voxel.CMD_VOXEL_SET {
+        assert(list.push_within(mut d.cut_cells, voxel.VoxelCoord(x: b.x0, y: b.y0, z: b.z0)))
     }
     if !fill && follow_seeds.count > 0u64 {
         let mut live_seeds = empty_glass_pane()
@@ -988,6 +1040,7 @@ pub fn apply_terrain_edit(
             let mut pane = flood_connected_glass(w, mut live_seeds)
             let first_seq = d.next_seq
             d.next_seq = int.wrapping_add(d.next_seq, 1u16)
+            trace_pane(mut d.cut_cells, pane)
             let batch = encode_glass_pane_cmds(w, mut pane, first_seq, mut d)
             for i in 0u64 .. batch.count {
                 let extra = batch.cmds[i]
@@ -1040,7 +1093,7 @@ pub fn shatter_glass_cell(
 }
 
 pub type ChipOutcome: cross =
-// Air, outside the map, or protected (grounded) terrain.
+// Air, outside the map, or terrain resistant to small arms.
     ChipIgnored
     // The contact was counted; the cell now holds this many contacts (1..3).
     | ChipCounted(u8)
@@ -1063,7 +1116,12 @@ pub fn chip_cell(
         return ChipIgnored
     }
     let material = voxel.world_material(w, x, y, z)
-    if material == voxel.MAT_AIR || mats.is_grounded[int.widen(material)] {
+    // A pick or a blast cuts the earth. Bullet resistance is independent of support.
+    if y <= BEDROCK_Y
+        || material == voxel.MAT_AIR
+        || material == MAT_GROUND
+        || material == MAT_ASPHALT
+        || material == MAT_SHALE {
         return ChipIgnored
     }
     let needed = if material == MAT_GLASS {
@@ -1107,73 +1165,73 @@ pub fn brick_clear_bounds(cmd: voxel.VoxelCarveCmd) -> CellBox noalloc {
     CellBox(x0: x0, y0: y0, z0: z0, x1: x0 + 4i32, y1: y0 + 4i32, z1: z0 + 4i32)
 }
 
-// Replaces an exhausted support solver with one over the current world and twice the node pool.
-// Voxel refuses an exhausted pass before it touches terrain, so the rebuild loses no work. The new
-// solver's clusters start a fresh occurrence namespace (`occurrence_epoch`).
-// Hirsel gap: the rebuild allocates outside `bound bytes 0`; the default pool never exhausts on
-// the shipped map, so only an unusual edit pattern pays for it.
-fn rebuild_exhausted_solver(w: voxel.World, mut d: DestructionState) {
-    let nodes = d.solver_nodes * 2u64
+// Between ticks, after publishing any direct edits. Voxel refuses an exhausted pass before
+// detaching anything, so the next budget can resume from the authoritative cells.
+pub fn recover_destruction_capacity(w: voxel.World, mut d: DestructionState) {
+    if !d.support_capacity_exhausted {
+        return
+    }
+    let live = world_nodes(w)
+    // Stamps reserve a node per cell before committing. An exact fit would block every build.
+    let nodes = order.max(d.solver_nodes * 2u64, live + (ADDITION_LIMIT - d.total_added_voxels))
     d
         .solver = voxel.collapse_solver_new(
         w,
-        GROUND_ANCHOR_Y,
+        BEDROCK_Y,
         DEFAULT_COLLAPSE_MAX_DEPTH,
         nodes,
         nodes,
         d.solver_mats,
     )
     d.solver_nodes = nodes
-    d.node_bound = world_nodes(w)
+    d.node_bound = live
+    d.support_capacity_exhausted = false
     d.occurrence_epoch += 1u32
     d.last_collapse_occurrence = 0u64
     d.collapse_occurrence_exhausted = false
     d.collapse_rubble_spawned = 0u32
     d.out_carves = collapse_carve_list(nodes)
     d.out_debris = collapse_debris_list(nodes)
-    d.collapse_spawns = list.with_capacity(collapse_spawn_capacity(nodes))
+    d.collapse_spawns = list.with_capacity(collapse_spawn_capacity(nodes) + 1u64)
 }
 
-// Advances the A2 structural support-forest collapse solver within `step_budget` work units.
-// Clears detached bricks (emitting op 2 whole-brick clears or op 5 masked partial-brick clears),
-// marks affected chunks dirty, refreshes A3 air_vis, and records `CollapseSpawn` descriptors.
-// An exhausted solver is rebuilt over the current world with a larger pool and stepped again.
-pub fn step_destruction(
-    mut w: voxel.World,
-    mut d: DestructionState,
-    step_budget: u64,
-) -> voxel.CollapseTickResult {
+pub fn clear_collapse_output(mut d: DestructionState) noalloc {
     list.clear(mut d.out_carves)
     list.clear(mut d.out_debris)
     list.clear(mut d.collapse_spawns)
     if voxel.collapse_edit_status(d.solver) == voxel.EditsAllowed {
         d.collapse_rubble_spawned = 0u32
     }
-    list.clear(mut d.low_clears)
+}
+
+// Advances the A2 structural support-forest collapse solver within `step_budget` work units.
+// Clears detached bricks (emitting op 2 whole-brick clears or op 5 masked partial-brick clears),
+// marks affected chunks dirty, refreshes A3 air_vis, and records `CollapseSpawn` descriptors.
+// On support_capacity_exhausted, drain the outputs and call recover_destruction_capacity
+// outside the tick's allocation bound before stepping again.
+pub fn step_destruction(
+    mut w: voxel.World,
+    mut d: DestructionState,
+    step_budget: u64,
+) -> voxel.CollapseTickResult {
+    clear_collapse_output(mut d)
     if d.check_low_support
         && !d.collapse_occurrence_exhausted
         && voxel.collapse_edit_status(d.solver) == voxel.EditsAllowed {
         let mats = d.solver_mats
+        // Publish these SETs before A2 appends a possible whole-brick clear
+        // of the other components in the very same brick.
         recheck_low_additions(mut w, mut d, mats)
     }
-    let mut rebuilds = 0u32
-    loop {
-        if rebuilds > 0u32 {
-            rebuild_exhausted_solver(w, mut d)
-        }
-        let res = voxel.collapse_step(
-            mut d.solver,
-            mut w,
-            step_budget,
-            int.narrow(COLLAPSE_CLUSTER_BRICKS),
-            mut d.out_carves,
-            mut d.out_debris,
-        )
-        if !res.support_capacity_exhausted {
-            return finish_destruction_step(mut w, mut d, res)
-        }
-        rebuilds += 1u32
-    }
+    let res = voxel.collapse_step(
+        mut d.solver,
+        mut w,
+        step_budget,
+        int.narrow(COLLAPSE_CLUSTER_BRICKS),
+        mut d.out_carves,
+        mut d.out_debris,
+    )
+    finish_destruction_step(mut w, mut d, res)
 }
 
 fn finish_destruction_step(
@@ -1182,6 +1240,7 @@ fn finish_destruction_step(
     res: voxel.CollapseTickResult,
 ) -> voxel.CollapseTickResult {
     d.support_converged = res.converged
+    d.support_capacity_exhausted = res.support_capacity_exhausted
     d.collapse_occurrence_exhausted = res.occurrence_exhausted
     let n_carves = list.len(d.out_carves)
     let mut previous_chunk: Option[voxel.ChunkCoord] = None
@@ -1207,11 +1266,7 @@ fn finish_destruction_step(
             }
         }
     }
-    // Low clears ran before A2, which can never detach a low brick. Replay
-    // them as explicit SETs, disjoint from all of the solver's brick clears.
-    for cmd in d.low_clears {
-        assert(list.push_within(mut d.out_carves, cmd))
-    }
+    d.node_bound -= int.widen(res.detached_components)
     drain_collapse_spawns(mut d)
     assert(list.len(d.collapse_spawns) == (int.widen(res.debris_clusters) : u64))
     d.total_collapsed_voxels += int.widen(res.cleared_voxels)
@@ -1219,10 +1274,9 @@ fn finish_destruction_step(
     res
 }
 
-// Callers step the support solver every tick once any direct edit was admitted (explosion, shell
-// or chip) until occurrences run out.
+// Initial support and every changed cell need a pass. Lifetime edit counters also count misses.
 pub fn collapse_active(d: DestructionState) -> bool noalloc {
-    d.total_edits > 0u64 && !d.collapse_occurrence_exhausted
+    !d.support_converged && !d.collapse_occurrence_exhausted
 }
 
 fn drain_collapse_spawns(mut d: DestructionState) noalloc {
@@ -1236,7 +1290,7 @@ fn drain_collapse_spawns(mut d: DestructionState) noalloc {
             occurrence_epoch: d.occurrence_epoch,
             cluster_occurrence: debris.cluster_occurrence,
             pos_m: math3d.vec3.add(corner, math3d.vec3.splat(0.5f32 * VOXEL_SIZE_M)),
-            vel_mps: math3d.vec3.new(0.0f32, -1.5f32, 0.0f32),
+            vel_mps: math3d.vec3.new(0.0f32, -FALL_INITIAL_MPS, 0.0f32),
             approx_bricks: debris.vel_packed & 0x3Fu16,
             material_id: debris.material_id,
         )
@@ -1269,6 +1323,7 @@ pub fn apply_hammer_stamp(
     expected: u64,
     free: u64,
 ) -> TerrainEditOutcome {
+    list.clear(mut d.cut_cells)
     let mut out = no_edit(no_edit_cmd())
     if expected != revision
         || free == 0u64
@@ -1291,6 +1346,7 @@ pub fn apply_hammer_stamp(
         int.narrow(b.z1 - b.z0),
         d.next_seq,
     )
+    let _ = trace_direct_cut(w, mut d.cut_cells, cmd, b)
     let mats = d.solver_mats
     let (removed, dirty) = apply_single_carve(mut w, mut d, mats, cmd, false)
     assert(removed > 0u32)

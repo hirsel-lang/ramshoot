@@ -1017,7 +1017,7 @@ pub fn bell_ringing(f: FlagHud) -> bool noalloc {
         && float.gt(float.abs(f.progress), 0.0f32)
 }
 
-pub type LastCallClock {
+pub type RoundClock {
     sync_tick: u32,
     deadline: u32,
     overtime: bool,
@@ -1291,7 +1291,6 @@ pub type HudViewModel {
     has_water: bool,
     active_flags: u8,
     sector: u8,
-    sector_sync_tick: u32,
     // Conquest & live flag capture
     flags: Inline[FlagHud, 5],
     capture_flag: u8,
@@ -1369,9 +1368,8 @@ pub type HudModel {
     life_states: Inline[u8, 254],
     seen: Inline[bool, 254],
     squad_syncs: Inline[SquadSpawnHud, 64],
-    overtime_end_tick: u32,
-    last_call_clock: Option[LastCallClock],
-    last_call_tick: u32,
+    round_clock: Option[RoundClock],
+    round_tick: u32,
     bell_tick: Option[u32],
     squad_marks: Inline[SquadMarkHud, 5],
     damage_cursor: u64,
@@ -1693,7 +1691,6 @@ pub fn new_hud_model(
             31u8
         },
         sector: 0u8,
-        sector_sync_tick: 0u32,
         tickets_a: if bell {
             game_rules.LAST_CALL_GOAL
         } else if bt {
@@ -1713,7 +1710,7 @@ pub fn new_hud_model(
         } else if bt {
             float.from_int(game_rules.BT_SECONDS)
         } else {
-            0.0f32
+            float.from_int(game_rules.DEFAULT_ROUND_SECONDS)
         },
         overtime_s: 0u32,
         last_call_revives: 0u32,
@@ -1793,9 +1790,8 @@ pub fn new_hud_model(
         life_states: [game_rules.LIFE_ALIVE; 254],
         seen: [false; 254],
         squad_syncs: [empty_squad_spawn_hud(); 64],
-        overtime_end_tick: 0u32,
-        last_call_clock: None,
-        last_call_tick: 0u32,
+        round_clock: None,
+        round_tick: 0u32,
         bell_tick: None,
         squad_marks: [empty_squad_mark(); 5],
         damage_cursor: 0u64,
@@ -1880,6 +1876,29 @@ pub fn hud_score_b(vm: HudViewModel) -> i32 noalloc {
     }
 }
 
+// A predicted zero can precede the sync that grants overtime. Only an authoritative
+// objective closure or ticket exhaustion can send players into results.
+pub fn match_round_ended(vm: HudViewModel) -> bool noalloc {
+    vm.active_flags == 0u8
+}
+
+pub fn match_winner(vm: HudViewModel) -> u8 noalloc {
+    if vm.spec.mode == game_rules.MODE_BREAKTHROUGH {
+        // Taking the last sector wins even when the clock or tickets expire that tick.
+        if vm.sector == 3u8 {
+            game_rules.TEAM_A_U8
+        } else {
+            game_rules.TEAM_B_U8
+        }
+    } else if hud_score_a(vm) > hud_score_b(vm) {
+        game_rules.TEAM_A_U8
+    } else if hud_score_b(vm) > hud_score_a(vm) {
+        game_rules.TEAM_B_U8
+    } else {
+        game_rules.TEAM_NONE_U8
+    }
+}
+
 pub fn last_call_seconds(vm: HudViewModel) -> u32 noalloc {
     if vm.spec.mode != game_rules.MODE_LAST_CALL {
         return 0u32
@@ -1893,15 +1912,15 @@ fn seconds_left(deadline: u32, tick: u32, tick_hz: u32) -> u32 noalloc {
     int.saturating_add(ticks, hz - 1u32) / hz
 }
 
-fn advance_last_call(mut h: HudModel, tick: u32) noalloc {
-    h.last_call_tick = order.max(h.last_call_tick, tick)
+fn advance_round_clock(mut h: HudModel, tick: u32) noalloc {
+    h.round_tick = order.max(h.round_tick, tick)
     if let Some(moment) = h.vm.bell_recent {
-        if int.saturating_sub(h.last_call_tick, moment.tick) >= 3u32 * h.tick_hz {
+        if int.saturating_sub(h.round_tick, moment.tick) >= 3u32 * h.tick_hz {
             h.vm.bell_recent = None
         }
     }
-    if let Some(clock) = h.last_call_clock {
-        let left = seconds_left(clock.deadline, h.last_call_tick, h.tick_hz)
+    if let Some(clock) = h.round_clock {
+        let left = seconds_left(clock.deadline, h.round_tick, h.tick_hz)
         h.vm.match_clock_s = float.from_int(left)
         h.vm.overtime_s = if clock.overtime {
             left
@@ -1943,6 +1962,9 @@ pub fn hud_apply_own_state(
     // A downed event that has not arrived yet still starts the bleed-out clock.
     if life_state == game_rules.LIFE_DOWNED && h.vm.life_state != game_rules.LIFE_DOWNED {
         h.vm.downed_server_tick = server_tick
+        h.vm.bleed_out_s = game_rules.DOWNED_DURATION_S
+    } else if life_state != game_rules.LIFE_DOWNED {
+        h.vm.bleed_out_s = 0.0f32
     }
     h.vm.life_state = life_state
     if life_state == game_rules.LIFE_ALIVE && server_tick > h.vm.death.server_tick {
@@ -1973,29 +1995,20 @@ pub fn hud_apply_own_state(
     } else {
         0u8
     }
-    let t: f32 = float.from_int(server_tick)
-    let hz: f32 = float.from_int(h.tick_hz)
-    if h.vm.spec.mode == game_rules.MODE_LAST_CALL {
-        advance_last_call(mut h, server_tick)
-    } else {
-        if h.vm.spec.mode == game_rules.MODE_CONQUEST {
-            h.vm.match_clock_s = t / hz
-        }
-        h.vm.overtime_s = seconds_left(h.overtime_end_tick, h.server_tick, h.tick_hz)
-    }
-    h.vm.bleed_out_s = bleed_out_left_s(h.vm, server_tick, h.tick_hz)
+    advance_round_clock(mut h, server_tick)
 }
 
-/// Applies the server's authoritative bandage inventory, timed progress and medic ally prompt.
-pub fn hud_apply_bandage_state(
-    mut h: HudModel,
-    bandages_left: u8,
-    bandage_progress: f32,
-    bandage_ally_prompt: bool,
-) noalloc {
-    h.vm.bandages_left = bandages_left
-    h.vm.bandage_progress = std.float.clamp(bandage_progress, 0.0f32, 1.0f32)
-    h.vm.bandage_ally_prompt = bandage_ally_prompt
+/// A medic's hold pauses the host's bleed timer. Read the remaining ticks from
+/// this snapshot, keeping the original down tick for the camera.
+pub fn hud_apply_aid_state(mut h: HudModel, world: gameplay.SnapshotWorld) noalloc {
+    h.vm.bandages_left = world.bandages_left
+    h.vm.bandage_progress = gameplay.bandage_progress_from_q8(world.bandage_progress_q8)
+    h.vm.bandage_ally_prompt = world.bandage_ally_prompt
+    h.vm.bleed_out_s = if h.vm.life_state == game_rules.LIFE_DOWNED {
+        (float.from_int(world.downed_ticks) : f32) / float.from_int(h.tick_hz)
+    } else {
+        0.0f32
+    }
 }
 
 /// Applies the server's resupply state: pulse progress, box and medic-call flags, friendly boxes.
@@ -2064,6 +2077,21 @@ pub fn hud_passenger_armed(v: VehicleHud) -> bool noalloc {
         && vehicles.passenger_fires(gameplay.vehicle_kind_from_u8(v.kind), int.widen(v.seat))
 }
 
+pub fn hud_covering(vm: HudViewModel) -> bool noalloc {
+    vm.spec.mode == game_rules.MODE_LAST_CALL
+        && vm.life_state == game_rules.LIFE_DOWNED
+        && !vm.vehicle.embarked
+        && vm.active_slot == game_rules.SLOT_SECONDARY
+        && vm.weapon_id == game_rules.WPN_SIDEARM
+        && !vm.scoreboard_open
+        && !vm.controls_open
+        && !world_stale(vm.net)
+        && match vm.drag {
+            BeingDragged(_) => true,
+            NoDrag | DragReady(_) | Dragging(_) => false,
+        }
+}
+
 /// Less than a spare magazine left for the gun in hand: time to find an ammo box.
 pub fn hud_low_ammo(vm: HudViewModel) -> bool noalloc {
     if vm.life_state != game_rules.LIFE_ALIVE
@@ -2080,16 +2108,6 @@ pub fn hud_bandage_prompt_visible(vm: HudViewModel) -> bool noalloc {
     vm.life_state == game_rules.LIFE_ALIVE
         && vm.bandages_left > 0u8
         && (vm.bleeding || vm.bandage_ally_prompt)
-}
-
-// Seconds of `game_rules.DOWNED_DURATION_S` left at `server_tick`; 0 unless downed.
-fn bleed_out_left_s(vm: HudViewModel, server_tick: u32, tick_hz: u32) -> f32 noalloc {
-    if vm.life_state != game_rules.LIFE_DOWNED {
-        return 0.0f32
-    }
-    let since: f32 = float.from_int(server_tick - order.min(server_tick, vm.downed_server_tick))
-    let hz: f32 = float.from_int(tick_hz)
-    std.float.max_f32(0.0f32, game_rules.DOWNED_DURATION_S - since / hz)
 }
 
 /// Returns the opposing team ID, or TEAM_NONE_U8 for an unassigned or unknown team.
@@ -2387,35 +2405,48 @@ fn hud_apply_squad_mark(mut h: HudModel, ev: netcode.types.ControlEvent) noalloc
     )
 }
 
-fn apply_bell_sync(mut h: HudModel, ev: netcode.types.ControlEvent) -> bool noalloc {
-    let clock = gameplay.unpack_last_call_clock(ev.param_a >> 16u32)
-    let overtime = clock.overtime
-    let seconds = clock.seconds
-    let ended = (!overtime && seconds == 0u32) || ev.actor_id == 0u16 || ev.target_id == 0u16
-    if (ev.flags & 7u8) != game_rules.LAST_CALL_FLAG || h.vm.active_flags == 0u8 {
+fn apply_round_sync(mut h: HudModel, ev: netcode.types.ControlEvent) -> bool noalloc {
+    let mode = h.vm.spec.mode
+    let bell = mode == game_rules.MODE_LAST_CALL
+    let bt = mode == game_rules.MODE_BREAKTHROUGH
+    if h.vm.active_flags == 0u8 || (bell && (ev.flags & 7u8) != game_rules.LAST_CALL_FLAG) {
         return false
     }
-    let mut deadline = int.saturating_add(ev.param_b, seconds * h.tick_hz)
-    if let Some(prior) = h.last_call_clock {
+    let clock = gameplay.unpack_round_clock(mode, ev.param_a >> 16u32, h.tick_hz)
+    if clock.sector < h.vm.sector {
+        return false
+    }
+    let mut deadline = int.saturating_add(ev.param_b, clock.ticks)
+    if let Some(prior) = h.round_clock {
         if ev.param_b <= prior.sync_tick {
             return false
         }
-        // The server holds the full clock until a player deploys. Refresh that
-        // deadline every sync so prediction cannot count down between reports.
-        // Once running, repeated reports of a rounded second must not extend it.
-        if seconds != game_rules.LAST_CALL_SECONDS
-            && prior.overtime == overtime
-            && seconds_left(prior.deadline, ev.param_b, h.tick_hz) == seconds {
+        // Repeated reports of a rounded second must not extend it. Last Call holds
+        // the full clock until deployment, and Conquest overtime sends exact ticks.
+        if !(bell && clock.ticks == game_rules.LAST_CALL_SECONDS * h.tick_hz)
+            && !(mode == game_rules.MODE_CONQUEST && clock.overtime)
+            && prior.overtime == clock.overtime
+            && seconds_left(prior.deadline, ev.param_b, h.tick_hz) * h.tick_hz == clock.ticks {
             deadline = prior.deadline
         }
     }
-    if ended {
+    h.vm.sector = clock.sector
+    if bt {
+        h.vm.active_flags = game_rules.bt_sector_mask(clock.sector)
+    }
+    h.vm.tickets_a = int.widen(ev.actor_id)
+    h.vm.tickets_b = int.widen(ev.target_id)
+    // Conquest resolves damage after its clock step. A zero seen during that
+    // tick is provisional until the next phase decision closes the clock.
+    if clock.ticks == 0u32
+        || (bell && (ev.actor_id == 0u16 || ev.target_id == 0u16))
+        || (bt && (ev.actor_id == 0u16 || h.vm.active_flags == 0u8)) {
         deadline = 0u32
         h.vm.active_flags = 0u8
     }
     h.vm.last_call_revives = clock.revives
-    h.last_call_clock = Some(LastCallClock(sync_tick: ev.param_b, deadline, overtime))
-    advance_last_call(mut h, ev.param_b)
+    h.round_clock = Some(RoundClock(sync_tick: ev.param_b, deadline, overtime: clock.overtime))
+    advance_round_clock(mut h, ev.param_b)
     true
 }
 
@@ -2453,8 +2484,8 @@ fn apply_bell_capture(mut h: HudModel, ev: netcode.types.ControlEvent, team: u8)
     }
     h.bell_tick = Some(moment.tick)
     h.vm.bell_recent = Some(moment)
-    advance_last_call(mut h, moment.tick)
-    if let Some(clock) = h.last_call_clock {
+    advance_round_clock(mut h, moment.tick)
+    if let Some(clock) = h.round_clock {
         if clock.sync_tick >= moment.tick {
             return
         }
@@ -2505,25 +2536,41 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
         let is_kill = ev.kind == gameplay.CH0_EV_KILL
         let is_down = ev.kind == gameplay.CH0_EV_DOWNED
         let weapon_id: u8 = int.truncate(ev.param_a & 255u32)
-        push_killfeed(
-            mut h,
-            KillfeedRow(
-                valid: true,
-                kind: ev.kind,
-                actor_id: ev.actor_id,
-                target_id: ev.target_id,
-                weapon_id: weapon_id,
-                team: team,
-                headshot: headshot,
-                teamkill: teamkill && !(ev.kind == gameplay.CH0_EV_REVIVE),
-                vehicle_kind: NOT_A_VEHICLE,
-                age_ticks: 0u32,
-                alpha: 1.0f32,
-            ),
-        )
+        // The capture names the ringer and the whole crew. Individual saves still restore life.
+        let revive = ev.kind == gameplay.CH0_EV_REVIVE
+        let bell_save = revive
+            && h.vm.spec.mode == game_rules.MODE_LAST_CALL
+            && ev.param_a == int.widen(game_rules.LAST_CALL_FLAG)
+        if !bell_save {
+            push_killfeed(
+                mut h,
+                KillfeedRow(
+                    valid: true,
+                    kind: ev.kind,
+                    actor_id: ev.actor_id,
+                    target_id: ev.target_id,
+                    weapon_id: weapon_id,
+                    team: team,
+                    headshot: headshot,
+                    teamkill: teamkill && !revive,
+                    vehicle_kind: NOT_A_VEHICLE,
+                    age_ticks: 0u32,
+                    alpha: 1.0f32,
+                ),
+            )
+        }
+        // The ticket report already includes deaths through its sync tick. A delayed
+        // kill must neither spend that ticket twice nor change a settled scoreboard.
         if is_kill
             && h.vm.spec.mode == game_rules.MODE_CONQUEST
-            && team != game_rules.TEAM_NONE_U8 {
+            && team != game_rules.TEAM_NONE_U8
+            && !match_round_ended(h.vm)
+            && (
+                match h.round_clock {
+                    Some(clock) => ev.param_b > clock.sync_tick,
+                    None => true,
+                }
+            ) {
             let victim_team = if teamkill {
                 team
             } else {
@@ -2585,7 +2632,11 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
             } else if is_kill || is_down {
                 open_death_card(mut h, ev.actor_id, team, weapon_id, headshot, teamkill, ev.param_b)
             }
-            h.vm.bleed_out_s = bleed_out_left_s(h.vm, ev.param_b, h.tick_hz)
+            h.vm.bleed_out_s = if is_down {
+                game_rules.DOWNED_DURATION_S
+            } else {
+                0.0f32
+            }
         }
         return
     }
@@ -2684,34 +2735,9 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
         let owner_u8: u8 = (ev.flags >> 3u8) & 3u8
         let contested = (ev.flags & 32u8) != 0u8
         let cap_team: u8 = (ev.flags >> 6u8) & 3u8
-        if h.vm.spec.mode == game_rules.MODE_LAST_CALL {
-            if !apply_bell_sync(mut h, ev) {
-                return
-            }
-        } else if h.vm.spec.mode == game_rules.MODE_BREAKTHROUGH {
-            let sector: u8 = int.truncate((ev.param_a >> 16u32) & 3u32)
-            if sector < h.vm.sector || ev.param_b < h.vm.sector_sync_tick {
-                return
-            }
-            h.vm.sector = sector
-            h.vm.sector_sync_tick = ev.param_b
-            h.vm.active_flags = if ev.actor_id == 0u16 || ev.param_a >> 18u32 == 0u32 {
-                0u8
-            } else {
-                game_rules.bt_sector_mask(sector)
-            }
-            h.vm.match_clock_s = float.from_int(ev.param_a >> 18u32)
-        } else {
-            let left = ev.param_a >> 16u32
-            h.overtime_end_tick = if left == 0u32 {
-                0u32
-            } else {
-                int.saturating_add(ev.param_b, left)
-            }
-            h.vm.overtime_s = seconds_left(h.overtime_end_tick, h.server_tick, h.tick_hz)
+        if !apply_round_sync(mut h, ev) {
+            return
         }
-        h.vm.tickets_a = int.widen(ev.actor_id)
-        h.vm.tickets_b = int.widen(ev.target_id)
         if let Some(tick) = h.bell_tick {
             if ev.param_b < tick {
                 return
@@ -2808,10 +2834,8 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
 // Per-tick decay of transient HUD state (hit marker, directional damage ticks, feed rows and the
 // death camera's hold).
 pub fn hud_tick(mut h: HudModel) noalloc {
-    if h.vm.spec.mode == game_rules.MODE_LAST_CALL {
-        let next = int.saturating_add(h.last_call_tick, 1u32)
-        advance_last_call(mut h, next)
-    }
+    let next = int.saturating_add(h.round_tick, 1u32)
+    advance_round_clock(mut h, next)
     for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
         h.cannon_left[vi] = int.saturating_sub(h.cannon_left[vi], 1u32)
     }

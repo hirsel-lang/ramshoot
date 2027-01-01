@@ -1,0 +1,327 @@
+// Feed the real replica, publication, handoff and single-replacement renderer.
+// The page words, occupancy and roof heights are the data consumed on screen.
+type TerrainRun {
+    session: Box[client_core.SessionCore],
+    revisions: List[u32],
+    shown: client_core.ShownMatch,
+    pool: ChunkPagePool,
+    now: u64,
+}
+
+fn terrain_run(hz: u32, early_edits: bool) -> Result[TerrainRun, String] {
+    let now = 1000000000u64
+    let mut session = client_core.new_session_core(
+        client_core.SessionAdmission(
+            match_epoch: 17u64,
+            tick_hz: hz,
+            life_sequence: 1u32,
+            client_id: 0u16,
+            conn_id: 9u16,
+            server_tick: 0u32,
+            spec: game_rules.knock_pass_spec(LAW_SEED),
+            team: game_rules.TEAM_A_U8,
+            class_id: game_rules.CLASS_ENGINEER,
+        ),
+        now,
+    )?
+    if early_edits {
+        // Practice polls during equipment setup, before the view worker starts.
+        let pre = voxel.make_box_carve_cmd(95i16, 1i16, 44i16, 1u8, 1u8, 1u8, 1u16)
+        assert(client_core.replica_apply_carve(mut session.replica, pre) == 1u32)
+    }
+    let mut revisions = client_core.published_revisions_core(session)
+    if early_edits {
+        // The benchmark advances its simulation before consuming the first view.
+        let pre = voxel.make_box_carve_cmd(10i16, 1i16, 11i16, 1u8, 1u8, 1u8, 2u16)
+        assert(client_core.replica_apply_carve(mut session.replica, pre) == 1u32)
+    }
+    let first = client_core.publish_client_view_core(
+        mut session,
+        client_core.new_view_camera(),
+        mut revisions,
+        now,
+    )
+    let shown = client_core.new_shown_match(take first)
+    let mut pool = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    let loaded = pool_mesh_all_world_chunks(
+        mut pool,
+        shown.presented.replica.map.world,
+        shown.presented.replica.map.mats,
+        false,
+    )
+    require(int.widen(loaded) == conquest_map.MAP_CHUNKS, "missing initial terrain pages")?
+    Ok(TerrainRun(
+        session: take session,
+        revisions: take revisions,
+        shown: take shown,
+        pool: take pool,
+        now,
+    ))
+}
+
+fn terrain_publish(mut run: TerrainRun) {
+    run.now += 1000000000u64 / (int.widen(run.session.tick_hz) : u64)
+    let picture = client_core.publish_client_view_core(
+        mut run.session,
+        client_core.new_view_camera(),
+        mut run.revisions,
+        run.now,
+    )
+    client_core.adopt_client_view(mut run.shown, take picture)
+}
+
+fn terrain_frame(mut run: TerrainRun, refuse: bool) -> Result[(), String] {
+    let before = run.pool.total_remeshes
+    let frame = bound bytes 0 {
+        client_core.schedule_pending_chunks(mut run.shown.presented)
+        let _ = pool_begin_frame(mut run.pool)
+        if refuse {
+            pool_prepare_replica_dirty(
+                mut run.pool,
+                mut run.shown.presented.replica,
+                false,
+                0u64,
+                1u64,
+            )
+        } else {
+            pool_schedule_replica_dirty(mut run.pool, mut run.shown.presented.replica)
+        }
+    }
+    let Ok(updated) = frame else {
+        return Error("terrain service allocated during the frame")
+    }
+    require(
+        updated
+            == (
+                if refuse {
+                    0u32
+                } else {
+                    1u32
+                }
+            )
+            && run.pool.total_remeshes == before + int.widen(updated)
+            && pool_check_conservation(run.pool),
+        "a frame lost work, exceeded one replacement or leaked a page",
+    )
+}
+
+fn terrain_check_upload(run: TerrainRun, coord: voxel.ChunkCoord) -> Result[(), String] {
+    let mut fresh = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    let map = view run.session.replica.map
+    require(
+        pool_mesh_chunk(mut fresh, map.world, coord, map.mats, false)
+            && list.len(fresh.upload_words) == list.len(run.pool.upload_words),
+        "replacement length differs from the session world's fresh mesh",
+    )?
+    for i in 0u64 .. list.len(fresh.upload_words) {
+        require(
+            fresh.upload_words[i] == run.pool.upload_words[i],
+            "uploaded geometry or shading differs from the session world's fresh mesh",
+        )?
+    }
+    Ok(())
+}
+
+fn terrain_idle(mut run: TerrainRun) -> Result[(), String] {
+    client_core.schedule_pending_chunks(mut run.shown.presented)
+    let _ = pool_begin_frame(mut run.pool)
+    let n = pool_schedule_replica_dirty(mut run.pool, mut run.shown.presented.replica)
+    require(n == 0u32 && list.is_empty(run.pool.upload_spans), "replaced an unchanged mesh")
+}
+
+@test
+fn law_terrain_first_image_contains_edits_during_setup() -> Result[(), String] {
+    let mut run = terrain_run(60u32, true)?
+    require(
+        !pool_l0_is_solid(run.pool, 95i32, 1i32, 44i32)
+            && !pool_l0_is_solid(run.pool, 10i32, 1i32, 11i32)
+            && list.is_empty(run.shown.view.terrain),
+        "first image lost cuts made before the first publication",
+    )?
+    terrain_publish(mut run)
+    terrain_idle(mut run)
+}
+
+@test
+fn law_terrain_busy_edits_cannot_starve_a_cut_or_seam() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut run = terrain_run(hz, false)?
+        let cut = voxel.voxel_to_chunk(95i32, 1i32, 44i32)
+        let seam = voxel.voxel_to_chunk(96i32, 1i32, 44i32)
+        let a = option.unwrap(voxel.world_chunk_slot(run.session.replica.map.world, cut))
+        let b = option.unwrap(voxel.world_chunk_slot(run.session.replica.map.world, seam))
+        let old_a = run.pool.chunks[a]
+        let old_b = run.pool.chunks[b]
+        let before = pool_roof_height(run.pool, 95i32, 44i32)
+        assert(before > 2u8 && before < 32u8)
+        let column = voxel.make_box_carve_cmd(95i16, 2i16, 44i16, 1u8, 29u8, 1u8, 1u16)
+        assert(client_core.replica_apply_carve(mut run.session.replica, column) > 0u32)
+        terrain_publish(mut run)
+        terrain_frame(mut run, true)?
+        require(
+            run.pool.chunks[a].remesh_rev == old_a.remesh_rev
+                && run.pool.chunks[a].pages == old_a.pages
+                && list.is_empty(run.pool.upload_spans)
+                && pool_roof_height(run.pool, 95i32, 44i32) == before
+                && client_core.replica_dirty_contains(run.shown.presented.replica, cut),
+            "a refused update changed the old image or lost its retry",
+        )?
+        // Another cut before retry must replace the old page just once, using
+        // the latest revision. The first map slot changes in every picture.
+        let deeper = voxel.make_voxel_set_cmd(95i16, 1i16, 44i16, voxel.MAT_AIR, 2u16)
+        assert(client_core.replica_apply_carve(mut run.session.replica, deeper) == 1u32)
+        let mut cut_seen = false
+        let mut seam_seen = false
+        for frame in 0u16 .. 8u16 {
+            let mat = if frame % 2u16 == 0u16 {
+                voxel.MAT_AIR
+            } else {
+                conquest_map.MAT_WOOD
+            }
+            let busy = voxel.make_voxel_set_cmd(10i16, 1i16, 11i16, mat, frame + 3u16)
+            assert(client_core.replica_apply_carve(mut run.session.replica, busy) == 1u32)
+            terrain_publish(mut run)
+            terrain_frame(mut run, false)?
+            if !cut_seen && run.pool.chunks[a].remesh_rev != old_a.remesh_rev {
+                terrain_check_upload(run, cut)?
+                cut_seen = true
+            }
+            if !seam_seen && run.pool.chunks[b].remesh_rev != old_b.remesh_rev {
+                terrain_check_upload(run, seam)?
+                seam_seen = true
+            }
+            if frame == 3u16 {
+                require(cut_seen && seam_seen, "a busy low slot starved the cut or its seam")?
+            }
+        }
+        require(
+            run.pool.chunks[a].remesh_rev == old_a.remesh_rev + 1u32
+                && run.pool.chunks[b].remesh_rev == old_b.remesh_rev + 1u32
+                && !pool_l0_is_solid(run.pool, 95i32, 1i32, 44i32)
+                && pool_l0_is_solid(run.pool, 96i32, 1i32, 44i32)
+                && pool_roof_height(run.pool, 95i32, 44i32) == 1u8
+                && client_core.replica_dirty_count(run.shown.presented.replica) == 0u8,
+            "a retry duplicated old work or left visible terrain out of sync",
+        )?
+    }
+    Ok(())
+}
+
+@test
+fn law_terrain_interior_and_reverted_borders_do_not_dirty_neighbours() -> Result[(), String] {
+    let mut run = terrain_run(60u32, false)?
+    let mat = voxel.world_material(run.session.replica.map.world, 63i32, 1i32, 61i32)
+    assert(mat != voxel.MAT_AIR)
+    // The boundary was removed and put back between publications.
+    for cmd in [
+        voxel.make_voxel_set_cmd(63i16, 1i16, 61i16, voxel.MAT_AIR, 1u16),
+        voxel.make_voxel_set_cmd(63i16, 1i16, 61i16, mat, 2u16),
+        voxel.make_voxel_set_cmd(62i16, 1i16, 61i16, voxel.MAT_AIR, 3u16),
+    ] {
+        assert(client_core.replica_apply_carve(mut run.session.replica, cmd) == 1u32)
+    }
+    terrain_publish(mut run)
+    terrain_frame(mut run, false)?
+    terrain_idle(mut run)?
+    require(
+        client_core.replica_dirty_count(run.shown.presented.replica) == 0u8
+            && pool_l0_is_solid(run.pool, 63i32, 1i32, 61i32)
+            && !pool_l0_is_solid(run.pool, 62i32, 1i32, 61i32),
+        "an interior change queued unchanged neighbours",
+    )
+}
+
+@test
+fn law_terrain_corner_rebuilds_every_ambient_occlusion_neighbour_once() -> Result[(), String] {
+    let mut run = terrain_run(60u32, false)?
+    // Straddle three chunk boundaries. All eight chunks have material in
+    // the mesher's halo, including the diagonally opposite one.
+    for y in 31i16 ..= 32i16 {
+        for z in 63i16 ..= 64i16 {
+            for x in 63i16 ..= 64i16 {
+                let cmd = voxel.make_voxel_set_cmd(x, y, z, conquest_map.MAT_WOOD, 1u16)
+                let _ = client_core.replica_apply_carve(mut run.session.replica, cmd)
+            }
+        }
+    }
+    terrain_publish(mut run)
+    for _ in 0u64 .. 8u64 {
+        terrain_frame(mut run, false)?
+    }
+    assert(client_core.replica_dirty_count(run.shown.presented.replica) == 0u8)
+    let corner = voxel.make_brick_mask_clear_cmd(1i16, 0i16, 1i16, 511u16, 7u8, 128u8, 2u16)
+    assert(client_core.replica_apply_carve(mut run.session.replica, corner) == 1u32)
+    terrain_publish(mut run)
+    for _ in 0u64 .. 8u64 {
+        terrain_frame(mut run, false)?
+    }
+    for y in 0i32 ..= 1i32 {
+        for z in 1i32 ..= 2i32 {
+            for x in 1i32 ..= 2i32 {
+                let cc = voxel.ChunkCoord(x, y, z)
+                let slot = option.unwrap(voxel.world_chunk_slot(run.session.replica.map.world, cc))
+                require(
+                    run.pool.chunks[slot].remesh_rev == 3u32,
+                    "corner cut missed a face, edge or diagonal",
+                )?
+            }
+        }
+    }
+    terrain_idle(mut run)?
+    require(
+        client_core.replica_dirty_count(run.shown.presented.replica) == 0u8
+            && !pool_l0_is_solid(run.pool, 63i32, 31i32, 63i32)
+            && pool_l0_is_solid(run.pool, 64i32, 32i32, 64i32),
+        "a masked corner cut duplicated or lost a replacement",
+    )
+}
+
+fn terrain_toggle(mut run: TerrainRun, coord: voxel.ChunkCoord, seq: u16) {
+    let x = coord.x * 32i32 + 11i32
+    let y = coord.y * 32i32 + 2i32
+    let z = coord.z * 32i32 + 11i32
+    let mat = if voxel.world_is_solid(run.session.replica.map.world, x, y, z) {
+        voxel.MAT_AIR
+    } else {
+        conquest_map.MAT_WOOD
+    }
+    let cmd = voxel.make_voxel_set_cmd(int.narrow(x), int.narrow(y), int.narrow(z), mat, seq)
+    assert(client_core.replica_apply_carve(mut run.session.replica, cmd) == 1u32)
+}
+
+@test
+fn law_terrain_full_queue_does_not_lose_work_to_repeated_first_slot_edits() -> Result[(), String] {
+    let mut run = terrain_run(120u32, false)?
+    let coords = clone(run.session.replica.map.world.coords)
+    let n = list.len(coords)
+    assert(n == conquest_map.MAX_DIRTY_CHUNKS)
+    for i in 0u64 .. n {
+        terrain_toggle(mut run, coords[i], int.narrow(i))
+    }
+    terrain_publish(mut run)
+    for i in 0u64 .. n {
+        terrain_toggle(mut run, coords[0], int.narrow(i + n))
+        terrain_publish(mut run)
+        terrain_frame(mut run, false)?
+    }
+    // With only direct changes, 128 frames suffice for all 128 slots. A
+    // continuous producer never cuts ahead of earlier pending revisions.
+    for i in 0u64 .. n {
+        require(run.pool.chunks[i].remesh_rev == 2u32, "a full queue lost or repeated a slot")?
+    }
+    terrain_frame(mut run, false)?
+    for cc in coords {
+        let x = cc.x * 32i32 + 11i32
+        let y = cc.y * 32i32 + 2i32
+        let z = cc.z * 32i32 + 11i32
+        require(
+            pool_l0_is_solid(run.pool, x, y, z)
+                == voxel.world_is_solid(run.session.replica.map.world, x, y, z),
+            "displayed occupancy differs from the last published revision",
+        )?
+    }
+    require(
+        client_core.replica_dirty_count(run.shown.presented.replica) == 0u8,
+        "work remained after the last edit was presented",
+    )
+}

@@ -1,0 +1,648 @@
+// The server owns every cut and every physical rubble cube. These short-lived
+// silhouettes only bridge the handoff from the displayed terrain to that rubble.
+// Collect neighbouring deliveries briefly because one crown can span many packets.
+const FALL_CELL_LIMIT: u64 = 2048u64
+
+// Two joints share a root. They draw from the existing 64 rubble slots and
+// 4,177 pose rows, including all real actors already admitted that frame.
+const FALL_BOX_LIMIT: u64 = 2u64 * (int.widen(vehicles.MAX_RUBBLE_CUBES) : u64)
+
+const FALL_REACH_M: f32 = 44.0f32
+
+const FALL_QUIET_S: f32 = 0.055f32
+
+const FALL_GATHER_S: f32 = 0.16f32
+
+const FALL_WAIT_S: f32 = 0.35f32
+
+type FallPanel: cross {
+    bounds: conquest_map.CellBox,
+    material: u8,
+    center: math3d.Vec3,
+    size: math3d.Vec3,
+}
+
+type FallingPanel: cross {
+    panel: FallPanel,
+    started: f32,
+    pivot: math3d.Vec3,
+    turn: f32,
+    contact_s: f32,
+    ground_s: f32,
+    height: f32,
+}
+
+type FallDraw: cross {
+    pose: PoseJoint,
+    colour: u32,
+    opacity: f32,
+}
+
+type FallPair: cross {
+    a: PoseJoint,
+    b: PoseJoint,
+}
+
+type Falling {
+    // Only the visible source mesh can hand a cell to the effect. Do not start
+    // an animation on packet receipt while the old page could still be drawn.
+    waiting: List[client_core.DetachedCell],
+    waiting_s: f32,
+    gathered: List[client_core.DetachedCell],
+    first_s: f32,
+    last_s: f32,
+    palette: List[u64],
+    intact: List[FallPanel],
+    moving: List[FallingPanel],
+    visible: List[FallDraw],
+    pairs: List[FallPair],
+    remesh: u64,
+}
+
+fn new_falling() -> Falling {
+    let mut palette: List[u64] = list.with_capacity(8192u64)
+    list.fill(mut palette, 8192u64, 0u64)
+    Falling(
+        waiting: list.with_capacity(FALL_CELL_LIMIT),
+        waiting_s: 0.0f32,
+        gathered: list.with_capacity(FALL_CELL_LIMIT),
+        first_s: 0.0f32,
+        last_s: 0.0f32,
+        palette: take palette,
+        intact: list.with_capacity(FALL_BOX_LIMIT),
+        moving: list.with_capacity(FALL_BOX_LIMIT),
+        visible: list.with_capacity(FALL_BOX_LIMIT),
+        pairs: list.with_capacity(int.widen(vehicles.MAX_RUBBLE_CUBES)),
+        remesh: 0u64,
+    )
+}
+
+fn collect_falling(
+    mut fall: Falling,
+    mut lost: client_core.DetachedCells,
+    pool: ChunkPagePool,
+    eye: math3d.Vec3,
+    now: f32,
+    cut: bool,
+) noalloc {
+    let count = lost.count
+    lost.count = 0u64
+    if cut {
+        list.clear(mut fall.waiting)
+        list.clear(mut fall.gathered)
+        list.clear(mut fall.intact)
+        list.clear(mut fall.moving)
+        return
+    }
+    if count == 0u64 || list.len(fall.waiting) + list.len(fall.gathered) + count > FALL_CELL_LIMIT {
+        return
+    }
+    if list.is_empty(fall.waiting) {
+        fall.waiting_s = now
+    }
+    for i in 0u64 .. count {
+        let c = lost.cells[i]
+        let x: i32 = int.widen(c.x)
+        let y: i32 = int.widen(c.y)
+        let z: i32 = int.widen(c.z)
+        let delta = math3d.vec3.sub(conquest_map.voxel_to_meters(x, y, z), eye)
+        if float.lt(math3d.vec3.length_squared(delta), FALL_REACH_M * FALL_REACH_M)
+            && pool_l0_is_solid(pool, x, y, z) {
+            let _ = list.push_within(mut fall.waiting, c)
+        }
+    }
+}
+
+// Sparse scratch for one gathering interval. A slot keeps the 24-bit cell
+// address when claimed, clearing only its colour so probe chains stay intact.
+fn fall_address(x: i32, y: i32, z: i32) -> u32 noalloc {
+    1u32
+        + (int.truncate(x) : u32)
+        + ((int.truncate(y) : u32) << 8u32)
+        + ((int.truncate(z) : u32) << 16u32)
+}
+
+fn fall_slot(grid: List[u64], key: u32) -> u64 noalloc {
+    let mut i: u64 = int.widen(int.wrapping_mul(key, 2654435761u32) >> 19u32)
+    while grid[i] != 0u64 && (grid[i] & 0x00ffffffu64) != int.widen(key) {
+        i = (i + 1u64) & 8191u64
+    }
+    i
+}
+
+fn fall_tile(grid: List[u64], x: i32, y: i32, z: i32) -> u32 noalloc {
+    if x < 0i32
+        || x >= conquest_map.MAP_SIZE_X
+        || y < 0i32
+        || y >= conquest_map.MAP_SIZE_Y
+        || z < 0i32
+        || z >= conquest_map.MAP_SIZE_Z {
+        return 0u32
+    }
+    int.truncate(grid[fall_slot(grid, fall_address(x, y, z))] >> 24u64)
+}
+
+fn fall_strip(grid: List[u64], b: conquest_map.CellBox, y: i32, z: i32, mat: u32) -> bool noalloc {
+    for x in b.x0 .. b.x1 {
+        if fall_tile(grid, x, y, z) != mat {
+            return false
+        }
+    }
+    true
+}
+
+fn fall_layer(grid: List[u64], b: conquest_map.CellBox, y: i32, mat: u32) -> bool noalloc {
+    for z in b.z0 .. b.z1 {
+        if !fall_strip(grid, b, y, z, mat) {
+            return false
+        }
+    }
+    true
+}
+
+// Greedily grow through equal colours along rows, sheets and then layers.
+// Preserve voids, disconnected pieces, thin snow caps and surviving mask bits.
+fn pack_fall_panels(
+    pool: ChunkPagePool,
+    mut grid: List[u64],
+    mut panels: List[FallPanel],
+    cells: List[client_core.DetachedCell],
+) -> bool noalloc {
+    list.clear(mut panels)
+    for i in 0u64 .. list.len(grid) {
+        grid[i] = 0u64
+    }
+    for c in cells {
+        let key = fall_address(int.widen(c.x), int.widen(c.y), int.widen(c.z))
+        let slot = fall_slot(grid, key)
+        // A ledge catches only the part above it. Split the panel there
+        // before motion so no piece can hang over an unprotected player.
+        let floor = fall_floor(pool, int.widen(c.x), int.widen(c.y), int.widen(c.z))
+        grid[
+            slot
+        ] = int.widen(key)
+            | ((int.widen(c.material) : u64) << 24u64)
+            | ((int.narrow(floor) : u64) << 32u64)
+    }
+    for c in cells {
+        let x: i32 = int.widen(c.x)
+        let y: i32 = int.widen(c.y)
+        let z: i32 = int.widen(c.z)
+        let mat = fall_tile(grid, x, y, z)
+        if mat == 0u32 {
+            continue
+        }
+        let mut b = conquest_map.CellBox(
+            x0: x,
+            y0: y,
+            z0: z,
+            x1: x + 1i32,
+            y1: y + 1i32,
+            z1: z + 1i32,
+        )
+        while fall_tile(grid, b.x0 - 1i32, y, z) == mat {
+            b.x0 -= 1i32
+        }
+        while fall_tile(grid, b.x1, y, z) == mat {
+            b.x1 += 1i32
+        }
+        while fall_strip(grid, b, y, b.z0 - 1i32, mat) {
+            b.z0 -= 1i32
+        }
+        while fall_strip(grid, b, y, b.z1, mat) {
+            b.z1 += 1i32
+        }
+        while fall_layer(grid, b, b.y0 - 1i32, mat) {
+            b.y0 -= 1i32
+        }
+        while fall_layer(grid, b, b.y1, mat) {
+            b.y1 += 1i32
+        }
+        for vy in b.y0 .. b.y1 {
+            for vz in b.z0 .. b.z1 {
+                for vx in b.x0 .. b.x1 {
+                    let key = fall_address(vx, vy, vz)
+                    let slot = fall_slot(grid, key)
+                    grid[slot] = int.widen(key)
+                }
+            }
+        }
+        let lo = conquest_map.voxel_to_meters(b.x0, b.y0, b.z0)
+        let hi = conquest_map.voxel_to_meters(b.x1, b.y1, b.z1)
+        let panel = FallPanel(
+            bounds: b,
+            material: int.truncate(mat),
+            center: math3d.vec3.lerp(lo, hi, 0.5f32),
+            size: math3d.vec3.scale(math3d.vec3.sub(hi, lo), conquest_map.INV_VOXEL_SIZE_M),
+        )
+        if !list.push_within(mut panels, panel) {
+            return false
+        }
+    }
+    true
+}
+
+fn fall_connected(a: conquest_map.CellBox, b: conquest_map.CellBox) -> bool noalloc {
+    let x = order.min(a.x1, b.x1) - order.max(a.x0, b.x0)
+    let y = order.min(a.y1, b.y1) - order.max(a.y0, b.y0)
+    let z = order.min(a.z1, b.z1) - order.max(a.z0, b.z0)
+    (x == 0i32 && y > 0i32 && z > 0i32)
+        || (y == 0i32 && x > 0i32 && z > 0i32)
+        || (z == 0i32 && x > 0i32 && y > 0i32)
+}
+
+// A voxel higher than the falling piece, such as a gallery ceiling,
+// must not be mistaken for its landing surface.
+fn fall_floor(pool: ChunkPagePool, x: i32, from: i32, z: i32) -> i32 noalloc {
+    let mut y = from
+    while y > 0i32 && !pool_l0_is_solid(pool, x, y - 1i32, z) {
+        y -= 1i32
+    }
+    y
+}
+
+fn fall_clearance(pool: ChunkPagePool, b: conquest_map.CellBox, from: i32) -> f32 noalloc {
+    let mut top = 0i32
+    for z in b.z0 .. b.z1 {
+        for x in b.x0 .. b.x1 {
+            top = order.max(top, fall_floor(pool, x, from, z))
+        }
+    }
+    (float.from_int(b.y0 - top) : f32) * conquest_map.VOXEL_SIZE_M
+}
+
+// Flood the merged boxes by shared face. A crown and a nearby balcony in
+// the same delivery get independent pivots and independent first contacts.
+fn release_fall(mut fall: Falling, pool: ChunkPagePool, now: f32) noalloc {
+    let count = list.len(fall.intact)
+    let mut claimed = [false; 128]
+    let mut queue = [0u64; 128]
+    for i in 0u64 .. count {
+        if claimed[i] {
+            continue
+        }
+        let mut pivot = math3d.vec3.zero()
+        let mut weight = 0.0f32
+        let mut first_hit = 100.0f32
+        queue[0] = i
+        claimed[i] = true
+        let mut next = 0u64
+        let mut n = 1u64
+        let mut clearance = [0.0f32; 128]
+        while next < n {
+            let a = fall.intact[queue[next]]
+            let mass = a.size.x * a.size.y * a.size.z
+            pivot = math3d.vec3.add(pivot, math3d.vec3.scale(a.center, mass))
+            weight += mass
+            clearance[next] = fall_clearance(pool, a.bounds, a.bounds.y0)
+            first_hit = std.float.min_f32(first_hit, clearance[next])
+            next += 1u64
+            for j in 0u64 .. count {
+                if !claimed[j] && fall_connected(a.bounds, fall.intact[j].bounds) {
+                    claimed[j] = true
+                    queue[n] = j
+                    n += 1u64
+                }
+            }
+        }
+        if list.len(fall.moving) + n > FALL_BOX_LIMIT {
+            continue
+        }
+        pivot = math3d.vec3.scale(pivot, 1.0f32 / weight)
+        let base = fall.intact[i].bounds
+        let turn = if (base.x0 ^ base.z0 ^ base.y0) & 1i32 == 0i32 {
+            -1.0f32
+        } else {
+            1.0f32
+        }
+        let hit = conquest_map.fall_duration(first_hit)
+        for k in 0u64 .. n {
+            let _ = list.push_within(
+                mut fall.moving,
+                FallingPanel(
+                    panel: fall.intact[queue[k]],
+                    started: now,
+                    pivot,
+                    turn,
+                    contact_s: hit,
+                    ground_s: conquest_map.fall_duration(clearance[k]),
+                    height: clearance[k],
+                ),
+            )
+        }
+    }
+    list.clear(mut fall.intact)
+    list.clear(mut fall.gathered)
+}
+
+fn source_refilled(world: voxel.World, b: conquest_map.CellBox) -> bool noalloc {
+    voxel.world_box_has_solid(
+        world,
+        voxel.VoxelCoord(x: b.x0, y: b.y0, z: b.z0),
+        voxel.VoxelCoord(x: b.x1, y: b.y1, z: b.z1),
+    )
+}
+
+// Drain an edit exactly once when its old page relinquishes the cells. Until
+// launch the released section still draws at its old coordinates. A later
+// section can never pull a falling object back up to join it.
+fn advance_falling(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, now: f32) noalloc {
+    let remeshed = fall.remesh != pool.total_remeshes
+    fall.remesh = pool.total_remeshes
+    if remeshed {
+        let mut live = 0u64
+        for i in 0u64 .. list.len(fall.moving) {
+            let mut item = fall.moving[i]
+            let t = std.float.max_f32(0.0f32, now - item.started)
+            let b = item.panel.bounds
+            let drop = conquest_map.fall_distance(t)
+            if float.lt(drop, conquest_map.VOXEL_SIZE_M) && source_refilled(world, b) {
+                continue
+            }
+            // Recheck the remaining sweep on a mesh change. Construction
+            // below can catch a piece and a cut below can extend its fall.
+            // Neither can rewind an impact which already happened.
+            if float.lt(t, item.ground_s) {
+                let from = b.y0 - conquest_map.meters_to_voxel_floor(drop)
+                item.height = fall_clearance(pool, b, from)
+                item.ground_s = conquest_map.fall_duration(item.height)
+                item.contact_s = std.float.min_f32(item.contact_s, item.ground_s)
+            }
+            fall.moving[live] = item
+            live += 1u64
+        }
+        list.truncate(mut fall.moving, live)
+    }
+    if float.gt(now - fall.waiting_s, FALL_WAIT_S) {
+        list.clear(mut fall.waiting)
+    }
+    if remeshed && (!list.is_empty(fall.waiting) || !list.is_empty(fall.gathered)) {
+        let old = list.len(fall.gathered)
+        let mut ready = 0u64
+        for i in 0u64 .. old {
+            let c = fall.gathered[i]
+            if voxel.world_material(world, int.widen(c.x), int.widen(c.y), int.widen(c.z))
+                == voxel.MAT_AIR {
+                fall.gathered[ready] = c
+                ready += 1u64
+            }
+        }
+        list.truncate(mut fall.gathered, ready)
+        let mut waiting = 0u64
+        for i in 0u64 .. list.len(fall.waiting) {
+            let c = fall.waiting[i]
+            let x: i32 = int.widen(c.x)
+            let y: i32 = int.widen(c.y)
+            let z: i32 = int.widen(c.z)
+            if voxel.world_material(world, x, y, z) != voxel.MAT_AIR {
+                continue
+            }
+            if pool_l0_is_solid(pool, x, y, z) {
+                fall.waiting[waiting] = c
+                waiting += 1u64
+            } else {
+                let _ = list.push_within(mut fall.gathered, c)
+            }
+        }
+        list.truncate(mut fall.waiting, waiting)
+        if old != ready || ready != list.len(fall.gathered) {
+            if ready == 0u64 {
+                fall.first_s = now
+            }
+            fall.last_s = now
+            if !pack_fall_panels(pool, mut fall.palette, mut fall.intact, fall.gathered) {
+                list.clear(mut fall.intact)
+                list.clear(mut fall.gathered)
+            }
+        }
+    }
+    if !list.is_empty(fall.intact)
+        && (
+            float.ge(now - fall.last_s, FALL_QUIET_S) || float.ge(now - fall.first_s, FALL_GATHER_S)
+        ) {
+        release_fall(mut fall, pool, now)
+    }
+}
+
+// Use the server's 1.5 m/s downward seed and ordinary gravity. Before first
+// contact even differently coloured panels share one transform. The impact
+// releases them to finish their own falls, fan out, bounce once and fade.
+fn falling_pose(item: FallingPanel, now: f32, origin: math3d.Vec3) -> Option[FallDraw] noalloc {
+    let t = std.float.max_f32(0.0f32, now - item.started)
+    let fade = item.ground_s + 0.18f32
+    let opacity = 1.0f32 - anim_ramp(t, fade, fade + 0.31f32)
+    if float.le(opacity, 0.0f32) {
+        return None
+    }
+    let piece = item.panel
+    let b = piece.bounds
+    let side = if (b.y0 ^ b.x1 ^ b.z1) & 1i32 == 0i32 {
+        -1.0f32
+    } else {
+        1.0f32
+    }
+    let since_hit = t - item.contact_s
+    let break_up = anim_ramp(since_hit, 0.0f32, 0.32f32)
+    let bounce_s = std.float.max_f32(0.0f32, t - item.ground_s)
+    let velocity = if piece.material == conquest_map.MAT_SNOW {
+        0.52f32
+    } else {
+        0.96f32
+    }
+    let hop = std.float.max_f32(
+        0.0f32,
+        bounce_s * (velocity - 0.5f32 * conquest_map.FALL_GRAVITY * bounce_s),
+    )
+    let together = std.float.min_f32(t, item.contact_s)
+    let spin = anim_rot_y(item.turn * 0.14f32 * together)
+    let offset = math3d.quat.rotate_vec3(spin, math3d.vec3.sub(piece.center, item.pivot))
+    let drift = math3d.vec3.scale(
+        point(
+            anim_clamp(offset.x, -1.0f32, 1.0f32) + 0.42f32 * side,
+            0.0f32,
+            anim_clamp(offset.z, -1.0f32, 1.0f32) + 0.27f32 * item.turn,
+        ),
+        0.31f32 * break_up,
+    )
+    let mut at = math3d.vec3.add(item.pivot, math3d.vec3.add(offset, drift))
+    let settle = anim_ramp(bounce_s, 0.0f32, 0.20f32)
+    let tilt = side
+        * 0.65f32
+        * break_up
+        * (1.0f32 - settle)
+        / std.float.max_f32(1.0f32, piece.size.x)
+    let rotation = math3d.quat.mul(
+        spin,
+        math3d.quat.mul(anim_rot_y(side * 0.38f32 * break_up), anim_rot_z(tilt)),
+    )
+    let drop = conquest_map.fall_distance(t)
+    let (s, c) = std.float.sin_cos_f32(tilt)
+    let foot = 0.5f32
+        * conquest_map.VOXEL_SIZE_M
+        * (float.abs(s) * piece.size.x + (c - 1.0f32) * piece.size.y)
+    at.y = piece.center.y - std.float.min_f32(drop, item.height - foot) + hop
+    Some(fall_pose(piece, at, rotation, opacity, origin))
+}
+
+fn fall_pose(
+    panel: FallPanel,
+    at: math3d.Vec3,
+    rotation: math3d.Quat,
+    opacity: f32,
+    origin: math3d.Vec3,
+) -> FallDraw noalloc {
+    let extents = math3d.vec3.scale(panel.size, conquest_map.VOXEL_SIZE_M)
+    FallDraw(
+        pose: rig_affine(math3d.mat4.from_trs(math3d.vec3.sub(at, origin), rotation, extents)),
+        colour: material_gfx_rgba8(panel.material),
+        opacity,
+    )
+}
+
+// Clip the oriented block's bounds around the eye. A visual effect cannot
+// block player movement or fill the view as it passes the camera.
+fn fall_visible(mut draws: List[FallDraw], draw: FallDraw, eye: math3d.Vec3) noalloc {
+    let m = draw.pose.rows
+    let delta = math3d.vec3.sub(eye, point(m[3], m[7], m[11]))
+    let half = 0.5f32
+    if float.lt(
+        float.abs(delta.x),
+        half * (float.abs(m[0]) + float.abs(m[1]) + float.abs(m[2])) + 0.2f32,
+    )
+        && float.lt(
+            float.abs(delta.y),
+            half * (float.abs(m[4]) + float.abs(m[5]) + float.abs(m[6])) + 0.2f32,
+        )
+        && float.lt(
+            float.abs(delta.z),
+            half * (float.abs(m[8]) + float.abs(m[9]) + float.abs(m[10])) + 0.2f32,
+        ) {
+        return
+    }
+    let _ = list.push_within(mut draws, draw)
+}
+
+// Pair only matching opacities. Keep the final unpaired piece full-sized
+// by splitting its height exactly between the two boxes.
+fn split_fall_panel(pose: PoseJoint) -> FallPair noalloc {
+    let mut a = pose
+    let mut b = pose
+    for i in [1u64, 5u64, 9u64] {
+        a.rows[i] *= 0.5f32
+        b.rows[i] *= 0.5f32
+        a.rows[i + 2u64] -= 0.25f32 * pose.rows[i]
+        b.rows[i + 2u64] += 0.25f32 * pose.rows[i]
+    }
+    FallPair(a, b)
+}
+
+fn append_falling(
+    mut fall: Falling,
+    mut batch: RigAnimBatch,
+    catalog: RigCatalog,
+    camera: math3d.Vec3,
+    origin: math3d.Vec3,
+    now: f32,
+) -> Result[(), RigPackError] noalloc {
+    list.clear(mut fall.pairs)
+    if list.is_empty(fall.intact) && list.is_empty(fall.moving) {
+        return Ok(())
+    }
+    // Real rubble, ropes and mines take priority. Reserve the shared
+    // identity row, then preflight both the root and pose budgets.
+    let mut free: u64 = int.widen(vehicles.MAX_RUBBLE_CUBES)
+    for root in batch.roots {
+        if root.actor.mesh_id == RIG_RUBBLE && free > 0u64 {
+            free -= 1u64
+        }
+    }
+    let roots = list.len(batch.roots)
+    let motion = list.len(batch.motion)
+    let reserved = order.min(MAX_RIG_POSE_JOINTS, motion + 1u64)
+    free = order.min(free, MAX_RIG_ROOTS - roots)
+    free = order.min(free, (MAX_RIG_POSE_JOINTS - reserved) / 2u64)
+    let eye = math3d.vec3.sub(camera, origin)
+    list.clear(mut fall.visible)
+    let mut live = 0u64
+    for i in 0u64 .. list.len(fall.moving) {
+        let item = fall.moving[i]
+        if let Some(draw) = falling_pose(item, now, origin) {
+            fall_visible(mut fall.visible, draw, eye)
+            fall.moving[live] = item
+            live += 1u64
+        }
+    }
+    list.truncate(mut fall.moving, live)
+    // Do not cut short an existing fall to make way for a new one.
+    if list.len(fall.visible) + list.len(fall.intact) > 2u64 * free {
+        list.clear(mut fall.intact)
+        list.clear(mut fall.gathered)
+    }
+    for panel in fall.intact {
+        let draw = fall_pose(panel, panel.center, math3d.quat.identity(), 1.0f32, origin)
+        fall_visible(mut fall.visible, draw, eye)
+    }
+    let n = list.len(fall.visible)
+    let mut paired = [false; 128]
+    for i in 0u64 .. n {
+        if paired[i] {
+            continue
+        }
+        let index = list.len(fall.pairs)
+        if index == free {
+            // Withdraw the whole optional group. Never partially cover the terrain
+            // or let cancelled fragments blink back when capacity returns.
+            list.truncate(mut batch.roots, roots)
+            list.truncate(mut batch.motion, motion)
+            list.clear(mut fall.pairs)
+            list.clear(mut fall.moving)
+            list.clear(mut fall.gathered)
+            list.clear(mut fall.intact)
+            return Ok(())
+        }
+        let a = fall.visible[i]
+        let mut joint = split_fall_panel(a.pose)
+        let mut accent = a.colour
+        for j in i + 1u64 .. n {
+            if !paired[j] && float.eq(fall.visible[j].opacity, a.opacity) {
+                paired[j] = true
+                joint = FallPair(a: a.pose, b: fall.visible[j].pose)
+                accent = fall.visible[j].colour
+                break
+            }
+        }
+        let _ = list.push_within(mut fall.pairs, joint)
+        let mut pose = anim_pose(
+            RIG_FALLING,
+            math3d.vec3.zero(),
+            math3d.quat.identity(),
+            math3d.vec3.zero(),
+        )
+        pose.aux[3] = a.opacity
+        let flags = if float.lt(a.opacity, 1.0f32) {
+            ACTOR_FADING << 24u32
+        } else {
+            0u32
+        }
+        let actor = actor_style(pose, int.narrow(index), a.colour, accent, flags)
+        append_world_animation(mut batch, catalog, actor, pose, false)?
+    }
+    Ok(())
+}
+
+// The normal packer owns ordering and joint allocation. As for the two
+// viewmodel hands, apply the final poses at their allocated offsets.
+fn pose_falling(mut frame: RigFrame, fall: Falling) -> Result[(), RigPackError] noalloc {
+    let span = frame.draws[RIG_FALLING]
+    for i in span.bucket_start .. span.bucket_start + span.bucket_count {
+        let at = (int.widen(i) : u64) * ACTOR_INSTANCE_BYTES
+        let Some(actor) = unpack_actor_instance(frame.instance_bytes, at) else {
+            return Error(RigByteOverflow)
+        }
+        let pair = fall.pairs[actor.entity_id]
+        let base = (int.widen(actor.pose_base) : u64) * POSE_JOINT_BYTES
+        write_pose_joint(mut frame.pose_bytes, base, pair.a)
+        write_pose_joint(mut frame.pose_bytes, base + POSE_JOINT_BYTES, pair.b)
+    }
+    Ok(())
+}
