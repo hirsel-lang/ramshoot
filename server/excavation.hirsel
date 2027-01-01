@@ -134,21 +134,98 @@ fn commit_pick_cut(mut srv: MatchServer, pid: u64, candidate: Option[voxel.Voxel
     if !gameplay.pick_material(mat) {
         return false
     }
-    let outcome = conquest_map.apply_terrain_edit(
-        mut srv.map.world,
-        mut srv.destruction,
-        srv.map.mats,
-        cmd,
-    )
+    let seq = srv.destruction.next_seq
+    let outcome = if mat == conquest_map.MAT_GLASS {
+        // Use the same connected pane and compact box encoding as gunfire.
+        let room = list.capacity(srv.carve_journal) - list.len(srv.carve_journal)
+        if room < conquest_map.GLASS_SHATTER_MAX_VOXELS {
+            return false
+        }
+        conquest_map.shatter_glass_cell(
+            mut srv.map.world,
+            mut srv.destruction,
+            srv.map.mats,
+            int.widen(cmd.x),
+            int.widen(cmd.y),
+            int.widen(cmd.z),
+        )
+    } else {
+        srv.destruction.next_seq = int.wrapping_add(cmd.seq, 1u16)
+        conquest_map.apply_terrain_edit(mut srv.map.world, mut srv.destruction, srv.map.mats, cmd)
+    }
     if !outcome.carved {
+        srv.destruction.next_seq = seq
         return false
     }
-    srv.destruction.next_seq = int.wrapping_add(cmd.seq, 1u16)
     let source = collapse_actor(srv, pid)
-    remember_collapse_cut(mut srv, source, outcome.voxels_removed)
-    record_carve(mut srv, outcome.cmd)
+    record_terrain_cut(mut srv, outcome, source)
     collect_block(mut srv, pid, mat)
+    if cmd.param == 1u8 {
+        bot_finished_cell(mut srv, pid)
+    }
     true
+}
+
+// The contact event stores decimetres. Keep a grazing hit in its own
+// half-metre cell, leaving the coordinate on the struck face untouched.
+fn pick_chip_point(
+    cmd: voxel.VoxelCarveCmd,
+    p: math3d.Vec3,
+    n: math3d.Vec3,
+) -> math3d.Vec3 noalloc {
+    let b = conquest_map.voxel_to_meters(int.widen(cmd.x), int.widen(cmd.y), int.widen(cmd.z))
+    let hi = conquest_map.VOXEL_SIZE_M - 0.06f32
+    math3d.vec3.new(
+        if float.eq(n.x, 0.0f32) {
+            float.clamp(p.x, b.x + 0.06f32, b.x + hi)
+        } else {
+            p.x
+        },
+        if float.eq(n.y, 0.0f32) {
+            float.clamp(p.y, b.y + 0.06f32, b.y + hi)
+        } else {
+            p.y
+        },
+        if float.eq(n.z, 0.0f32) {
+            float.clamp(p.z, b.z + 0.06f32, b.z + hi)
+        } else {
+            p.z
+        },
+    )
+}
+
+// A partial contact only updates the existing packed cell counter. It does
+// not consume a terrain sequence, claim a collapse, or award a block.
+fn strike_pick_surface(
+    mut srv: MatchServer,
+    pid: u64,
+    candidate: Option[voxel.VoxelCarveCmd],
+    point: math3d.Vec3,
+    normal: math3d.Vec3,
+    material: u8,
+) {
+    let mut progress = 0u8
+    let mut at = point
+    if let Some(cmd) = candidate {
+        let needed = gameplay.pick_hits(material)
+        if cmd.param == 1u8 && needed > 1u8 {
+            progress = conquest_map.chip_progress(
+                mut srv.destruction,
+                int.widen(cmd.x),
+                int.widen(cmd.y),
+                int.widen(cmd.z),
+                needed,
+            )
+            if progress > 0u8 {
+                at = pick_chip_point(cmd, point, normal)
+            }
+        }
+    }
+    let cut = progress == 0u8 && commit_pick_cut(mut srv, pid, candidate)
+    let mut ev = gameplay.pick_event_detail(next_aux_ch0_seq(mut srv), at, cut, normal, material)
+    ev.actor_id = int.narrow(pid)
+    ev.target_id = int.widen(progress)
+    assert(list.push_within(mut srv.pick_sounds, ev))
 }
 
 fn pick_cooldown_ready(srv: MatchServer, stroke: PickStroke, interval: u32) -> bool noalloc {
@@ -315,7 +392,7 @@ fn pick_capsule_candidate(
     } else {
         0.0f32
     }
-    if float.gt(surface_dist, gameplay.PICK_REACH_M) {
+    if float.gt(surface_dist, gameplay.PICK_MELEE_REACH_M) {
         return None
     }
     let along = physics.math.v3_dot(delta, dir)
@@ -345,12 +422,12 @@ fn find_pick_melee_target(
 ) -> Option[PickMeleeHit] noalloc {
     let attacker16: u16 = int.truncate(attacker_pid)
     let mut direct_pid: Option[u64] = None
-    let mut direct_dist = gameplay.PICK_REACH_M
+    let mut direct_dist = gameplay.PICK_MELEE_REACH_M
     let mut direct_zone: game_rules.HitZone = game_rules.HitTorso
     if let Some(h) = direct {
-        if h.entity_id < vehicles.VEHICLE_ENTITY_BASE {
+        let d = h.fraction * gameplay.PICK_REACH_M
+        if h.entity_id < vehicles.VEHICLE_ENTITY_BASE && float.le(d, gameplay.PICK_MELEE_REACH_M) {
             let pid: u64 = int.widen(h.entity_id)
-            let d = h.fraction * gameplay.PICK_REACH_M
             let vhit = physics.voxel_collide.raycast_voxels(
                 srv.map.world,
                 conquest_map.VOXEL_SIZE_M,
@@ -524,14 +601,14 @@ fn resolve_pick_strike(mut srv: MatchServer, pid: u64, occupied: bool, dir: math
             let hull_dist = h.fraction * gameplay.PICK_REACH_M
             if !vhit.hit || float.lt(hull_dist, vhit.fraction * gameplay.PICK_REACH_M) {
                 let pt = physics.math.v3_lerp(eye, end, h.fraction)
-                let ev = gameplay.pick_event_detail(
-                    next_aux_ch0_seq(mut srv),
+                strike_pick_surface(
+                    mut srv,
+                    pid,
+                    None,
                     pt,
-                    false,
                     physics.math.VEC3_ZERO,
                     conquest_map.MAT_STEEL,
                 )
-                assert(list.push_within(mut srv.pick_sounds, ev))
                 return true
             }
         }
@@ -549,9 +626,7 @@ fn resolve_pick_strike(mut srv: MatchServer, pid: u64, occupied: bool, dir: math
     ) else {
         return false
     }
-    let cut = commit_pick_cut(mut srv, pid, cmd)
-    let ev = gameplay.pick_event_detail(next_aux_ch0_seq(mut srv), point, cut, normal, material)
-    assert(list.push_within(mut srv.pick_sounds, ev))
+    strike_pick_surface(mut srv, pid, cmd, point, normal, material)
     true
 }
 
@@ -629,11 +704,28 @@ fn step_pick_swing(mut srv: MatchServer, pid: u64, occupied: bool) {
 fn emit_picks(mut srv: MatchServer) -> u32 noalloc {
     let mut heard = [0u8; 254]
     let mut sent = 0u32
+    // Each player can strike once per tick. Reserve their own confirmation
+    // before filling the two sound slots with other miners' contacts.
     for i in 0u64 .. list.len(srv.pick_sounds) {
-        let ev = srv.pick_sounds[i]
+        let mut own = srv.pick_sounds[i]
+        let owner: u64 = int.widen(own.actor_id)
+        own.actor_id = 0u16
+        if owner < gameplay.SERVER_MAX_PLAYERS
+            && heard[owner] == 0u8
+            && srv.peers[owner].active
+            && queue_ch0_to_peer(mut srv, owner, own, 2u8) {
+            heard[owner] = 1u8
+            sent += 1u32
+        }
+    }
+    for i in 0u64 .. list.len(srv.pick_sounds) {
+        let mut ev = srv.pick_sounds[i]
+        let owner: u64 = int.widen(ev.actor_id)
+        ev.actor_id = 0u16
+        ev.target_id = 0u16
         let (point, _) = option.unwrap(gameplay.unpack_pick_event(ev))
         for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
-            if !srv.peers[pid].active || heard[pid] >= 2u8 {
+            if !srv.peers[pid].active || heard[pid] >= 2u8 || pid == owner {
                 continue
             }
             let delta = physics.math.v3_sub(world_eye(srv, pid), point)

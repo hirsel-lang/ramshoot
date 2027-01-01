@@ -185,8 +185,14 @@ capture_sequence() {
     done
 }
 capture_sequence blocks 90s \
-    01-pick 02-swing 03-chip 04-carry 05-blocked 06-preview 07-patch
-echo 'Passed chip, carry, blocked placement, preview and visible repair in the packaged client'
+    01-pick 02-swing 03-chip 04-carry 05-blocked 06-preview 07-patch \
+    08-first-chip 09-second-chip 10-reopened
+echo 'Passed chip, carry, blocked placement, preview, visible repair and three-hit break in the packaged client'
+
+capture_sequence breach 150s \
+    01-ready 02-toss 03-flight 04-stuck 05-spare 06-second 07-pair \
+    08-clear 09-click 10-blast 11-breach
+echo 'Passed two sticky throws, one right click, both blasts and a visible breach in the packaged client'
 
 # Both players send input and receive authoritative snapshots. Run with fog
 # enabled so a direct kill really does remove the victim from replication.

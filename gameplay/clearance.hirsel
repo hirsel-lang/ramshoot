@@ -3,17 +3,122 @@ pub fn placement_cell(c: conquest_map.StampCell) -> math3d.Aabb noalloc {
     math3d.Aabb(min: lo, max: math3d.vec3.add(lo, math3d.vec3.splat(conquest_map.VOXEL_SIZE_M)))
 }
 
-// Reserve the oriented spawn envelope and six metres of forward egress.
-// Test the voxel's entire projection in pad space, including rotated pads.
-fn blocks_egress(b: math3d.Aabb, origin: math3d.Vec3, yaw: f32, half: math3d.Vec3) -> bool noalloc {
-    let q = vehicles.yaw_to_rotation(yaw)
-    let local = physics.math.q_inv_rotate(q, math3d.vec3.sub(physics.math.aabb_center(b), origin))
-    let projected = physics.math.q_inv_rotate(q, math3d.vec3.new(0.25f32, 0.0f32, 0.25f32))
-    let margin = physics.math.max_f32(float.abs(projected.x), float.abs(projected.z))
-    float.le(float.abs(local.x), half.x + margin + 1.0f32)
-        && float.le(float.abs(local.y), half.y + 1.25f32)
-        && float.ge(local.z, -half.z - margin - 1.0f32)
-        && float.le(local.z, half.z + margin + 6.0f32)
+// A face can rest against a capsule. Reject penetration only, with the same
+// floating-point tolerance as the server's capsule fit check at spawn.
+pub fn capsule_intersects_cell(b: math3d.Aabb, cap: math3d.Capsule) -> bool noalloc {
+    let span = physics.math.aabb_inflate(
+        math3d.Aabb(min: physics.math.v3_min(cap.a, cap.b), max: physics.math.v3_max(cap.a, cap.b)),
+        cap.radius,
+    )
+    if !physics.math.aabb_overlaps(span, b) {
+        return false
+    }
+    let local = physics.math.Transform(
+        p: physics.math.v3_neg(physics.math.aabb_center(b)),
+        q: physics.math.QUAT_IDENTITY,
+    )
+    let contact = physics.narrowphase.collide_box_capsule(physics.math.aabb_extents(b), cap, local)
+    for i in 0u32 .. contact.point_count {
+        if float.lt(contact.points[i].separation, -0.00001f32) {
+            return true
+        }
+    }
+    false
+}
+
+fn spawn_intersects_cell(b: math3d.Aabb, feet: math3d.Vec3) -> bool noalloc {
+    capsule_intersects_cell(
+        b,
+        physics.character.character_capsule(feet, physics.character.CHAR_RADIUS, Stand),
+    )
+}
+
+pub fn shape_intersects_cell(
+    b: math3d.Aabb,
+    kind: physics.shape.ShapeKind,
+    pose: physics.math.Transform,
+) -> bool noalloc {
+    if !physics.math.aabb_overlaps(b, physics.shape.shape_aabb(kind, pose)) {
+        return false
+    }
+    let centre = physics.math.aabb_center(b)
+    let cell = physics.math.Transform(p: centre, q: physics.math.QUAT_IDENTITY)
+    let contact = physics.narrowphase.collide_shapes(
+        Box(half_extents: physics.math.aabb_extents(b)),
+        cell,
+        centre,
+        kind,
+        pose,
+        pose.p,
+    )
+    for i in 0u32 .. contact.point_count {
+        if float.lt(contact.points[i].separation, -0.00001f32) {
+            return true
+        }
+    }
+    false
+}
+
+// A helicopter spawns upright. Its collision hull is the extrusion of the
+// eight-point plan. Check the three cell axes and each plan edge, including
+// the wing pods but leaving the empty corners by the nose and tail free.
+fn heli_pad_intersects(b: math3d.Aabb, pose: physics.math.Transform) -> bool noalloc {
+    let half_y = -vehicles.kind_ride_dims(Heli).floor_y_m
+    if float.ge(b.min.y, pose.p.y + half_y) || float.le(b.max.y, pose.p.y - half_y) {
+        return false
+    }
+    let mut plan = vehicles.heli_plan()
+    let mut lo = pose.p
+    let mut hi = pose.p
+    for i in 0u64 .. 8u64 {
+        plan[i] = physics.math.tf_point(pose, plan[i])
+        lo = physics.math.v3_min(lo, plan[i])
+        hi = physics.math.v3_max(hi, plan[i])
+    }
+    if float.ge(b.min.x, hi.x)
+        || float.le(b.max.x, lo.x)
+        || float.ge(b.min.z, hi.z)
+        || float.le(b.max.z, lo.z) {
+        return false
+    }
+    for i in 0u64 .. 8u64 {
+        let p = plan[i]
+        let d = math3d.vec3.sub(plan[(i + 1u64) % 8u64], p)
+        // The corner furthest to the inside of this edge.
+        let x = if float.lt(d.z, 0.0f32) {
+            b.max.x
+        } else {
+            b.min.x
+        }
+        let z = if float.gt(d.x, 0.0f32) {
+            b.max.z
+        } else {
+            b.min.z
+        }
+        if float.le(d.x * (z - p.z) - d.z * (x - p.x), 0.00001f32) {
+            return false
+        }
+    }
+    true
+}
+
+fn pad_intersects_cell(b: math3d.Aabb, pad: conquest_map.VehicleSpawnPad) -> bool noalloc {
+    let pose = physics.math.Transform(
+        p: vehicles.pad_spawn_position_m(pad),
+        q: vehicles.yaw_to_rotation(pad.yaw_rad),
+    )
+    if pad.kind == conquest_map.Heli {
+        return heli_pad_intersects(b, pose)
+    }
+    let (half, xf) = vehicles.ground_obstacle_box(pad.kind, pose)
+    if shape_intersects_cell(b, Box(half_extents: half), xf) {
+        return true
+    }
+    if pad.kind == conquest_map.Tank {
+        let (turret, top) = vehicles.turret_obstacle_box(pose, 0.0f32)
+        return shape_intersects_cell(b, Box(half_extents: turret), top)
+    }
+    false
 }
 
 pub fn placement_reserved(
@@ -21,11 +126,10 @@ pub fn placement_reserved(
     c: conquest_map.StampCell,
 ) -> bool noalloc {
     let b = placement_cell(c)
-    let half = math3d.vec3.new(0.35f32, 1.8f32, 0.35f32)
     for i in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
         let a = layout.team_a_spawns[i]
         let t = layout.team_b_spawns[i]
-        if blocks_egress(b, a.pos, a.yaw_rad, half) || blocks_egress(b, t.pos, t.yaw_rad, half) {
+        if spawn_intersects_cell(b, a.pos) || spawn_intersects_cell(b, t.pos) {
             return true
         }
     }
@@ -35,7 +139,7 @@ pub fn placement_reserved(
             for sector in sectors {
                 for i in 0u64 .. 2u64 {
                     for pad in [sector.team_a[i], sector.team_b[i]] {
-                        if blocks_egress(b, pad.pos, pad.yaw_rad, half) {
+                        if spawn_intersects_cell(b, pad.pos) {
                             return true
                         }
                     }
@@ -43,21 +147,21 @@ pub fn placement_reserved(
             }
         }
     }
+    // Last Call has infantry spawns only. Its layout still carries the map's
+    // vehicle pad coordinates, but no vehicle will ever emerge from them.
+    if layout.spec.mode == game_rules.MODE_LAST_CALL {
+        return false
+    }
     for i in 0u64 .. conquest_map.VEHICLE_PAD_COUNT {
-        let pad = layout.vehicle_pads[i]
-        let h = vehicles.kind_half_extents_m(pad.kind)
-        let centre = math3d.vec3.add(
-            pad.pos,
-            math3d.vec3.new(0.0f32, vehicles.kind_rest_height_m(pad.kind) + 0.05f32, 0.0f32),
-        )
-        if blocks_egress(b, centre, pad.yaw_rad, h) {
+        if pad_intersects_cell(b, layout.vehicle_pads[i]) {
             return true
         }
     }
     false
 }
 
-// Reserve the same step, vault and next-tick reach on both sides of the wire.
+// Conservative bounds for admitting falling debris and finding safe respawns.
+// Hand placement tests the moving capsule itself below.
 pub fn movement_corridor(
     feet: math3d.Vec3,
     ch: physics.character.Character,
@@ -85,14 +189,50 @@ pub fn movement_corridor(
     math3d.Aabb(min: lo, max: hi)
 }
 
+// Sweeping an upright capsule along a segment is the same distance test
+// as sweeping its bottom sphere against a box extended down by the shaft.
+fn crosses_cell(
+    cell: math3d.Aabb,
+    start: math3d.Vec3,
+    end: math3d.Vec3,
+    radius: f32,
+    stance: physics.character.Stance,
+) -> bool noalloc {
+    let cap = physics.character.character_capsule(start, radius, stance)
+    let mut extended = cell
+    extended.min.y -= cap.b.y - cap.a.y
+    let tip = math3d.vec3.add(cap.a, math3d.vec3.sub(end, start))
+    capsule_intersects_cell(extended, math3d.Capsule(a: cap.a, b: tip, radius: cap.radius))
+}
+
+pub fn player_intersects_cell(
+    cell: math3d.Aabb,
+    feet: math3d.Vec3,
+    ch: physics.character.Character,
+    dt: f32,
+) -> bool noalloc {
+    if soldier_vaulting(ch) {
+        // Follow the remaining lift and traverse. Leave the space below the
+        // far side of the arc available for construction.
+        let corner = vault_corner(ch.vault_start, ch.vault_end, ch.radius, vault_goes_over(ch))
+        if float.lt(feet.y, corner.y) {
+            return crosses_cell(cell, feet, corner, ch.radius, Crouch)
+                || crosses_cell(cell, corner, ch.vault_end, ch.radius, Crouch)
+        }
+        return crosses_cell(cell, feet, ch.vault_end, ch.radius, Crouch)
+    }
+    let next = physics.math.v3_mul_add(feet, dt, ch.velocity)
+    crosses_cell(cell, feet, next, ch.radius, ch.stance)
+}
+
 pub fn build_intersects_self(
     stamp: conquest_map.Stamp,
     ch: physics.character.Character,
     tick_hz: u32,
 ) -> bool noalloc {
-    let path = movement_corridor(ch.position, ch, 1.0f32 / float.from_int(order.max(tick_hz, 1u32)))
+    let dt = 1.0f32 / float.from_int(order.max(tick_hz, 1u32))
     for i in 0u64 .. stamp.count {
-        if physics.math.aabb_overlaps(path, placement_cell(stamp.cells[i])) {
+        if player_intersects_cell(placement_cell(stamp.cells[i]), ch.position, ch, dt) {
             return true
         }
     }

@@ -16,11 +16,15 @@ At the station, look for daylight between the planks of the loading bay on eithe
 
 Every class carries a pickaxe. Scroll through your weapons or press **Q** to cycle. **Mouse 4** (the thumb button) selects it directly. Click **Mouse 1** to swing once or hold to keep swinging. You can step or turn into a hit during the downswing. The first thing you hit stops the strike, so you can chip a block or hit someone in reach. Press **1** to go back to your primary.
 
-**Take the wall with you.** Each successful swing at a breakable block gives you one piece, up to six per life. Press **Q** once from the pickaxe or **6** from any weapon to draw the stack. Aim at a face within three metres. A green outline shows the exact spot. Click **Mouse 1** to place one half-metre block. Your newest piece goes first. When your hands are empty, the pickaxe comes back.
+**Take the wall with you.** Break a block to collect one piece. You can carry six per life. Press **Q** once from the pickaxe or **6** from any weapon to draw the stack. Aim at a face within 3.25 m. A green outline shows the exact spot. Click **Mouse 1** to place one half-metre block. Your newest piece goes first. When your hands are empty, the pickaxe comes back.
 
-Chip a firing slit and close it after the shot. Stack two blocks for cover, build steps up a cliff or extend a ledge over a gap. Anyone can break and reuse what you place. If someone knocks out the supports, the rest can come down too. Spawns, objectives and occupied space stay clear.
+Chip a firing slit and close it after the shot. Stack two blocks for cover, build steps up a cliff or hang a patch from a wall or ceiling, even underground. Anyone can break and reuse what you place. If someone knocks out the supports, the rest can come down too. Barricade a doorway, stairway or the bell itself. Only the space needed to spawn or already occupied by a player or vehicle has to stay clear.
 
-The ring at the tip of your pick closes as you strike. A bar across it marks a protected surface. You can dig through earth, snow, brick, timber, pavement and most painted cover. Bare structural steel, glass and lamps stay intact. Bots can cut a passage through a thin wall and follow you through a breach.
+Aim within **3.25 m** to bring up the pick ring. Small nicks on the ring show your progress. Dirt, snow, shale, sandbags, wood, glass and lamps break in **one hit**. Brick and asphalt take **two**, concrete takes **three**, and steel and painted metal take **four**. You can finish a block someone else started. A bar across the ring marks bedrock or the footing under a spawn.
+
+A freshly dug bank shows bare soil. Grass spreads from a nearby grassy top into a sunlit cut over time. Rock, tunnels and submerged ground stay bare.
+
+**Breach a wall.** As an Engineer, press **4**. Click **left mouse** to toss a pack. It arcs down and sticks to the first wall, floor or vehicle it hits. Click again to throw the spare. Back up, then click **right mouse** once to set off both. The radio also works on a single pack, even in midair. Give yourself room for the blast.
 
 Choose any of the five maps in **Practice → Setup** or **Create server**. Both `ramshoot --solo` and `ramshoot-server` accept `--map` with `swiss-works`, `knock-pass`, `dry-quarry`, `alpine-viaduct` or `night-yard`. Last Call is available on Swiss Works and Knock Pass. Breakthrough is available on Dry Quarry, Alpine Viaduct and Night Yard. Every map except Knock Pass supports Conquest.
 
@@ -48,6 +52,7 @@ First to **90 points** wins. After four minutes, the trailing crew gets one 15-s
 | Shoot | Hold **right mouse** to aim, **left mouse** to fire. **R** reloads, **1** and **2** select primary and sidearm. Tap **middle mouse** to ping. |
 | Pickaxe | Cycle with the **wheel** or **Q**, or equip with **Mouse 4**. **Left mouse** swings. Walk into the gold seam while swinging to tunnel. |
 | Blocks | **6** or cycle once past the pickaxe with **Q** or the wheel. **Left mouse** places one, **right mouse** puts it away. Engineers can press **6** again to cycle through a wall, ramp and walkway. |
+| C4 | As an Engineer, press **4**. **Left mouse** throws one sticky pack. **Right mouse** sets off all your live packs. |
 | Rescue | Within 2 m of a downed teammate, hold **F** and move to drag them. Release to let go. While being pulled, click **left mouse** to fire your pistol. As a Medic, hold **E** at the revive prompt for 2.5 seconds. After a save, tap **K** at the prompt to thank your rescuer. |
 | Get help | Hold **H** to bandage. When down, tap **H** to call a medic. Hold **E** to give up. |
 | Look up controls | Hold **F1** for controls or **Tab** for scores. **Esc** opens the menu. Online play continues. |

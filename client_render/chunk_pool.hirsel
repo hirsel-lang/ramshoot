@@ -46,7 +46,8 @@ pub const MATERIAL_LUT_ENTRY_BYTES: u64 = 16u64
 pub const MATERIAL_LUT_BYTES: u64 = MATERIAL_LUT_ENTRIES * MATERIAL_LUT_ENTRY_BYTES
 
 // Client-only 512 KiB dense L0 occupancy mirror (8x2x8 = 128 chunks x 1024 u32 words)
-// and 64 KiB packed roof heights (256x256 xz columns, 1 byte per column = highest solid y + 1).
+// and 64 KiB packed roofs. One byte per XZ column, seven bits for the
+// highest solid y + 1 and one for turf on that cell only.
 pub const OCC_L0_CHUNKS: u64 = 128u64
 
 pub const OCC_L0_WORDS: u64 = 131072u64
@@ -56,6 +57,8 @@ pub const OCC_L0_BYTES: u64 = 524288u64
 pub const ROOF_HEIGHTS_BYTES: u64 = 65536u64
 
 pub const ROOF_COLS_COUNT: u64 = 64u64
+
+const TURF_BIT: u8 = 128u8
 
 pub const MAT_FLAG_CONCRETE: u32 = 1u32
 
@@ -124,7 +127,8 @@ pub fn gfx_ink_slate() -> u32 noalloc {
 
 pub fn material_gfx_rgba8(mat: u8) -> u32 noalloc {
     if mat == conquest_map.MAT_GROUND {
-        pack_gfx_rgba8(184u8, 175u8, 160u8, 255u8)
+        // The shader adds a grass cap only where the soil reaches daylight.
+        pack_gfx_rgba8(147u8, 108u8, 76u8, 255u8)
     } else if mat == conquest_map.MAT_CONCRETE {
         gfx_warm_concrete()
     } else if mat == conquest_map.MAT_BRICK {
@@ -294,6 +298,7 @@ pub type ChunkPoolSlot: cross {
     face_aabb_min: Inline[u8, 18],
     face_aabb_max: Inline[u8, 18],
     remesh_rev: u32,
+    source_rev: u32,
     // Quads at `glass_words[slot * GLASS_QUADS_PER_CHUNK * 2 ..]` (Quad8 word pairs).
     glass_count: u32,
 }
@@ -331,6 +336,13 @@ pub type ChunkPagePool {
     // Client-only 512 KiB dense L0 occupancy mirror + 64 KiB packed roof heights (zero-alloc sync).
     occ_l0_words: List[u32],
     roof_heights: Bytes,
+    // Zero for mature turf, air and non-soil. Other cells wait for a
+    // neighbouring seed on the exposed surface, one tile per frame at most.
+    turf_age: Bytes,
+    turf_tiles: u64,
+    turf_cursor: u64,
+    turf_next_s: Inline[f32, 64],
+    seeded_roofs: Inline[bool, 64],
     dirty_occ_chunks: Inline[bool, 128],
     dirty_roof_cols: Inline[bool, 64],
     cosmetic_dirty: bool,
@@ -352,6 +364,7 @@ fn empty_chunk_pool_slot() -> ChunkPoolSlot noalloc {
         face_aabb_min: [32u8; 18],
         face_aabb_max: [0u8; 18],
         remesh_rev: 0u32,
+        source_rev: 0u32,
         glass_count: 0u32,
     )
 }
@@ -387,6 +400,8 @@ pub fn new_chunk_page_pool(page_capacity: u32, max_chunks: u64) -> ChunkPagePool
     list.fill(mut occ_l0_words, OCC_L0_WORDS, 0u32)
     let mut roof_heights: Bytes = list.with_capacity(ROOF_HEIGHTS_BYTES)
     list.fill(mut roof_heights, ROOF_HEIGHTS_BYTES, 0u8)
+    let mut turf_age: Bytes = list.with_capacity(ROOF_HEIGHTS_BYTES)
+    list.fill(mut turf_age, ROOF_HEIGHTS_BYTES, 0u8)
     let mut glass_words: List[u32] = list.with_capacity(chunks_cap * GLASS_QUADS_PER_CHUNK * 2u64)
     list.fill(mut glass_words, chunks_cap * GLASS_QUADS_PER_CHUNK * 2u64, 0u32)
     ChunkPagePool(
@@ -414,6 +429,11 @@ pub fn new_chunk_page_pool(page_capacity: u32, max_chunks: u64) -> ChunkPagePool
         material_lut: build_industrial_works_material_lut(),
         occ_l0_words: take occ_l0_words,
         roof_heights: take roof_heights,
+        turf_age: take turf_age,
+        turf_tiles: 0u64,
+        turf_cursor: 0u64,
+        turf_next_s: [0.0f32; 64],
+        seeded_roofs: [false; 64],
         dirty_occ_chunks: [false; 128],
         dirty_roof_cols: [false; 64],
         cosmetic_dirty: false,
@@ -489,7 +509,11 @@ pub fn pool_begin_frame(mut pool: ChunkPagePool) -> u32 {
 
 // Deterministic chunk slot lookup matching `conquest_map`'s 8 x 2 x 8 chunk grid (or fallback
 // to `voxel.world_chunk_slot`).
-fn pool_slot_index(w: voxel.World, coord: voxel.ChunkCoord, max_chunks: u64) -> Option[u64] {
+fn pool_slot_index(
+    w: voxel.World,
+    coord: voxel.ChunkCoord,
+    max_chunks: u64,
+) -> Option[u64] noalloc {
     if let Some(ws) = voxel.world_chunk_slot(w, coord) {
         if ws < max_chunks {
             return Some(ws)
@@ -539,64 +563,143 @@ fn pool_sync_chunk_l0(
     pool.cosmetic_dirty = true
 }
 
-// Rebuilds 32x32 column roof heights (highest solid y + 1, 0 for air) across both vertical chunks
-// for every dirty (cx, cz) chunk column (deduplicated, strictly `noalloc` / `bound bytes 0`).
-pub fn pool_rebuild_dirty_roofs(mut pool: ChunkPagePool) noalloc {
-    for cz in 0u64 .. 8u64 {
-        for cx in 0u64 .. 8u64 {
-            let col_idx = cz * 8u64 + cx
-            if !pool.dirty_roof_cols[col_idx] {
+// Keep the material check on committed mesh replacements. Every column
+// uses the highest solid across both Y chunks, including a distant overhang.
+fn rebuild_roofs(mut pool: ChunkPagePool, w: voxel.World) noalloc {
+    for tile in 0u64 .. ROOF_COLS_COUNT {
+        if !pool.dirty_roof_cols[tile] {
+            continue
+        }
+        pool.upload_roof_cols[tile] = true
+        pool.dirty_roof_cols[tile] = false
+        let cx = tile % 8u64
+        let cz = tile / 8u64
+        let first = !pool.seeded_roofs[tile]
+        pool.seeded_roofs[tile] = true
+        let mut waiting = false
+        let mut remaining = [0xFFFFFFFFu32; 32]
+        // A word spans 32 Zs. Stop reading each X as soon as every bit hit.
+        for cy in [1u64, 0u64] {
+            let base = (cx + 8u64 * (cy + 2u64 * cz)) * voxel.CHUNK_COLS
+            let coord = voxel.ChunkCoord(x: int.narrow(cx), y: int.narrow(cy), z: int.narrow(cz))
+            let Some(slot) = pool_slot_index(w, coord, pool.max_chunks) else {
                 continue
             }
-            pool.upload_roof_cols[col_idx] = true
-            pool.dirty_roof_cols[col_idx] = false
-            let c0_base = (cx + 8u64 * (0u64 + 2u64 * cz)) * voxel.CHUNK_COLS
-            let c1_base = (cx + 8u64 * (1u64 + 2u64 * cz)) * voxel.CHUNK_COLS
-            let wx0 = cx * 32u64
-            let wz0 = cz * 32u64
+            let chunk = view w.chunks[slot]
+            let current = pool.chunks[slot].source_rev == chunk.rev
             for lx in 0u64 .. 32u64 {
-                let wx = wx0 + lx
-                let mut rem: u32 = 0xFFFFFFFFu32
-                // Scan top chunk (cy = 1, y = 63 down to 32).
-                let mut ly: u64 = 32u64
-                while ly > 0u64 && rem != 0u32 {
+                let mut ly = 32u64
+                while ly > 0u64 && remaining[lx] != 0u32 {
                     ly -= 1u64
-                    let bits = pool.occ_l0_words[c1_base + ((ly << 5u64) | lx)]
-                    let mut hit = bits & rem
-                    if hit != 0u32 {
-                        let h_val: u8 = int.truncate(33u64 + ly)
-                        rem &= ~hit
-                        while hit != 0u32 {
-                            let lz: u64 = int.widen(int.trailing_zeros(hit))
-                            pool.roof_heights[(wz0 + lz) * 256u64 + wx] = h_val
-                            hit &= hit - 1u32
+                    let bits = pool.occ_l0_words[base + (ly << 5u64) + lx]
+                    let mut hit = bits & remaining[lx]
+                    remaining[lx] &= ~hit
+                    while hit != 0u32 {
+                        let lz: u64 = int.widen(int.trailing_zeros(hit))
+                        hit &= hit - 1u32
+                        let i = (cz * 32u64 + lz) * 256u64 + cx * 32u64 + lx
+                        let h: u8 = int.truncate(cy * 32u64 + ly + 1u64)
+                        let old = pool.roof_heights[i]
+                        // The other Y chunk may still be queued. Keep its
+                        // visible top, or expose bare ground until its own
+                        // material arrives. Never colour from a future page.
+                        if !current {
+                            if old & ~TURF_BIT == h {
+                                waiting = waiting || pool.turf_age[i] != 0u8
+                            } else {
+                                pool.roof_heights[i] = h
+                                pool.turf_age[i] = 0u8
+                            }
+                            continue
+                        }
+                        pool.roof_heights[i] = h
+                        if h <= 1u8
+                            || voxel.chunk_material(chunk, lx, ly, lz) != conquest_map.MAT_GROUND {
+                            pool.turf_age[i] = 0u8
+                        } else if first || old == (h | TURF_BIT) {
+                            pool.roof_heights[i] = h | TURF_BIT
+                            pool.turf_age[i] = 0u8
+                        } else {
+                            if old != h || pool.turf_age[i] == 0u8 {
+                                pool.turf_age[i] = 1u8
+                            }
+                            waiting = true
                         }
                     }
-                }
-                // Scan bottom chunk (cy = 0, y = 31 down to 0).
-                ly = 32u64
-                while ly > 0u64 && rem != 0u32 {
-                    ly -= 1u64
-                    let bits = pool.occ_l0_words[c0_base + ((ly << 5u64) | lx)]
-                    let mut hit = bits & rem
-                    if hit != 0u32 {
-                        let h_val: u8 = int.truncate(1u64 + ly)
-                        rem &= ~hit
-                        while hit != 0u32 {
-                            let lz: u64 = int.widen(int.trailing_zeros(hit))
-                            pool.roof_heights[(wz0 + lz) * 256u64 + wx] = h_val
-                            hit &= hit - 1u32
-                        }
-                    }
-                }
-                // Any remaining bits in this x-column are completely open air (roof height = 0).
-                while rem != 0u32 {
-                    let lz: u64 = int.widen(int.trailing_zeros(rem))
-                    pool.roof_heights[(wz0 + lz) * 256u64 + wx] = 0u8
-                    rem &= rem - 1u32
                 }
             }
         }
+        for lx in 0u64 .. 32u64 {
+            let mut empty = remaining[lx]
+            while empty != 0u32 {
+                let lz: u64 = int.widen(int.trailing_zeros(empty))
+                empty &= empty - 1u32
+                let i = (cz * 32u64 + lz) * 256u64 + cx * 32u64 + lx
+                pool.roof_heights[i] = 0u8
+                pool.turf_age[i] = 0u8
+            }
+        }
+        if waiting {
+            pool.turf_tiles |= 1u64 << tile
+        } else {
+            pool.turf_tiles &= ~(1u64 << tile)
+        }
+    }
+}
+
+fn turf_neighbour(column: u8, h: u8) -> bool noalloc {
+    let source = column & ~TURF_BIT
+    column & TURF_BIT != 0u8 && source + 1u8 >= h && source <= h + 1u8
+}
+
+// Grass creeps by one block at a time, never across air or up a cliff.
+// Stagger the wait by world cell. A long pause cannot skip a generation.
+fn advance_turf(mut pool: ChunkPagePool, now_s: f32) noalloc {
+    if pool.turf_tiles == 0u64 {
+        return
+    }
+    for _ in 0u64 .. ROOF_COLS_COUNT {
+        let tile = pool.turf_cursor
+        pool.turf_cursor = (tile + 1u64) % ROOF_COLS_COUNT
+        if pool.turf_tiles & (1u64 << tile) == 0u64 || float.lt(now_s, pool.turf_next_s[tile]) {
+            continue
+        }
+        pool.turf_next_s[tile] = now_s + 1.0f32
+        let x0 = tile % 8u64 * 32u64
+        let z0 = tile / 8u64 * 32u64
+        let mut waiting = false
+        for z in z0 .. z0 + 32u64 {
+            for x in x0 .. x0 + 32u64 {
+                let i = z * 256u64 + x
+                if pool.turf_age[i] == 0u8 {
+                    continue
+                }
+                let h = pool.roof_heights[i]
+                let seed = (x > 0u64 && turf_neighbour(pool.roof_heights[i - 1u64], h))
+                    || (x < 255u64 && turf_neighbour(pool.roof_heights[i + 1u64], h))
+                    || (z > 0u64 && turf_neighbour(pool.roof_heights[i - 256u64], h))
+                    || (z < 255u64 && turf_neighbour(pool.roof_heights[i + 256u64], h))
+                if !seed {
+                    pool.turf_age[i] = 1u8
+                    waiting = true
+                    continue
+                }
+                let delay: u8 = int.narrow(14u64 + ((x * 7919u64) ^ (z * 6151u64)) % 11u64)
+                if pool.turf_age[i] < delay {
+                    pool.turf_age[i] += 1u8
+                    waiting = true
+                    continue
+                }
+                pool.roof_heights[i] = h | TURF_BIT
+                pool.turf_age[i] = 0u8
+                pool.upload_roof_cols[tile] = true
+                pool.cosmetic_dirty = true
+            }
+        }
+        if !waiting {
+            pool.turf_tiles &= ~(1u64 << tile)
+        }
+        return
     }
 }
 
@@ -637,7 +740,7 @@ pub fn pool_roof_height(pool: ChunkPagePool, wx: i32, wz: i32) -> u8 noalloc {
     }
     let ux: u64 = int.widen((int.truncate(wx) : u32))
     let uz: u64 = int.widen((int.truncate(wz) : u32))
-    pool.roof_heights[uz * 256u64 + ux]
+    pool.roof_heights[uz * 256u64 + ux] & ~TURF_BIT
 }
 
 // Local AABB (min inclusive, max exclusive) of a Quad8, inverting `voxel`'s `emit_quad` axes.
@@ -771,6 +874,7 @@ fn pool_mesh_chunk_core(
         face_aabb_min: pool.mesh_out.opaque_pass.face_aabb_min,
         face_aabb_max: pool.mesh_out.opaque_pass.face_aabb_max,
         remesh_rev: revision,
+        source_rev: w.chunks[slot_idx].rev,
         glass_count: int.truncate(glass_quads),
     )
     let glass_base = slot_idx * GLASS_QUADS_PER_CHUNK * 2u64
@@ -800,7 +904,7 @@ pub fn pool_mesh_chunk(
         list.capacity(pool.upload_words),
     )
     if ok {
-        pool_rebuild_dirty_roofs(mut pool)
+        rebuild_roofs(mut pool, w)
     }
     ok
 }
@@ -827,7 +931,7 @@ pub fn pool_mesh_all_world_chunks(
             meshed += 1u32
         }
     }
-    pool_rebuild_dirty_roofs(mut pool)
+    rebuild_roofs(mut pool, w)
     meshed
 }
 
@@ -857,7 +961,7 @@ pub fn pool_drain_destruction_dirty(
         }
     }
     if remeshed > 0u32 {
-        pool_rebuild_dirty_roofs(mut pool)
+        rebuild_roofs(mut pool, w)
     }
     remeshed
 }
@@ -896,7 +1000,7 @@ fn pool_prepare_replica_dirty(
         let _ = conquest_map.dirty_insert(mut replica.dirty, deferred[failed - i - 1u64])
     }
     if remeshed > 0u32 {
-        pool_rebuild_dirty_roofs(mut pool)
+        rebuild_roofs(mut pool, replica.map.world)
     }
     remeshed
 }

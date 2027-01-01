@@ -1,0 +1,332 @@
+// Read the actual byte uploaded for the column, including the flag the
+// terrain fragment consumes. The geometry keeps its original material ID.
+fn turf_byte(pool: ChunkPagePool, x: i32, z: i32) -> u8 noalloc {
+    let i: u64 = int.widen((int.truncate(z * 256i32 + x) : u32))
+    pool.roof_heights[i]
+}
+
+fn turf_map(out: Stdout, spec: game_rules.MatchSpec) -> Result[(), String] waits {
+    let map = conquest_map.generate_map_for_spec(spec)
+    let mut pool = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    let staged = bound bytes 0 {
+        pool_mesh_all_world_chunks(mut pool, map.world, map.mats, false)
+    }
+    require(
+        result.unwrap_or(staged, 0u32) == 128u32 && pool_check_conservation(pool),
+        "terrain seeding refused a page or allocated",
+    )?
+    let mut meadow = 0u32
+    let mut covered = 0u32
+    let mut trees = 0u32
+    let mut upper = 0u32
+    let mut bridge = 0u32
+    for z in 0i32 .. conquest_map.MAP_SIZE_Z {
+        for x in 0i32 .. conquest_map.MAP_SIZE_X {
+            let h = pool_roof_height(pool, x, z)
+            let y = (int.widen(h) : i32) - 1i32
+            let mat = voxel.world_material(map.world, x, y, z)
+            let raw = turf_byte(pool, x, z)
+            require(
+                h > 0u8 && h <= 64u8 && mat != voxel.MAT_AIR && raw & 127u8 == h,
+                "grass changed the visible height",
+            )?
+            if mat == conquest_map.MAT_GROUND && h > 1u8 {
+                require(raw & 128u8 != 0u8, "missing turf on an open meadow")?
+                meadow += 1u32
+            } else {
+                require(raw & 128u8 == 0u8, "grass spread onto a non-soil roof")?
+            }
+            if h > 8u8
+                && voxel.world_material(map.world, x, 7i32, z) == conquest_map.MAT_GROUND
+                && voxel.world_material(map.world, x, 8i32, z) == voxel.MAT_AIR {
+                require(raw != 136u8, "a canopy or deck exposed the ground beneath it")?
+                covered += 1u32
+                if h > 32u8 {
+                    upper += 1u32
+                }
+            }
+            if spec.map_id == game_rules.MAP_KNOCK_PASS {
+                for cy in 9i32 ..= y {
+                    if voxel.world_material(map.world, x, cy, z) == conquest_map.MAT_PINE_BOUGH {
+                        require(raw & 128u8 == 0u8, "green pine shade on the snow")?
+                        trees += 1u32
+                        break
+                    }
+                }
+            }
+            if spec.map_id == game_rules.MAP_SWISS_WORKS
+                && z >= conquest_map.RIVER_Z_MIN
+                && z < conquest_map.RIVER_Z_MAX
+                && x >= conquest_map.EAST_FOOTBRIDGE_X0
+                && x < conquest_map.EAST_FOOTBRIDGE_X1
+                && voxel.world_material(map.world, x, 1i32, z) == conquest_map.MAT_GROUND
+                && h > 10u8 {
+                require(raw & 128u8 == 0u8, "the footbridge carried a turf flag")?
+                bridge += 1u32
+            }
+        }
+    }
+    let _ = stdout.write(
+        out, "map=\(spec.map_id) turf=\(meadow) sheltered=\(covered) pines=\(trees) upper=\(upper) bridge=\(bridge)\n",
+    )
+    require(
+        pool.turf_tiles == 0u64 && list.len(pool.roof_heights) == 65536u64,
+        "open ground or idle upload budget changed",
+    )?
+    if spec.map_id == game_rules.MAP_KNOCK_PASS {
+        require(trees != 0u32 && meadow == 0u32, "the pass needs real pines on snow")?
+    } else {
+        require(meadow > 100u32, "missing the map's open soil")?
+    }
+    if spec.map_id == game_rules.MAP_SWISS_WORKS {
+        require(bridge != 0u32, "did not exercise a bridge deck")?
+    }
+    Ok(())
+}
+
+@test
+fn law_turf_generated_meadows_and_overhangs(out: Stdout) -> Result[(), String] {
+    for id in [
+        game_rules.MAP_SWISS_WORKS,
+        game_rules.MAP_KNOCK_PASS,
+        game_rules.MAP_QUARRY,
+        game_rules.MAP_ALPINE_VIADUCT,
+        game_rules.MAP_NIGHT_YARD,
+    ] {
+        turf_map(out, game_rules.select_map(game_rules.default_match_spec(20270104u64), id))?
+    }
+    turf_map(out, game_rules.last_call_spec(20270104u64))
+}
+
+// Find an unbroken lawn that crosses two real chunks. The test only changes
+// this lawn through carve commands, publication, adoption and the frame queue.
+fn turf_seam(pool: ChunkPagePool, east: bool) -> Result[(i32, i32), String] {
+    for k in 1i32 .. 8i32 {
+        for i in 4i32 .. 252i32 {
+            let edge = 32i32 * k - 1i32
+            let (x, z) = if east {
+                (edge, i)
+            } else {
+                (i, edge)
+            }
+            let mut ok = true
+            for dz in -2i32 ..= 2i32 {
+                for dx in -2i32 ..= 2i32 {
+                    if turf_byte(pool, x + dx, z + dz) != 136u8 {
+                        ok = false
+                    }
+                }
+            }
+            if ok {
+                return Ok((x, z))
+            }
+        }
+    }
+    Error("no meadow crossed the seam")
+}
+
+fn turf_set(mut run: TerrainRun, x: i32, y: i32, z: i32, mat: u8) {
+    let seq: u16 = int.narrow(run.session.replica.applied_carves + 1u64)
+    let set = voxel.make_voxel_set_cmd(int.narrow(x), int.narrow(y), int.narrow(z), mat, seq)
+    assert(client_core.replica_apply_carve(mut run.session.replica, set) == 1u32)
+}
+
+fn turf_drain(mut run: TerrainRun) -> Result[(), String] {
+    terrain_publish(mut run)
+    for _ in 0u64 .. 16u64 {
+        client_core.schedule_pending_chunks(mut run.shown.presented)
+        if client_core.replica_dirty_count(run.shown.presented.replica) == 0u8 {
+            return Ok(())
+        }
+        terrain_frame(mut run, false)?
+    }
+    Error("turf remeshing never drained")
+}
+
+fn grow_turf(mut pool: ChunkPagePool, start: u32, stop: u32) -> Result[(), String] {
+    let before = pool.total_remeshes
+    let grown = bound bytes 0 {
+        for i in start * 8u32 .. stop * 8u32 {
+            advance_turf(mut pool, float.from_int(i) * 0.125f32)
+        }
+    }
+    require(
+        result.is_ok(grown) && before == pool.total_remeshes,
+        "turf growth allocated or remeshed geometry",
+    )
+}
+
+fn turf_cut_and_repair(east: bool) -> Result[(), String] {
+    let mut run = terrain_run_for(game_rules.default_match_spec(LAW_SEED), 60u32, false)?
+    let (x, z) = turf_seam(run.pool, east)?
+    let (dx, dz) = if east {
+        (1i32, 0i32)
+    } else {
+        (0i32, 1i32)
+    }
+    // Neighbours on this side are covered. Only the next chunk can seed the cut.
+    for (a, b) in [(-dx, -dz), (-dz, dx), (dz, -dx)] {
+        turf_set(mut run, x + a, 8i32, z + b, conquest_map.MAT_CONCRETE)
+    }
+    turf_drain(mut run)?
+    turf_set(mut run, x, 7i32, z, voxel.MAT_AIR)
+    terrain_publish(mut run)
+    terrain_frame(mut run, true)?
+    require(turf_byte(run.pool, x, z) == 136u8, "a refused page changed the old grass")?
+    turf_drain(mut run)?
+    require(
+        turf_byte(run.pool, x, z) == 7u8 && turf_byte(run.pool, x + dx, z + dz) == 136u8,
+        "a fresh cut turned green or lost turf across the seam",
+    )?
+    require(
+        voxel.world_material(run.shown.presented.replica.map.world, x, 6i32, z)
+            == conquest_map.MAT_GROUND,
+        "grass modified contact material",
+    )?
+    pool_clear_cosmetic_dirty(mut run.pool)
+    grow_turf(mut run.pool, 0u32, 12u32)?
+    require(
+        turf_byte(run.pool, x, z) == 7u8 && !run.pool.cosmetic_dirty,
+        "fresh ground grew immediately or uploaded an unchanged clock",
+    )?
+    grow_turf(mut run.pool, 12u32, 28u32)?
+    let tile: u64 = int.widen((int.truncate(z / 32i32 * 8i32 + x / 32i32) : u32))
+    require(
+        turf_byte(run.pool, x, z) == 135u8
+            && run.pool.upload_roof_cols[tile]
+            && run.pool.cosmetic_dirty,
+        "turf did not spread across the seam or queue its upload",
+    )?
+    for i in 0u64 .. 128u64 {
+        assert(!run.pool.dirty_occ_chunks[i])
+    }
+    // Two cells down is a cliff, even after several growth intervals.
+    turf_set(mut run, x, 6i32, z, voxel.MAT_AIR)
+    turf_drain(mut run)?
+    grow_turf(mut run.pool, 28u32, 110u32)?
+    require(turf_byte(run.pool, x, z) == 6u8, "turf jumped down a cliff")?
+    turf_set(mut run, x, 6i32, z, conquest_map.MAT_GROUND)
+    turf_set(mut run, x, 7i32, z, conquest_map.MAT_GROUND)
+    turf_drain(mut run)?
+    require(turf_byte(run.pool, x, z) == 8u8, "repaired soil skipped the exposed dirt phase")?
+    grow_turf(mut run.pool, 110u32, 138u32)?
+    require(
+        turf_byte(run.pool, x, z) == 136u8 && run.pool.turf_tiles == 0u64,
+        "repair did not reconnect the meadow or stop ticking",
+    )
+}
+
+@test
+fn law_turf_repair_and_cliffs_on_both_seams() -> Result[(), String] {
+    turf_cut_and_repair(true)?
+    turf_cut_and_repair(false)
+}
+
+@test
+fn law_turf_needs_a_connected_edge_for_each_generation() -> Result[(), String] {
+    let mut run = terrain_run_for(game_rules.default_match_spec(LAW_SEED), 60u32, false)?
+    let (x, z) = turf_seam(run.pool, true)?
+    for (dx, dz) in [(-1i32, 0i32), (1i32, 0i32), (0i32, -1i32), (0i32, 1i32)] {
+        turf_set(mut run, x + dx, 8i32, z + dz, conquest_map.MAT_CONCRETE)
+    }
+    turf_set(mut run, x, 7i32, z, voxel.MAT_AIR)
+    turf_drain(mut run)?
+    grow_turf(mut run.pool, 0u32, 64u32)?
+    require(
+        turf_byte(run.pool, x, z) == 7u8 && turf_byte(run.pool, x + 1i32, z + 1i32) == 136u8,
+        "diagonal contact seeded the enclosed patch",
+    )?
+    // Uncover a path across the boundary. The first step has to become
+    // grass before the isolated centre can start its own growth interval.
+    turf_set(mut run, x + 1i32, 8i32, z, voxel.MAT_AIR)
+    turf_drain(mut run)?
+    grow_turf(mut run.pool, 64u32, 89u32)?
+    require(
+        turf_byte(run.pool, x + 1i32, z) == 136u8 && turf_byte(run.pool, x, z) == 7u8,
+        "the path did not grow one cell at a time",
+    )?
+    grow_turf(mut run.pool, 89u32, 116u32)?
+    require(turf_byte(run.pool, x, z) == 135u8, "the connected patch stayed barren")
+}
+
+fn turf_commit_layer(mut run: TerrainRun, x: i32, cy: i32, z: i32) -> Result[(), String] {
+    let coord = voxel.ChunkCoord(x: x / 32i32, y: cy, z: z / 32i32)
+    let map = view run.session.replica.map
+    let staged = bound bytes 0 {
+        let _ = pool_begin_frame(mut run.pool)
+        pool_mesh_chunk(mut run.pool, map.world, coord, map.mats, false)
+    }
+    require(result.unwrap_or(staged, false), "layer replacement refused or allocated")
+}
+
+@test
+fn law_turf_waits_for_the_owning_page() -> Result[(), String] {
+    let mut run = terrain_run_for(game_rules.default_match_spec(LAW_SEED), 60u32, false)?
+    let (x, z) = turf_seam(run.pool, true)?
+    // Both layers have an edit. Commit only the canopy over an adjacent
+    // cell, while a same-height material change waits in the lower chunk.
+    turf_set(mut run, x, 7i32, z, conquest_map.MAT_WOOD)
+    turf_set(mut run, x - 1i32, 63i32, z, conquest_map.MAT_WOOD)
+    turf_commit_layer(mut run, x, 1i32, z)?
+    require(
+        turf_byte(run.pool, x, z) == 136u8 && turf_byte(run.pool, x - 1i32, z) == 64u8,
+        "the canopy page stole grass from a still-visible lower page",
+    )?
+    turf_commit_layer(mut run, x, 0i32, z)?
+    require(turf_byte(run.pool, x, z) == 8u8, "wood kept a grass cap")?
+    turf_set(mut run, x, 7i32, z, conquest_map.MAT_GROUND)
+    turf_set(mut run, x - 1i32, 63i32, z, voxel.MAT_AIR)
+    turf_commit_layer(mut run, x, 1i32, z)?
+    grow_turf(mut run.pool, 0u32, 32u32)?
+    require(
+        turf_byte(run.pool, x, z) == 8u8 && turf_byte(run.pool, x - 1i32, z) == 8u8,
+        "a future page supplied grass or growth time",
+    )?
+    turf_commit_layer(mut run, x, 0i32, z)?
+    require(turf_byte(run.pool, x, z) == 8u8, "fresh replacement skipped bare soil")?
+    grow_turf(mut run.pool, 32u32, 66u32)?
+    require(
+        turf_byte(run.pool, x, z) == 136u8 && turf_byte(run.pool, x - 1i32, z) == 136u8,
+        "the lower page never restarted growth when its material arrived",
+    )
+}
+
+@test
+fn law_turf_caves_canopy_and_interrupted_growth() -> Result[(), String] {
+    let mut run = terrain_run_for(game_rules.default_match_spec(LAW_SEED), 120u32, false)?
+    let (x, z) = turf_seam(run.pool, true)?
+    // Cut a tunnel under three intact soil layers. The exposed floor is
+    // inside the same column as the lawn, while its ceiling faces down.
+    let cut = voxel.make_box_carve_cmd(int.narrow(x), 2i16, int.narrow(z), 3u8, 3u8, 1u8, 4u16)
+    assert(client_core.replica_apply_carve(mut run.session.replica, cut) == 9u32)
+    turf_drain(mut run)?
+    require(
+        turf_byte(run.pool, x, z) == 136u8
+            && pool_l0_is_solid(run.pool, x, 1i32, z)
+            && !pool_l0_is_solid(run.pool, x, 2i32, z),
+        "a tunnel under intact topsoil damaged the lawn",
+    )?
+    // A real upper-chunk replacement can cast shade with no change in the
+    // first air cell above the ground. Cutting it starts a fresh wait.
+    for (
+        time,
+        mat,
+    ) in [
+        (0u32, conquest_map.MAT_PINE_BOUGH),
+        (11u32, conquest_map.MAT_WOOD),
+        (22u32, conquest_map.MAT_GROUND),
+    ] {
+        turf_set(mut run, x, 63i32, z, mat)
+        turf_drain(mut run)?
+        require(
+            pool_roof_height(run.pool, x, z) == 64u8 && turf_byte(run.pool, x, z) == 64u8,
+            "the highest voxel must shade all lower faces",
+        )?
+        turf_set(mut run, x, 63i32, z, voxel.MAT_AIR)
+        turf_drain(mut run)?
+        grow_turf(mut run.pool, time, time + 11u32)?
+        require(turf_byte(run.pool, x, z) == 8u8, "a canopy cut inherited old growth")?
+    }
+    grow_turf(mut run.pool, 33u32, 59u32)?
+    require(turf_byte(run.pool, x, z) == 136u8, "open meadow failed to recover")
+}

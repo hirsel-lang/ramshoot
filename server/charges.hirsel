@@ -1,6 +1,5 @@
-// Breaching charges: an engineer places them on the ground, a wall or a vehicle hull within
-// `game_rules.CHARGE_PLACE_REACH_M` and sets every one of them off with the detonator after the
-// radio delay. The server keeps them; viewers see the nearest in their snapshot's support view.
+// A thrown pack is live from release. On contact it stays with the struck cell
+// or vehicle until that support goes away. Snapshots carry its current position.
 
 // Charges one soldier can have placed at once (the class carries no more).
 pub const CHARGES_PER_OWNER: u64 = 2u64
@@ -23,14 +22,10 @@ const _: () = assert(CHARGE_VEHICLE_DAMAGE * 110i32 / 100i32 >= 1000i32)
 // A hull whose surface is this close to a blast takes the charge's vehicle damage.
 pub const CHARGE_VEHICLE_REACH_M: f32 = 1.5f32
 
-// Step along the eye ray when probing for a hull to stick a charge on.
-const CHARGE_HULL_PROBE_M: f32 = 0.05f32
-
-const CHARGE_HULL_PROBES: u32 = 40u32
-
 pub type ChargeSite: cross =
     ChargeTerrain(math3d.Vec3, voxel.VoxelCoord)
     | ChargeFalling(math3d.Vec3, f32)
+    | ChargeFlight(math3d.Vec3, math3d.Vec3)
     | ChargeHull(math3d.Vec3, u32, u8)
 
 // Every placed charge, `CHARGES_PER_OWNER` slots per soldier (slot `owner * 2 + k`).
@@ -46,6 +41,10 @@ pub fn new_placed_charges() -> PlacedCharges noalloc {
     PlacedCharges(site: [None; 508], life: [0u32; 508], detonate_tick: [0u32; 254])
 }
 
+fn charge_hull_present(bf: vehicles.Battlefield, slot: u32, generation: u8) -> bool noalloc {
+    slot < bf.slot_count && bf.slots[slot].active && bf.slots[slot].generation == generation
+}
+
 // Where a charge sits now: on the world, or riding its hull. None once its hull slot holds another
 // vehicle or none.
 pub fn charge_world_point(
@@ -58,11 +57,9 @@ pub fn charge_world_point(
     }
     match site {
         ChargeTerrain(p, _) => Some(p),
-        ChargeFalling(p, _) => Some(p),
+        ChargeFalling(p, _) | ChargeFlight(p, _) => Some(p),
         ChargeHull(local, vslot, generation) => {
-            if vslot >= bf.slot_count
-                || !bf.slots[vslot].active
-                || bf.slots[vslot].generation != generation {
+            if !charge_hull_present(bf, vslot, generation) {
                 return None
             }
             let xf = vehicles.vehicle_transform_phys(bf, vslot)
@@ -71,53 +68,113 @@ pub fn charge_world_point(
     }
 }
 
-// The surface a charge would stick to along `dir` from `eye`: the nearer of the first voxel and
-// the first vehicle hull within reach, as (world point, vehicle slot or NO_SLOT, attachment).
-pub fn charge_placement(
+// Preserve both ends of a moving hull's step. A replacement in the same slot
+// does not sweep from the old vehicle to its spawn.
+type ChargeHulls: cross {
+    start: Inline[Option[(u8, physics.math.Transform)], 8],
+}
+
+fn capture_charge_hulls(bf: vehicles.Battlefield) -> ChargeHulls noalloc {
+    let mut hulls = ChargeHulls(start: [None; 8])
+    for slot in 0u32 .. bf.slot_count {
+        if bf.slots[slot].active {
+            hulls.start[
+                slot
+            ] = Some((bf.slots[slot].generation, vehicles.vehicle_transform_phys(bf, slot)))
+        }
+    }
+    hulls
+}
+
+// Compare voxel and hull contacts by fraction of the same tick. Transform the
+// segment's start from the previous chassis pose into its final frame. This
+// gives the exact relative segment for translation and follows rotation over
+// one solver tick. A tie goes to the wall, so a hidden hull cannot win.
+fn first_surface(
     world: voxel.World,
     bf: vehicles.Battlefield,
-    eye: math3d.Vec3,
-    dir: math3d.Vec3,
-) -> Option[(math3d.Vec3, u32, ChargeSite)] noalloc {
-    let reach = game_rules.CHARGE_PLACE_REACH_M
-    let ray = math3d.Ray(origin: eye, dir: dir)
-    let hit = physics.voxel_collide.raycast_voxels(world, conquest_map.VOXEL_SIZE_M, ray, reach)
-    let voxel_t = if hit.hit {
-        physics.math.v3_len(physics.math.v3_sub(hit.point, eye))
+    before: ChargeHulls,
+    start: math3d.Vec3,
+    end: math3d.Vec3,
+) -> Option[ChargeSite] noalloc {
+    let d = math3d.vec3.sub(end, start)
+    let hit = physics.voxel_collide.raycast_voxels(
+        world,
+        conquest_map.VOXEL_SIZE_M,
+        math3d.Ray(origin: start, dir: d),
+        math3d.vec3.length(d),
+    )
+    let mut limit = if hit.hit {
+        hit.fraction
     } else {
-        reach + 1.0f32
+        2.0f32
     }
-    // March the ray into the hulls: the first sample inside one is its surface within a probe step.
-    for s in 0u32 .. CHARGE_HULL_PROBES + 1u32 {
-        let t = (float.from_int(s) : f32) * CHARGE_HULL_PROBE_M
-        if float.gt(t, reach) || float.gt(t, voxel_t) {
-            break
+    let mut hull: Option[ChargeSite] = None
+    for slot in 0u32 .. bf.slot_count {
+        let v = bf.slots[slot]
+        if !v.active {
+            continue
         }
-        let p = physics.math.v3_add(eye, physics.math.v3_scale(t, dir))
-        for vslot in 0u32 .. bf.slot_count {
-            let v = bf.slots[vslot]
-            if !v.active {
-                continue
-            }
-            let xf = vehicles.vehicle_transform_phys(bf, vslot)
-            if float.le(vehicles.hull_surface_distance_m(v.kind, xf, p), 0.0f32) {
-                let local = physics.math.q_inv_rotate(xf.q, physics.math.v3_sub(p, xf.p))
-                return Some((p, vslot, ChargeHull(local, vslot, v.generation)))
+        let xf = vehicles.vehicle_transform_phys(bf, slot)
+        let mut relative = start
+        if let Some((generation, old)) = before.start[slot] {
+            if generation == v.generation {
+                relative = physics.math.tf_point(xf, physics.math.tf_inv_point(old, start))
             }
         }
+        if let Some((t, p)) = gameplay.hull_segment_hit(relative, end, v.kind, xf) {
+            if float.lt(t, limit) {
+                hull = Some(ChargeHull(physics.math.tf_inv_point(xf, p), slot, v.generation))
+                limit = t
+            }
+        }
     }
-    if hit.hit {
-        let support = voxel.VoxelCoord(x: hit.vx, y: hit.vy, z: hit.vz)
-        // Keep the drop on the exposed side of a wall, including its negative faces.
-        let p = math3d.vec3.new(
-            hit.point.x + hit.normal.x * 0.001f32,
-            hit.point.y,
-            hit.point.z + hit.normal.z * 0.001f32,
-        )
-        Some((p, vehicles.NO_SLOT, ChargeTerrain(p, support)))
-    } else {
-        None
+    if option.is_some(hull) {
+        return hull
     }
+    if !hit.hit {
+        return None
+    }
+    let support = voxel.VoxelCoord(x: hit.vx, y: hit.vy, z: hit.vz)
+    // Keep a subsequent drop on the exposed side, including negative faces.
+    let p = math3d.vec3.new(
+        hit.point.x + hit.normal.x * 0.001f32,
+        hit.point.y,
+        hit.point.z + hit.normal.z * 0.001f32,
+    )
+    Some(ChargeTerrain(p, support))
+}
+
+fn advance_charge(
+    world: voxel.World,
+    mut bf: vehicles.Battlefield,
+    before: ChargeHulls,
+    p: math3d.Vec3,
+    v: math3d.Vec3,
+    dt: f32,
+) -> Option[ChargeSite] noalloc {
+    let g = bf.world.config.solver.gravity.y
+        * game_rules.weapon_spec(game_rules.WPN_C4_CHARGE).gravity_scale
+    let next_v = math3d.vec3.new(v.x, v.y + g * dt, v.z)
+    let next = math3d.vec3.add(p, math3d.vec3.scale(math3d.vec3.add(v, next_v), 0.5f32 * dt))
+    if let Some(site) = first_surface(world, bf, before, p, next) {
+        if let ChargeHull(_, slot, _) = site {
+            vehicles.wake_vehicle(mut bf, slot)
+        }
+        return Some(site)
+    }
+    // A skyward toss can come back down. A pack that has gone past the
+    // horizontal bounds or through the floor cannot return.
+    let x = conquest_map.meters_to_voxel_floor(next.x)
+    let z = conquest_map.meters_to_voxel_floor(next.z)
+    if x < 0i32
+        || x >= conquest_map.MAP_SIZE_X
+        || z < 0i32
+        || z >= conquest_map.MAP_SIZE_Z
+        || float.lt(next.y, 0.0f32) {
+        return None
+    }
+    Some(ChargeFlight(next, next_v))
 }
 
 // Places a charge for `owner` (in `life`) at the surface `placement` names. False when the
@@ -185,7 +242,7 @@ fn step_charge_support(
             continue
         }
         let (p, vy) = match site {
-            ChargeHull(..) => continue,
+            ChargeHull(..) | ChargeFlight(..) => continue,
             ChargeTerrain(point, support) => {
                 if voxel.world_is_solid(world, support.x, support.y, support.z) {
                     continue

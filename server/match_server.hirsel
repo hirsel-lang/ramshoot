@@ -1251,7 +1251,7 @@ fn spawn_supported(world: voxel.World, p: math3d.Vec3) -> bool noalloc {
 
 // Nearest supported point on the requested column. A cratered pad falls through to the exposed
 // indestructible floor, so a destroyed spawn still places the player on support.
-fn supported_spawn(world: voxel.World, p: math3d.Vec3) -> Option[math3d.Vec3] {
+fn supported_spawn(world: voxel.World, p: math3d.Vec3) -> Option[math3d.Vec3] noalloc {
     for depth in 0i32 ..= conquest_map.GROUND_TOP_Y - 1i32 {
         let y = p.y - float.from_int(depth) * conquest_map.VOXEL_SIZE_M
         let q = math3d.vec3.new(p.x, y, p.z)
@@ -1305,8 +1305,8 @@ fn bell_hq_spawn(srv: MatchServer, team: u8, slot: u64) -> Option[math3d.Vec3] n
     } else {
         -1.0f32
     }
-    // Fill six lanes abreast, mirrored about the bell. Search spare lanes on the
-    // same line before moving within the pads' protected, level exit strips.
+    // Prefer six open lanes abreast, mirrored about the bell. The
+    // extra formation positions are candidates, never reserved terrain.
     let lanes = [
         (1u64, 1.0f32),
         (2u64, -1.0f32),
@@ -1332,6 +1332,17 @@ fn bell_hq_spawn(srv: MatchServer, team: u8, slot: u64) -> Option[math3d.Vec3] n
             p.z += depth * forward
             if bell_lane_clear(srv, slot, p, forward) {
                 return Some(p)
+            }
+        }
+    }
+    // Barricading the exits is a valid tactic. If all the open lanes
+    // are gone, a player who fits on an actual pad can still dig out.
+    for offset in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
+        let i = (slot + offset) % conquest_map.HQ_SPAWNS_PER_TEAM
+        let p = conquest_map.team_spawn(srv.map.layout, team, i).pos
+        if let Some(at) = supported_spawn(srv.map.world, p) {
+            if spawn_lane_free(srv, slot, at) {
+                return Some(at)
             }
         }
     }
@@ -3426,9 +3437,9 @@ pub fn squad_sync_event(
         flags: flags,
         actor_id: sq.leader_id,
         target_id: int.truncate(sid) | (ordered << 8u16),
-        param_a: gameplay.decimetres_u16(sq.beacon_x)
-            | (gameplay.decimetres_u16(sq.beacon_z) << 16u32),
-        param_b: gameplay.decimetres_u16(sq.beacon_y) | (cd << 16u32),
+        param_a: game_rules.beacon_units(sq.beacon_x)
+            | (game_rules.beacon_units(sq.beacon_z) << 16u32),
+        param_b: game_rules.beacon_units(sq.beacon_y) | (cd << 16u32),
     )
 }
 
@@ -3521,6 +3532,23 @@ fn spawn_rpg_impact_rubble(
     }
 }
 
+// A hit on glass can produce more than one terrain command. Always
+// publish the complete pane before the next edit overwrites the batch.
+fn record_terrain_cut(
+    mut srv: MatchServer,
+    outcome: conquest_map.TerrainEditOutcome,
+    source: Option[CollapseSource],
+) {
+    remember_collapse_cut(mut srv, source, outcome.voxels_removed)
+    record_carve(mut srv, outcome.cmd)
+    let n_glass = list.len(srv.destruction.glass_carves)
+    for gi in 0u64 .. n_glass {
+        let gcmd = srv.destruction.glass_carves[gi]
+        record_carve(mut srv, gcmd)
+    }
+    list.clear(mut srv.destruction.glass_carves)
+}
+
 fn record_explosion(
     mut srv: MatchServer,
     outcome: conquest_map.TerrainEditOutcome,
@@ -3561,14 +3589,7 @@ fn record_caused_explosion(
     if !outcome.carved {
         return
     }
-    remember_collapse_cut(mut srv, source, outcome.voxels_removed)
-    record_carve(mut srv, outcome.cmd)
-    let n_glass = list.len(srv.destruction.glass_carves)
-    for gi in 0u64 .. n_glass {
-        let gcmd = srv.destruction.glass_carves[gi]
-        record_carve(mut srv, gcmd)
-    }
-    list.clear(mut srv.destruction.glass_carves)
+    record_terrain_cut(mut srv, outcome, source)
     match impact {
         RpgImpact(
             point,
@@ -4187,44 +4208,20 @@ fn aim_tank_turret_from_cmd(
     let _ = vehicles.set_turret_aim(mut bf, slot, gunner, tyaw, tpitch, dt)
 }
 
-// Sticks `pid`'s charge to the surface along its eye ray, or gives the charge back when there is
-// none in reach. The impact names where it stuck.
-fn place_charge(
-    mut srv: MatchServer,
-    pid: u64,
-    tick: u32,
-    eye: math3d.Vec3,
-    dir: math3d.Vec3,
-) -> Option[gameplay.ShotImpact] {
-    let placement = charge_placement(srv.map.world, srv.battlefield, eye, dir)
-    if let Some((point, vslot, site)) = placement {
-        let life = srv.rules.combatants.life_sequence[pid]
-        if add_charge(mut srv.charges, pid, life, site) {
-            let on_hull = vslot != vehicles.NO_SLOT
-            if on_hull {
-                vehicles.wake_vehicle(mut srv.battlefield, vslot)
-            }
-            return Some(gameplay.ShotImpact(
-                tick: tick,
-                kind: if on_hull {
-                    gameplay.SHOT_IMPACT_VEHICLE
-                } else {
-                    gameplay.SHOT_IMPACT_VOXEL
-                },
-                target: if on_hull {
-                    gameplay.SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot)
-                } else {
-                    0u16
-                },
-                point_m: point,
-                normal: gameplay.wire_normal(math3d.vec3.scale(dir, -1.0f32)),
-            ))
-        }
+// Reserve the owner's live slot immediately, even when aimed at open sky.
+// Only an exhausted slot table can refuse a throw accepted by the weapon.
+fn toss_charge(mut srv: MatchServer, pid: u64, eye: math3d.Vec3, dir: math3d.Vec3) -> bool noalloc {
+    let v = math3d.vec3.scale(physics.math.v3_normalize(dir), game_rules.CHARGE_THROW_SPEED_MPS)
+    let life = srv.rules.combatants.life_sequence[pid]
+    if add_charge(mut srv.charges, pid, life, ChargeFlight(eye, v)) {
+        return true
     }
     srv.rules.weapons.charges_hand[pid] += 1u16
     srv.rules.weapons.charges_out[pid] -= 1u16
     srv.rules.weapons.detonator[pid] = false
-    None
+    srv.rules.weapons.fire_cooldown_ticks[pid] = 0u16
+    srv.rules.weapons.burst_shot_index[pid] = 0u32
+    false
 }
 
 // A detonator click at `tick`: every charge `pid` has placed goes off after the radio delay.
@@ -4236,7 +4233,7 @@ fn press_detonator(mut srv: MatchServer, pid: u64, tick: u32) {
 
 // Sets off the charges whose radio delay has run out and removes those whose owner has left or
 // respawned, and every charge once the round has ended. Returns the blasts.
-fn step_charges(mut srv: MatchServer, tick: u32) -> u32 {
+fn step_charges(mut srv: MatchServer, tick: u32, before: ChargeHulls) -> u32 {
     if let Ended(_) = srv.rules.conquest.phase {
         clear_all_charges(mut srv.charges)
         return 0u32
@@ -4246,9 +4243,42 @@ fn step_charges(mut srv: MatchServer, tick: u32) -> u32 {
         let present = player_present(srv, owner)
         for k in 0u64 .. CHARGES_PER_OWNER {
             let i = owner * CHARGES_PER_OWNER + k
-            if option.is_some(srv.charges.site[i])
-                && (!present || srv.charges.life[i] != srv.rules.combatants.life_sequence[owner]) {
+            let Some(site) = srv.charges.site[i] else {
+                continue
+            }
+            if !present || srv.charges.life[i] != srv.rules.combatants.life_sequence[owner] {
                 srv.charges.site[i] = None
+                srv.charges.detonate_tick[owner] = 0u32
+                continue
+            }
+            if let ChargeFlight(p, velocity) = site {
+                srv.charges.site[
+                    i
+                ] = advance_charge(
+                    srv.map.world,
+                    mut srv.battlefield,
+                    before,
+                    p,
+                    velocity,
+                    srv.rules.dt,
+                )
+            } else if let ChargeHull(_, slot, generation) = site {
+                if !charge_hull_present(srv.battlefield, slot, generation) {
+                    srv.charges.site[i] = None
+                }
+            } else if let ChargeFalling(p, _) = site {
+                if float.lt(p.y, 0.0f32) {
+                    srv.charges.site[i] = None
+                }
+            }
+            // A replaced vehicle or a toss out of the map cannot leave a
+            // live indicator on the radio. A click has already spent its stock.
+            if option.is_none(srv.charges.site[i]) {
+                let live = int.saturating_sub(srv.rules.weapons.charges_out[owner], 1u16)
+                srv.rules.weapons.charges_out[owner] = live
+                if live == 0u16 {
+                    srv.rules.weapons.detonator[owner] = false
+                }
             }
         }
         if !present {
@@ -5045,7 +5075,14 @@ fn prepare_movement(mut srv: MatchServer) {
             && vslot == vehicles.NO_SLOT
             && (cmd.buttons & gameplay.BTN_BEACON) != 0u16
             && (prev_btn & gameplay.BTN_BEACON) == 0u16
-            && spawn_supported(srv.map.world, math3d.vec3.new(cur_px, cur_py, cur_pz)) {
+            && spawn_supported(
+                srv.map.world,
+                math3d.vec3.new(
+                    game_rules.beacon_coord(cur_px),
+                    game_rules.beacon_coord(cur_py),
+                    game_rules.beacon_coord(cur_pz),
+                ),
+            ) {
             let _ = game_rules.squad_place_beacon(mut srv.rules, pid)
         }
         if alive && vslot != vehicles.NO_SLOT {
@@ -5129,11 +5166,6 @@ fn prepare_movement(mut srv: MatchServer) {
             srv.movement[
                 pid
             ] = Some(CapsuleStep(character: bail_ch, motion: peer_motion, intent: intent))
-            let sw_slot = if cmd.weapon_slot <= game_rules.SLOT_PICKAXE {
-                cmd.weapon_slot
-            } else {
-                game_rules.SWITCH_NONE
-            }
             let weapon = gameplay.weapon_for_command(
                 option.unwrap(columns.get(srv.rules.weapons, pid)),
                 cmd.weapon_slot,
@@ -5149,10 +5181,9 @@ fn prepare_movement(mut srv: MatchServer) {
                 game_rules.weapon_spec(weapon).carve.op != game_rules.CARVE_OP_NONE
                     || vehicles.bullet_slot_free(srv.bullets, int.truncate(pid))
             }
-            let fire = weapon != game_rules.WPN_PICKAXE
+            let available = weapon != game_rules.WPN_PICKAXE
                 && srv.shot_receipts[pid].count < SHOT_RECEIPT_CAPACITY
                 && flight_room
-                && (option.is_some(press) || (fire_held && gameplay.automatic_weapon(weapon)))
             // Mid vault the hands are on the ledge and the weapon is lowered: no shot, no aim, no
             // reload or switch begins, and no ammo box goes down. Falling from a bail or under a
             // chute the weapon stays stowed the same way until the soldier lands.
@@ -5176,12 +5207,12 @@ fn prepare_movement(mut srv: MatchServer) {
             let weapon_cmd = if vaulting {
                 game_rules.idle_weapon_cmd()
             } else {
-                game_rules.WeaponCmd(
-                    fire: fire,
-                    reload: (cmd.buttons & game_net.BTN_RELOAD) != 0u16,
-                    ads: (cmd.buttons & game_net.BTN_ADS) != 0u16,
-                    sprint: (cmd.buttons & game_net.BTN_SPRINT) != 0u16,
-                    switch_slot: sw_slot,
+                gameplay.foot_weapon_cmd(
+                    cmd,
+                    weapon,
+                    option.is_some(press),
+                    command_fresh,
+                    available,
                 )
             }
             game_rules.set_weapon_cmd(mut srv.rules, pid, weapon_cmd)
@@ -5517,8 +5548,9 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         return publish_gameplay(mut srv, sim_now_ns, false, 0u32, refusals)
     }
     prepare_vehicle_step(mut srv)
+    let hulls = capture_charge_hulls(srv.battlefield)
     step_vehicles_and_rubble(mut srv)
-    resolve_combat(mut srv, sim_now_ns)
+    resolve_combat(mut srv, sim_now_ns, hulls)
 }
 
 fn prepare_vehicle_step(mut srv: MatchServer) {
@@ -5533,7 +5565,7 @@ fn prepare_vehicle_step(mut srv: MatchServer) {
 }
 
 // All crew poses, rewind records and impacts use the same post-step transforms.
-fn resolve_combat(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
+fn resolve_combat(mut srv: MatchServer, sim_now_ns: u64, hulls: ChargeHulls) -> HotTickReport {
     let tick = srv.server_tick
     step_vehicle_respawns(mut srv)
     vehicles.sync_occupant_positions(srv.battlefield, mut srv.rules)
@@ -5701,27 +5733,28 @@ fn resolve_combat(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         let Some(fire) = srv.rules.accepted_fire[pid] else {
             continue
         }
-        srv.peer_fired_this_tick[pid] = true
         let launch = accepted_shot_launch(srv, pid, fire)
-        let at = srv.tick_shots.count
-        srv.tick_shots.shooter[at] = int.truncate(pid)
-        srv.tick_shots.direction[at] = gameplay.wire_direction(launch.direction)
-        srv.tick_shots.count = at + 1u64
         let wpn_id = launch.weapon_id
+        // Neither the toss nor the radio produces a muzzle flash or tracer.
+        if !game_rules.weapon_is_charge_slot(wpn_id) {
+            srv.peer_fired_this_tick[pid] = true
+            let at = srv.tick_shots.count
+            srv.tick_shots.shooter[at] = int.truncate(pid)
+            srv.tick_shots.direction[at] = gameplay.wire_direction(launch.direction)
+            srv.tick_shots.count = at + 1u64
+        }
         let spec = game_rules.weapon_spec(wpn_id)
-        if wpn_id == game_rules.WPN_C4_CHARGE {
-            // A breaching charge sticks to the surface in reach of the hand; none in reach gives it
-            // back and returns the slot to the charge.
-            let impact = place_charge(mut srv, pid, tick, launch.origin_m, launch.direction)
-            if srv.peers[pid].active {
-                queue_shot_receipt(
-                    mut srv.shot_receipts[pid],
-                    gameplay.ShotReceipt(launch, impact),
-                    true,
-                )
+        if game_rules.weapon_is_charge_slot(wpn_id) {
+            if wpn_id == game_rules.WPN_C4_CHARGE {
+                if !toss_charge(mut srv, pid, launch.origin_m, launch.direction) {
+                    continue
+                }
+            } else {
+                press_detonator(mut srv, pid, tick)
             }
-        } else if wpn_id == game_rules.WPN_DETONATOR {
-            press_detonator(mut srv, pid, tick)
+            srv.peer_fired_this_tick[pid] = true
+            // The action is confirmed now. Flight and attachment travel in
+            // the support snapshot, with no fictitious hitscan impact.
             if srv.peers[pid].active {
                 queue_shot_receipt(
                     mut srv.shot_receipts[pid],
@@ -5781,7 +5814,7 @@ fn resolve_combat(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             }
         }
     }
-    explosions_triggered += step_charges(mut srv, tick)
+    explosions_triggered += step_charges(mut srv, tick, hulls)
     step_wave_utilities(mut srv)
     step_bullets(mut srv)
     explosions_triggered += step_rounds(mut srv)
@@ -6401,6 +6434,8 @@ fn capture_gameplay_snapshot(
                 weapon_id: game_rules.active_weapon_id(srv.rules.weapons, pid),
                 state: gameplay
                     .weapon_aim_state(option.unwrap(columns.get(srv.rules.weapons, pid))),
+                charges_hand: srv.rules.weapons.charges_hand[pid],
+                charges_out: srv.rules.weapons.charges_out[pid],
                 gadget_mag: srv.rules.weapons.gadget_mag[pid],
                 gadget_reserve: srv.rules.weapons.gadget_reserve[pid],
                 primary_reserve: srv.rules.weapons.primary_reserve[pid],

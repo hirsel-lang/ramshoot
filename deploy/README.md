@@ -183,11 +183,17 @@ pointer lock. Each windowed run must submit 120 frames including both a
 first-person swing and the pause menu arrow, and report at least ten late
 pointer polls after warmup.
 
-The same test runs the packaged client at a fixed mine face. Seven Vulkan
+The same test runs the packaged client at a fixed mine face. Ten Vulkan
 frames follow the swing, chipped cell, carried block, invalid target, placement
-preview and repaired wall. The test compares the actual face pixels and checks
+preview, repaired wall and all three hits to break the patch. The test compares the actual face pixels and checks
 the server journal, held mesh and inventory. To keep the pictures, run
 `ramshoot --headless --null-audio --capture-hero /tmp/blocks:mine` on Linux.
+
+The Engineer capture starts further than arm’s reach from the same wall.
+It holds the first left click across recovery, throws the spare with a second
+click, backs away and uses one right click. Eleven frames check flight, distinct
+attachments, the moving hands, both blasts and the opening in the wall.
+Run `ramshoot --headless --null-audio --capture-hero /tmp/breach:packs` on Linux.
 
 The combat capture seats two opponents with fog of war enabled. Both send
 inputs and receive snapshots. An assault rifle burst downs the target, then

@@ -67,22 +67,141 @@ fn soldier_corridor(srv: MatchServer, i: u64) -> math3d.Aabb noalloc {
     math3d.Aabb(min: lo, max: hi)
 }
 
+fn sweep_pose(s: physics.narrowphase.Sweep, t: f32) -> physics.math.Transform noalloc {
+    let q = physics.math.q_nlerp(s.q0, s.q1, t)
+    let centre = physics.math.v3_lerp(s.c0, s.c1, t)
+    physics.math.Transform(p: math3d.vec3.sub(centre, physics.math.q_rotate(q, s.local_center)), q)
+}
+
+// Sweep each solid around the body's centre of mass, including a turret offset
+// from that centre. Only the broad phase has a margin for angular travel.
+fn moving_solid_intersects(
+    bodies: physics.body.BodyStore,
+    id: physics.body.BodyId,
+    kind: physics.shape.ShapeKind,
+    xf: physics.math.Transform,
+    cell: math3d.Aabb,
+    dt: f32,
+) -> bool noalloc {
+    let delta = physics.math.v3_scale(dt, physics.body.get_linear_velocity(bodies, id))
+    let turn = physics.math.v3_scale(dt, physics.body.get_angular_velocity(bodies, id))
+    let centre = physics.body.body_center(bodies, id.index)
+    let bounds = physics.shape.shape_aabb(kind, xf)
+    let span = math3d.Aabb(
+        min: math3d.vec3.add(bounds.min, physics.math.v3_min(delta, physics.math.VEC3_ZERO)),
+        max: math3d.vec3.add(bounds.max, physics.math.v3_max(delta, physics.math.VEC3_ZERO)),
+    )
+    let radius = math3d.vec3.add(
+        physics.math.aabb_extents(bounds),
+        physics.math.v3_abs(math3d.vec3.sub(physics.math.aabb_center(bounds), centre)),
+    )
+    let arc = physics.math.v3_len(turn) * physics.math.v3_len(radius)
+    if !physics.math.aabb_overlaps(physics.math.aabb_inflate(span, arc), cell) {
+        return false
+    }
+    if gameplay.shape_intersects_cell(cell, kind, xf) {
+        return true
+    }
+    if float.eq(arc, 0.0f32) && float.eq(physics.math.v3_len_sq(delta), 0.0f32) {
+        return false
+    }
+    let sweep = physics.narrowphase.Sweep(
+        local_center: physics.math.tf_inv_point(xf, centre),
+        c0: centre,
+        c1: math3d.vec3.add(centre, delta),
+        q0: xf.q,
+        q1: physics.math.b3_integrate_rotation(xf.q, turn),
+    )
+    if gameplay.shape_intersects_cell(cell, kind, sweep_pose(sweep, 1.0f32)) {
+        return true
+    }
+    // A fast solid may enter and leave before the next tick. Time of impact
+    // stops just short of contact. Confirm penetration inside that interval so
+    // a sliding, departing or merely touching face never rules out a block.
+    let block: physics.shape.ShapeKind = Box(half_extents: physics.math.aabb_extents(cell))
+    let pose = physics.math.Transform(
+        p: physics.math.aabb_center(cell),
+        q: physics.math.QUAT_IDENTITY,
+    )
+    let enter = physics.narrowphase.time_of_impact(block, pose, kind, sweep, 1.0f32)
+    if !enter.hit && float.gt(enter.fraction, 0.0f32) {
+        return false
+    }
+    let reverse = physics.narrowphase.Sweep(
+        local_center: sweep.local_center,
+        c0: sweep.c1,
+        c1: sweep.c0,
+        q0: sweep.q1,
+        q1: sweep.q0,
+    )
+    let leave = physics.narrowphase.time_of_impact(block, pose, kind, reverse, 1.0f32)
+    let mid = 0.5f32 * (enter.fraction + 1.0f32 - leave.fraction)
+    gameplay.shape_intersects_cell(cell, kind, sweep_pose(sweep, mid))
+}
+
+fn body_intersects_cell(
+    bodies: physics.body.BodyStore,
+    id: physics.body.BodyId,
+    cell: math3d.Aabb,
+    dt: f32,
+) -> bool noalloc {
+    let kind = bodies.shapes[int.widen(id.index)].kind
+    let xf = physics.body.get_transform(bodies, id)
+    moving_solid_intersects(bodies, id, kind, xf, cell, dt)
+}
+
+fn vehicle_intersects_cell(
+    bodies: physics.body.BodyStore,
+    v: vehicles.VehicleSlot,
+    cell: math3d.Aabb,
+    dt: f32,
+) -> bool noalloc {
+    if v.kind == conquest_map.Heli {
+        return body_intersects_cell(bodies, v.body, cell, dt)
+    }
+    let xf = physics.body.get_transform(bodies, v.body)
+    let (half, pose) = vehicles.ground_obstacle_box(v.kind, xf)
+    if moving_solid_intersects(bodies, v.body, Box(half_extents: half), pose, cell, dt) {
+        return true
+    }
+    if v.kind == conquest_map.Tank {
+        let (top, turret) = vehicles.turret_obstacle_box(xf, v.turret_yaw)
+        return moving_solid_intersects(bodies, v.body, Box(half_extents: top), turret, cell, dt)
+    }
+    false
+}
+
 fn overlaps_battlefield(srv: MatchServer, b: math3d.Aabb, converting: u64) -> bool noalloc {
+    let dt = srv.rules.dt
+    let occupied = any_vehicle_crew(srv.battlefield)
     for i in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
-        if player_present(srv, i)
-            && srv.rules.combatants.life_state[i] != game_rules.LIFE_DEAD
-            && physics.math.aabb_overlaps(b, soldier_corridor(srv, i)) {
-            return true
+        let c = view srv.rules.combatants
+        if !player_present(srv, i) || c.life_state[i] == game_rules.LIFE_DEAD {
+            continue
+        }
+        if occupied {
+            let (slot, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(i))
+            if slot != vehicles.NO_SLOT {
+                continue
+            }
+        }
+        if c.life_state[i] == game_rules.LIFE_DOWNED {
+            let (torso, legs) = falling_hitbox(srv, i)
+            if gameplay.capsule_intersects_cell(b, torso)
+                || gameplay.capsule_intersects_cell(b, legs) {
+                return true
+            }
+        } else {
+            let feet = math3d.vec3.new(c.px[i], c.py[i], c.pz[i])
+            if gameplay.player_intersects_cell(b, feet, srv.peer_chars[i], dt) {
+                return true
+            }
         }
     }
-    let expanded = physics.math.aabb_inflate(b, 0.05f32)
+    let bodies = view srv.battlefield.world.bodies
     for vi in 0u32 .. srv.battlefield.slot_count {
         let v = srv.battlefield.slots[vi]
-        if v.active
-            && physics.math.aabb_overlaps(
-                expanded,
-                physics.body.body_aabb(srv.battlefield.world.bodies, v.body.index),
-            ) {
+        if v.active && vehicle_intersects_cell(bodies, v, b, dt) {
             return true
         }
     }
@@ -90,11 +209,7 @@ fn overlaps_battlefield(srv: MatchServer, b: math3d.Aabb, converting: u64) -> bo
         if !srv.battlefield.rubble.live[ri] || (converting & (1u64 << int.widen(ri))) != 0u64 {
             continue
         }
-        let id = srv.battlefield.rubble.bodies[ri]
-        if physics.math.aabb_overlaps(
-            expanded,
-            physics.body.body_aabb(srv.battlefield.world.bodies, id.index),
-        ) {
+        if body_intersects_cell(bodies, srv.battlefield.rubble.bodies[ri], b, dt) {
             return true
         }
     }

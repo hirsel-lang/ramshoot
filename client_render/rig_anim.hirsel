@@ -2983,12 +2983,14 @@ pub type HeldAnimInput: cross {
     stepping: bool,
     // Sprint/Shift held while scoped on Sniper/DMR to steady scope sway.
     hold_breath: bool,
-    // The local accepted-discharge edge. It also starts a grenade throw, a charge placement or a
+    // The local accepted-discharge edge. It also starts a grenade throw, a pack toss or a
     // detonator click, so a tap plays its whole action and a held trigger plays it once.
     shot_sequence: Option[u32],
     // Rounds ready in the weapon in hand (its predicted magazine). A frag hand with none, and none
     // coming up from the pouch, is empty: it rests below the view and holds no frag.
     in_hand: u16,
+    // A C4 edge adds a live pack on a toss or clears them all on a radio click.
+    charges_live: u16,
     // The weapon in hand is still in the interval after its last accepted action.
     fire_cooling: bool,
     // How hard a held tool is in use, 0 to 1: the repair tool against a hull.
@@ -3043,11 +3045,15 @@ pub opaque type HeldAnimState {
     action_s: f32,
     // The throw under way has shown its frag gone from the hand or its interval running.
     throw_spent: bool,
+    // The left hand can fetch the next pack while the right keeps the remote.
+    pack_drop: f32,
+    // The thumb can click while the throwing arm is still following through.
+    radio_s: f32,
     // Eased repair-tool reach, 0 to 1.
     hold_w: f32,
-    // Rises while a reload, throw, placement or tool use owns the hands; it keeps sprint carry off.
+    // Rises while a reload, throw, radio click or tool use owns the hands.
     busy: f32,
-    // How far an empty frag hand is lowered, 0 (frag in hand) to 1 (below the view).
+    // Empty grenade hand or spent C4 kit, 0 in hand to 1 below the view.
     stow: f32,
     // The longest remaining tick count seen in the reload readying a frag, for its progress.
     ready_total: u16,
@@ -3384,6 +3390,8 @@ pub fn new_held_anim_state() -> HeldAnimState noalloc {
         action: HELD_ACTION_NONE,
         action_s: 0.0f32,
         throw_spent: false,
+        pack_drop: 0.0f32,
+        radio_s: HELD_CLICK_END_S,
         hold_w: 0.0f32,
         busy: 0.0f32,
         stow: 0.0f32,
@@ -3395,9 +3403,7 @@ const HELD_ACTION_NONE: u8 = 0u8
 
 const HELD_ACTION_THROW: u8 = 1u8
 
-const HELD_ACTION_PLACE: u8 = 2u8
-
-const HELD_ACTION_CLICK: u8 = 3u8
+const HELD_ACTION_TOSS: u8 = 2u8
 
 // Seconds after an accepted throw. The arm is below the view at the handoff, where a slot that
 // switched away meanwhile takes over; a fresh grenade is back in hand at the end.
@@ -3408,29 +3414,23 @@ pub const HELD_THROW_END_S: f32 = 0.86f32
 // An empty frag hand lowers, or a frag handed in by other means rises, over this long.
 const HELD_STOW_S: f32 = 0.25f32
 
-// How far the frag body and lever slide on their joints when the hand holds none: well outside
-// the view. Held models cast no shadow, so nothing of them shows.
-const HELD_FRAG_AWAY_M: f32 = 3.0f32
+// Stow an item outside the view when it leaves a hand. Held models cast no shadow.
+const HELD_ITEM_AWAY_M: f32 = 3.0f32
 
 /// Whether the drawn frag body has left the hand in `pose` (a grenade pose only).
 pub fn held_frag_out_of_hand(pose: AnimatedRigPose) -> bool noalloc {
-    float.ge(pose.joints[3].slide, HELD_FRAG_AWAY_M)
+    float.ge(pose.joints[3].slide, HELD_ITEM_AWAY_M)
 }
 
 const HELD_CLICK_END_S: f32 = 0.16f32
 
-// A placement keeps the hands at the surface for as long as the charge slot cannot fire again.
-fn held_place_end_s() -> f32 noalloc {
-    60.0f32 / game_rules.weapon_spec(game_rules.WPN_C4_CHARGE).rpm
-}
+const HELD_PACK_RELEASE_S: f32 = 0.10f32
 
 fn held_action_end_s(action: u8) -> f32 noalloc {
     if action == HELD_ACTION_THROW {
         HELD_THROW_END_S
-    } else if action == HELD_ACTION_PLACE {
-        held_place_end_s()
     } else {
-        HELD_CLICK_END_S
+        60.0f32 / game_rules.weapon_spec(game_rules.WPN_C4_CHARGE).rpm
     }
 }
 
@@ -3949,18 +3949,24 @@ fn held_pose_rules(
             0.68f32
         }
     }
-    if edge && !switched {
-        let started = if mesh == RIG_GRENADE {
-            HELD_ACTION_THROW
-        } else if mesh == RIG_C4 && input.weapon_id == game_rules.WPN_DETONATOR {
-            HELD_ACTION_PLACE
-        } else if mesh == RIG_C4 && input.weapon_id == game_rules.WPN_C4_CHARGE {
-            HELD_ACTION_CLICK
-        } else {
-            HELD_ACTION_NONE
+    let charge = game_rules.weapon_is_charge_slot(input.weapon_id)
+    if !charge || switched {
+        state.radio_s = HELD_CLICK_END_S
+        if state.action == HELD_ACTION_TOSS {
+            state.action = HELD_ACTION_NONE
         }
-        if started != HELD_ACTION_NONE {
-            state.action = started
+    } else {
+        state.radio_s = std.float.min_f32(HELD_CLICK_END_S, state.radio_s + dt)
+    }
+    if edge && !switched {
+        if charge && input.charges_live == 0u16 {
+            state.radio_s = dt
+        } else if charge || mesh == RIG_GRENADE {
+            state.action = if charge {
+                HELD_ACTION_TOSS
+            } else {
+                HELD_ACTION_THROW
+            }
             state.action_s = 0.0f32
             state.throw_spent = false
         }
@@ -3990,7 +3996,30 @@ fn held_pose_rules(
     } else {
         0u16
     }
-    let stow_target = if mesh != RIG_GRENADE || input.in_hand > 0u16 {
+    let tossing = charge && state.action == HELD_ACTION_TOSS
+    let clicking = charge && float.lt(state.radio_s, HELD_CLICK_END_S)
+    let released = tossing && float.ge(state.action_s, HELD_PACK_RELEASE_S)
+    let fetching = released && float.lt(state.action_s, 0.34f32)
+    let no_pack = charge && input.in_hand == 0u16 && (!tossing || released)
+    // The pack leaves the palm at release. The empty hand follows through
+    // and drops below the frame, then brings the spare up from there.
+    let lower_pack = no_pack || fetching
+    state.pack_drop = if switched {
+        if lower_pack {
+            1.0f32
+        } else {
+            0.0f32
+        }
+    } else if lower_pack {
+        std.float.min_f32(1.0f32, state.pack_drop + dt / 0.20f32)
+    } else {
+        std.float.max_f32(0.0f32, state.pack_drop - dt / 0.22f32)
+    }
+    let pack_drop = anim_smooth(state.pack_drop)
+    let empty_kit = no_pack && input.charges_live == 0u16 && !clicking && !fetching
+    let stow_target = if empty_kit {
+        1.0f32
+    } else if mesh != RIG_GRENADE || input.in_hand > 0u16 {
         0.0f32
     } else if readying {
         let total: f32 = float.from_int(state.ready_total)
@@ -4006,7 +4035,7 @@ fn held_pose_rules(
     } else {
         std.float.max_f32(stow_target, state.stow - dt / HELD_STOW_S)
     }
-    let hold_target = if mesh == RIG_C4 {
+    let hold_target = if input.weapon_id == game_rules.WPN_REPAIR_TOOL {
         anim_saturate(input.equipment_action)
     } else {
         0.0f32
@@ -4019,7 +4048,8 @@ fn held_pose_rules(
     let hands_busy = reloading
         || readying
         || state.action == HELD_ACTION_THROW
-        || state.action == HELD_ACTION_PLACE
+        || tossing
+        || clicking
         || float.gt(state.hold_w, 0.0f32)
     state.busy = if hands_busy {
         std.float.min_f32(1.0f32, state.busy + dt / 0.12f32)
@@ -4077,7 +4107,14 @@ fn held_pose_rules(
         std.float.max_f32(0.0f32, state.vault_drop - dt / 0.2f32)
     }
     let tuck = anim_smooth(state.vault_drop)
-    let wall = std.float.max_f32(anim_saturate(input.wall_obstruction), tuck)
+    // The short underhand toss works close to cover. Keep the hands visible
+    // at arm's length but still drop them fully for a vault.
+    let proximity = if charge {
+        0.12f32
+    } else {
+        1.0f32
+    }
+    let wall = std.float.max_f32(proximity * anim_saturate(input.wall_obstruction), tuck)
     let obstruction = anim_smooth(anim_ramp(wall, 0.62f32, 0.82f32))
     let ads = game_rules.aim_phase_blend(input.ads_blend) * (1.0f32 - obstruction)
     let hip_weight = 1.0f32 - ads
@@ -4381,26 +4418,47 @@ fn held_pose_rules(
         roll -= 0.18f32 * hip_weight * (1.0f32 - busy)
     } else if mesh == RIG_GRENADE {
         action_joint.rotation = anim_rot_x(-0.75f32 * throw.lever)
-    } else if mesh == RIG_C4 {
-        let t = state.action_s
-        let place = if state.action == HELD_ACTION_PLACE {
-            let end = held_place_end_s()
-            anim_ramp(t, 0.0f32, 0.12f32) * (1.0f32 - anim_ramp(t, end - 0.22f32, end))
-        } else {
-            0.0f32
-        }
-        let click = if state.action == HELD_ACTION_CLICK {
-            anim_ramp(t, 0.0f32, 0.04f32) * (1.0f32 - anim_ramp(t, 0.07f32, HELD_CLICK_END_S))
-        } else {
-            0.0f32
-        }
-        let reach = std.float.max_f32(place, anim_smooth(state.hold_w))
-        pitch -= 0.60f32 * reach + 0.08f32 * click
+    } else if input.weapon_id == game_rules.WPN_REPAIR_TOOL {
+        let reach = anim_smooth(state.hold_w)
+        pitch -= 0.60f32 * reach
         position = math3d.vec3.add(
             position,
-            point(-0.055f32 * reach, -0.13f32 * reach - 0.010f32 * click, -0.15f32 * reach),
+            point(-0.055f32 * reach, -0.13f32 * reach, -0.15f32 * reach),
         )
-        action_joint.slide = 0.016f32 * std.float.max_f32(reach, click)
+        action_joint.slide = HELD_ITEM_AWAY_M
+    }
+    let mut toss = 0.0f32
+    let mut click = 0.0f32
+    if charge {
+        let t = state.action_s
+        // The tall aerial needs more travel than an empty grenade hand.
+        position.y -= 0.21f32 * stow
+        let mut draw = 0.0f32
+        if tossing {
+            draw = anim_ramp(t, 0.0f32, 0.035f32) * (1.0f32 - anim_ramp(t, 0.035f32, 0.090f32))
+            toss = anim_ramp(t, 0.030f32, 0.12f32) * (1.0f32 - anim_ramp(t, 0.14f32, 0.36f32))
+        }
+        if clicking {
+            click = anim_ramp(state.radio_s, 0.0f32, 0.045f32)
+                * (1.0f32 - anim_ramp(state.radio_s, 0.075f32, HELD_CLICK_END_S))
+        }
+        // A short underhand scoop, then an open palm through release. The
+        // radio stays back in the other hand, with its own thumb movement.
+        position = math3d.vec3.add(
+            position,
+            point(
+                -0.148f32 - 0.058f32 * toss + 0.009f32 * pack_drop,
+                0.022f32 - 0.027f32 * draw + 0.119f32 * toss - 0.012f32 * click,
+                0.010f32
+                    + 0.036f32 * draw -
+                    0.188f32 * toss
+                    + 0.008f32 * pack_drop -
+                    0.009f32 * click,
+            ),
+        )
+        pitch += 0.12f32 - 0.17f32 * draw + 0.30f32 * toss - 0.10f32 * click
+        roll += 0.055f32 - 0.21f32 * pack_drop + 0.08f32 * click
+        action_joint.slide = 0.14f32 * toss - 0.005f32 * click
     }
     position.z += state.recoil_z.value
     let rotation = math3d.quat.mul(
@@ -4411,6 +4469,16 @@ fn held_pose_rules(
     pose.joints[3].rotation = reload.mag.rotation
     pose.joints[3].slide = reload.mag.slide
     pose.joints[12] = action_joint
+    if charge {
+        if float.ge(stow, 1.0f32) {
+            pose.joints[12].slide = HELD_ITEM_AWAY_M
+        }
+        pose.joints[3].slide = if lower_pack {
+            HELD_ITEM_AWAY_M
+        } else {
+            0.55f32 * pack_drop
+        }
+    }
     if mesh == RIG_GRENADE {
         // The accepted throw puts the frag in flight on its own tick, so the hand is empty from
         // the edge on and the arm carries the motion; after the throw it stays empty until a
@@ -4422,8 +4490,8 @@ fn held_pose_rules(
             input.in_hand == 0u16 && !readying
         }
         if gone {
-            pose.joints[3].slide = HELD_FRAG_AWAY_M
-            pose.joints[12].slide = HELD_FRAG_AWAY_M
+            pose.joints[3].slide = HELD_ITEM_AWAY_M
+            pose.joints[12].slide = HELD_ITEM_AWAY_M
         }
     }
     pose.joints[13].rotation = anim_rot_x(-0.28f32 * state.trigger_pull)
@@ -4495,7 +4563,17 @@ fn held_pose_rules(
             anim_rot_z(0.32f32 * pin_pull),
         )
     }
-    let right_target = math3d.vec3.lerp(rest_grips[0], right_action_grip, right_to_action)
+    let mut right_target = math3d.vec3.lerp(rest_grips[0], right_action_grip, right_to_action)
+    if charge {
+        left_target = point(-0.052f32, -0.065f32 - 0.55f32 * pack_drop, 0.016f32)
+        right_target = point(
+            0.174f32 - 0.006f32 * click,
+            -0.022f32 + 0.010f32 * click,
+            0.037f32 + action_joint.slide,
+        )
+        pose.joints[9].rotation = anim_rot_x(0.15f32 + 0.29f32 * click)
+        pose.joints[11].rotation = anim_rot_z(-0.18f32 - 0.38f32 * toss)
+    }
     let hand_offsets: Inline[
         math3d.Vec3,
         2,
@@ -4985,15 +5063,17 @@ pub fn rubble_animation_pose(
     Some(pose)
 }
 
-// A placed breaching charge at world point `at`, lying flat.
+// The base touches the supporting face, leaving the receiver and lamp exposed.
 pub fn append_placed_charge(
     mut batch: RigAnimBatch,
     catalog: RigCatalog,
     at: math3d.Vec3,
+    normal: math3d.Vec3,
     entity_id: u32,
     origin: math3d.Vec3,
 ) -> Result[(), RigPackError] noalloc {
-    let pose = anim_pose(RIG_PLACED_CHARGE, at, math3d.quat.identity(), origin)
+    let turn = anim_turn_between(math3d.vec3.unit_y(), normal)
+    let pose = anim_pose(RIG_PLACED_CHARGE, at, turn, origin)
     let actor = ActorInstance(
         root: pose.root,
         primary_rgba: gfx_warm_concrete(),

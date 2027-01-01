@@ -6832,6 +6832,190 @@ fn differing_pixels(a: Bytes, b: Bytes) -> u64 noalloc {
     n
 }
 
+// Compare the audio order with the foot of the timber geometry the client
+// actually submitted. Include both halves of a split last panel.
+fn submitted_timber_contact(
+    rig: client_render.RigFrame,
+    origin: math3d.Vec3,
+    pos: math3d.Vec3,
+) -> bool {
+    let span = option.unwrap(client_render.rig_draw_span(rig, client_render.RIG_FALLING))
+    for i in span.bucket_start .. span.bucket_start + span.bucket_count {
+        let at = (int.widen(i) : u64) * client_render.ACTOR_INSTANCE_BYTES
+        let actor = option
+            .unwrap(client_render.unpack_actor_instance(client_render.rig_instance_bytes(rig), at))
+        for j in 0u32 .. 2u32 {
+            let colour = if j == 0u32 {
+                actor.primary_rgba
+            } else {
+                actor.accent_rgba
+            }
+            if colour != client_render.material_gfx_rgba8(conquest_map.MAT_WOOD) {
+                continue
+            }
+            let offset = (int.widen(actor.pose_base + j) : u64) * client_render.POSE_JOINT_BYTES
+            let m = option
+                .unwrap(client_render.unpack_pose_joint(client_render.rig_pose_bytes(rig), offset))
+                .rows
+            let bottom = m[7] - 0.5f32 * (float.abs(m[4]) + float.abs(m[5]) + float.abs(m[6]))
+            let foot = math3d.vec3.add(origin, math3d.vec3.new(m[3], bottom, m[11]))
+            if float.lt(math3d.vec3.length_squared(math3d.vec3.sub(foot, pos)), 0.0256f32)
+                && float.lt(float.abs(foot.y - 5.0f32), 0.03f32) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@test
+fn law_village_crown_lands_once_at_submitted_timber(out: Stdout) -> Result[(), String] {
+    let spec = game_rules.knock_pass_spec(MAP_SEED)
+    let ui = client_hud.new_hud_renderer()
+    for hz in [60u32, 120u32] {
+        let scale: u64 = int.widen(hz / SOLO_HZ)
+        let mut host = open_capture_match_at(spec, true, hz)
+        let (a, b, c) = village_peers(mut host)?
+        let mut cutter = take a
+        let mut under = take b
+        let mut witness = take c
+        let mut packet: Bytes = list.with_capacity(gameplay.SERVER_MAX_DATAGRAM_BYTES)
+        let mut revisions = client_core.published_revisions_core(witness.session)
+        let mut shown = client_core
+            .new_shown_match(client_core.publish_client_view_core(
+            mut witness.session,
+            client_core.new_view_camera(),
+            mut revisions,
+            0u64,
+        ))
+        let layout = shown.presented.replica.map.layout
+        let mut profile: Option[Box[FrameProfile]] = None
+        let mut encoder = client_render.new_frame_encoder(client_render.default_resource_ids())
+        let mut scene = client_render.new_scene_buffers()
+        scene.tick_hz = hz
+        let mut pool = client_render.new_chunk_page_pool(
+            client_render.DEFAULT_PAGE_CAPACITY,
+            client_render.MAX_CHUNKS_TRACKED,
+        )
+        seed_pages(mut pool, shown.presented.replica.map)?
+        let mut fx = new_effects()
+        // The seating sound is synthesized. Leave recorded channels silent
+        // so only the submitted contact can move the mix above silence.
+        let mut ear = open_law_ear(silent_sfx_bank(), 0u64)?
+        let mut peak = 0.0f64
+        let mut broken = 0u64
+        let mut landed = 0u64
+        for tick in 1u64 ..= 305u64 * scale {
+            village_tick(mut host, mut cutter, mut under, mut witness, mut packet, tick, scale)?
+            if tick < 145u64 * scale {
+                continue
+            }
+            let now = tick * host.srv.tick_dt_ns
+            let frame = client_core.publish_client_view_core(
+                mut witness.session,
+                client_core.new_view_camera(),
+                mut revisions,
+                now,
+            )
+            if frame.audio.structural != 0u64 && broken == 0u64 {
+                broken = tick
+            }
+            fx_observe_events(
+                mut fx,
+                mut scene,
+                frame.audio,
+                0u64,
+                frame.iv.server_est_tick,
+                frame.tick_hz,
+                frame.input_tick,
+                client_core.shot_witness(frame).shot_tick,
+            )
+            client_core.adopt_client_view(mut shown, take frame)
+            client_core.schedule_pending_chunks(mut shown.presented)
+            let cam = client_render.match_camera(mut shown, witness.input, 1280u16, 720u16, now)
+            let proof = bound bytes 0 {
+                let step = step_desktop_match_frame(
+                    mut profile,
+                    mut encoder,
+                    mut scene,
+                    mut fx,
+                    mut pool,
+                    mut shown.presented.replica,
+                    shown.view.own,
+                    shown.view.vm,
+                    shown.view.iv,
+                    shown.view.client_id,
+                    hz,
+                    layout,
+                    match_lights(shown.view),
+                    ui.ctx.draw_list,
+                    true,
+                    cam,
+                    1280u16,
+                    720u16,
+                )
+                play_fall_contact(mut fx, shown.presented.replica.map, ear.orders)
+                step
+            }
+            let Ok(Ok(_)) = proof else {
+                return Error("village frame allocated or failed at tick \(tick) at \(hz) Hz")
+            }
+            if let Ok(order) = channel.try_receive(ear.inbox) {
+                let Play(Cue(cue, path)) = order else {
+                    return Error("unexpected village audio order")
+                }
+                let BlockPlace(PlaceTimber) = cue.cue else {
+                    return Error("the pine did not sound like timber")
+                }
+                if broken == 0u64
+                    || tick <= broken + 8u64 * scale
+                    || landed != 0u64
+                    || cue.local
+                    || !float.gt(cue.gain, 0.0f32)
+                    || !float.lt(cue.gain, 1.0f32)
+                    || !submitted_timber_contact(scene.rig, encoder.cam_chunk_origin_m, cue.pos_m) {
+                    return Error(
+                        "unexpected timber contact at \(tick) after \(broken) at \(hz) Hz, position \(cue.pos_m.x),\(cue.pos_m.y),\(cue.pos_m.z)",
+                    )
+                }
+                landed = tick
+                play_fall_contact(mut fx, shown.presented.replica.map, ear.orders)
+                assert(!result.is_ok(channel.try_receive(ear.inbox)))
+                let room = client_audio.probe_listener_reverb(
+                    shown.presented.replica.map.world,
+                    cam.pos_m,
+                    client_audio.REVERB_PROBE_MAX_DIST_M,
+                )
+                assert(result
+                    .is_ok(client_audio.mixer_update_listener(
+                    mut ear.player.engine.dsp,
+                    cam.pos_m,
+                    client_core.view_direction(cam.yaw_rad, cam.pitch_rad),
+                    shown.view.own.capsule.velocity,
+                    room,
+                )))
+                client_audio.player_apply(mut ear.player, client_audio.Cue(cue, path))?
+                for _ in 0u64 .. 10u64 {
+                    law_hear_opus_block(mut ear)?
+                    peak = std.float.max(
+                        peak,
+                        client_audio.stereo_rms(ear.output, client_audio.AUDIO_BLOCK_FRAMES),
+                    )
+                }
+                require(float.gt(peak, 0.0001f64), "the timber contact never reached the mix")?
+            }
+        }
+        let count = host.srv.destruction.total_collapsed_voxels
+        if landed == 0u64 || count != 542u64 {
+            return Error("missing village landing at \(hz) Hz, broke at \(broken), \(count) cells")
+        }
+        let _ = stdout.write(
+            out, "Village pine at \(hz) Hz, \(count) cells, broke at \(broken), timber landed once at \(landed), peak block RMS \(peak)\n",
+        )
+    }
+    Ok(())
+}
+
 // Exercise the same Ch 0 delivery, interpolation hand-off and packed draws as
 // the desktop. Disappearing between snapshots is common at the edge of cover.
 @test
