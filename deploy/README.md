@@ -191,13 +191,17 @@ the server journal, held mesh and inventory. To keep the pictures, run
 
 The combat capture seats two opponents with fog of war enabled. Both send
 inputs and receive snapshots. An assault rifle burst downs the target, then
-a separate scoped shot kills an opponent outright. Twelve Vulkan frames show
+a separate scoped shot kills an opponent outright. Nineteen captured frames show
 the hit, fall, ground contact and aftermath. The test checks the silhouette,
 submitted dust and spatial sound command against the contact frame. It also
-checks that the fatal fall finishes after replication stops and clears away.
+checks that the fatal fall finishes after replication stops. The red uniform
+must remain visible two seconds after impact. Two later pictures must show a
+progressive fade into the uncovered path before the body disappears.
+In a third run the shooter switches to a grenade and throws it just beyond
+the fallen opponent. The submitted body must lift and return to rest once.
 Run `ramshoot --headless --null-audio --capture-hero /tmp/bodies:falls` to
-keep the images under `/tmp/falls`. The Linux release job runs these checks
-before uploading the archive.
+keep the images under `/tmp/falls` on Vulkan or Metal. The Linux release job
+runs these checks before uploading the archive.
 
 ## Releases
 

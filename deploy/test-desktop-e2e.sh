@@ -186,12 +186,13 @@ echo 'Passed chip, carry, blocked placement, preview and visible repair in the p
 # enabled so a direct kill really does remove the victim from replication.
 timeout 120s "$bundle/ramshoot-client" --headless --null-audio \
     --capture-hero "/tmp/bodies:${shots##*/}" >"$runtime/bodies.log" 2>&1
-grep -Fxq '12 frames submitted' "$runtime/bodies.log"
+grep -Fxq '19 frames submitted' "$runtime/bodies.log"
 for step in 01-ready 02-hit 03-buckle 04-fall 05-contact 06-settle 07-rest \
-            08-scope 09-release 10-impact 11-limp 12-clear; do
+            08-scope 09-release 10-impact 11-limp 12-still 13-held 14-soften 15-fade 16-clear \
+            17-grenade 18-lift 19-return; do
     test -s "$shots/$step-1280x720@100.png"
 done
-echo 'Passed hit, collapse, ground contact, settling and scoped kill in the packaged client'
+echo 'Passed hit, collapse, ground contact, scoped kill, two seconds at rest, fade and nearby grenade in the packaged client'
 
 port=$((31000 + $$ % 10000))
 modes=(practice)

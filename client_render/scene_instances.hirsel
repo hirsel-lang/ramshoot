@@ -73,6 +73,7 @@ pub type SceneBuffers {
     timing: HeldReloadTiming,
     samples: List[SoldierAnimSample],
     spent_kills: Inline[bool, 254],
+    replaying: bool,
     soldier_count: u32,
     vehicle_count: u32,
     cabin_sides: u8,
@@ -114,6 +115,7 @@ pub fn new_scene_buffers() -> SceneBuffers {
         timing: new_held_reload_timing(60u32),
         samples: list.with_capacity(RIG_SOLDIER_SLOTS),
         spent_kills: [false; 254],
+        replaying: false,
         soldier_count: 0u32,
         vehicle_count: 0u32,
         cabin_sides: 0u8,
@@ -161,6 +163,54 @@ pub fn soldier_fall_contact(scene: SceneBuffers, index: u64) -> Option[(math3d.V
         return None
     }
     scene.soldiers.states[slot].fall_contact
+}
+
+// Only bodies already drawn at the time of the blast can react. Trace back
+// through the same post-carve world that the player is about to see.
+pub fn disturb_resting_bodies(
+    mut scene: SceneBuffers,
+    world: voxel.World,
+    source: math3d.Vec3,
+    radius_m: f32,
+) noalloc {
+    if scene.replaying || !float.gt(radius_m, 0.0f32) {
+        return
+    }
+    for i in 0u64 .. list.len(scene.samples) {
+        let body = scene.samples[i]
+        if body.life_state != game_rules.LIFE_DEAD {
+            continue
+        }
+        let slot = body.slot
+        let state = scene.soldiers.states[slot]
+        let Some(rest) = responsive_rest(state) else {
+            continue
+        }
+        let mut center = body.position
+        center.y += 0.25f32 - rest.drop_m
+        let delta = math3d.vec3.sub(center, source)
+        let d2 = math3d.vec3.length_squared(delta)
+        if !float.lt(d2, radius_m * radius_m) {
+            continue
+        }
+        let scale = conquest_map.INV_VOXEL_SIZE_M
+        let ray = math3d.Ray(
+            origin: math3d.vec3.scale(center, scale),
+            dir: math3d.vec3.scale(delta, -scale),
+        )
+        if float.gt(d2, 0.0001f32)
+            && !voxel.dda_line_of_sight(world, voxel.ray_fp_from_math3d(ray, 1.0f32)) {
+            continue
+        }
+        let flat = anim_flat(delta)
+        let direction = if float.gt(math3d.vec3.length_squared(flat), 0.0001f32) {
+            math3d.vec3.normalize(flat)
+        } else {
+            math3d.quat.rotate_vec3(soldier_heading(state.yaw), math3d.vec3.unit_x())
+        }
+        let strength = 1.0f32 - anim_smooth(float.sqrt(d2) / radius_m)
+        disturb_soldier_rest(mut scene.soldiers, slot, math3d.vec3.scale(direction, strength))
+    }
 }
 
 type CarriedBlock: cross {
@@ -297,6 +347,41 @@ fn foot_ground(pool: ChunkPagePool, start: math3d.Vec3, max_drop: f32) -> Option
     None
 }
 
+// A body bridges a single missing cell. Once its torso loses all support,
+// sweep the descent to the next floor. Only the drawn root moves. The last
+// replicated position, original contact and removal time stay intact.
+fn settle_over_cut(mut state: SoldierAnimState, pool: ChunkPagePool, elapsed: f32) -> f32 noalloc {
+    let Some(body) = state.rest else {
+        return 0.0f32
+    }
+    let dt = std.float.min_f32(elapsed, float.narrow(state.time_s - body.ground_s))
+    if body.support_revision == pool.total_remeshes || !float.gt(dt, 0.0f32) {
+        return body.drop_m
+    }
+    let mut rest = body
+    let step = (rest.speed_mps + 4.905f32 * dt) * dt
+    let y = state.position.y - rest.drop_m
+    let (sy, cy) = std.float.sin_cos_f32(state.yaw)
+    let mut stop: Option[f32] = None
+    // Span more than a half-metre cell's diagonal at any heading.
+    for along in [0.0f32, 0.38f32, -0.38f32] {
+        let at = point(state.position.x + cy * along, y - 0.01f32, state.position.z + sy * along)
+        if let Some(top) = foot_ground(pool, at, step) {
+            stop = Some(std.float.max_f32(top, option.unwrap_or(stop, top)))
+        }
+    }
+    if let Some(top) = stop {
+        rest.drop_m += std.float.max_f32(0.0f32, y - top)
+        rest.speed_mps = 0.0f32
+        rest.support_revision = pool.total_remeshes
+    } else {
+        rest.drop_m += step
+        rest.speed_mps += 9.81f32 * dt
+    }
+    state.rest = Some(rest)
+    rest.drop_m
+}
+
 fn held_wall_obstruction(pool: ChunkPagePool, cam: CameraParams) -> f32 noalloc {
     let (sy, cy) = std.float.sin_cos_f32(cam.yaw_rad)
     let (sp, cp) = std.float.sin_cos_f32(cam.pitch_rad)
@@ -400,9 +485,13 @@ fn append_cabin(
     append_world_animation(mut sb.batch, sb.catalog, actor, pose, false)
 }
 
-// A kill and the removal of its last visible pose can arrive on different
-// channels. Finish only the fall we actually witnessed. Never read a hidden
-// position or put this short-lived pose back in the gameplay view.
+fn soldier_generation(e: client_core.RemoteRender) -> u64 noalloc {
+    ((int.widen(e.team) : u64) << 8u64) | int.widen(e.class_id)
+}
+
+// A kill and the removal of the last visible pose can arrive on different
+// channels. A confirmed body stays where we saw it. The scene clock keeps it
+// aging even when the last dead snapshot is repeated or disappears entirely.
 fn retain_fatal_falls(
     mut sb: SceneBuffers,
     iv: client_core.InterpView,
@@ -412,7 +501,15 @@ fn retain_fatal_falls(
 ) noalloc {
     let dt = now - sb.last_time
     let confirmed = client_core.recent_kills(vm, sb.tick_hz)
-    if option.is_some(vm.replay) || float.lt(dt, 0.0f32) || float.gt(dt, 0.25f32) {
+    let replaying = option.is_some(vm.replay)
+    let cut = replaying != sb.replaying || float.lt(dt, 0.0f32) || float.gt(dt, 0.25f32)
+    sb.replaying = replaying
+    if cut {
+        for slot in 0u64 .. RIG_SOLDIER_SLOTS {
+            sb.soldiers.states[slot].valid = false
+        }
+    }
+    if cut || replaying {
         list.clear(mut sb.samples)
         sb.spent_kills = confirmed
         return
@@ -422,11 +519,18 @@ fn retain_fatal_falls(
     for slot in 0u64 .. RIG_SOLDIER_SLOTS {
         sb.spent_kills[slot] = sb.spent_kills[slot] && confirmed[slot]
     }
-    let mut present: Inline[bool, 254] = [false; 254]
+    let mut replaced: Inline[bool, 254] = [false; 254]
     for i in 0u64 .. (int.widen(iv.count) : u64) {
-        let slot: u64 = int.widen(iv.entities[i].entity_id)
+        let e = iv.entities[i]
+        let slot: u64 = int.widen(e.entity_id)
         if slot < RIG_SOLDIER_SLOTS {
-            present[slot] = true
+            let prior = sb.soldiers.states[slot]
+            replaced[
+                slot
+            ] = e.life_state != game_rules.LIFE_DEAD
+                || e.vehicle_id != 0u16
+                || prior.life_state != game_rules.LIFE_DEAD
+                || prior.generation != soldier_generation(e)
         }
     }
     let mut n = 0u64
@@ -437,19 +541,17 @@ fn retain_fatal_falls(
             sb.spent_kills[slot] = true
         }
         if slot == int.widen(local_id)
-            || present[slot]
+            || replaced[slot]
+            || !sb.soldiers.states[slot].valid
             || sb.samples[i].seated
             || !sb.samples[i].grounded {
             continue
         }
-        let ongoing = option.is_some(sb.soldiers.states[slot].fall)
         if dead {
-            if !ongoing {
+            if option.is_none(sb.soldiers.states[slot].rest) {
                 continue
             }
-        } else if !confirmed[slot]
-            || sb.spent_kills[slot]
-            || (sb.samples[i].life_state != game_rules.LIFE_ALIVE && !ongoing) {
+        } else if !confirmed[slot] || sb.spent_kills[slot] {
             continue
         }
         let mut sample = sb.samples[i]
@@ -482,6 +584,10 @@ fn scene_animate(
     sb.viewmodel_count = 0u32
     let origin = fe.cam_chunk_origin_m
     let count: u64 = int.widen(iv.count)
+    let mut retained: Inline[bool, 254] = [false; 254]
+    for i in 0u64 .. list.len(sb.samples) {
+        retained[sb.samples[i].slot] = true
+    }
     let (
         cabin,
         cabin_slot,
@@ -505,12 +611,16 @@ fn scene_animate(
         }
         let slot: u64 = int.widen(e.entity_id)
         if e.life_state == game_rules.LIFE_DEAD {
-            if local || slot >= RIG_SOLDIER_SLOTS || e.vehicle_id != 0u16 {
+            if local
+                || sb.replaying
+                || slot >= RIG_SOLDIER_SLOTS
+                || e.vehicle_id != 0u16
+                || retained[slot] {
                 continue
             }
             let prior = sb.soldiers.states[slot]
             if !prior.valid
-                || (prior.life_state != game_rules.LIFE_ALIVE && option.is_none(prior.fall)) {
+                || (prior.life_state == game_rules.LIFE_DEAD && option.is_none(prior.rest)) {
                 continue
             }
         }
@@ -525,7 +635,7 @@ fn scene_animate(
         let mut sample = remote_soldier_anim_sample(
             e,
             slot,
-            ((int.widen(e.team) : u64) << 8u64) | int.widen(e.class_id),
+            soldier_generation(e),
             sb.tick_hz,
             if local {
                 wpn.ads_blend
@@ -550,6 +660,7 @@ fn scene_animate(
         }
     }
     let mut chutes = 0u64
+    let elapsed = fe.scene_time - sb.last_time
     for index in 0u64 .. list.len(sb.samples) {
         let sample = sb.samples[index]
         let local = if let Some(body) = fe.local_body {
@@ -566,12 +677,27 @@ fn scene_animate(
             return Error(InvalidRigMotion)
         }
         let mut pose = initial
+        if sample.life_state == game_rules.LIFE_DEAD {
+            let drop = settle_over_cut(
+                mut sb.soldiers.states[sample.slot],
+                pool,
+                anim_clamp(elapsed, 0.0f32, 0.25f32),
+            )
+            pose.root.rows[7] -= drop
+        }
         pose.aux[2] = (float.from_int(sample.health) : f32) / 100.0f32
+        let retirement = soldier_retirement(sb.soldiers.states[sample.slot])
+        let flags = if float.gt(retirement, 0.0f32) {
+            pose.aux[3] = 1.0f32 - anim_smooth(retirement)
+            SOLDIER_FADING
+        } else {
+            0u32
+        }
         let glyph = pack_glyph_and_flags(
             rig_backplate_glyph(sample.entity_id),
             sample.class_id,
             sample.team | (sample.stance << 2u8),
-            0u32,
+            flags,
         )
         let actor = actor_style(
             pose,
@@ -610,7 +736,6 @@ fn scene_animate(
             append_world_animation(mut sb.batch, sb.catalog, style, carried, false)?
         }
     }
-    let elapsed = fe.scene_time - sb.last_time
     let frame_dt = anim_clamp(elapsed, 0.0f32, 0.1f32)
     let time: f64 = float.widen(fe.scene_time)
     for i in 0u64 .. client_core.MAX_REPLICATED_VEHICLES {

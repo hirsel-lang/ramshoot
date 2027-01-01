@@ -1,5 +1,5 @@
 // Record scripted cases using the game's fixed ticks, client hand-off,
-// authoritative snapshots and live Vulkan scene. No synthetic terrain edits.
+// authoritative snapshots and live desktop scene. No synthetic terrain edits.
 fn open_capture_match(spec: game_rules.MatchSpec, fow: bool) -> server.MatchCore {
     server.match_core_open(
         server.MatchServerConfig(
@@ -101,8 +101,8 @@ fn live_capture_scene(
         pool,
         settings_video_passes(client_core.default_settings()),
     ))?
-    if gpu.surface.backend_id != gfx.BACKEND_VULKAN {
-        return Error("live capture requires Vulkan")
+    if gpu.surface.backend_id != gfx.BACKEND_VULKAN && gpu.surface.backend_id != gfx.BACKEND_METAL {
+        return Error("live capture requires Vulkan or Metal")
     }
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     prepare_scene_map(mut gpu, shown.presented.replica.map.layout)?
@@ -129,6 +129,48 @@ fn uniform_coverage(rgba: Bytes, y0: u64, y1: u64) -> u64 noalloc {
     red
 }
 
+// Measure the actual transition between the resting soldier and the path that
+// replaces them. Only high-contrast channels in the body region participate.
+fn ground_patch(rgba: Bytes) -> Bytes {
+    let mut patch: Bytes = list.with_capacity(111u64 * 90u64 * 3u64)
+    for y in 395u64 .. 485u64 {
+        for x in 593u64 .. 704u64 {
+            let at = (y * 1280u64 + x) * 4u64
+            for c in 0u64 .. 3u64 {
+                list.push(mut patch, rgba[at + c])
+            }
+        }
+    }
+    take patch
+}
+
+fn check_body_fade(held: Bytes, early: Bytes, late: Bytes, clear: Bytes) -> Result[(), String] {
+    let n = list.len(clear)
+    if list.len(held) != n || list.len(early) != n || list.len(late) != n {
+        return Error("missing image during body removal")
+    }
+    let mut contrast = 0u64
+    let mut progress = 0u64
+    for i in 0u64 .. n {
+        let a = held[i]
+        let b = clear[i]
+        if order.max(a, b) - order.min(a, b) < 60u8 {
+            continue
+        }
+        contrast += 1u64
+        if (a < early[i] && early[i] < late[i] && late[i] < b)
+            || (a > early[i] && early[i] > late[i] && late[i] > b) {
+            progress += 1u64
+        }
+    }
+    if contrast < 2500u64 || progress * 4u64 < contrast * 3u64 {
+        return Error(
+            "body popped or failed to fade into the ground picture: \(progress) of \(contrast)",
+        )
+    }
+    Ok(())
+}
+
 // Look at the actual sorted particle indices submitted for the ground below
 // the victim. Ambient motes, muzzle smoke and the shot overhead do not count.
 fn submitted_scuff(gpu: Gpu, feet: math3d.Vec3) -> u64 noalloc {
@@ -147,6 +189,22 @@ fn submitted_scuff(gpu: Gpu, feet: math3d.Vec3) -> u64 noalloc {
     n
 }
 
+type FallTake: key + cross = RifleBurst | ScopedKill | GrenadeAfterKill
+
+// Inspect the pose that was submitted, after sorting into mesh buckets.
+fn fallen_height(rig: client_render.RigFrame, id: u16) -> Result[f32, String] {
+    let span = option.unwrap(client_render.rig_draw_span(rig, client_render.RIG_RECON))
+    for i in span.bucket_start .. span.bucket_start + client_render.rig_camera_bucket_count(span) {
+        let at = (int.widen(i) : u64) * client_render.ACTOR_INSTANCE_BYTES
+        let actor = option
+            .unwrap(client_render.unpack_actor_instance(client_render.rig_instance_bytes(rig), at))
+        if actor.entity_id == int.widen(id) {
+            return Ok(actor.root.rows[7])
+        }
+    }
+    Error("the fallen opponent was absent from the mesh draw")
+}
+
 // --capture-hero bodies:DIR. The only setup is two starting positions. Shoot
 // through the desktop binding and follow the opponent the client can see.
 fn capture_fall(
@@ -154,11 +212,13 @@ fn capture_fall(
     directory: String,
     graphics: Foreign[gfx.Gfx],
     clk: Clock,
-    fatal: bool,
+    action: FallTake,
 ) -> Result[u64, String] waits {
     if directory == "" {
         return Error("capture: bodies: requires an output directory")
     }
+    let fatal = action != RifleBurst
+    let grenade = action == GrenadeAfterKill
     let spec = game_rules.default_match_spec(MAP_SEED)
     let mut host = open_capture_match(spec, true)
     let peer = net.localhost(41734u16)
@@ -242,8 +302,13 @@ fn capture_fall(
     let mut kill = 0u64
     let mut puffs = 0u64
     let mut finished_unreplicated = false
+    let mut at_rest = 0.0f32
+    let mut blast = 0u64
+    let mut held: Bytes = []
+    let mut early: Bytes = []
+    let mut late: Bytes = []
     let (take orders, take inbox): (Sender[OutputOrder], Receiver[OutputOrder]) = channel.new(4u64)
-    for tick in 1u64 ..= 250u64 {
+    for tick in 1u64 ..= 340u64 {
         let now = tick * dt
         if fatal && (tick == 78u64 || tick == 132u64) {
             client_core.capture_button(
@@ -254,7 +319,17 @@ fn capture_fall(
                 None,
             )
         }
-        if tick == 131u64 {
+        // Select the grenade with 3. Once the bolt has cycled, throw just
+        // beyond the feet and bring the view back to the original sightline.
+        if grenade && (tick == 143u64 || tick == 144u64) {
+            client_core.capture_key(mut input, 4u32, tick == 143u64, true)
+        }
+        if grenade && tick == 214u64 {
+            input.look.pitch = int.widen(gameplay.pitch_rad_to_q16(-0.102f32))
+        } else if grenade && tick == 220u64 {
+            input.look.pitch = int.widen(gameplay.pitch_rad_to_q16(0.012f32))
+        }
+        if tick == 131u64 || (grenade && tick == 218u64) {
             client_core.capture_button(
                 mut input,
                 client_core.BIND_MOUSE,
@@ -262,7 +337,9 @@ fn capture_fall(
                 true,
                 Some(now - dt / 2u64),
             )
-        } else if (down != 0u64 && tick == down + 1u64) || (fatal && tick == 132u64) {
+        } else if (down != 0u64 && tick == down + 1u64)
+            || (fatal && tick == 132u64)
+            || (grenade && tick == 219u64) {
             client_core.capture_button(mut input, client_core.BIND_MOUSE, false, true, None)
         }
         let _ = client_core.session_core_build_local_input(mut other, now, look, None, mut packet)?
@@ -290,6 +367,16 @@ fn capture_fall(
             now,
         )
         adopt_live_view(mut shown, mut gpu, take frame)?
+        if grenade {
+            for event in gpu.fx.events {
+                if event.kind == FX_SMOKE && event.weapon_id == game_rules.WPN_FRAG_GRENADE {
+                    if blast != 0u64 || landed == 0u64 || tick <= landed + 36u64 {
+                        return Error("unexpected grenade explosion at tick \(tick)")
+                    }
+                    blast = tick
+                }
+            }
+        }
         if !gfx_result(gpu_begin(mut gpu))? {
             return Error("fall capture frame unavailable")
         }
@@ -348,10 +435,54 @@ fn capture_fall(
             return Error("the scuff started early, repeated or disappeared at impact")
         }
         puffs = scuff
-        if fatal && kill > 0u64 && tick <= kill + 33u64 && !visible {
-            return Error("the victim disappeared during a confirmed fall at tick \(tick)")
+        if fatal && kill > 0u64 && (landed == 0u64 || tick <= landed + 139u64) && !visible {
+            return Error("the victim disappeared too early after a confirmed kill at tick \(tick)")
         }
-        let end = landed > 0u64 && tick == landed + 36u64
+        if grenade {
+            if landed != 0u64 && tick == landed + 36u64 {
+                at_rest = fallen_height(gpu.scene.rig, enemy.client_id)?
+            }
+            if blast == 0u64 {
+                if tick > 260u64 {
+                    return Error("the grenade never exploded near the fallen soldier")
+                }
+                continue
+            }
+            let name = if tick == blast {
+                "17-grenade"
+            } else if tick == blast + 6u64 {
+                let lift = fallen_height(gpu.scene.rig, enemy.client_id)? - at_rest
+                if !float.gt(lift, 0.01f32) || !float.lt(lift, 0.04f32) {
+                    return Error("nearby grenade moved the pack by \(lift) metres")
+                }
+                "18-lift"
+            } else if tick == blast + 30u64 {
+                let y = fallen_height(gpu.scene.rig, enemy.client_id)?
+                if !float.lt(float.abs(y - at_rest), 0.001f32) {
+                    return Error("pack did not return to rest after the grenade")
+                }
+                "19-return"
+            } else {
+                continue
+            }
+            read_pixels(mut gpu, mut rgba)?
+            write_shot(root, directory, name, WINDOW_WIDTH, WINDOW_HEIGHT, "100", rgba)?
+            written += 1u64
+            if tick == blast + 30u64 {
+                break
+            }
+            continue
+        }
+        let end = landed > 0u64
+            && tick
+                == landed
+                    + (
+                        if fatal {
+                            150u64
+                        } else {
+                            36u64
+                        }
+                    )
         let name = if fatal {
             if tick == 130u64 {
                 "08-scope"
@@ -361,8 +492,16 @@ fn capture_fall(
                 "10-impact"
             } else if tick == landed + 12u64 {
                 "11-limp"
+            } else if landed != 0u64 && tick == landed + 36u64 {
+                "12-still"
+            } else if landed != 0u64 && tick == landed + 120u64 {
+                "13-held"
+            } else if landed != 0u64 && tick == landed + 132u64 {
+                "14-soften"
+            } else if landed != 0u64 && tick == landed + 139u64 {
+                "15-fade"
             } else if end {
-                "12-clear"
+                "16-clear"
             } else {
                 continue
             }
@@ -388,8 +527,18 @@ fn capture_fall(
         let lower = uniform_coverage(rgba, 395u64, 438u64)
         if fatal {
             let body = uniform_coverage(rgba, 395u64, 485u64)
-            if (end && (visible || body > 180u64)) || (!end && body < 540u64) {
+            if (end && (visible || body > 180u64))
+                || ((landed == 0u64 || tick <= landed + 120u64) && body < 540u64) {
                 return Error("instant kill at \(name) left \(body) uniform pixels")
+            }
+            if name == "13-held" {
+                held = ground_patch(rgba)
+            } else if name == "14-soften" {
+                early = ground_patch(rgba)
+            } else if name == "15-fade" {
+                late = ground_patch(rgba)
+            } else if end {
+                check_body_fade(held, early, late, ground_patch(rgba))?
             }
         } else if (tick == 130u64 && (upper < 420u64 || lower > 350u64))
             || (tick == down + 15u64 && (upper < 210u64 || lower > 400u64))
@@ -404,7 +553,13 @@ fn capture_fall(
     }
     let final_life = host.srv.rules.combatants.life_state[victim]
     let complete = if fatal {
-        written == 5u64
+        (
+            if grenade {
+                written == 3u64 && blast > 0u64 && shown.view.shot_receipts_seen == 2u64
+            } else {
+                written == 9u64
+            }
+        )
             && finished_unreplicated
             && kill > 0u64
             && down == 0u64
