@@ -15,7 +15,7 @@ hirsel-gpu bindings graphics vs_ui fs_ui_srgb "$device/hud.hirsel" > "$out/hud_a
 hirsel-gpu bindings graphics vs_post fs_post "$device/post.hirsel" > "$out/post_arguments.hirsel"
 hirsel-gpu assets compute cs_voxel_cull 64 1 1 "$device/visibility.hirsel" "$device/cull.hirsel" > "$out/cull_gpu.hirsel"
 hirsel-gpu bindings compute cs_voxel_cull 64 1 1 "$device/visibility.hirsel" "$device/cull.hirsel" > "$out/cull_arguments.hirsel"
-hirsel fmt "$out"/*.hirsel
+(cd "$out" && hirsel fmt ./*.hirsel)
 cp "$out"/*_gpu.hirsel "$scene/"
 cp "$out"/*_arguments.hirsel client_render/
 hirsel build "$scene" --frozen --grant Exec=host -o "$out/scene_assets"
