@@ -117,7 +117,7 @@ The lobby checks for new releases in the background. Click the **Update** notice
 
 Use `ramshoot --version` to check your version. Run `ramshoot --update` or repeat the install command to update without opening the game. Run `ramshoot` to play. Current builds use the same updater as the in-game button. The installer checks `SHA256SUMS.txt` on first install and when upgrading older builds.
 
-Last Call needs v0.10.0-alpha or later and a matching server for online play. To uninstall, run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall`.
+Online play needs a matching client and server. Update both to v0.16.0-alpha for the new terrain. To uninstall, run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall`.
 
 ## Benchmarks
 
