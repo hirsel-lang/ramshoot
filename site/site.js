@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 
-// Live server: one poll drives the hero pill and the Conquest ticket bar.
+// Live match
 {
   const pill = $('live'),
     text = $('live-text');
@@ -18,16 +18,12 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)');
       if (!response.ok) throw Error(response.status);
       const s = await response.json();
       pill.dataset.state = s.accepting ? 'live' : 'full';
-      text.textContent = [
-        s.accepting ? 'Live' : 'Match full',
-        s.map,
-        s.humans + (s.humans === 1 ? ' human' : ' humans') + ' + ' + s.bots + ' bots',
-      ].join(' · ');
-      const a = s.tickets_a,
-        b = s.tickets_b;
-      $('team-a').textContent = 'A ' + a;
-      $('team-b').textContent = b + ' B';
-      $('balance').style.transform = `scaleX(${a + b > 0 ? a / (a + b) : 0.5})`;
+      const players = s.humans === 1 ? '1 player' : s.humans + ' players';
+      const bots = s.bots === 1 ? '1 bot' : s.bots + ' bots';
+      const roster = s.humans && s.bots ? players + ' + ' + bots : s.bots ? bots : players;
+      text.textContent = [s.accepting ? 'Live' : 'Full', s.mode, s.map, roster]
+        .map((part) => part.replaceAll(' ', '\u00a0'))
+        .join(' · ');
     } catch {
       if (inflight === controller) {
         pill.dataset.state = 'waking';
@@ -99,7 +95,6 @@ const isMac = (() => {
     pick(os);
     ink.offsetWidth;
     ink.style.transition = '';
-    $('detected').textContent = (isMac ? 'macOS' : 'Linux') + ' detected';
   }
 }
 
