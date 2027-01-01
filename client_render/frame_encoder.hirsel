@@ -29,6 +29,8 @@ pub const CMD_STREAM_CAP_BYTES: u64 = 131072u64
 
 pub const BLOCK_DESC_CAP_BLOCKS: u64 = 8192u64
 
+pub const VISIBLE_BLOCK_CAP_BYTES: u64 = BLOCK_DESC_CAP_BLOCKS * 32u64
+
 // Validation error codes returned by `validate_hgfx_stream`.
 pub const VALIDATE_ERR_UNALIGNED_LEN: u32 = 1u32
 
@@ -204,9 +206,7 @@ pub fn video_post_pass(v: VideoPasses) -> bool noalloc {
     v.scale_pct != 100u8 || !float.eq(v.brightness, 1.0f32)
 }
 
-/// Downed and live grades share one fullscreen triangle and one 32-byte push block.
-/// Post does not read camera/frame buffers or mode. Reuse those three words for the
-/// camera-relative hurt bearing, dust and four unorm8 channels respectively.
+/// The post pass combines the downed or live grade with display brightness.
 pub type ScreenGrade: cross {
     bearing_rad: f32,
     dust: u32,
@@ -709,6 +709,70 @@ fn depth_band(mut enc: gfx_core.cmd.Encoder, w: u16, h: u16, lo: f32, hi: f32) {
     ))
 }
 
+fn encode_cull_pass(mut fe: FrameEncoderState) -> bool {
+    let block_count = fe.block_count
+    if block_count == 0u32 {
+        return true
+    }
+    let input_blocks: u64 = int.widen(block_count)
+    if input_blocks > BLOCK_DESC_CAP_BLOCKS
+        || list.len(fe.block_desc_bytes) != input_blocks * BLOCK_DESC_BYTES
+        || list.len(fe.cull_ubo_bytes) != CULL_UBO_BYTES {
+        return false
+    }
+    let r = fe.res
+    gfx_core.cmd.fill_zero(mut fe.commands, r.indirect_buf_id, 0u64, DRAW_INDIRECT_ARGS_BYTES)
+    gfx_core.cmd.barrier(
+        mut fe.commands,
+        gfx_core.cmd.BARRIER_TRANSFER_TO_SHADER,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+    )
+    let Some(
+        groups_x,
+    ) = groups_cs_voxel_cull(
+        block_count,
+        VISIBLE_BLOCK_CAP_BYTES,
+        r.visible_buf_id,
+        r.indirect_buf_id,
+        DRAW_INDIRECT_ARGS_BYTES,
+        true,
+    ) else {
+        return false
+    }
+    gfx_core.cmd.bind_compute(mut fe.commands, r.pso_voxel_cull)
+    list.clear(mut fe.push_scratch)
+    assert(pack_cs_voxel_cull(
+        mut fe.push_scratch,
+        Args_cs_voxel_cull(
+            blocks: ReadBuffer_cs_voxel_cull(slot: r.blocks_buf_id),
+            uniforms: ReadBuffer_cs_voxel_cull(slot: r.cull_ubo_buf_id),
+            visible: WriteBuffer_cs_voxel_cull(slot: r.visible_buf_id),
+            indirect: AtomicBuffer_cs_voxel_cull(slot: r.indirect_buf_id),
+            block_count,
+        ),
+    ))
+    result
+        .unwrap(gfx_core.cmd.push_const(
+        mut fe.commands,
+        gfx_core.cmd.STAGE_COMPUTE,
+        0u8,
+        fe.push_scratch,
+    ))
+    gfx_core.cmd.dispatch(mut fe.commands, groups_x, 1u32, 1u32)
+    gfx_core.cmd.barrier(
+        mut fe.commands,
+        gfx_core.cmd.BARRIER_COMPUTE_TO_DRAW,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+    )
+    true
+}
+
 /// Upscales the scene target over the whole output, applies the brightness gamma and the screen
 /// grade; the HUD pass then loads this output, so neither touches the HUD.
 fn encode_post_pass(mut fe: FrameEncoderState, source: u32, render_w: u16, render_h: u16) {
@@ -743,23 +807,20 @@ fn encode_post_pass(mut fe: FrameEncoderState, source: u32, render_w: u16, rende
     )
     depth_band(mut fe.commands, render_w, render_h, 0.0f32, 1.0f32)
     gfx_core.cmd.bind_graphics(mut fe.commands, r.pso_post)
-    let words: Inline[
-        u32,
-        8,
-    ] = [
-        float.to_bits32(fe.grade.bearing_rad),
-        fe.grade.dust,
-        source,
-        float.to_bits32(fe.grade.strength),
-        float.to_bits32(fe.grade.pulse),
-        fe.grade.live,
-        r.linear_sampler_id,
-        float.to_bits32(1.0f32 / fe.video.brightness),
-    ]
     list.clear(mut fe.push_scratch)
-    for i in 0u64 .. 8u64 {
-        put_u32_le_within(mut fe.push_scratch, words[i])
-    }
+    assert(pack_fs_post(
+        mut fe.push_scratch,
+        Args_fs_post(
+            bearing: fe.grade.bearing_rad,
+            dust: fe.grade.dust,
+            texture: Texture_fs_post(slot: source),
+            strength: fe.grade.strength,
+            pulse: fe.grade.pulse,
+            live: fe.grade.live,
+            sampler: Sampler_fs_post(slot: r.linear_sampler_id),
+            gamma: 1.0f32 / fe.video.brightness,
+        ),
+    ))
     result
         .unwrap(gfx_core.cmd.push_const(
         mut fe.commands,
@@ -1082,44 +1143,8 @@ pub fn encode_prepared_frame(
         0u32,
         0u32,
     )
-    // 3a. P4 Compute Frustum/Face Cull Pass (`cs_voxel_cull`).
-    if block_count > 0u32 {
-        gfx_core.cmd.fill_zero(mut fe.commands, r.indirect_buf_id, 0u64, DRAW_INDIRECT_ARGS_BYTES)
-        gfx_core.cmd.barrier(
-            mut fe.commands,
-            gfx_core.cmd.BARRIER_TRANSFER_TO_SHADER,
-            0u32,
-            0u32,
-            0u32,
-            0u32,
-        )
-        gfx_core.cmd.bind_compute(mut fe.commands, r.pso_voxel_cull)
-        list.clear(mut fe.push_scratch)
-        put_u32_le_within(mut fe.push_scratch, r.blocks_buf_id)
-        put_u32_le_within(mut fe.push_scratch, r.cull_ubo_buf_id)
-        put_u32_le_within(mut fe.push_scratch, r.visible_buf_id)
-        put_u32_le_within(mut fe.push_scratch, r.indirect_buf_id)
-        put_u32_le_within(mut fe.push_scratch, block_count)
-        put_u32_le_within(mut fe.push_scratch, 0u32)
-        put_u32_le_within(mut fe.push_scratch, 0u32)
-        put_u32_le_within(mut fe.push_scratch, 0u32)
-        result
-            .unwrap(gfx_core.cmd.push_const(
-            mut fe.commands,
-            gfx_core.cmd.STAGE_COMPUTE,
-            0u8,
-            fe.push_scratch,
-        ))
-        let groups_x = (block_count + 63u32) / 64u32
-        gfx_core.cmd.dispatch(mut fe.commands, groups_x, 1u32, 1u32)
-        gfx_core.cmd.barrier(
-            mut fe.commands,
-            gfx_core.cmd.BARRIER_COMPUTE_TO_DRAW,
-            0u32,
-            0u32,
-            0u32,
-            0u32,
-        )
+    if !encode_cull_pass(mut fe) {
+        return 0u64
     }
     end_gpu_pass(mut fe, GPU_CULL, block_count > 0u32)
     let video = fe.video
