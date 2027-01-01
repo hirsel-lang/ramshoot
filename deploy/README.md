@@ -55,7 +55,10 @@ The landing page and icons are a separate Fly app, `hirsel-ramshoot-site`
 (`deploy/site`). `site_build` assembles the page, icons and `install.sh` into
 `target/site/srv`. The `site_server` image uses the game server's pinned Ubuntu
 base for its dynamic loader and glibc. Before deployment, CI runs the container
-and compares its page and installer with the built files. The server reads
+and compares its page, script and installer with the built files. Chrome plays
+the served Hall A3 scene at desktop and mobile widths. Moving the native pointer
+over a block must leave its pixels unchanged. Clicking, rebuilding and pressing
+Enter must still change the number of destroyed blocks. The server reads
 the tree once at startup and answers only exact paths from it, sends the
 page with `no-store` and its Content-Security-Policy, answers everything else
 with `must-revalidate` and an ETag, gzips text when the client accepts it, and
@@ -151,20 +154,33 @@ confirmation.
 
 ### Test a packaged Linux client
 
-Run `bash deploy/test-desktop-e2e.sh /path/to/ramshoot-linux-x86_64` after
-extracting the release archive. Install `weston xvfb xauth xdotool mesa-vulkan-drivers`
-alongside the Linux client dependencies. The test uses an isolated home, muted
-audio and software Vulkan. It runs Weston inside Xvfb so the Wayland client has
+Install `weston xvfb xauth xdotool mesa-vulkan-drivers curl libfaketime` alongside
+the Linux client dependencies. Extract the release archive and run
+`bash deploy/test-desktop-e2e.sh /path/to/ramshoot-linux-x86_64`.
+The test uses an isolated home, muted audio and software Vulkan. It runs Weston inside Xvfb so the Wayland client has
 a keyboard and mouse that can actually enter relative pointer mode.
 
-With the included server, the test joins Knock Pass on loopback through Quick
-Play, waits for a connected player and clicks Deploy. It also starts a separate
-Practice game, which is the only scenario for client-only bundles. Both paths
-move, aim, fire and swing the equipped pickaxe. The online test equips it with
-Mouse 4 and Practice scrolls up one notch from the rifle. The test pauses without mouse
-motion, then resumes and requires a second pointer lock. Each run must submit
-120 frames including both a first-person swing and the pause menu arrow, and
-report at least ten late pointer polls after warmup.
+With the included server, the test clicks Quick Play in an empty lobby, waits
+for the new public room to admit the player and clicks Deploy. It also joins
+the primary match directly with `--connect` and submits 30 headless frames.
+Both routes must render a live player with input acknowledged by the server.
+Windowed play must also receive confirmation of a shot.
+Both paths run with synchronized clocks, then with the server two minutes
+ahead and two minutes behind the client, well beyond a ticket's 30-second
+lifetime. Only the server's wall clock changes. The test checks the lobby's
+HTTP `Date` header before each playthrough.
+
+A client-only archive runs Practice locally unless `RAMSHOOT_TEST_SERVER`
+names a dedicated server. CI builds that server from the same commit even
+when it is omitted from the download, so every Linux build runs both routes.
+
+Each playthrough starts its own Weston seat to reset relative mouse motion.
+The test also starts a separate Practice game. Each windowed run moves, aims, fires and swings the equipped pickaxe.
+Online play equips it with Mouse 4 and Practice scrolls up one notch from the
+rifle. The test pauses without mouse motion, then resumes and requires a second
+pointer lock. Each windowed run must submit 120 frames including both a
+first-person swing and the pause menu arrow, and report at least ten late
+pointer polls after warmup.
 
 The same test runs the packaged client at a fixed mine face. Seven Vulkan
 frames follow the swing, chipped cell, carried block, invalid target, placement

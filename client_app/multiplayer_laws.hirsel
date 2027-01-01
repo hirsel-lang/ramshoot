@@ -86,6 +86,8 @@ fn quick_route(
     )
 }
 
+type ExpectedSeat = RoomBank(u8) | ListedPrimary | SquadLeader(u64)
+
 fn quick_join(
     mut player: QuickClient,
     network: Net,
@@ -93,7 +95,7 @@ fn quick_join(
     rnd: Random,
     tasks: Tasks,
     action: client_hud.LobbyAction,
-    requested_bank: u8,
+    expected: ExpectedSeat,
 ) -> Result[(), String] waits {
     let again = if let NextMatch = action {
         require(match_result_due(player.lobby, host.mono_ns(clk)), "ballot has not rotated")?
@@ -124,15 +126,32 @@ fn quick_join(
         match quick_route(mut player, LobbyIdle, clk) {
             ConnectWithTicket(take ticket) => {
                 require(
-                    ticket.team == requested_bank && !player.lobby.flow.model.keep_bank,
-                    "the room ticket changed the requested bank or retained a previous preference",
-                )?
-                require(
                     ticket.address.ip == net.LOCALHOST_V4
                         && ticket.tick_hz == 60u64
-                        && player.lobby.flow.model.room_code != "",
-                    "quick placement did not supply a loopback room",
+                        && ticket.ticket.player_id == player.lobby.flow.model.player_id
+                        && !player.lobby.flow.model.keep_bank,
+                    "ticket did not bind the selected player or loopback server",
                 )?
+                match expected {
+                    RoomBank(
+                        team,
+                    ) => require(
+                        ticket.team == team && player.lobby.flow.model.room_code != "",
+                        "quick placement lost the room or requested bank",
+                    )?,
+                    ListedPrimary => require(
+                        ticket.ticket.match_id == MATCH_ID && ticket.ticket.squad_id == 0u64,
+                        "the server list joined the wrong match",
+                    )?,
+                    SquadLeader(
+                        id,
+                    ) => require(
+                        ticket.ticket.match_id == MATCH_ID
+                            && ticket.ticket.squad_id == id
+                            && id != 0u64,
+                        "squad launch lost the squad or match",
+                    )?,
+                }
                 let LobbyHandshake(
                     session: take session,
                     choice,
@@ -321,6 +340,34 @@ fn quick_deploy(
     quick_shoot(mut player.lobby, clk, out, mountain)
 }
 
+fn quick_move_and_fire(
+    mut lobby: DesktopLobby,
+    mut input: DesktopInput,
+    clk: Clock,
+    down: bool,
+) -> Result[(), String] {
+    if let Some(mut game) = lobby.game {
+        let backend = gfx.BACKEND_VULKAN
+        let value = if down {
+            1u32
+        } else {
+            0u32
+        }
+        desktop_pointer_sample(
+            mut input,
+            backend,
+            law_pointer_button(272u32, value, 1u64, host.mono_ns(clk)),
+            true,
+            1u64,
+        )
+        input.game.captured = true
+        desktop_key(mut input, backend, 17u32, down, true)
+        queue_live_controls(mut game, mut input, true)
+        return require(!game.controls_pending, "worker refused move and fire controls")
+    }
+    Error("session ended during deployment")
+}
+
 fn quick_shoot(
     mut lobby: DesktopLobby,
     clk: Clock,
@@ -329,6 +376,7 @@ fn quick_shoot(
 ) -> Result[(), String] waits {
     let deadline = host.mono_ns(clk) + 5000000000u64
     let mut origin: Option[(math3d.Vec3, u32)] = None
+    let mut input = new_desktop_input()
     while host.mono_ns(clk) < deadline {
         quick_frame(mut lobby, clk)?
         let Some(game) = lobby.game else {
@@ -342,16 +390,12 @@ fn quick_shoot(
         if let Some((from, tick)) = origin {
             let walked = math3d.vec3.length(math3d.vec3.sub(pos, from))
             if v.ack_tick > tick && v.shot_receipts_seen > 0u64 && float.gt(walked, 1.0f32) {
-                let _ = channel.try_send(
-                    game.session.requests,
-                    Controls(client_core.neutral_control_command()),
-                )
                 let left = client_core.last_call_seconds(v.vm)
                 let shots = v.shot_receipts_seen
                 let _ = stdout.write(
                     out, "slot=\(v.client_id) team=\(v.vm.local_team) deploy=\(v.deploy_seq) ack=\(v.ack_tick) shot_receipts=\(shots) seconds=\(left)\n",
                 )
-                return Ok(())
+                return quick_move_and_fire(mut lobby, mut input, clk, false)
             }
         } else if v.vm.life_state == game_rules.LIFE_ALIVE
             && v.own.life_state == game_rules.LIFE_ALIVE {
@@ -370,21 +414,13 @@ fn quick_shoot(
                     && v.vm.active_flags == 4u8,
                 "deployment lost the selected Last Call map or infantry kit",
             )?
-            let mut command = client_core.neutral_control_command()
-            command.active = true
-            command.capture = 1u64
-            command.levels.move_y = 127i8
-            command.levels.yaw_q16 = if float.lt(pos.z, v.vm.flags[2].pos_z) {
-                16384u16
+            input.game.look.yaw = if float.lt(pos.z, v.vm.flags[2].pos_z) {
+                16384i64
             } else {
-                49152u16
+                49152i64
             }
-            command.levels.buttons = game_net.BTN_FIRE
-            require(
-                result.is_ok(channel.try_send(game.session.requests, Controls(command))),
-                "worker refused move and fire",
-            )?
             origin = Some((pos, v.input_tick))
+            quick_move_and_fire(mut lobby, mut input, clk, true)?
         }
     }
     let Some(game) = lobby.game else {
@@ -755,7 +791,7 @@ fn quick_playtest(
     } else {
         quick_play_action(mut a.lobby)?
     }
-    quick_join(mut a, network, clk, rnd, tasks, start, game_rules.TEAM_NONE_U8)?
+    quick_join(mut a, network, clk, rnd, tasks, start, RoomBank(game_rules.TEAM_NONE_U8))?
     quick_wait_for_deploy(mut a.lobby, clk, out)?
     quick_deploy(mut a, clk, out, mountain)?
     quick_population(a, clk, out, 1u64)?
@@ -792,7 +828,7 @@ fn quick_playtest(
     } else {
         (quick_play_action(mut b.lobby)?, game_rules.TEAM_NONE_U8)
     }
-    quick_join(mut b, network, clk, rnd, tasks, join, bank)?
+    quick_join(mut b, network, clk, rnd, tasks, join, RoomBank(bank))?
     quick_deploy(mut b, clk, out, mountain)?
     let spec = quick_pair(mut a, mut b, clk, out, bank)?
     if let Some(late) = b.lobby.game {
@@ -800,8 +836,8 @@ fn quick_playtest(
         require(left > 0u32 && left <= 177u32, "late join did not receive the running clock")?
     }
     let next = quick_round(mut a, mut b, clk, out, bank, spec)?
-    quick_join(mut a, network, clk, rnd, tasks, NextMatch, bank)?
-    quick_join(mut b, network, clk, rnd, tasks, NextMatch, bank)?
+    quick_join(mut a, network, clk, rnd, tasks, NextMatch, RoomBank(bank))?
+    quick_join(mut b, network, clk, rnd, tasks, NextMatch, RoomBank(bank))?
     quick_deploy(mut a, clk, out, mountain)?
     quick_deploy(mut b, clk, out, mountain)?
     let replay = quick_pair(mut a, mut b, clk, out, bank)?
@@ -882,6 +918,175 @@ fn two_desktops(
         take played
     } else {
         Error("dedicated server did not announce its loopback listener")
+    }
+    quick_finish(take running, stop, take outcome)
+}
+
+fn launch_law_squad(
+    mut player: QuickClient,
+    clk: Clock,
+) -> Result[(client_hud.LobbyAction, u64), String] waits {
+    let tab = quick_press(mut player.lobby, "Squad")?
+    let _ = quick_route(mut player, tab, clk)
+    let create = quick_press(mut player.lobby, "Create squad")?
+    let _ = quick_route(mut player, create, clk)
+    let deadline = host.mono_ns(clk) + 6000000000u64
+    while host.mono_ns(clk) < deadline {
+        let _ = quick_route(mut player, LobbyIdle, clk)
+        if let Failed(_) = player.lobby.flow.screen {
+            return Error(clone(player.lobby.flow.model.failure_detail))
+        }
+        if let Some(squad) = player.lobby.flow.model.squad {
+            let id = squad.squad_id
+            let action = quick_press(mut player.lobby, "Launch squad")?
+            let LaunchCurrentSquad = action else {
+                return Error("the leader could not launch the squad")
+            }
+            return Ok((action, id))
+        }
+        std.clock.sleep_ns(clk, 5000000u64)
+    }
+    Error("squad creation timed out")
+}
+
+type JoinRoute = FromList | FromSquad | CreateRoom | JoinRoomByName
+
+fn join_on_desktop(
+    mut player: QuickClient,
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    out: Stdout,
+    route: JoinRoute,
+) -> Result[(), String] waits {
+    let address = law_private_list(mut player, clk, MATCH_ID)?
+    let Some((rtt, pong)) = lobby_udp_ping(network, clk, address) else {
+        return Error("the listed match did not answer the desktop's UDP ping")
+    }
+    require(rtt <= 500u64 && pong.accepting && pong.tick_hz == 60u16, "bad match ping")?
+    let (action, seat) = match route {
+        FromList => {
+            let _ = quick_press(mut player.lobby, "Servers")?
+            let join = quick_press(mut player.lobby, "Join")?
+            let JoinListedMatch(id) = join else {
+                return Error("Join did not select the primary match")
+            }
+            require(id == MATCH_ID, "server list selected a different match")?
+            (join, ListedPrimary)
+        },
+        FromSquad => {
+            let (launch, id) = launch_law_squad(mut player, clk)?
+            (launch, SquadLeader(id))
+        },
+        CreateRoom => {
+            let _ = quick_press(mut player.lobby, "Create server")?
+            let create = quick_press(mut player.lobby, "Create")?
+            (create, RoomBank(game_rules.TEAM_NONE_U8))
+        },
+        JoinRoomByName => {
+            let _ = quick_press(mut player.lobby, "Servers")?
+            let join = quick_press(mut player.lobby, "Elm Join")?
+            (join, RoomBank(game_rules.TEAM_NONE_U8))
+        },
+    }
+    quick_join(mut player, network, clk, rnd, tasks, action, seat)?
+    quick_deploy(mut player, clk, out, false)
+}
+
+fn join_on_separate_clocks(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    out: Stdout,
+    local: Addr,
+    behind: Clock,
+    ahead: Clock,
+) -> Result[(), String] waits {
+    for (
+        desktop,
+        slow,
+        name,
+        route,
+    ) in [
+        (behind, true, "Moss", FromList),
+        (ahead, false, "Reed", FromList),
+        (behind, true, "Pine", FromSquad),
+        (ahead, false, "Ash", FromSquad),
+        (behind, true, "Elm", CreateRoom),
+        (ahead, false, "Oak", JoinRoomByName),
+    ] {
+        let wall = host.wall_ms(desktop)
+        let server_wall = host.wall_ms(clk)
+        require(
+            if slow {
+                wall + fleet_control.DIRECTORY_TICKET_TTL_MS < server_wall
+            } else {
+                server_wall + fleet_control.DIRECTORY_TICKET_TTL_MS < wall
+            },
+            "the desktop and dedicated host clocks are no longer offset",
+        )?
+        let mut player = quick_client(
+            start_lobby_network(
+                network,
+                desktop,
+                rnd,
+                tasks,
+                System,
+                law_script_origin(local.port),
+            ),
+            name,
+        )
+        let result = join_on_desktop(mut player, network, desktop, rnd, tasks, out, route)
+        quick_close(take player, desktop)
+        if let Error(why) = result {
+            return Error("desktop \(name) failed to play: \(why)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_lobby_admits_desktops_with_independent_clocks(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let (take running, take address, take stop) = quick_start(network, clk, rnd, tasks, out, err)
+    let outcome = match channel.receive_until(
+        address,
+        At(clk, host.mono_ns(clk) + 10000000000u64),
+    ) {
+        Ok(local) => {
+            let wall = host.wall_ms(clk)
+            let (
+                behind,
+                ahead,
+                take orders,
+                _,
+                take pump,
+            ) = start_law_clocks(clk, tasks, wall - 60000u64, wall + 60000u64)
+            let result = join_on_separate_clocks(
+                network,
+                clk,
+                rnd,
+                tasks,
+                out,
+                local,
+                behind,
+                ahead,
+            )
+            drop(take orders)
+            match task.join(take pump) {
+                Ok(Ok(())) => take result,
+                Ok(Error(..)) | Error(..) => Error("the desktop clocks stopped"),
+            }
+        },
+        Error(_) => Error("missing dedicated server address"),
     }
     quick_finish(take running, stop, take outcome)
 }

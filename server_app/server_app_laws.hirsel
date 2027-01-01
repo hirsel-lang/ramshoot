@@ -711,42 +711,14 @@ fn law_number(fields: LobbyFields, name: String) -> u64 {
     result.unwrap(required_field(fields, name, std.json.read_u64))
 }
 
-fn law_response_ticket(wire: LobbyFields) -> game_rules.JoinTicket {
-    let mac = law_text(wire, "mac_hex")
-    let mut raw: Bytes = list.with_capacity(32u64)
-    assert(std.hex.decode(mut raw, string.as_bytes(mac)) && list.len(raw) == 32u64)
-    let mut mac_bytes: Inline[u8, 32] = [0u8; 32]
-    for i in 0u64 .. 32u64 {
-        mac_bytes[i] = raw[i]
-    }
-    let mut instance_raw: Bytes = list.with_capacity(32u64)
-    assert(
-        std.hex.decode(mut instance_raw, string.as_bytes(law_text(wire, "instance_hex")))
-            && list.len(instance_raw) == 32u64,
-    )
-    let mut instance: Inline[u8, 32] = [0u8; 32]
-    for i in 0u64 .. 32u64 {
-        instance[i] = instance_raw[i]
-    }
-    game_rules.JoinTicket(
-        match_id: law_number(wire, "match_id"),
-        squad_id: law_number(wire, "squad_id"),
-        player_id: law_text(wire, "player_id"),
-        name: law_text(wire, "name"),
-        issued_ms: law_number(wire, "issued_ms"),
-        expires_ms: law_number(wire, "expires_ms"),
-        context: game_rules.GrantContext(
-            epoch: result.unwrap(int.parse(law_text(wire, "epoch"))),
-            reservation: result.unwrap(int.parse(law_text(wire, "reservation"))),
-            instance: instance,
-            carrier: int.narrow(law_number(wire, "carrier")),
-        ),
-        mac: mac_bytes,
-    )
-}
-
-fn law_verify_ticket(wire: LobbyFields, key: Bytes, epoch: u64, squad: u64, player: String) {
-    let ticket = law_response_ticket(wire)
+fn law_verify_ticket(
+    wire: fleet_control.TicketReply,
+    key: Bytes,
+    epoch: u64,
+    squad: u64,
+    player: String,
+) {
+    let (take ticket, _) = result.unwrap(fleet_control.read_ticket(wire))
     assert(
         ticket.squad_id == squad
             && ticket.player_id == player
@@ -827,7 +799,13 @@ fn law_site_replay_and_lobby_list_on_loopback(
         law_native_body(",\"match_id\":1,\"player_id\":\"quick\",\"name\":\"Quick\""),
     )?
     assert(response.status == 200u16)
-    law_verify_ticket(result.unwrap(lobby_fields(response.body)), key, http.epoch, 0u64, "quick")
+    law_verify_ticket(
+        option.unwrap(fleet_control.read_lobby_json(response.body)),
+        key,
+        http.epoch,
+        0u64,
+        "quick",
+    )
     law_stop(take http)
     Ok(())
 }
@@ -1066,9 +1044,10 @@ fn law_five_member_deploy_and_lazy_tickets_on_loopback(
         law_member_json("leader_id", "lead", leader_token, law_deploy_tail()),
     )?
     assert(deployed.status == 200u16 && law_has(deployed.body, "\"deploy_order\":{\"epoch\":1"))
-    let deploy_fields = result.unwrap(lobby_fields(deployed.body))
-    let immediate = option.unwrap(map.get(deploy_fields, "ticket"))
-    law_verify_ticket(result.unwrap(lobby_fields(immediate)), key, http.epoch, id, "lead")
+    let launched: fleet_control.SquadReply = option
+        .unwrap(fleet_control.read_lobby_json(deployed.body))
+    let fleet_control.SquadReply(ticket: take ticket, ..) = take launched
+    law_verify_ticket(option.unwrap(ticket), key, http.epoch, id, "lead")
     let read = loopback_http(network, clk, http.addr, "GET", law_squad_api_path(invite, ""), "")?
     assert(
         read.status == 200u16
@@ -1085,8 +1064,9 @@ fn law_five_member_deploy_and_lazy_tickets_on_loopback(
             law_member_json("player_id", player, token, mint_tail),
         )?
         assert(response.status == 200u16)
-        let minted = result.unwrap(lobby_fields(response.body))
-        assert(law_number(minted, "team") == 2u64)
+        let minted: fleet_control.TicketReply = option
+            .unwrap(fleet_control.read_lobby_json(response.body))
+        assert(minted.team == game_rules.TEAM_B_U8)
         law_verify_ticket(minted, key, http.epoch, id, player)
     }
     let leaving = loopback_http(
@@ -1839,7 +1819,9 @@ fn law_thirty_one_public_joins_race_for_thirty_seats(
             return Error("a racer stopped")
         }
         if status == 200u16 {
-            let ticket = law_response_ticket(result.unwrap(lobby_fields(body)))
+            let reply: fleet_control.TicketReply = option
+                .unwrap(fleet_control.read_lobby_json(body))
+            let (take ticket, _) = fleet_control.read_ticket(reply)?
             if !fleet_control.verify_join_ticket(
                 key,
                 clone(ticket),
@@ -2060,8 +2042,7 @@ fn law_raw(fields: LobbyFields, name: String) -> String {
     }
 }
 
-fn law_endpoint_port(ticket: LobbyFields) -> u16 {
-    let endpoint = law_text(ticket, "udp_endpoint")
+fn law_endpoint_port(endpoint: String) -> u16 {
     let Some((_, port)) = std.string.rsplit_once(endpoint, ":") else {
         return 0u16
     }
@@ -2096,11 +2077,14 @@ fn law_room_seat(
     if status != 202u16 {
         return Ok(Error((status, take answered)))
     }
-    let match_id = law_number(result.unwrap(lobby_fields(answered)), "match_id")
+    let waiting: fleet_control.RoomWaitReply = option
+        .unwrap(fleet_control.read_lobby_json(answered))
+    assert(waiting.state == fleet_control.bind)
+    let match_id = waiting.match_id
     let (
         take recipient,
         take seed,
-    ) = fleet_control.new_grant_recipient(rnd, match_id, 0u64, player)?
+    ) = fleet_control.new_grant_recipient(rnd, clk, match_id, 0u64, player)?
     let (
         again,
         take body,
@@ -2114,20 +2098,17 @@ fn law_room_seat(
     if again != 200u16 {
         return Error("a room join bound to its match lost its seat")
     }
-    let fields = result.unwrap(lobby_fields(body))
-    let ticket_fields = result.unwrap(lobby_fields(law_raw(fields, "ticket")))
-    let ticket = law_response_ticket(ticket_fields)
-    let mut envelope: Bytes = list.with_capacity(80u64)
-    assert(std.hex.decode(mut envelope, string.as_bytes(law_text(ticket_fields, "grant_hex"))))
+    let seat: fleet_control.RoomSeatReply = option.unwrap(fleet_control.read_lobby_json(body))
+    let (take ticket, take envelope) = fleet_control.read_ticket(seat.ticket)?
     let mut opener = take recipient
-    let traffic = fleet_control.consume_grant(mut opener, ticket, envelope, ticket.issued_ms)?
+    let traffic = fleet_control.consume_grant(mut opener, ticket, envelope)?
     Ok(Ok(LawRoomSeat(
-        room: law_text(fields, "room"),
+        room: clone(seat.room),
         ticket: take ticket,
         confirmation: clone(traffic.confirmation),
-        port: law_endpoint_port(ticket_fields),
-        joined: int.narrow(law_number(fields, "joined")),
-        held: int.narrow(law_number(fields, "held")),
+        port: law_endpoint_port(seat.ticket.udp_endpoint),
+        joined: seat.joined,
+        held: seat.held,
     )))
 }
 
@@ -2936,7 +2917,10 @@ fn law_retired_room_reopens_as_a_new_owner(
     let stale = law_room_connect(network, clk, old, renewed.port, 9101u64)?
     // A join whose recipient is bound to the retired owner gets no grant from the new one: the
     // room names its new match instead, which a fresh recipient then binds to.
-    let (_, take seed) = fleet_control.new_grant_recipient(rnd, old.ticket.match_id, 0u64, "third")?
+    let (
+        _,
+        take seed,
+    ) = fleet_control.new_grant_recipient(rnd, clk, old.ticket.match_id, 0u64, "third")?
     let (
         bound_status,
         take bound_body,
@@ -3065,7 +3049,10 @@ fn law_last_mint_token_completes_a_room_join(
         law_stop(take http)
         return Error("a room join opened and completed with its last mint tokens did not complete")
     }
-    let (_, take seed) = fleet_control.new_grant_recipient(rnd, seat.ticket.match_id, 0u64, "last")?
+    let (
+        _,
+        take seed,
+    ) = fleet_control.new_grant_recipient(rnd, clk, seat.ticket.match_id, 0u64, "last")?
     let rebound = law_room_body(Some(clone(code)), "last", Some((seat.ticket.match_id, seed)))
     let mut again = law_proxy_op(
         network,

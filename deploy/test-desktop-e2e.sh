@@ -8,8 +8,9 @@ if [[ $# == 1 ]]; then
 fi
 [[ $# == 2 && $1 == --xvfb ]] || { echo "Usage: $0 BUNDLE_DIR" >&2; exit 2; }
 bundle=$(cd -- "$2" && pwd -P)
+server_bin=${RAMSHOOT_TEST_SERVER:-$bundle/ramshoot-server}
 runtime=$(mktemp -d "${RUNNER_TEMP:-/tmp}/ramshoot-desktop.XXXXXX")
-export HOME=$runtime XDG_CONFIG_HOME=$runtime/config XDG_RUNTIME_DIR=$runtime WAYLAND_DISPLAY=ramshoot
+export HOME=$runtime XDG_CONFIG_HOME=$runtime/config XDG_RUNTIME_DIR=$runtime
 stop_child() {
     local pid=$1 name=$2
     if [[ -n $pid && $(ps -o comm= -p "$pid" || true) == "$name" ]]; then
@@ -24,13 +25,16 @@ cleanup() {
     if (( result )); then
         for log in "$runtime"/*.log; do
             echo "=== ${log##*/} ===" >&2
-            tail -n 40 "$log" | cut -c1-240 >&2
+            grep -E 'wl_pointer[@#][0-9]+\.(motion|button)|zwp_locked_pointer_v1.*(locked|destroy)|^profile_frames (pause_pointer|live_acked|poll_frames)' "$log" | tail -n 22 | cut -c1-240 >&2 || true
+            tail -n 15 "$log" | cut -c1-240 >&2
         done
     fi
     if [[ -n ${shots:-} ]]; then rm -rf -- "$shots"; fi
     rm -rf -- "$runtime"
 }
 shots=
+server=
+weston=
 trap cleanup EXIT
 
 # Make the Linux CI job independent of a physical GPU.
@@ -38,11 +42,16 @@ lvp=(/usr/share/vulkan/icd.d/lvp*.json)
 export VK_DRIVER_FILES=${lvp[0]}
 [[ -f $VK_DRIVER_FILES ]] || { echo 'Missing Mesa lavapipe Vulkan driver' >&2; exit 1; }
 
-weston --no-config --backend=x11-backend.so --renderer=pixman --shell=kiosk-shell.so \
-    --width=1280 --height=720 --idle-time=0 --socket="$WAYLAND_DISPLAY" >"$runtime/weston.log" 2>&1 &
-weston=$!
-window=$(timeout 10s xdotool search --sync --onlyvisible --class '[Ww]eston')
-xdotool windowfocus "$window" mousemove --window "$window" 730 260
+# Relative motion during capture offsets the next client's absolute clicks
+# on the X11 backend. Each independent playthrough needs a fresh seat.
+start_desktop() {
+    export WAYLAND_DISPLAY="ramshoot-$mode"
+    weston --no-config --backend=x11-backend.so --renderer=pixman --shell=kiosk-shell.so \
+        --width=1280 --height=720 --idle-time=0 --socket="$WAYLAND_DISPLAY" >"$runtime/$mode-weston.log" 2>&1 &
+    weston=$!
+    window=$(timeout 10s xdotool search --sync --onlyvisible --class '[Ww]eston')
+    xdotool windowfocus "$window" mousemove --window "$window" 730 260
+}
 
 # Wait for the client to observe the event. Frames can queue up while the
 # driver is waiting for the server to report the join. libwayland uses @
@@ -67,6 +76,7 @@ frames() {
 click() {
     echo "Click $1"
     xdotool mousemove --window "$window" "$2" "$3"
+    events "*wl_pointer[@#]*.motion(*, $2.0*, $3.0*)"
     frames 2
     xdotool mousedown 1
     events '*wl_pointer[@#]*.button(*, 272, 1)'
@@ -77,12 +87,13 @@ play() {
     frames 5
     click Continue 420 525
     frames 5
-    if [[ $1 == online ]]; then
+    if [[ $1 != practice ]]; then
         click 'Quick Play' 195 316
-        # The server reports the join once per second. Wait for that event,
-        # then let the client draw the spawn picker before clicking Deploy.
-        if ! read -r -t 25 joined <&3 || [[ $joined != *' humans=1 '* ]]; then
-            echo 'Server did not confirm a player joined' >&2
+        # An empty lobby opens a public room. Wait for its own match to
+        # admit the player before clicking Deploy. Match 1 is the primary.
+        if ! read -r -t 25 joined <&3 ||
+            [[ $joined != *' match_id='*' humans=1 '* || $joined == *' match_id=1 '* ]]; then
+            echo "$1 Quick Play did not seat the client in a public room" >&2
             return 1
         fi
         frames 5
@@ -101,7 +112,7 @@ play() {
     frames 4
     xdotool mouseup 1 keyup w
     events '*wl_pointer[@#]*.button(*, 272, 0)'
-    if [[ $1 == online ]]; then
+    if [[ $1 != practice ]]; then
         # Mouse 4 is the only direct pickaxe binding. The grave key was too easy
         # to hit accidentally and is intentionally no longer part of defaults.
         xdotool click 8
@@ -128,27 +139,40 @@ play() {
     cat >/dev/null
 }
 
-port=$((31000 + $$ % 10000))
-if [[ -x "$bundle/ramshoot-server" ]]; then
-    mkfifo "$runtime/events"
-    exec 3<>"$runtime/events"
-    "$bundle/ramshoot-server" --mode last-call --map knock-pass --tick-hz 60 \
+start_server() {
+    local offset=$1 ready before served stamp
+    local -a clock=() faketime=(/usr/lib/*/faketime/libfaketime.so.1)
+    if (( offset != 0 )); then
+        [[ -f ${faketime[0]} ]] || { echo 'Missing libfaketime' >&2; exit 1; }
+        clock=(env LD_PRELOAD="${faketime[0]}" FAKETIME="${offset}s" FAKETIME_DONT_FAKE_MONOTONIC=1)
+    fi
+    mkfifo "$runtime/$mode.events"
+    exec 3<>"$runtime/$mode.events"
+    "${clock[@]}" "$server_bin" --mode last-call --map knock-pass --tick-hz 60 \
         --bind "127.0.0.1:$port" --http-bind "127.0.0.1:$port" \
         --room-ports "$((port+1))-$((port+2))" --max-ticks 14400 \
-        > >(tee "$runtime/server.log" | grep --line-buffered -E '^Listening on | humans=1 ' >&3) 2>&1 &
+        > >(tee "$runtime/$mode-server.log" | grep --line-buffered -E '^Listening on | humans=1 ' >&3) 2>&1 &
     server=$!
     if ! read -r -t 15 ready <&3 || [[ $ready != *'map=KNOCK PASS mode=LAST CALL'* ]]; then
         echo 'Packaged server did not start Knock Pass' >&2
         exit 1
     fi
-    modes=(online practice)
-else
-    modes=(practice)
-fi
+    # Check the packaged lobby's own HTTP clock. A loader that ignores
+    # LD_PRELOAD would otherwise silently turn both skew cases into controls.
+    before=$EPOCHSECONDS
+    served=$(curl -fsS --noproxy '*' --max-time 5 -o /dev/null -w '%header{date}' \
+        "http://127.0.0.1:$port/api/v1/servers")
+    stamp=$(date -u -d "$served" +%s)
+    if [[ -z $served ]] || (( stamp < before + offset - 1 || stamp > EPOCHSECONDS + offset + 1 )); then
+        echo "$mode expected a ${offset}s lobby clock shift, got ${served:-no Date header}" >&2
+        exit 1
+    fi
+    echo "Verified $mode lobby clock shift of ${offset}s"
+}
 
 # Run the deterministic terrain capture before the interactive Wayland sessions.
 # It is cheaper and has a narrower failure surface, so a broken shipped input or
-# renderer fails this job before we spend time on both desktop playthroughs.
+# renderer fails this job before we spend time on the desktop playthroughs.
 shots=$(mktemp -d /tmp/ramshoot-blocks.XXXXXXXX)
 timeout 90s "$bundle/ramshoot-client" --headless --null-audio \
     --capture-hero "/tmp/blocks:${shots##*/}" >"$runtime/blocks.log" 2>&1
@@ -158,12 +182,25 @@ for step in 01-pick 02-swing 03-chip 04-carry 05-blocked 06-preview 07-patch; do
 done
 echo 'Passed chip, carry, blocked placement, preview and visible repair in the packaged client'
 
+port=$((31000 + $$ % 10000))
+modes=(practice)
+if [[ -x "$server_bin" ]]; then
+    modes=(online server-ahead server-behind practice)
+fi
 for mode in "${modes[@]}"; do
     export XDG_CONFIG_HOME="$runtime/$mode"
     log="$runtime/$mode.log"
+    start_desktop
+    case "$mode" in
+        online) start_server 0 ;;
+        server-ahead) start_server +120 ;;
+        server-behind) start_server -120 ;;
+    esac
     WAYLAND_DEBUG=client timeout 120s "$bundle/ramshoot-client" \
         --lobby "http://127.0.0.1:$port" --frames 120 --profile-frames --null-audio \
         2>&1 | tee "$log" | play "$mode"
+    stop_child "$weston" weston
+    weston=
     awk '
         /zwp_locked_pointer_v1[@#][0-9]+\.locked\(/ { captured = 1 }
         captured && /wl_keyboard[@#][0-9]+\.key\(.*, 17, 1\)/ { moved = 1 }
@@ -174,5 +211,20 @@ for mode in "${modes[@]}"; do
     # This counter only advances when we poll captured input and then submit.
     grep -E '^profile_frames poll_frames=.* late_pointer_frames=[1-9][0-9]+ ' "$log"
     grep -E '^profile_frames pause_pointer_frames=[1-9][0-9]* pick_swing_frames=[1-9][0-9]*$' "$log"
+    grep -E '^profile_frames live_acked_frames=[1-9][0-9]* shot_receipts=[1-9][0-9]*$' "$log"
+    if [[ -n $server ]]; then
+        # The primary uses a separate ticket route. A submitted frame can
+        # still show the local HUD while waiting for the first snapshot.
+        XDG_CONFIG_HOME="$runtime/$mode-direct" timeout 45s "$bundle/ramshoot-client" \
+            --connect "http://127.0.0.1:$port" --headless --null-audio --profile-frames --frames 30 \
+            >"$runtime/$mode-direct.log" 2>&1
+        grep -Fxq '30 frames submitted' "$runtime/$mode-direct.log"
+        grep -E '^profile_frames live_acked_frames=[1-9][0-9]* shot_receipts=' "$runtime/$mode-direct.log"
+        echo "Passed $mode direct join in the packaged client"
+        stop_child "$server" ramshoot-server
+        server=
+        exec 3>&-
+        port=$((port + 3))
+    fi
     echo "Passed $mode with captured input in the packaged client"
 done

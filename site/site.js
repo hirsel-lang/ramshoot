@@ -211,7 +211,6 @@ if (!calm.matches && 'IntersectionObserver' in window) {
   let grid = plan.slice(),
     bodies = [],
     bits = [],
-    hover = -1,
     built = 0,
     collapses = 0,
     told = 0,
@@ -431,22 +430,6 @@ if (!calm.matches && 'IntersectionObserver' in window) {
       const l = -body.drop * C;
       for (const [x, y, k] of body.cells) voxelSides(x, y, k, l, false, false);
       for (const [x, y] of body.cells) voxelFront(x, y, l);
-    }
-    if (hover >= 0 && grid[hover]) {
-      const x = hover % W,
-        y = (hover / W) | 0,
-        X = ox + x * C,
-        Y = gy - (y + 1) * C - lift(y),
-        t = Math.max(2, C * 0.28);
-      ctx.strokeStyle = '#c83e2b';
-      ctx.lineWidth = 2 * dpr;
-      ctx.beginPath();
-      for (const [cx, cy, sx, sy] of [[X, Y, 1, 1], [X + C, Y, -1, 1], [X, Y + C, 1, -1], [X + C, Y + C, -1, -1]]) {
-        ctx.moveTo(cx - sx * dpr, cy + sy * t);
-        ctx.lineTo(cx - sx * dpr, cy - sy * dpr);
-        ctx.lineTo(cx + sx * t, cy - sy * dpr);
-      }
-      ctx.stroke();
     }
     for (const b of bits) {
       ctx.globalAlpha = Math.min(1, (b.life / b.max) * 3);
@@ -686,7 +669,6 @@ if (!calm.matches && 'IntersectionObserver' in window) {
     bodies = [];
     told = 0;
     collapses = 0;
-    hover = -1;
     delete rebuild.dataset.urge;
     down.textContent = '000';
     if (calm.matches) return still();
@@ -707,14 +689,6 @@ if (!calm.matches && 'IntersectionObserver' in window) {
     return -1;
   }
 
-  canvas.addEventListener('pointermove', (e) => {
-    if (e.pointerType !== 'mouse') return;
-    const cell = cellAt(e);
-    if (cell !== hover) (hover = cell), still();
-  });
-  canvas.addEventListener('pointerleave', () => {
-    if (hover >= 0) (hover = -1), still();
-  });
   canvas.addEventListener('pointerdown', (e) => {
     const cell = cellAt(e);
     if (cell >= 0) breach(cell);
