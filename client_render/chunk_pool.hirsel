@@ -4,7 +4,7 @@
 // GPU layouts consumed by `tools/scene_assets/scene_stages.hirsel`:
 //   - `Quad8`: 8 B (2 x u32 LE), packed 512 quads per 4 KiB GPU page (`1024` u32 words/page).
 //   - `Quad4`: 4 B (1 x u32 LE) LOD/shadow output emitted alongside `Quad8` when requested.
-//   - `BlockDesc`: 48 B per 1..64 quad block for P4 compute frustum/face culling.
+//   - Camera blocks retain one page offset and two packed local corners per 1..64 quads.
 //   - `palette_buf`: a 16-byte row for every voxel material byte. Tint is independent.
 //   - Typed `u32` upload spans (`PageUploadSpan`) feed `hgfx_upload_u32` with zero adapter code.
 pub const PAGE_BYTES: u64 = 4096u64
@@ -19,7 +19,15 @@ pub const WORDS_PER_PAGE: u64 = 1024u64
 
 pub const BLOCK_MAX_QUADS: u32 = 64u32
 
-pub const BLOCK_DESC_BYTES: u64 = 48u64
+pub const SUN_BLOCK_BYTES: u64 = 20u64
+
+// A page holds eight 64-quad blocks. Each of the five internal face boundaries
+// can split one more block. No remesh moves another chunk's range.
+pub const CAMERA_BLOCK_WORDS: u64 = 3u64
+
+pub const CHUNK_BLOCK_WORDS: u64 = (MAX_PAGES_PER_CHUNK * 8u64 + 5u64) * CAMERA_BLOCK_WORDS
+
+pub const CAMERA_BLOCK_CAP_BYTES: u64 = MAX_CHUNKS_TRACKED * CHUNK_BLOCK_WORDS * 4u64
 
 pub const RETIRE_RING_FRAMES: u64 = 3u64
 
@@ -293,12 +301,10 @@ pub type ChunkPoolSlot: cross {
     quad4_count: u32,
     page_count: u32,
     pages: Inline[u32, 32],
-    face_begin: Inline[u32, 6],
     face_count: Inline[u32, 6],
-    face_aabb_min: Inline[u8, 18],
-    face_aabb_max: Inline[u8, 18],
     remesh_rev: u32,
     source_rev: u32,
+    block_count: u32,
     // Quads at `glass_words[slot * GLASS_QUADS_PER_CHUNK * 2 ..]` (Quad8 word pairs).
     glass_count: u32,
 }
@@ -320,9 +326,11 @@ pub type ChunkPagePool {
     total_retired_pages: u64,
     total_reclaimed_pages: u64,
     total_remeshes: u64,
+    block_layout: u64,
     out_of_pages_count: u64,
     // Resident chunk metadata table (linearly indexed by world chunk slot 0..127).
     chunks: List[ChunkPoolSlot],
+    camera_blocks: List[u32],
     // Reusable zero-alloc binary greedy mesher scratch + output buffers.
     mesher_scratch: voxel.MesherScratch,
     mesh_out: voxel.MeshOutput,
@@ -359,12 +367,10 @@ fn empty_chunk_pool_slot() -> ChunkPoolSlot noalloc {
         quad4_count: 0u32,
         page_count: 0u32,
         pages: [INVALID_PAGE; 32],
-        face_begin: [0u32; 6],
         face_count: [0u32; 6],
-        face_aabb_min: [32u8; 18],
-        face_aabb_max: [0u8; 18],
         remesh_rev: 0u32,
         source_rev: 0u32,
+        block_count: 0u32,
         glass_count: 0u32,
     )
 }
@@ -402,6 +408,8 @@ pub fn new_chunk_page_pool(page_capacity: u32, max_chunks: u64) -> ChunkPagePool
     list.fill(mut roof_heights, ROOF_HEIGHTS_BYTES, 0u8)
     let mut turf_age: Bytes = list.with_capacity(ROOF_HEIGHTS_BYTES)
     list.fill(mut turf_age, ROOF_HEIGHTS_BYTES, 0u8)
+    let mut camera_blocks: List[u32] = list.with_capacity(chunks_cap * CHUNK_BLOCK_WORDS)
+    list.fill(mut camera_blocks, chunks_cap * CHUNK_BLOCK_WORDS, 0u32)
     let mut glass_words: List[u32] = list.with_capacity(chunks_cap * GLASS_QUADS_PER_CHUNK * 2u64)
     list.fill(mut glass_words, chunks_cap * GLASS_QUADS_PER_CHUNK * 2u64, 0u32)
     ChunkPagePool(
@@ -418,8 +426,10 @@ pub fn new_chunk_page_pool(page_capacity: u32, max_chunks: u64) -> ChunkPagePool
         total_retired_pages: 0u64,
         total_reclaimed_pages: 0u64,
         total_remeshes: 0u64,
+        block_layout: 0u64,
         out_of_pages_count: 0u64,
         chunks: take chunks,
+        camera_blocks: take camera_blocks,
         mesher_scratch: voxel.mesher_scratch_new(),
         mesh_out: voxel.mesh_output_new(MAX_QUADS_PER_CHUNK, GLASS_QUADS_PER_CHUNK),
         upload_words: list.with_capacity(upload_words_cap),
@@ -855,7 +865,20 @@ fn pool_mesh_chunk_core(
     for pi in 0u64 .. old_page_count {
         retire_active_page(mut pool, pool.chunks[slot_idx].pages[pi])
     }
-    let revision = pool.chunks[slot_idx].remesh_rev + 1u32
+    let block_count = pack_chunk_blocks(
+        pool.mesh_out.opaque_pass,
+        new_pages,
+        slot_idx,
+        mut pool.camera_blocks,
+    )
+    let old = view pool.chunks[slot_idx]
+    if block_count != old.block_count
+        || old.coord.x != coord.x
+        || old.coord.y != coord.y
+        || old.coord.z != coord.z {
+        pool.block_layout += 1u64
+    }
+    let revision = old.remesh_rev + 1u32
     pool.chunks[
         slot_idx
     ] = ChunkPoolSlot(
@@ -869,12 +892,10 @@ fn pool_mesh_chunk_core(
         },
         page_count: int.truncate(pages_needed),
         pages: new_pages,
-        face_begin: pool.mesh_out.opaque_pass.face_begin,
         face_count: pool.mesh_out.opaque_pass.face_count,
-        face_aabb_min: pool.mesh_out.opaque_pass.face_aabb_min,
-        face_aabb_max: pool.mesh_out.opaque_pass.face_aabb_max,
         remesh_rev: revision,
         source_rev: w.chunks[slot_idx].rev,
+        block_count,
         glass_count: int.truncate(glass_quads),
     )
     let glass_base = slot_idx * GLASS_QUADS_PER_CHUNK * 2u64
@@ -1028,15 +1049,49 @@ pub fn pool_schedule_replica_dirty(
 }
 
 // ---------------------------------------------------------------------------------------------
-// P4 48-Byte `BlockDesc` Emission with Camera-Chunk Integer Subtraction
-// ---------------------------------------------------------------------------------------------
-// Layout read by `cs_voxel_cull`:
-//   [0..12]  aabb_min: float3 (camera-chunk-relative meters)
-//   [12..16] quad_offset: u32 (global Quad8 index in GPU page pool = page_id * 512 + in_page_off)
-//   [16..28] aabb_max: float3 (camera-chunk-relative meters)
-//   [28..32] quad_count_and_dir: u32 ([0..7] count 1..64, [8..10] face_dir 0..5, 6=mixed)
-//   [32..44] chunk_origin: int3 (integer-subtracted `(chunk - cam_chunk) * 32` in voxel units!)
-//   [44..48] flags: u32
+fn packed_corner(corner: Inline[u8, 18], at: u64) -> u32 noalloc {
+    let x: u32 = int.widen(corner[at])
+    let y: u32 = int.widen(corner[at + 1u64])
+    let z: u32 = int.widen(corner[at + 2u64])
+    x | (y << 8u32) | (z << 16u32)
+}
+
+fn pack_chunk_blocks(
+    pass: voxel.MeshPass,
+    pages: Inline[u32, 32],
+    ci: u64,
+    mut blocks: List[u32],
+) -> u32 noalloc {
+    let start = ci * CHUNK_BLOCK_WORDS
+    let mut at = start
+    for dir in 0u64 .. 6u64 {
+        let mut left = pass.face_count[dir]
+        if left == 0u32 {
+            continue
+        }
+        let lo = packed_corner(pass.face_aabb_min, dir * 3u64)
+        let hi = packed_corner(pass.face_aabb_max, dir * 3u64)
+        let mut first = pass.face_begin[dir]
+        while left > 0u32 {
+            let page: u64 = int.widen(first / 512u32)
+            let offset = first % 512u32
+            let count = order.min(left, order.min(BLOCK_MAX_QUADS, 512u32 - offset))
+            assert(
+                page < MAX_PAGES_PER_CHUNK
+                    && pages[page] != INVALID_PAGE
+                    && at + CAMERA_BLOCK_WORDS <= start + CHUNK_BLOCK_WORDS,
+            )
+            blocks[at] = pages[page] * 512u32 + offset
+            blocks[at + 1u64] = lo | (count << 24u32)
+            blocks[at + 2u64] = hi | ((int.narrow(dir) : u32) << 24u32)
+            first += count
+            left -= count
+            at += CAMERA_BLOCK_WORDS
+        }
+    }
+    int.narrow((at - start) / CAMERA_BLOCK_WORDS)
+}
+
 fn put_u32_le_within(mut out: Bytes, v: u32) noalloc {
     let at = list.len(out)
     if list.fill_within(mut out, 4u64, 0u8) {
@@ -1046,11 +1101,6 @@ fn put_u32_le_within(mut out: Bytes, v: u32) noalloc {
             let _ = list.push_within(mut out, int.truncate(v >> (8u32 * int.narrow(i))))
         }
     }
-}
-
-fn put_i32_le_within(mut out: Bytes, v: i32) noalloc {
-    let u: u32 = int.truncate(v)
-    put_u32_le_within(mut out, u)
 }
 
 fn put_f32_le_within(mut out: Bytes, v: f32) noalloc {
@@ -1084,113 +1134,58 @@ fn chunk_draw_order(pool: ChunkPagePool, eye: voxel.ChunkCoord) -> Inline[u8, 12
     ids
 }
 
-fn emit_block_descs(
-    pool: ChunkPagePool,
-    cam_chunk: voxel.ChunkCoord,
-    sun: Option[math3d.Vec3],
-    mut out_bytes: Bytes,
-) -> (u32, bool) {
-    list.clear(mut out_bytes)
-    let mut blocks: u32 = 0u32
-    let n_chunks = list.len(pool.chunks)
-    let vox_m = conquest_map.VOXEL_SIZE_M
-    let near_first = option.is_none(sun) && n_chunks <= MAX_CHUNKS_TRACKED
-    let ordered = if near_first {
-        chunk_draw_order(pool, cam_chunk)
-    } else {
-        [0u8; 128]
+pub const ORDER_ORIGINS_BYTES: u64 = MAX_CHUNKS_TRACKED * 24u64
+
+pub const CAMERA_ORDER_CAP_BYTES: u64 = ORDER_ORIGINS_BYTES + BLOCK_DESC_CAP_BLOCKS * 4u64
+
+fn write_camera_order(pool: ChunkPagePool, eye: voxel.ChunkCoord, mut out: Bytes) -> Option[u32] {
+    if list.len(pool.chunks) > MAX_CHUNKS_TRACKED {
+        return None
     }
-    for i in 0u64 .. n_chunks {
-        let ci: u64 = if near_first {
-            int.widen(ordered[i])
-        } else {
-            i
-        }
+    let ids = chunk_draw_order(pool, eye)
+    list.clear(mut out)
+    assert(list.fill_within(mut out, ORDER_ORIGINS_BYTES, 0u8))
+    let mut count = 0u64
+    for i in 0u64 .. list.len(pool.chunks) {
+        let ci: u64 = int.widen(ids[i])
         let slot = view pool.chunks[ci]
-        if !slot.occupied || slot.quad_count == 0u32 || slot.page_count == 0u32 {
+        let n: u64 = int.widen(slot.block_count)
+        if n == 0u64 {
             continue
         }
-        // DESIGN.md §3.4: camera-chunk integer subtraction eliminates floating-point crack epsilons.
-        let rel_vx = (slot.coord.x - cam_chunk.x) * 32i32
-        let rel_vy = (slot.coord.y - cam_chunk.y) * 32i32
-        let rel_vz = (slot.coord.z - cam_chunk.z) * 32i32
-        let rel_vx_f: f32 = float.from_int(rel_vx)
-        let rel_vy_f: f32 = float.from_int(rel_vy)
-        let rel_vz_f: f32 = float.from_int(rel_vz)
-        let rel_ox_m: f32 = rel_vx_f * vox_m
-        let rel_oy_m: f32 = rel_vy_f * vox_m
-        let rel_oz_m: f32 = rel_vz_f * vox_m
-        // Emit 1..64 quad blocks per face bucket so GPU backface culling in `cs_voxel_cull` works
-        // per face direction while honoring 4 KiB page boundaries.
-        for dir in 0u64 .. 6u64 {
-            if let Some(light) = sun {
-                if !dir_faces_sun(dir, light) {
-                    continue
-                }
-            }
-            let f_count = slot.face_count[dir]
-            if f_count == 0u32 {
-                continue
-            }
-            let f_begin = slot.face_begin[dir]
-            let ab = dir * 3u64
-            let min_lx: f32 = float.from_int(slot.face_aabb_min[ab])
-            let min_ly: f32 = float.from_int(slot.face_aabb_min[ab + 1u64])
-            let min_lz: f32 = float.from_int(slot.face_aabb_min[ab + 2u64])
-            let max_lx: f32 = float.from_int(slot.face_aabb_max[ab])
-            let max_ly: f32 = float.from_int(slot.face_aabb_max[ab + 1u64])
-            let max_lz: f32 = float.from_int(slot.face_aabb_max[ab + 2u64])
-            let bmin_x = rel_ox_m + min_lx * vox_m
-            let bmin_y = rel_oy_m + min_ly * vox_m
-            let bmin_z = rel_oz_m + min_lz * vox_m
-            let bmax_x = rel_ox_m + max_lx * vox_m
-            let bmax_y = rel_oy_m + max_ly * vox_m
-            let bmax_z = rel_oz_m + max_lz * vox_m
-            let dir_u32: u32 = int.truncate(dir)
-            let mut local_off: u32 = 0u32
-            while local_off < f_count {
-                let at = list.len(out_bytes)
-                if at + BLOCK_DESC_BYTES > list.capacity(out_bytes) {
-                    return (blocks, true)
-                }
-                let chunk_q_idx = f_begin + local_off
-                let page_slot: u64 = int.widen(chunk_q_idx / 512u32)
-                if page_slot >= int.widen(slot.page_count) {
-                    break
-                }
-                let in_page_q = chunk_q_idx % 512u32
-                let page_rem = 512u32 - in_page_q
-                let face_rem = f_count - local_off
-                let mut take_q = if face_rem < BLOCK_MAX_QUADS {
-                    face_rem
-                } else {
-                    BLOCK_MAX_QUADS
-                }
-                if take_q > page_rem {
-                    take_q = page_rem
-                }
-                let pid = slot.pages[page_slot]
-                let global_quad_off = pid * 512u32 + in_page_q
-                let count_and_dir = (take_q & 255u32) | ((dir_u32 & 7u32) << 8u32)
-                assert(list.fill_within(mut out_bytes, BLOCK_DESC_BYTES, 0u8))
-                list.set_word_le(mut out_bytes, at, float.to_bits32(bmin_x))
-                list.set_word_le(mut out_bytes, at + 4u64, float.to_bits32(bmin_y))
-                list.set_word_le(mut out_bytes, at + 8u64, float.to_bits32(bmin_z))
-                list.set_word_le(mut out_bytes, at + 12u64, global_quad_off)
-                list.set_word_le(mut out_bytes, at + 16u64, float.to_bits32(bmax_x))
-                list.set_word_le(mut out_bytes, at + 20u64, float.to_bits32(bmax_y))
-                list.set_word_le(mut out_bytes, at + 24u64, float.to_bits32(bmax_z))
-                list.set_word_le(mut out_bytes, at + 28u64, count_and_dir)
-                list.set_word_le(mut out_bytes, at + 32u64, rel_vx)
-                list.set_word_le(mut out_bytes, at + 36u64, rel_vy)
-                list.set_word_le(mut out_bytes, at + 40u64, rel_vz)
-                list.set_word_le(mut out_bytes, at + 44u64, slot.remesh_rev)
-                blocks += 1u32
-                local_off += take_q
-            }
+        if n * CAMERA_BLOCK_WORDS > CHUNK_BLOCK_WORDS || count + n > BLOCK_DESC_CAP_BLOCKS {
+            return None
         }
+        let at = ci * 24u64
+        let dx = (slot.coord.x - eye.x) * 32i32
+        let dy = (slot.coord.y - eye.y) * 32i32
+        let dz = (slot.coord.z - eye.z) * 32i32
+        list.set_word_le(
+            mut out,
+            at,
+            float.to_bits32(float.from_int(dx) * conquest_map.VOXEL_SIZE_M),
+        )
+        list.set_word_le(
+            mut out,
+            at + 4u64,
+            float.to_bits32(float.from_int(dy) * conquest_map.VOXEL_SIZE_M),
+        )
+        list.set_word_le(
+            mut out,
+            at + 8u64,
+            float.to_bits32(float.from_int(dz) * conquest_map.VOXEL_SIZE_M),
+        )
+        list.set_word_le(mut out, at + 12u64, dx)
+        list.set_word_le(mut out, at + 16u64, dy)
+        list.set_word_le(mut out, at + 20u64, dz)
+        for bi in 0u64 .. n {
+            let word = ci * CHUNK_BLOCK_WORDS + bi * CAMERA_BLOCK_WORDS
+            let entry: u32 = int.narrow((ci << 24u64) | word)
+            assert(list.put_word_le_within(mut out, entry))
+        }
+        count += n
     }
-    (blocks, false)
+    Some(int.narrow(count))
 }
 
 fn dir_faces_sun(dir: u64, sun_dir: math3d.Vec3) -> bool noalloc {
@@ -1209,15 +1204,37 @@ fn dir_faces_sun(dir: u64, sun_dir: math3d.Vec3) -> bool noalloc {
     }
 }
 
-// Emits camera-independent sun-facing 48-byte `BlockDesc`s from ALL resident chunks so offscreen
-// buildings still cast shadows into the 2048^2 directional sun map. Returns `(count, overflowed)`.
-pub fn pool_emit_sun_block_descs_relative(
-    pool: ChunkPagePool,
-    cam_chunk: voxel.ChunkCoord,
-    sun_dir: math3d.Vec3,
-    mut out_bytes: Bytes,
-) -> (u32, bool) {
-    emit_block_descs(pool, cam_chunk, Some(sun_dir), mut out_bytes)
+fn sun_faces(light: math3d.Vec3) -> u32 noalloc {
+    let mut faces = 0u32
+    for dir in 0u64 .. 6u64 {
+        if dir_faces_sun(dir, light) {
+            faces |= 1u32 << int.narrow(dir)
+        }
+    }
+    faces
+}
+
+// The sun draws every sun-facing block in map order, including offscreen casters.
+fn write_sun_blocks(pool: ChunkPagePool, eye: voxel.ChunkCoord, faces: u32, mut out: Bytes) {
+    list.clear(mut out)
+    for ci in 0u64 .. list.len(pool.chunks) {
+        let slot = view pool.chunks[ci]
+        let n: u64 = int.widen(slot.block_count)
+        for bi in 0u64 .. n {
+            let word = ci * CHUNK_BLOCK_WORDS + bi * CAMERA_BLOCK_WORDS
+            let dir = pool.camera_blocks[word + 2u64] >> 24u32
+            if (faces & (1u32 << dir)) == 0u32 {
+                continue
+            }
+            let at = list.len(out)
+            assert(list.fill_within(mut out, SUN_BLOCK_BYTES, 0u8))
+            list.set_word_le(mut out, at, pool.camera_blocks[word])
+            list.set_word_le(mut out, at + 4u64, pool.camera_blocks[word + 1u64] >> 24u32)
+            list.set_word_le(mut out, at + 8u64, (slot.coord.x - eye.x) * 32i32)
+            list.set_word_le(mut out, at + 12u64, (slot.coord.y - eye.y) * 32i32)
+            list.set_word_le(mut out, at + 16u64, (slot.coord.z - eye.z) * 32i32)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

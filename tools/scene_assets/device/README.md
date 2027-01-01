@@ -23,4 +23,12 @@ hirsel build "$scene" --frozen --grant Exec=host -o "$out/scene_assets"
 
 This updates the embedded assets too. The macOS build compiles the complete scene library through Xcode. The Linux build embeds Vulkan modules and entry names.
 
-For Vulkan readback, run `hirsel build tools/scene_assets/device --gpu cull.spirv.gpu.json -o target/cull.spv` and set `GFX_CULL_SPV` to its absolute output path. Set `GFX_CULL_BINDINGS` to the absolute path of the matching `client_render/cull_arguments.hirsel`. Run the Gfx checkout’s `tools/headless.sh` with the absolute Hirsel executable as its argument. Set `VK_DRIVER_FILES` to select a software ICD. The law checks indirect counts and unordered records including the partial final group.
+## Resident voxel data
+
+The camera reads three words per block. The first is a global quad offset. The next two words store the low and high voxel corners in three bytes each. Their fourth bytes hold the count and face direction, respectively. A block never crosses a page or a face boundary. Each chunk has space for 261 blocks, enough for 32 full pages and five extra face splits.
+
+The first 32 words of the culling buffer hold the widened frustum and eye. The next 128 six-word entries hold each chunk’s origin in metres and voxels, relative to the camera chunk. Integer subtraction precedes conversion to floating point. Starting at word 800, the ordered references put the chunk slot in the high byte and the resident word offset in the low 24 bits. Replacing a page with the same block count keeps its references valid. Each acquired frame slot catches up to the latest page revisions before dispatch.
+
+Shadows draw all sun-facing blocks, including offscreen casters. Their five-word records hold the first quad, count and three integer origin coordinates.
+
+For Vulkan readback, run the game’s `ramshoot.ai/client_app@0/main/law_carved_terrain_matches_serial_uploads_across_frame_slots` with the Khronos validation layer available. It compares every rendered carve against a full upload and checks the traffic across a quiet camera move.

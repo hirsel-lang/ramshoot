@@ -33,8 +33,8 @@ fn voxel_cull_command_contract() {
     for count in [0u32, 1u32, 63u32, 64u32, 65u32] {
         gfx_core.cmd.reset(mut fe.commands)
         fe.block_count = count
-        list.clear(mut fe.block_desc_bytes)
-        list.fill(mut fe.block_desc_bytes, int.widen(count) * BLOCK_DESC_BYTES, 0u8)
+        list.clear(mut fe.block_order)
+        list.fill(mut fe.block_order, ORDER_ORIGINS_BYTES + int.widen(count) * 4u64, 0u8)
         let encoded = bound bytes 0 {
             encode_cull_pass(mut fe)
         }
@@ -721,44 +721,192 @@ fn law_valley_facade_details_have_no_coplanar_overlaps() -> Result[(), String] {
 }
 
 @test
+fn law_block_pages_split_at_faces_pages_and_capacity() {
+    let mut pool = new_chunk_page_pool(32u32, MAX_CHUNKS_TRACKED)
+    let mut fe = new_frame_encoder(default_resource_ids())
+    let light = math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
+    assert(prepare_blocks(mut fe, pool, light))
+    assert(fe.block_count == 0u32 && list.is_empty(fe.sun_blocks))
+    let mut slot = empty_chunk_pool_slot()
+    slot.occupied = true
+    slot.coord.x = 16777217i32
+    slot.quad_count = 16384u32
+    slot.page_count = 32u32
+    for i in 0u64 .. 32u64 {
+        slot.pages[i] = 31u32 - int.narrow(i)
+    }
+    pool.mesh_out.opaque_pass.face_begin = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+    pool.mesh_out.opaque_pass.face_count = [1u32, 1u32, 1u32, 1u32, 1u32, 16379u32]
+    slot
+        .block_count = pack_chunk_blocks(
+        pool.mesh_out.opaque_pass,
+        slot.pages,
+        127u64,
+        mut pool.camera_blocks,
+    )
+    assert(slot.block_count == 261u32)
+    pool.chunks[127u64] = slot
+    pool.block_layout += 1u64
+    pool.total_remeshes += 1u64
+    fe.cam_chunk.x = 16777216i32
+    assert(prepare_blocks(mut fe, pool, light))
+    let origin: u32 = list.word_le(fe.block_order, 127u64 * 24u64)
+    assert(origin == float.to_bits32(16.0f32))
+    let last = list.len(fe.block_order) - 4u64
+    let entry: u32 = list.word_le(fe.block_order, last)
+    assert((entry >> 24u32) == 127u32)
+    let word: u64 = int.widen(entry & 0x00ffffffu32)
+    assert(word + CAMERA_BLOCK_WORDS == list.len(pool.camera_blocks))
+    assert(pool.camera_blocks[word] == 448u32 && pool.camera_blocks[word + 1u64] >> 24u32 == 64u32)
+    assert(list.len(fe.sun_blocks) == 256u64 * SUN_BLOCK_BYTES)
+    for i in 0u64 .. 32u64 {
+        pool.chunks[i].block_count = 256u32
+    }
+    pool.chunks[127u64].block_count = 0u32
+    assert(write_camera_order(pool, fe.cam_chunk, mut fe.block_order) == Some(8192u32))
+    pool.chunks[127u64].block_count = 1u32
+    assert(write_camera_order(pool, fe.cam_chunk, mut fe.block_order) == None)
+}
+
+@test
+fn law_equal_size_remesh_keeps_order_across_page_reuse() {
+    let mut world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let coord = voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32)
+    let mut pool = new_chunk_page_pool(4u32, 1u64)
+    let mut fe = new_frame_encoder(default_resource_ids())
+    let light = math3d.vec3.new(1.0f32, 0.0f32, 0.0f32)
+    for i in 1i32 .. 10i32 {
+        let _ = pool_begin_frame(mut pool)
+        if i > 1i32 {
+            assert(voxel.carve_box(mut world, i - 1i32, 1i32, 1i32, i, 2i32, 2i32) == 1u32)
+        }
+        let _ = voxel.world_fill_box(
+            mut world,
+            voxel.VoxelCoord(x: i, y: 1i32, z: 1i32),
+            voxel.VoxelCoord(x: i + 1i32, y: 2i32, z: 2i32),
+            conquest_map.MAT_CONCRETE,
+        )
+        assert(pool_mesh_chunk(mut pool, world, coord, mats, false))
+        assert(prepare_blocks(mut fe, pool, light))
+        assert(fe.block_count == 6u32 && fe.order_generation == 1u64)
+        let page = pool.upload_spans[0u64].page_id
+        let first = pool.camera_blocks[0u64]
+        assert(first == page * 512u32 && (pool.camera_blocks[1u64] & 255u32) == int.narrow(i))
+        assert((list.word_le(fe.sun_blocks, 0u64) : u32) == first + 2u32)
+        assert(pool_check_conservation(pool))
+    }
+    assert(pool.total_reclaimed_pages > 0u64)
+    let _ = pool_begin_frame(mut pool)
+    assert(voxel.carve_box(mut world, 9i32, 1i32, 1i32, 10i32, 2i32, 2i32) == 1u32)
+    assert(pool_mesh_chunk(mut pool, world, coord, mats, false))
+    assert(prepare_blocks(mut fe, pool, light))
+    assert(fe.block_count == 0u32 && fe.order_generation == 2u64 && list.is_empty(fe.sun_blocks))
+}
+
+@test
 fn law_opaque_chunks_submit_near_occluders_first() -> Result[(), String] {
     let map = conquest_map.generate_map_for_spec(game_rules.knock_pass_spec(LAW_SEED))
     let mut pool = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
     let _ = pool_mesh_all_world_chunks(mut pool, map.world, map.mats, false)
-    let mut stream: Bytes = list.with_capacity(BLOCK_DESC_CAP_BLOCKS * BLOCK_DESC_BYTES)
+    let mut fe = new_frame_encoder(default_resource_ids())
+    let mut offsets: List[u64] = list.with_capacity(int.widen(pool.page_capacity))
+    list.fill(mut offsets, int.widen(pool.page_capacity), 0u64)
+    for span in pool.upload_spans {
+        offsets[int.widen(span.page_id)] = span.src_word_offset
+    }
+    let light = math3d.vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let saved = clone(pool.camera_blocks)
     for (
         x,
         y,
         z,
     ) in [(0i32, 0i32, 0i32), (7i32, 1i32, 7i32), (5i32, 0i32, 4i32), (-1i32, 2i32, 5i32)] {
-        let eye = voxel.ChunkCoord(x, y, z)
-        let result = bound bytes 0 {
-            emit_block_descs(pool, eye, None, mut stream)
+        fe.cam_chunk = voxel.ChunkCoord(x, y, z)
+        let prepared = bound bytes 0 {
+            prepare_blocks(mut fe, pool, light)
         }
-        let Ok((count, false)) = result else {
-            return Error("camera order allocated or overflowed")
-        }
-        let ids = chunk_draw_order(pool, eye)
-        let mut seen = [false; 128]
+        assert(result.unwrap(prepared))
+        let generation = fe.order_generation
+        let sun = fe.sun_generation
+        assert(prepare_blocks(mut fe, pool, light))
+        assert(generation == fe.order_generation && sun == fe.sun_generation)
+        let mut next = [0u32; 128]
         let mut distance = 0i32
         let mut quads = 0u64
-        for i in 0u64 .. list.len(pool.chunks) {
-            let id: u64 = int.widen(ids[i])
-            assert(!seen[id])
-            seen[id] = true
-        }
-        for i in 0u64 .. int.widen(count) {
-            let at = i * BLOCK_DESC_BYTES
-            let dx: i32 = list.word_le(stream, at + 32u64)
-            let dy: i32 = list.word_le(stream, at + 36u64)
-            let dz: i32 = list.word_le(stream, at + 40u64)
+        let mut lit = 0u64
+        for i in 0u64 .. int.widen(fe.block_count) {
+            let entry: u32 = list.word_le(fe.block_order, ORDER_ORIGINS_BYTES + i * 4u64)
+            let ci: u64 = int.widen(entry >> 24u32)
+            let slot = view pool.chunks[ci]
+            let word: u64 = int.widen(entry & 0x00ffffffu32)
+            assert(word >= ci * CHUNK_BLOCK_WORDS && word + 3u64 <= (ci + 1u64) * CHUNK_BLOCK_WORDS)
+            let dx: i32 = list.word_le(fe.block_order, ci * 24u64 + 12u64)
+            let dy: i32 = list.word_le(fe.block_order, ci * 24u64 + 16u64)
+            let dz: i32 = list.word_le(fe.block_order, ci * 24u64 + 20u64)
+            assert(
+                (dx, dy, dz)
+                    == (
+                        (slot.coord.x - x) * 32i32,
+                        (slot.coord.y - y) * 32i32,
+                        (slot.coord.z - z) * 32i32,
+                    ),
+            )
+            let coords = [dx, dy, dz]
+            for axis in 0u64 .. 3u64 {
+                let origin: u32 = list.word_le(fe.block_order, ci * 24u64 + axis * 4u64)
+                assert(
+                    origin
+                        == float.to_bits32(
+                            float.from_int(coords[axis]) * conquest_map.VOXEL_SIZE_M,
+                        ),
+                )
+            }
             let d = int.abs(dx) + int.abs(dy) + int.abs(dz)
             require(distance <= d, "a far building preceded a nearer occluder")?
             distance = d
-            let flags: u32 = list.word_le(stream, at + 28u64)
-            quads += int.widen(flags & 255u32)
+            let first = pool.camera_blocks[word]
+            let lo = pool.camera_blocks[word + 1u64]
+            let hi = pool.camera_blocks[word + 2u64]
+            let count = lo >> 24u32
+            let dir = hi >> 24u32
+            assert(count > 0u32 && count <= 64u32 && first % 512u32 + count <= 512u32)
+            assert(
+                first / 512u32 == slot.pages[int.widen(next[ci] / 512u32)]
+                    && first % 512u32 == next[ci] % 512u32,
+            )
+            for q in 0u32 .. count {
+                let start = offsets[int.widen(first / 512u32)]
+                let quad = pool.upload_words[start + 2u64 * int.widen(first % 512u32 + q)]
+                assert(dir == ((quad >> 25u32) & 7u32))
+                let (lx, ly, lz, hx, hy, hz) = quad8_local_aabb(quad)
+                assert(
+                    (lo & 255u32) <= int.widen(lx)
+                        && ((lo >> 8u32) & 255u32) <= int.widen(ly)
+                        && ((lo >> 16u32) & 255u32) <= int.widen(lz),
+                )
+                assert(
+                    (hi & 255u32) >= int.widen(hx)
+                        && ((hi >> 8u32) & 255u32) >= int.widen(hy)
+                        && ((hi >> 16u32) & 255u32) >= int.widen(hz),
+                )
+            }
+            next[ci] += count
+            quads += int.widen(count)
+            if dir == 2u32 {
+                lit += 1u64
+            }
         }
+        assert(lit > 0u64 && lit * SUN_BLOCK_BYTES == list.len(fe.sun_blocks))
         require(quads > 0u64 && quads == pool_total_quads(pool), "lost or repeated a face")?
+        let old_sun = clone(fe.sun_blocks)
+        assert(prepare_blocks(mut fe, pool, math3d.vec3.new(-1.0f32, 0.0f32, 0.0f32)))
+        assert(
+            fe.sun_blocks != old_sun
+                && fe.sun_generation == sun + 1u64
+                && fe.order_generation == generation,
+        )
+        assert(pool.camera_blocks == saved)
     }
     Ok(())
 }

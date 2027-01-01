@@ -52,6 +52,10 @@ type GpuFrame {
     targets: FrameTargets,
     terrain: TerrainMirror,
     blocks: gfx.Buffer,
+    block_revisions: Inline[u32, 128],
+    block_remeshes: u64,
+    order_generation: u64,
+    sun_generation: u64,
     visible: gfx.Buffer,
     indirect: gfx.Buffer,
     cull: gfx.Buffer,
@@ -377,7 +381,7 @@ fn new_gpu_frame(
     let take blocks = frame_upload_buffer(
         mut ctx,
         slot,
-        client_render.BLOCK_DESC_CAP_BLOCKS * client_render.BLOCK_DESC_BYTES,
+        client_render.CAMERA_BLOCK_CAP_BYTES,
         STORAGE_UPLOAD,
     )?
     let take visible = gfx.create_buffer(
@@ -393,7 +397,7 @@ fn new_gpu_frame(
     let take cull = frame_upload_buffer(
         mut ctx,
         slot,
-        client_render.CULL_UBO_BYTES,
+        client_render.CULL_UBO_BYTES + client_render.CAMERA_ORDER_CAP_BYTES,
         STORAGE_UPLOAD,
     )?
     let camera_size = client_render.CAMERA_UBO_BYTES
@@ -439,7 +443,7 @@ fn new_gpu_frame(
     let take sun_blocks = frame_upload_buffer(
         mut ctx,
         slot,
-        client_render.BLOCK_DESC_CAP_BLOCKS * client_render.BLOCK_DESC_BYTES,
+        client_render.BLOCK_DESC_CAP_BLOCKS * client_render.SUN_BLOCK_BYTES,
         STORAGE_UPLOAD,
     )?
     let glass_size = client_render.GLASS_DRAW_CAP * client_render.GLASS_RECORD_BYTES
@@ -458,6 +462,10 @@ fn new_gpu_frame(
             pending: false,
         ),
         blocks: take blocks,
+        block_revisions: [0u32; 128],
+        block_remeshes: 0u64,
+        order_generation: 0u64,
+        sun_generation: 0u64,
         visible: take visible,
         indirect: take indirect,
         cull: take cull,
@@ -1268,6 +1276,15 @@ fn gpu_upload_pages(
         gpu.uploaded_pages += 1u64
     }
     if pool.cosmetic_dirty {
+        if !gpu.has_initial_occupancy || pool.frame_index == 0u64 {
+            gpu.encoder.block_key = None
+            for i in 0u64 .. list.len(gpu.frames) {
+                gpu.frames[i].block_revisions = [0u32; 128]
+                gpu.frames[i].block_remeshes = 0u64
+                gpu.frames[i].order_generation = 0u64
+                gpu.frames[i].sun_generation = 0u64
+            }
+        }
         if !gpu.has_initial_occupancy {
             list.clear(mut gpu.terrain_words)
             list.append(mut gpu.terrain_words, pool.occ_l0_words)
@@ -1558,7 +1575,7 @@ fn gpu_finish_encoded_frame(
     }
     gpu_prepare_scene_map(mut gpu, layout)?
     let sent = bound bytes 0 {
-        upload_frame(mut gpu, hud)
+        upload_frame(mut gpu, pool, hud)
     }
     match take sent {
         Ok(result) => result,
@@ -1660,7 +1677,71 @@ fn upload_three(
     }
 }
 
-fn upload_frame(mut gpu: Gpu, hud: ui_im.DrawList) -> Result[(), gfx.GfxError] waits {
+fn upload_blocks(
+    mut ctx: gfx.Context,
+    mut slot: GpuFrame,
+    fe: client_render.FrameEncoderState,
+    pool: client_render.ChunkPagePool,
+    mut profile: Option[Box[FrameProfile]],
+) -> Result[(), gfx.GfxError] {
+    let mut descriptors = 0u64
+    let mut order_bytes = 0u64
+    let mut shadows = 0u64
+    if slot.block_remeshes != pool.total_remeshes {
+        for ci in 0u64 .. list.len(pool.chunks) {
+            let chunk = view pool.chunks[ci]
+            if slot.block_revisions[ci] == chunk.remesh_rev {
+                continue
+            }
+            let start = ci * client_render.CHUNK_BLOCK_WORDS
+            let words = (int.widen(chunk.block_count) : u64) * client_render.CAMERA_BLOCK_WORDS
+            if words > 0u64 {
+                gfx.upload_u32(
+                    mut ctx,
+                    slot.blocks,
+                    start * 4u64,
+                    list.slice(pool.camera_blocks, start, start + words),
+                )?
+                descriptors += words * 4u64
+            }
+            slot.block_revisions[ci] = chunk.remesh_rev
+        }
+        slot.block_remeshes = pool.total_remeshes
+    }
+    if slot.order_generation != fe.order_generation {
+        if fe.block_count != 0u32 {
+            gfx.upload_u8(mut ctx, slot.cull, client_render.CULL_UBO_BYTES, fe.block_order)?
+            order_bytes = list.len(fe.block_order)
+        }
+        slot.order_generation = fe.order_generation
+    }
+    if slot.sun_generation != fe.sun_generation {
+        if !list.is_empty(fe.sun_blocks) {
+            gfx.upload_u8(mut ctx, slot.sun_blocks, 0u64, fe.sun_blocks)?
+            shadows = list.len(fe.sun_blocks)
+        }
+        slot.sun_generation = fe.sun_generation
+    }
+    if let Some(mut p) = profile {
+        if p.submitted >= PROFILE_WARMUP {
+            p.camera_descriptors += descriptors
+            p.camera_order += order_bytes
+            p.camera_uniforms += list.len(fe.cull_ubo_bytes)
+            p.shadow_descriptors += shadows
+            if descriptors != 0u64 {
+                p.camera_updates += 1u64
+            }
+        }
+    }
+    Ok(())
+}
+
+fn upload_frame(
+    mut gpu: Gpu,
+    pool: client_render.ChunkPagePool,
+    hud: ui_im.DrawList,
+) -> Result[(), gfx.GfxError] {
+    upload_blocks(mut gpu.ctx, mut gpu.frames[gpu.frame_slot], gpu.encoder, pool, mut gpu.profile)?
     let f = view gpu.frames[gpu.frame_slot]
     if gpu.encoder.fx_solid_count + gpu.encoder.fx_alpha_count + gpu.encoder.light_count > 0u32 {
         fx_upload(mut gpu.ctx, mut gpu.fx_stream, gpu.fx)?
@@ -1668,16 +1749,7 @@ fn upload_frame(mut gpu: Gpu, hud: ui_im.DrawList) -> Result[(), gfx.GfxError] w
     if gpu.encoder.glass_count > 0u32 {
         gfx.upload_u8(mut gpu.ctx, f.glass, 0u64, gpu.encoder.glass_bytes)?
     }
-    upload_three(
-        mut gpu.ctx,
-        mut gpu.frame_writes,
-        f.frame,
-        gpu.encoder.frame_bytes,
-        f.sun_blocks,
-        gpu.encoder.sun_blocks,
-        f.blocks,
-        gpu.encoder.block_desc_bytes,
-    )?
+    gfx.upload_u8(mut gpu.ctx, f.frame, 0u64, gpu.encoder.frame_bytes)?
     upload_three(
         mut gpu.ctx,
         mut gpu.frame_writes,

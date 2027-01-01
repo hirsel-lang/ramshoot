@@ -165,6 +165,8 @@ The client writes one timing report to stdout on exit. Profiling leaves VSync, t
 
 CPU times are monotonic wall nanoseconds on the client thread. `cadence` spans consecutive frame ends after the cap wait, including retries. `unpaced` removes cap, headless and retry sleeps. `active` also excludes frame acquisition, explicit GPU idle waits and CPU submission. Acquisition and submission can block on presentation. Audio and session rows cover work on this thread only.
 
+After warmup, `camera_descriptor_bytes` counts changed block records uploaded to acquired frame slots. `camera_order_bytes` includes the chunk origins and near-first references, and `cull_uniform_bytes` tracks the frustum and eye separately. An unchanged scene settles to zero block uploads even when the camera crosses a chunk boundary. `shadow_descriptor_bytes` tracks the independent sun pass.
+
 When `gpu_execution=timestamps`, the GPU rows measure the frame and individual passes on the device. Check `gpu_samples` and `missing` before comparing them. CPU and GPU work can overlap. Adding their durations double-counts that time. The profiler cannot isolate VSync wait or display latency.
 
 The first 30 submits warm up the client. Nearest-rank p50, p95 and p99 use the latest 32,768 measured intervals at most. Maxima and counts over the 200, 120 and 60 Hz budgets (5, 8.333… and 16.666… ms) cover every measured interval. Read the `worst_frame_ns` column down the stage rows to account for the slowest interval. Fewer than 100 samples make p99 the window maximum.

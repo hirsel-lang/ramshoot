@@ -8,8 +8,8 @@ or 63 moving soldiers. A mid-run RPG hit exercises dirty chunk replacement.
 Both cases use Late Shift, a 2880 × 1920 viewport and the default video passes.
 
 The HUD draw list is composed once. Camera motion, animation, mesh scheduling,
-glass sorting, camera and sun descriptors, decal staging and command encoding
-run on every step. The app's FX hook returns zero counts. Input generation,
+glass sorting, decal staging and command encoding run on every step. The camera
+order and independent sun stream follow chunk crossings and terrain changes. The app's FX hook returns zero counts. Input generation,
 carve application, validation, checksumming and reporting are outside the
 timer. No window, driver, GPU submission, network or audio is involved.
 
@@ -47,7 +47,8 @@ done
 Each `frame` row records remote count, zero-based sample number, elapsed
 nanoseconds, digest, draw preparation ns and command encoding ns. The remaining
 time covers camera and terrain work. The digest is XXH3-64 of the command stream,
-camera, culling and frame uniforms, both descriptor streams, glass, decals,
+camera, culling and frame uniforms, camera order and the packed blocks it
+references, the sun stream, glass, decals,
 instances and joint poses.
 Compare all digest rows before interpreting the timing summaries. Profiles
 cover the whole program including setup and hashing. Use unprofiled logs for

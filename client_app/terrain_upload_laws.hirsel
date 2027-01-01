@@ -101,7 +101,7 @@ fn terrain_replay(
     serial: bool,
     seed: u64,
     mut reference: List[Bytes],
-) -> Result[(), String] waits {
+) -> Result[u64, String] {
     let mut map = conquest_map.generate_riverfront_map(seed)
     let _ = voxel.carve_box(mut map.world, 97i32, 7i32, 62i32, 115i32, 18i32, 77i32)
     terrain_wall(mut map, 98i32, 8i32, 60i32)
@@ -164,6 +164,11 @@ fn terrain_replay(
                 Error(_) => return Error("terrain replay allocated in the upload path"),
             }
         }
+        if serial {
+            gpu.encoder.block_key = None
+            gpu.frames[gpu.frame_slot].block_revisions = [0u32; 128]
+            gpu.frames[gpu.frame_slot].block_remeshes = 0u64
+        }
         let encoded = bound bytes 0 {
             gpu_encode(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list)
         }
@@ -190,6 +195,7 @@ fn terrain_replay(
     let Some(take p) = replace(mut gpu.profile, None) else {
         return Error("missing terrain frame profile")
     }
+    let descriptors = p.camera_descriptors
     let pages = gpu.uploaded_pages - initial_pages
     let mut elapsed = 0u64
     let mut drains = 0u64
@@ -245,11 +251,51 @@ fn terrain_replay(
             mut pixels,
         )?
         require(pixels == reference[31u64], "the first quiet frame must inherit the final carve")?
+        let order_before = p.camera_order
+        let shadows_before = p.shadow_descriptors
+        let uniforms_before = p.camera_uniforms
+        gpu.profile = Some(take p)
+        for i in 0u64 .. 6u64 {
+            if i == 2u64 {
+                last.pos_m.x = 63.999f32
+            }
+            capture_frame(
+                mut gpu,
+                pool,
+                last,
+                iv,
+                weapon,
+                map.layout,
+                hud.ctx.draw_list,
+                clk,
+                mut pixels,
+            )?
+            if i < 2u64 {
+                require(pixels == reference[31u64], "a warm frame slot lost the last carve")?
+            }
+        }
+        let Some(take quiet) = replace(mut gpu.profile, None) else {
+            return Error("missing quiet frame profile")
+        }
+        let order_bytes = quiet.camera_order - order_before
+        let uniform_bytes = quiet.camera_uniforms - uniforms_before
+        let shadow_bytes = quiet.shadow_descriptors - shadows_before
+        let _ = stdout.write(
+            out, "quiet seed=\(seed) frames=6 descriptors=\(quiet.camera_descriptors - descriptors) order=\(order_bytes) uniforms=\(uniform_bytes) shadows=\(shadow_bytes)\n",
+        )
+        require(
+            quiet.camera_descriptors == descriptors
+                && uniform_bytes == 6u64 * client_render.CULL_UBO_BYTES
+                && order_bytes == 2u64 * list.len(gpu.encoder.block_order)
+                && shadow_bytes == 2u64 * list.len(gpu.encoder.sun_blocks),
+            "crossing a chunk must change order and shadow origins once per slot without rewriting blocks",
+        )?
     }
     require(
         reference[0u64] != reference[1u64] && reference[2u64] != reference[3u64],
         "both views must see successive carves",
-    )
+    )?
+    Ok(descriptors)
 }
 
 @test
@@ -278,9 +324,13 @@ fn law_carved_terrain_matches_serial_uploads_across_frame_slots(
     )?
     for seed in [MAP_SEED ^ 2u64, MAP_SEED] {
         let mut reference: List[Bytes] = list.with_capacity(32u64)
-        terrain_replay(mut gpu, clk, out, true, seed, mut reference)?
+        let reloaded = terrain_replay(mut gpu, clk, out, true, seed, mut reference)?
         let serial = gpu.terrain_traffic
-        terrain_replay(mut gpu, clk, out, false, seed, mut reference)?
+        let changed = terrain_replay(mut gpu, clk, out, false, seed, mut reference)?
+        require(
+            changed > 0u64 && changed < reloaded,
+            "destruction must refresh only changed block pages",
+        )?
         require(
             gpu.terrain_traffic.calls < serial.calls && gpu.terrain_traffic.bytes < serial.bytes,
             "both slots including the quiet catch-up must cost fewer uploads and bytes",
