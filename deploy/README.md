@@ -56,9 +56,10 @@ The landing page and icons are a separate Fly app, `hirsel-ramshoot-site`
 `target/site/srv`. The `site_server` image uses the game server's pinned Ubuntu
 base for its dynamic loader and glibc. Before deployment, CI runs the container
 and compares its page, script and installer with the built files. Chrome plays
-the served Hall A3 scene at desktop and mobile widths. Moving the native pointer
-over a block must leave its pixels unchanged. Clicking, rebuilding and pressing
-Enter must still change the number of destroyed blocks. The server reads
+the served Hall A3 scene at desktop and mobile widths, with and without
+reduced motion. Hovering over an intact block must leave its pixels unchanged.
+Clicks and taps must visibly damage the building, Rebuild must restore its
+original appearance, and Enter must break a block. The server reads
 the tree once at startup and answers only exact paths from it, sends the
 page with `no-store` and its Content-Security-Policy, answers everything else
 with `must-revalidate` and an ETag, gzips text when the client accepts it, and
@@ -71,7 +72,7 @@ latest GitHub release.
 `.github/workflows/site.yml` runs `deploy/deploy-site.sh` on each push to `main`
 that touches `site/`, the brand assets, the two site packages or the site deploy
 files, using the `FLY_SITE_API_TOKEN` deploy token scoped to the site app, then
-checks that `ramshoot.hirsel.ai` serves the new `index.html` and `/install.sh`.
+checks the deployed `index.html`, `site.js` and `install.sh` by content hash.
 Use `[skip site]` in the pushed commit message to update the toolchain without
 deploying. Manual dispatch still deploys the site.
 
