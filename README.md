@@ -18,7 +18,9 @@ Chip a firing slit and close it after the shot. Stack two blocks for cover, buil
 
 The ring at the tip of your pick closes as you strike. A bar across it marks a protected surface. You can dig through earth, snow, brick, timber, pavement and most painted cover. Bare structural steel, glass and lamps stay intact. Bots can cut a passage through a thin wall and follow you through a breach.
 
-On the other maps, look for the outer canal crossings on Swiss Works, the stairways from the Alpine bridges into the gorge, the rim road and hairpin in Dry Quarry, and the stepped loading bays in Night Yard. The deployment map and the map in play both point north.
+Choose any of the five maps in **Practice → Setup** or **Create server**. Both `ramshoot --solo` and `ramshoot-server` accept `--map` with `swiss-works`, `knock-pass`, `dry-quarry`, `alpine-viaduct` or `night-yard`. Last Call is available on Swiss Works and Knock Pass. Breakthrough is available on Dry Quarry, Alpine Viaduct and Night Yard. Every map except Knock Pass supports Conquest.
+
+Look for the outer canal crossings on Swiss Works, the stairways from the Alpine bridges into the gorge, the rim road and hairpin in Dry Quarry, and the stepped loading bays in Night Yard. The deployment map and the map in play both point north.
 
 For multiplayer, choose **Create Server → Last Call → Knock Pass** or add `--map knock-pass` to the Last Call server command below. Use matching clients and servers from the same release.
 
@@ -141,7 +143,7 @@ The benchmark enables `--profile-frames` and adds per-phase wall times and count
 
 ### Profile client frames
 
-Run a release build from the repository root. Replace `--solo --bots 11` with your usual launch options to profile desktop play. Omit `--frames` to collect until you quit.
+Run a release build from the repository root. Replace `--solo --bots 11` with your usual launch options to profile desktop play. Omit `--frames` to collect until you quit. A headless match records until the frame limit or the start of voting, whichever comes first. The client prints the actual number of frames it submitted.
 
 ```sh
 hirsel launcher run target/ramshoot-client -- --solo --bots 11 --frames 3600 --profile-frames
