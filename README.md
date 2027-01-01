@@ -16,6 +16,10 @@ Every class carries a pickaxe. Scroll through your weapons or press **Q** to cyc
 
 Chip a firing slit and close it after the shot. Stack two blocks for cover, build steps up a cliff or extend a ledge over a gap. Anyone can break and reuse what you place. If someone knocks out the supports, the rest can come down too. Spawns, objectives and occupied space stay clear.
 
+The ring at the tip of your pick closes as you strike. A bar across it marks a protected surface. You can dig through earth, snow, brick, timber, pavement and most painted cover. Bare structural steel, glass and lamps stay intact. Bots can cut a passage through a thin wall and follow you through a breach.
+
+On the other maps, look for the outer canal crossings on Swiss Works, the stairways from the Alpine bridges into the gorge, the rim road and hairpin in Dry Quarry, and the stepped loading bays in Night Yard. The deployment map and the map in play both point north.
+
 For multiplayer, choose **Create Server → Last Call → Knock Pass** or add `--map knock-pass` to the Last Call server command below. Use matching clients and servers from the same release.
 
 ## Your first crossing

@@ -92,8 +92,9 @@ local archives and stand-in launchers.
 ## Native desktop launcher
 
 The desktop entry point is a standalone Hirsel program in `deploy/launcher`.
-It uses the pinned `hirsel.ai/app_launcher@1` package at revision
-`3f967c2c1a14d16853faf37c0387cb1e6f4f45ff`. On Linux,
+It uses the workspace copy of `local/app_launcher@1` in
+`deploy/launcher/app_launcher`. This copy matches the published Hirsel
+bootstrap and validates the paths in the signed macOS bundle. On Linux,
 `ramshoot-client` starts the game through `libexec/hirsel`. On Apple Silicon,
 `Ramshoot.app/Contents/MacOS/Ramshoot` starts the signed standalone game
 directly in `Contents/Resources`. The game resolves hostnames using its own
@@ -144,8 +145,9 @@ The release job packs ustar archives so launchers from v0.10 can read long
 filenames. It passes the finished archive through the native updater's
 `validate_bundle` in an empty staging directory, checks the extracted files
 against the manifest and starts the extracted launcher. The separate system
-tar check covers first installs. The upstream `app_launcher` package tests
-interruption, rollback and restart confirmation.
+tar check covers first installs. The launcher test sources in
+`deploy/launcher/app_launcher/tests` cover interruption, rollback and restart
+confirmation.
 
 ### Test a packaged Linux client
 

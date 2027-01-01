@@ -89,15 +89,8 @@ fn bot_pass_plan(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3
 }
 
 fn bot_pass_pick(srv: MatchServer, pid: u64, bot: MatchBot) -> bool noalloc {
-    if srv.spec.map_id != game_rules.MAP_KNOCK_PASS
-        || !bot.has_goal
-        || bot.objective_tick == 0u32
-        || bot_pass_route(bot.rank, srv.rules.combatants.life_sequence[pid]) != PASS_MINE
-        || bot.target != BOT_NO_TARGET
-        || bot.alerted
-        || bot.gadget != BOT_GADGET_NONE
-        || srv.server_tick < bot.unstick_until
-        || !gameplay.on_foot_ground(srv.peer_chars[pid]) {
+    if bot.objective_tick == 0u32
+        || bot_pass_route(bot.rank, srv.rules.combatants.life_sequence[pid]) != PASS_MINE {
         return false
     }
     let north = srv.rules.combatants.team[pid] == game_rules.TEAM_A_U8
@@ -118,29 +111,154 @@ fn bot_pass_pick(srv: MatchServer, pid: u64, bot: MatchBot) -> bool noalloc {
             == Some(true)
 }
 
-// Clear a mineable route wall on every map. Knock Pass keeps its authored seam assignment above,
-// while ordinary routes use the same direct surface query as a player pickaxe. The bot only gets
-// this intent when it is already facing a real carve target, so combat, repairs, and recovery
-// movement keep their existing priority.
-fn bot_route_pick(srv: MatchServer, pid: u64, bot: MatchBot) -> bool noalloc {
-    if !bot.has_goal
-        || bot.hold
-        || bot.off_route
-        || bot.target != BOT_NO_TARGET
-        || bot.alerted
-        || bot.gadget != BOT_GADGET_NONE
-        || srv.server_tick < bot.unstick_until
-        || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE
-        || !gameplay.on_foot_ground(srv.peer_chars[pid]) {
-        return false
+// A normal strike removes one half-metre cube. Leave enough time for a tool switch,
+// twelve swings and the turns between columns, then let stuck recovery take over.
+const BOT_DIG_LIMIT_S: f32 = 6.5f32
+
+fn bot_wall_column(along_x: bool, face: i32, side: i32) -> (i32, i32) noalloc {
+    if along_x {
+        (face, side)
+    } else {
+        (side, face)
     }
-    let direction = bot_view_dir(bot.yaw, 0.0f32)
-    gameplay.pick_route_target(
+}
+
+type BotRouteWork = BotChip(math3d.Vec3) | BotThrough(math3d.Vec3)
+
+// A wall built across the route can leave the nav field pointing through it. Only
+// take on a thin wall with footing and a clear landing behind the whole capsule.
+// Work down one column at a time so the next face is visible even at arm's length.
+fn bot_route_pick(
+    srv: MatchServer,
+    pid: u64,
+    bot: MatchBot,
+    pos: math3d.Vec3,
+) -> Option[BotRouteWork] noalloc {
+    let digging = bot.last_cmd.weapon_slot == game_rules.SLOT_PICKAXE
+    let start = if digging {
+        bot.anchor
+    } else {
+        pos
+    }
+    if !digging {
+        let v = srv.peer_chars[pid].velocity
+        if bot.last_cmd.move_y <= 0i8 || float.gt(v.x * v.x + v.z * v.z, 0.25f32) {
+            return None
+        }
+    }
+    let d = physics.math.v3_sub(bot.goal, start)
+    let along_x = float.gt(float.abs(d.x), float.abs(d.z))
+    let (forward, across, dist) = if along_x {
+        (start.x, start.z, d.x)
+    } else {
+        (start.z, start.x, d.z)
+    }
+    if float.lt(float.abs(dist), 1.0f32) {
+        return None
+    }
+    let step = if float.gt(dist, 0.0f32) {
+        1i32
+    } else {
+        -1i32
+    }
+    let sign: f32 = float.from_int(step)
+    let radius = physics.character.CHAR_RADIUS
+    let face = conquest_map.meters_to_voxel_floor(forward + sign * (radius + 0.08f32))
+    let floor = bot_feet_voxel(start)
+    let top = floor + NAV_HEADROOM_VOXELS
+    let world = view srv.map.world
+    if !digging {
+        let (cx, cz) = bot_wall_column(along_x, face, conquest_map.meters_to_voxel_floor(across))
+        if !voxel.world_is_solid(world, cx, top - 1i32, cz)
+            || bot_vault_ready(srv, pid, bot.last_cmd, false) {
+            return None
+        }
+    }
+    let left = conquest_map.meters_to_voxel_floor(across - radius)
+    let right = conquest_map.meters_to_voxel_floor(across + radius)
+    let (x0, z0) = bot_wall_column(along_x, face, left)
+    let (x1, z1) = bot_wall_column(along_x, face, right)
+    let lo = conquest_map.voxel_to_meters(x0, floor, z0)
+    let hi = conquest_map.voxel_to_meters(x1 + 1i32, top, z1 + 1i32)
+    if floor < 1i32 || gameplay.hq_spawn_protected(srv.map.layout, lo, hi) {
+        return None
+    }
+    let mut aim: Option[math3d.Vec3] = None
+    for side in left ..= right {
+        let (x, z) = bot_wall_column(along_x, face, side)
+        let (ex, ez) = bot_wall_column(along_x, face + step, side)
+        if !voxel.world_is_solid(world, x, floor - 1i32, z)
+            || !voxel.world_is_solid(world, ex, floor - 1i32, ez)
+            || !nav_col_clear(world, ex, ez, floor, NAV_HEADROOM_VOXELS) {
+            return None
+        }
+        let mut y = top
+        while y > floor {
+            y -= 1i32
+            let mat = voxel.world_material(world, x, y, z)
+            if mat == voxel.MAT_AIR {
+                continue
+            }
+            if !gameplay.pick_material(mat) {
+                return None
+            }
+            if option.is_none(aim) {
+                // Aim just inside the entry face. Aiming at the centre of a low
+                // cube from this close puts the actual contact a row too high.
+                let corner = conquest_map.voxel_to_meters(x, y, z)
+                let half = conquest_map.VOXEL_SIZE_M * 0.5f32
+                let inset = half - sign * (half - 0.005f32)
+                let dx = if along_x {
+                    inset
+                } else {
+                    half
+                }
+                let dz = if along_x {
+                    half
+                } else {
+                    inset
+                }
+                aim = Some(math3d.vec3.new(corner.x + dx, corner.y + half, corner.z + dz))
+            }
+        }
+    }
+    if let Some(point) = aim {
+        return Some(BotChip(point))
+    }
+    // A height refresh can still describe a solid wall for several ticks after
+    // the final strike. Finish the crossing before following that field again.
+    let axis = if along_x {
+        math3d.vec3.new(sign, 0.0f32, 0.0f32)
+    } else {
+        math3d.vec3.new(0.0f32, 0.0f32, sign)
+    }
+    let centre = physics.math.v3_scale(0.5f32, physics.math.v3_add(lo, hi))
+    let past = physics.math.v3_dot(physics.math.v3_sub(pos, centre), axis)
+    if digging && float.lt(past, radius + 0.5f32 * conquest_map.VOXEL_SIZE_M) {
+        Some(BotThrough(axis))
+    } else {
+        None
+    }
+}
+
+// The equipped tool follows the same quantised, rate-limited sight as a gun.
+// Delay the swing until the actual command ray reaches the intended cube.
+fn bot_pick_aligned(
+    srv: MatchServer,
+    pid: u64,
+    cmd: game_net.InputCmd,
+    aim: math3d.Vec3,
+) -> bool noalloc {
+    let (x, y, z) = gameplay.yaw_pitch_to_look(cmd.yaw_q16, cmd.pitch_q16)
+    let hit = bot_probe(
         srv.map.world,
-        srv.map.layout,
-        bot_position(srv, pid),
         world_eye(srv, pid),
-        direction,
-        srv.peer_chars[pid],
+        math3d.vec3.new(x, y, z),
+        gameplay.PICK_REACH_M,
     )
+    hit.hit
+        && float.gt(hit.fraction, 0.0f32)
+        && hit.vx == conquest_map.meters_to_voxel_floor(aim.x)
+        && hit.vy == conquest_map.meters_to_voxel_floor(aim.y)
+        && hit.vz == conquest_map.meters_to_voxel_floor(aim.z)
 }

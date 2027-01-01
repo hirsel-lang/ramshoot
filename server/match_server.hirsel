@@ -1234,6 +1234,18 @@ fn supported_spawn(world: voxel.World, p: math3d.Vec3) -> Option[math3d.Vec3] {
     None
 }
 
+fn spawn_unoccupied(srv: MatchServer, slot: u64, lane: math3d.Aabb) -> bool noalloc {
+    for other in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
+        if other != slot
+            && player_present(srv, other)
+            && srv.rules.combatants.life_state[other] != game_rules.LIFE_DEAD
+            && physics.math.aabb_overlaps(lane, soldier_corridor(srv, other)) {
+            return false
+        }
+    }
+    true
+}
+
 fn bell_lane_clear(srv: MatchServer, slot: u64, p: math3d.Vec3, forward: f32) -> bool noalloc {
     let exit = math3d.vec3.new(p.x, p.y, p.z + forward)
     if !spawn_supported(srv.map.world, p) || !spawn_supported(srv.map.world, exit) {
@@ -1243,13 +1255,8 @@ fn bell_lane_clear(srv: MatchServer, slot: u64, p: math3d.Vec3, forward: f32) ->
         min: math3d.vec3.new(p.x - 0.5f32, p.y, p.z - 1.5f32),
         max: math3d.vec3.new(p.x + 0.5f32, p.y + physics.character.CHAR_STAND_HEIGHT, p.z + 1.5f32),
     )
-    for other in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
-        if other != slot
-            && player_present(srv, other)
-            && srv.rules.combatants.life_state[other] != game_rules.LIFE_DEAD
-            && physics.math.aabb_overlaps(lane, soldier_corridor(srv, other)) {
-            return false
-        }
+    if !spawn_unoccupied(srv, slot, lane) {
+        return false
     }
     let bodies = view srv.battlefield.world.bodies
     physics.voxel_collide.with_static_world(
@@ -1303,7 +1310,38 @@ fn bell_hq_spawn(srv: MatchServer, team: u8, slot: u64) -> Option[math3d.Vec3] n
     None
 }
 
-fn hq_spawn(srv: MatchServer, team: u8, first: u64) -> Option[math3d.Vec3] {
+// Keep a standing lane free of other players, including a teammate just
+// starting to move. The final capsule check also excludes parked vehicles.
+fn spawn_lane_free(srv: MatchServer, slot: u64, p: math3d.Vec3) -> bool noalloc {
+    let r = physics.character.CHAR_RADIUS
+    let body = math3d.Aabb(
+        min: math3d.vec3.new(p.x - r, p.y, p.z - r),
+        max: math3d.vec3.new(p.x + r, p.y + physics.character.CHAR_STAND_HEIGHT, p.z + r),
+    )
+    if !spawn_unoccupied(srv, slot, body) {
+        return false
+    }
+    let bodies = view srv.battlefield.world.bodies
+    physics.voxel_collide.with_static_world(
+        srv.map.world,
+        conquest_map.VOXEL_SIZE_M,
+        fn(world: physics.shape.StaticWorld) -> bool noalloc {
+            gameplay.capsule_fits(Stand, 0.00001f32, p, r, world, bodies)
+        },
+    )
+}
+
+fn hq_spawn(srv: MatchServer, team: u8, slot: u64) -> Option[math3d.Vec3] {
+    if srv.spec.mode == game_rules.MODE_LAST_CALL {
+        return bell_hq_spawn(srv, team, slot)
+    }
+    let mut pads = if team == game_rules.TEAM_A_U8 {
+        srv.map.layout.team_a_spawns
+    } else {
+        srv.map.layout.team_b_spawns
+    }
+    let mut count = conquest_map.HQ_SPAWNS_PER_TEAM
+    let mut sector = false
     if let Some(state) = srv.rules.conquest.breakthrough {
         let Some(sectors) = srv.map.layout.meta.sectors else {
             return None
@@ -1312,34 +1350,69 @@ fn hq_spawn(srv: MatchServer, team: u8, first: u64) -> Option[math3d.Vec3] {
             return None
         }
         let front = sectors[int.widen(state.sector)]
-        for offset in 0u64 .. 2u64 {
-            let i = (first + offset) % 2u64
-            let pad = if team == game_rules.TEAM_A_U8 {
+        count = 2u64
+        sector = true
+        for i in 0u64 .. count {
+            pads[i] = if team == game_rules.TEAM_A_U8 {
                 front.team_a[i]
             } else {
                 front.team_b[i]
             }
-            if let Some(p) = supported_spawn(srv.map.world, pad.pos) {
-                return Some(p)
+        }
+    }
+    // A surviving pad always wins over a crater. If the centre lanes are
+    // occupied, fill out each row before opening the next one. Staying at the
+    // same supported height keeps the formation off adjacent roofs and drops.
+    let across_x = !conquest_map.attacks_along_x(srv.spec.map_id)
+    let sign = if team == game_rules.TEAM_A_U8 {
+        1.0f32
+    } else {
+        -1.0f32
+    }
+    let mut base: Inline[Option[math3d.Vec3], 4] = [None; 4]
+    for depth in 0i32 ..= conquest_map.GROUND_TOP_Y - 1i32 {
+        for offset in 0u64 .. count {
+            let i = (slot + offset) % count
+            if option.is_some(base[i]) {
+                continue
+            }
+            let mut p = pads[i].pos
+            p.y -= float.from_int(depth) * conquest_map.VOXEL_SIZE_M
+            if spawn_supported(srv.map.world, p) {
+                if spawn_lane_free(srv, slot, p) {
+                    return Some(p)
+                }
+                base[i] = Some(p)
             }
         }
-        return None
     }
-    if srv.spec.mode == game_rules.MODE_LAST_CALL {
-        return bell_hq_spawn(srv, team, first)
-    }
-    // Prefer a surviving apron at any of the team's pads; only then drop into the crater floors.
-    for depth in 0i32 ..= conquest_map.GROUND_TOP_Y - 1i32 {
-        for offset in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
-            let i = (first + offset) % conquest_map.HQ_SPAWNS_PER_TEAM
-            let mut p = if team == game_rules.TEAM_A_U8 {
-                srv.map.layout.team_a_spawns[i].pos
-            } else {
-                srv.map.layout.team_b_spawns[i].pos
+    for row in 0i32 .. 8i32 {
+        // The sector pad is itself the rear limit. Only expand toward the fight.
+        let depth = if sector {
+            row
+        } else if row % 2i32 == 1i32 {
+            -(row + 1i32) / 2i32
+        } else {
+            row / 2i32
+        }
+        let advance = sign * float.from_int(depth)
+        for side in [0i32, 1i32, -1i32, 2i32, -2i32, 3i32, -3i32, 4i32, -4i32] {
+            if row == 0i32 && side == 0i32 {
+                continue
             }
-            p.y = p.y - float.from_int(depth) * conquest_map.VOXEL_SIZE_M
-            if spawn_supported(srv.map.world, p) {
-                return Some(p)
+            let lateral = sign * float.from_int(side)
+            for offset in 0u64 .. count {
+                let Some(at) = base[(slot + offset) % count] else {
+                    continue
+                }
+                let p = if across_x {
+                    math3d.vec3.new(at.x + lateral, at.y, at.z + advance)
+                } else {
+                    math3d.vec3.new(at.x + advance, at.y, at.z + lateral)
+                }
+                if spawn_supported(srv.map.world, p) && spawn_lane_free(srv, slot, p) {
+                    return Some(p)
+                }
             }
         }
     }
@@ -1369,10 +1442,8 @@ fn stand_at_hq(mut srv: MatchServer, slot: u64, team_u8: u8) {
     let supported = hq_spawn(srv, team_u8, slot)
     let pos = if let Some(p) = supported {
         p
-    } else if srv.spec.mode == game_rules.MODE_LAST_CALL && team_u8 == game_rules.TEAM_B_U8 {
-        srv.map.layout.team_b_spawns[0].pos
     } else {
-        srv.map.layout.team_a_spawns[0].pos
+        conquest_map.team_spawn(srv.map.layout, team_u8, 0u64).pos
     }
     srv.rules.combatants.px[slot] = pos.x
     srv.rules.combatants.py[slot] = pos.y
@@ -1383,11 +1454,9 @@ fn stand_at_hq(mut srv: MatchServer, slot: u64, team_u8: u8) {
     } else {
         game_rules.LIFE_DEAD
     }
-    let init_yaw: u16 = if team_u8 == game_rules.TEAM_A_U8 {
-        16384u16
-    } else {
-        49152u16
-    }
+    let init_yaw = gameplay.rad_to_u16_angle(
+        conquest_map.team_spawn(srv.map.layout, team_u8, 0u64).yaw_rad,
+    )
     srv.peer_chars[slot] = gameplay.default_player_capsule(pos, gameplay.capsule_yaw(init_yaw))
     srv.peer_motion[slot] = gameplay.TRAVERSAL_ZERO
     srv.peer_last_px[slot] = pos.x
@@ -2308,7 +2377,7 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: gameplay.LoadoutRequest) 
             return gameplay.LOADOUT_SPAWN_DENIED
         }
         let front = sectors[int.widen(state.sector)]
-        if float.lt(pos.x, front.team_a[0].pos.x) || float.gt(pos.x, front.team_b[0].pos.x) {
+        if !conquest_map.in_sector(srv.spec.map_id, front, pos) {
             return gameplay.LOADOUT_SPAWN_DENIED
         }
     }
@@ -2335,6 +2404,11 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: gameplay.LoadoutRequest) 
     srv.rules.weapons.primary_optic[slot] = req.optic_id
     srv.rules.weapons.primary_mag[slot] = primary.mag_size
     srv.rules.weapons.primary_reserve[slot] = primary.reserve_max
+    if req.spawn_kind == gameplay.SPAWN_HQ {
+        let spawn = conquest_map.team_spawn(srv.map.layout, srv.rules.combatants.team[slot], 0u64)
+        srv.peer_yaw[slot] = gameplay.rad_to_u16_angle(spawn.yaw_rad)
+        srv.peer_pitch[slot] = 0i16
+    }
     srv.peer_chars[
         slot
     ] = gameplay.default_player_capsule(pos, gameplay.capsule_yaw(srv.peer_yaw[slot]))
