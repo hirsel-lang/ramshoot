@@ -1,15 +1,17 @@
-# Post-processing and voxel visibility
+# HUD, post-processing and voxel visibility
 
-The post pair and voxel culler compile from Hirsel functions. The CPU visibility laws use the same [face and plane predicates](visibility.hirsel) as the culler. The culler writes one eight-word record per visible block. Each record drives 64 instances regardless of workgroup width. Clear all five indirect words and issue the transfer barrier before dispatch. The first nonempty reservation writes the index count.
+The ui_im HUD, post pair and voxel culler compile from Hirsel functions. The CPU visibility laws use the same [face and plane predicates](visibility.hirsel) as the culler. The culler writes one eight-word record per visible block. Each record drives 64 instances regardless of workgroup width. Clear all five indirect words and issue the transfer barrier before dispatch. The first nonempty reservation writes the index count.
 
-Build the optional `compiler/hirsel-gpu` program from the Hirsel checkout. From this game’s root, regenerate both the shader modules and host argument records with that executable on PATH.
+Build the optional `tools/hirsel-gpu` program from the Hirsel checkout. From this game’s root, regenerate both the shader modules and host argument records with that executable on PATH.
 
 ```sh
 set -eu
 scene=tools/scene_assets
 device=$scene/device
 out=$(mktemp -d)
+hirsel-gpu assets graphics vs_ui fs_ui_srgb "$device/hud.hirsel" > "$out/hud_gpu.hirsel"
 hirsel-gpu assets graphics vs_post fs_post "$device/post.hirsel" > "$out/post_gpu.hirsel"
+hirsel-gpu bindings graphics vs_ui fs_ui_srgb "$device/hud.hirsel" > "$out/hud_arguments.hirsel"
 hirsel-gpu bindings graphics vs_post fs_post "$device/post.hirsel" > "$out/post_arguments.hirsel"
 hirsel-gpu assets compute cs_voxel_cull 64 1 1 "$device/visibility.hirsel" "$device/cull.hirsel" > "$out/cull_gpu.hirsel"
 hirsel-gpu bindings compute cs_voxel_cull 64 1 1 "$device/visibility.hirsel" "$device/cull.hirsel" > "$out/cull_arguments.hirsel"
