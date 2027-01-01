@@ -79,7 +79,15 @@ fn open_law_match_hz(
     let (
         take config,
         take grant,
-    ) = loopback_grant(entropy, clk, rnd, hz, game_rules.default_match_spec(MAP_SEED), "Tester")?
+    ) = loopback_grant(
+        entropy,
+        clk,
+        rnd,
+        hz,
+        game_rules.default_match_spec(MAP_SEED),
+        options.bots,
+        "Tester",
+    )?
     let Ok(take srv) = server.new_match_server(network, clk, tasks, config) else {
         return Error("could not initialize the loopback match server")
     }
@@ -3772,6 +3780,51 @@ fn law_practice_server_deadlines_survive_a_stalled_presenter(
 }
 
 @test
+fn law_crowded_practice_admits_and_reopens_a_live_match(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    for bots in [253u16, 128u16] {
+        let mut options = law_options()
+        options.bots = bots
+        let (
+            take game,
+            _,
+        ) = open_live_match(
+            network,
+            clk,
+            rnd,
+            tasks,
+            options,
+            SOLO_HZ,
+            game_rules.default_match_spec(MAP_SEED),
+            "Tester",
+        )?
+        let deadline = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
+        let start = game.shown.view.clock_est.newest_tick
+        // Opening a live match has already requested the next picture.
+        let Ok(take first) = channel.receive_until(game.session.pictures, At(clk, deadline)) else {
+            return Error("crowded practice stopped after admission")
+        }
+        let mut picture = take first
+        while picture.ack_tick < start + 24u32 || picture.vm.roster_count < 32u16 {
+            if host.mono_ns(clk) >= deadline {
+                return Error("crowded practice did not acknowledge input or publish the roster")
+            }
+            picture = next_pacing_picture(game.session, clk, deadline)?
+        }
+        require(
+            picture.input_tick <= picture.ack_tick + 8u32 && picture.iv.count > 0u8,
+            "the player must see the crowd and keep receiving timely input acknowledgements",
+        )?
+        close_live_match(take game)
+    }
+    Ok(())
+}
+
+@test
 fn law_reset_deadline_after_snap_drops_owed_ticks_only() -> Result[(), String] {
     for hz in [60u32, 120u32] {
         let mut owed = tick_deadline(1000000000u64, hz)
@@ -5230,6 +5283,98 @@ fn law_desktop_session_pacing_tracks_clock_skew(
     desktop_pacing_case(network, clk, rnd, tasks, out, 60u32, true, -41667i64, false)?
     let _ = stdout.write(out, "120 Hz server deadline 0.25% slower than the client nominal clock\n")
     desktop_pacing_case(network, clk, rnd, tasks, out, 120u32, true, 20833i64, false)
+}
+
+// Run a real loopback match at half speed, long enough for an unchecked
+// wall-clock client to exceed the server's entire input window. A click
+// released between ticks must still reach a live weapon exactly once.
+@test
+fn law_slow_practice_keeps_the_input_window_and_delivers_a_click(
+    network: Net,
+    clk: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        let spec = game_rules.default_match_spec(MAP_SEED)
+        let mut entropy: Bytes = list.with_capacity(24u64)
+        host.random(rnd, mut entropy)
+        let (take cfg, take grant) = loopback_grant(entropy, clk, rnd, hz, spec, 0u16, "Tester")?
+        let (take ready, take endpoint): (Sender[Addr], Receiver[Addr]) = channel.new(1u64)
+        let (
+            take telemetry,
+            take ticks,
+        ): (Sender[PracticeTickAudit], Receiver[PracticeTickAudit]) = channel.new(256u64)
+        let worker = task.spawn(
+            tasks,
+            bytes 268435456u64,
+            AuditedPracticeJob(
+                network: network,
+                clock: clk,
+                tasks: tasks,
+                config: take cfg,
+                skew_ns: int.narrow(tick_deadline(0u64, hz).whole_ns),
+                ready: take ready,
+                ticks: take telemetry,
+            ),
+            audited_practice,
+        )
+        let Ok(addr) = channel.receive(endpoint) else {
+            return Error("slow practice did not publish its address")
+        }
+        let session = start_desktop_session(
+            network,
+            clk,
+            tasks,
+            SessionConnect(
+                endpoint: addr,
+                grant: take grant,
+                nonce: list.word_be(entropy, 16u64),
+                team: game_rules.TEAM_A_U8,
+                entry: PracticeSpawn(practice_deploy(spec, client_hud.initial_deploy_choice())),
+            ),
+        )
+        let deadline = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
+        let Ok(_) = channel.receive_until(session.pictures, At(clk, deadline)) else {
+            return Error("could not join slow practice")
+        }
+        let mut audit = next_audit(ticks, clk, deadline)?
+        let start = audit.tick
+        while audit.tick < start + 80u32 {
+            audit = next_audit(ticks, clk, deadline)?
+        }
+        let mut input = new_desktop_input()
+        input.pointer_epoch = 1u64
+        for value in [1u32, 0u32] {
+            desktop_pointer_sample(
+                mut input,
+                gfx.BACKEND_VULKAN,
+                law_pointer_button(272u32, value, 1u64, host.mono_ns(clk)),
+                true,
+                1u64,
+            )
+        }
+        queue_pacing_input(session, mut input, true)?
+        let mut shots = 0u32
+        while audit.tick < start + 96u32 {
+            audit = next_audit(ticks, clk, deadline)?
+            if audit.fired {
+                shots += 1u32
+            }
+        }
+        let picture = next_pacing_picture(session, clk, deadline)?
+        close_desktop_session(take session)
+        let _ = task.cancel_join(take worker)
+        require(
+            shots == 1u32 && picture.shot_receipts_seen == 1u64,
+            "a click after sustained overload must fire and be acknowledged exactly once",
+        )?
+        require(
+            picture.ack_tick >= start + 90u32 && picture.input_tick <= picture.ack_tick + 8u32,
+            "prediction ran away from acknowledged practice input",
+        )?
+    }
+    Ok(())
 }
 
 // The law drives two virtual clocks, one for the match server and one for the desktop client,
