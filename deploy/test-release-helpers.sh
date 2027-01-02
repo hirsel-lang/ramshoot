@@ -79,6 +79,16 @@ if ! cmp -s "$workflow" "$work/dropped.yml" &&
 else
     fail 'a workflow without fleet_control is refused'
 fi
+for member in scene_shaders tools/scene_assets; do
+    dropped="$work/missing-${member##*/}.yml"
+    awk -v member="$member" '/^ *specs:/ { sub(member " ", "") } { print }' "$workflow" > "$dropped"
+    if ! cmp -s "$workflow" "$dropped" &&
+       ! (cd "$root" && bash deploy/qualify-release.sh --verify-workflow "$dropped") 2>/dev/null; then
+        pass "a render shard missing $member is refused"
+    else
+        fail "a render shard missing $member is refused"
+    fi
+done
 for shard_spec in server_app:1/2 server_app:2/2; do
     slug=${shard_spec//[:\/]/-}
     grep -v "^ *specs: \"$shard_spec\"\$" "$workflow" > "$work/missing-$slug.yml"
@@ -350,9 +360,9 @@ if qualify pacing config "$pacing_workspace" 0 \
     list "${listed/$sample/$soak}" 0 run "${passed/$sample/$soak}" 0 \
     list "$listed" 0 run "$passed" 0 &&
    [[ $(calls pacing) == 'config list run list run list run' ]] &&
-   grep -q '^test --member client_app .* --release --fail-fast -j 1 ' "$work/q-pacing/calls.argv" &&
-   grep -q '^test --member server .* --release --fail-fast -j 1 ' "$work/q-pacing/calls.argv" &&
-   grep -q '^test --member client_core .* --release --fail-fast -j 4 ' "$work/q-pacing/calls.argv"; then
+   grep -q '^test --member client_app .* --fail-fast -j 1 ' "$work/q-pacing/calls.argv" &&
+   grep -q '^test --member server .* --fail-fast -j 1 ' "$work/q-pacing/calls.argv" &&
+   grep -q '^test --member client_core .* --fail-fast -j 4 ' "$work/q-pacing/calls.argv"; then
     pass 'desktop pacing and the UDP soak run alone and the next member retains its parallelism'
 else
     fail 'desktop pacing and the UDP soak run alone and the next member retains its parallelism'
@@ -390,11 +400,11 @@ for bad in "${passed/executed/cached}" "$(jq '.result.summary.cached = 1' <<< "$
     fi
 done
 law_flags=" $(tail -n 1 "$work/q-law-failed/calls.argv") "
-if [[ $law_flags == *' --release '* && $law_flags == *' --frozen '* &&
+if [[ $law_flags != *' --release '* && $law_flags == *' --frozen '* &&
       $law_flags != *' --rerun '* && $law_flags == *' --fail-fast '* ]]; then
-    pass 'laws run released, frozen and fail-fast without forcing reruns'
+    pass 'laws run frozen and fail-fast without forcing reruns or requesting a retired mode'
 else
-    fail 'laws run released, frozen and fail-fast without forcing reruns'; printf '%s\n' "$law_flags" >&2
+    fail 'laws run frozen and fail-fast without forcing reruns or requesting a retired mode'; printf '%s\n' "$law_flags" >&2
 fi
 if ! qualify fail-fast list "$listed" 0 run "$fail_fast" 1 && [[ $(calls fail-fast) == 'list run' ]] &&
    grep -qx 'NOT RUN ramshoot.ai/client_core@0/client_core/law_b: --fail-fast after an earlier failure' \
