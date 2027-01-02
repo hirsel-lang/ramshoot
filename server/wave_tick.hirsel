@@ -297,17 +297,14 @@ pub fn round_viewer_suffix(
     s.career = round_awards_due_for_owner(mut r.awards, int.truncate(slot), occupant, tick, hz)
 }
 
-// The tick's accepted command rows, the utility pool and what each viewer was last sent. One
-// element in MatchServer, so the pool can travel beside `mut srv`.
+// The utility pool and what each viewer was last sent. One element in
+// MatchServer, so the pool can travel beside `mut srv`.
 pub type WaveLive: cross {
-    rows: Inline[game_rules.WaveInput, 254],
     rescue: RescueState,
     pool: UtilityPool,
     events: UtilityEvents,
     objects_sent: Inline[game_rules.UtilitySet, 254],
     objects_tick: Inline[Option[u32], 254],
-    actors: Inline[Option[game_rules.VisibleActor], 254],
-    actor_versions: Inline[u32, 254],
 }
 
 pub type WaveActorRow: key + cross {
@@ -317,14 +314,11 @@ pub type WaveActorRow: key + cross {
 
 pub fn new_wave_live() -> WaveLive noalloc {
     WaveLive(
-        rows: [game_rules.empty_wave_input(); 254],
         rescue: new_rescue_state(),
         pool: new_utility_pool(),
         events: new_utility_events(),
         objects_sent: [server_empty_utility_set(); 254],
         objects_tick: [None; 254],
-        actors: [None; 254],
-        actor_versions: [0u32; 254],
     )
 }
 
@@ -374,19 +368,28 @@ fn wave_ended(srv: MatchServer) -> bool noalloc {
 // only an object the viewer was last sent.
 pub fn step_wave_utilities(mut srv: MatchServer) {
     let mut live = replace(mut srv.wave, list.new())
+    step_wave_pool(mut srv, mut live[0])
+    srv.wave = take live
+}
+
+// Borrow the board once. Reading through its one-element list for every
+// slot can materialize all 254 viewers and their utility sets for each row.
+fn step_wave_pool(mut srv: MatchServer, mut live: WaveLive) {
     for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
         if !player_present(srv, pid) {
             continue
         }
-        let row = live[0].rows[pid]
-        let who = utility_owner(srv, pid)
-        let _ = vehicle_ability(mut srv, mut live[0].pool, who, row)
-        let sent = live[0].objects_sent[pid]
-        utility_disarm(srv, live[0].pool, mut live[0].events, pid, row, sent)
+        let row = srv.accepted_wave[pid]
+        if row.flags & game_rules.WAVE_ABILITY_PRESS != 0u16 {
+            let who = utility_owner(srv, pid)
+            let _ = vehicle_ability(mut srv, mut live.pool, who, row)
+        }
+        if row.flags & game_rules.WAVE_DISARM != 0u16 {
+            utility_disarm(srv, live.pool, mut live.events, pid, row, live.objects_sent[pid])
+        }
     }
-    let mut events = replace(mut live[0].events, new_utility_events())
-    let _ = step_utilities(srv, mut live[0].pool, mut events)
-    srv.wave = take live
+    let mut events = replace(mut live.events, new_utility_events())
+    let _ = step_utilities(srv, mut live.pool, mut events)
 }
 
 fn wave_actor_flags(srv: MatchServer, live: WaveLive, pid: u64) -> u8 noalloc {
@@ -398,7 +401,8 @@ fn wave_actor_flags(srv: MatchServer, live: WaveLive, pid: u64) -> u8 noalloc {
     if live.rescue.carrier[pid] {
         flags |= game_rules.ACTOR_CARRIER
     }
-    if life == game_rules.LIFE_ALIVE && live.rows[pid].flags & game_rules.WAVE_FLASHLIGHT != 0u16 {
+    if life == game_rules.LIFE_ALIVE
+        && srv.accepted_wave[pid].flags & game_rules.WAVE_FLASHLIGHT != 0u16 {
         flags |= game_rules.ACTOR_FLASHLIGHT
     }
     let who = utility_owner(srv, pid)
@@ -416,11 +420,17 @@ fn wave_actor_flags(srv: MatchServer, live: WaveLive, pid: u64) -> u8 noalloc {
 // encoder resends it first.
 pub fn refresh_wave_actors(mut srv: MatchServer) {
     let mut live = replace(mut srv.wave, list.new())
+    refresh_public_rows(mut srv, mut live[0])
+    srv.wave = take live
+}
+
+fn refresh_public_rows(mut srv: MatchServer, mut live: WaveLive) {
+    let round = view srv.round[0]
     if srv.spec.mode == game_rules.MODE_LAST_CALL {
-        finish_rescues(srv, mut live[0].rescue)
+        finish_rescues(srv, mut live.rescue)
     }
     for pid in 0u64 .. gameplay.SERVER_MAX_PLAYERS {
-        let occupant = srv.round[0].occupant[pid]
+        let occupant = round.occupant[pid]
         let row = if player_present(srv, pid)
             && occupant != 0u32
             && srv.rules.combatants.life_state[pid] != game_rules.LIFE_DEAD {
@@ -430,8 +440,8 @@ pub fn refresh_wave_actors(mut srv: MatchServer) {
                 primary: srv.rules.weapons.primary_id[pid],
                 optic: srv.rules.weapons.primary_optic[pid],
                 parts: game_rules.Parts(muzzle: 0u8, grip: 0u8, extended: false),
-                flags: wave_actor_flags(srv, live[0], pid),
-                partner: live[0].rescue.partner[pid],
+                flags: wave_actor_flags(srv, live, pid),
+                partner: live.rescue.partner[pid],
                 rope: game_rules.WAVE_NONE,
             ))
         } else {
@@ -451,14 +461,14 @@ pub fn refresh_wave_actors(mut srv: MatchServer) {
         } else {
             None
         }
-        if row != live[0].actors[pid] {
-            live[0].actors[pid] = row
-            live[0].actor_versions[
-                pid
-            ] = order.max(1u32, int.wrapping_add(live[0].actor_versions[pid], 1u32))
+        // The snapshot is retained between ticks. Keep the version and
+        // the public row together, and publish only a changed slot.
+        let old = srv.snapshot.actors[pid]
+        if row != old.row {
+            let version = order.max(1u32, int.wrapping_add(old.version, 1u32))
+            srv.snapshot.actors[pid] = WaveActorRow(row, version)
         }
     }
-    srv.wave = take live
 }
 
 // What the server holds for its own soldier. Kit choice, zeroing and the quick reload edge are
@@ -468,7 +478,8 @@ pub fn wave_owner_record(
     live: WaveLive,
     pid: u64,
 ) -> Option[game_rules.WaveOwner] {
-    let occupant = srv.round[0].occupant[pid]
+    let round = view srv.round[0]
+    let occupant = round.occupant[pid]
     if occupant == 0u32 || wave_ended(srv) {
         return None
     }
@@ -542,7 +553,7 @@ pub fn wave_viewer_objects(
             }
         }
     }
-    let row = live.rows[pid]
+    let row = srv.accepted_wave[pid]
     let focus = if row.object < game_rules.UTILITY_CAPACITY {
         Some(UtilityHandle(slot: row.object, generation: row.object_gen))
     } else {
@@ -561,20 +572,32 @@ pub fn wave_live_suffix(
     tick: u32,
 ) {
     let mut live = replace(mut srv.wave, list.new())
-    if let Some(owner) = wave_owner_record(srv, live[0], pid) {
+    write_wave_suffix(srv, mut live[0], mut s, pid, roster, tick)
+    srv.wave = take live
+}
+
+fn write_wave_suffix(
+    srv: MatchServer,
+    mut live: WaveLive,
+    mut s: gameplay.WaveSuffix,
+    pid: u64,
+    roster: Option[game_rules.RosterPage],
+    tick: u32,
+) {
+    if let Some(owner) = wave_owner_record(srv, live, pid) {
         s.owner = Some(owner)
         if option.is_none(gameplay.wave_suffix_bytes(s)) {
             s.owner = None
         }
     }
     let hz = order.max(1u32, srv.tick_hz)
-    let set = wave_viewer_objects(srv, live[0], pid)
-    let age = match live[0].objects_tick[pid] {
+    let set = wave_viewer_objects(srv, live, pid)
+    let age = match live.objects_tick[pid] {
         Some(at) => int.wrapping_sub(tick, at),
         None => int.U32_MAX,
     }
-    let due = option.is_none(live[0].objects_tick[pid])
-        || set != live[0].objects_sent[pid]
+    let due = option.is_none(live.objects_tick[pid])
+        || set != live.objects_sent[pid]
         || age >= order.max(1u32, hz / 10u32)
     let mut with_objects = s
     with_objects.objects = Some(set)
@@ -593,13 +616,12 @@ pub fn wave_live_suffix(
         }
     }
     if option.is_some(s.objects) {
-        live[0].objects_sent[pid] = set
-        live[0].objects_tick[pid] = Some(tick)
+        live.objects_sent[pid] = set
+        live.objects_tick[pid] = Some(tick)
     }
-    srv.wave = take live
 }
 
-pub fn reset_wave_slot(mut live: WaveLive, pid: u64) noalloc {
-    live.rows[pid] = game_rules.empty_wave_input()
-    live.objects_tick[pid] = None
+pub fn reset_wave_slot(mut srv: MatchServer, pid: u64) noalloc {
+    srv.accepted_wave[pid] = game_rules.empty_wave_input()
+    srv.wave[0].objects_tick[pid] = None
 }

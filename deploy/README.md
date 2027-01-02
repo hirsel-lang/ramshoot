@@ -121,8 +121,9 @@ check in progress or an offer less than 15 minutes old. Only a player action
 can start a download or restart the game.
 
 CI, site builds and both desktop bundles use `bootstrap-87eeccef`. Its Linux
-runtime grows the Wayland event queue as needed. The release workflow copies
-the launcher, license and notices from the same verified seed archive.
+runtime grows the Wayland event queue as needed. The release workflow builds both
+launchers from source with the committed lock. It copies the Hirsel executable,
+license and notices from the verified seed archive.
 
 Build the standalone launchers with that seed and the committed lock.
 Use `hirsel build --plan` to inspect the declared grants.
