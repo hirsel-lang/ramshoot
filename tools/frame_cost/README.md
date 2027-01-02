@@ -22,11 +22,11 @@ builds. Only Clock and Stdout are granted.
 
 ```sh
 bench=$(mktemp -d "$HOME/.cache/hirsel-scratch/frame-cost.XXXXXXXX")
-cp -R game_rules conquest_map game_net gameplay vehicles fleet_control server client_core client_hud client_render "$bench/"
+cp -R game_rules conquest_map game_net gameplay vehicles fleet_control server client_core client_hud scene_shaders client_render "$bench/"
 cp hirsel.lock tools/frame_cost/frame_cost.hirsel "$bench/"
 cp tools/frame_cost/frame_cost.hdata "$bench/hirsel.hdata"
-export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel" HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=8
-(cd "$bench" && "$HIRSEL" lock . && "$HIRSEL" build . --release -o A)
+export HIRSEL="$HOME/.cache/hirsel/live/hirsel" HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=8
+(cd "$bench" && "$HIRSEL" lock . && "$HIRSEL" build . -o A)
 ```
 
 For B, copy only changed sources into the same scratch layout and build
