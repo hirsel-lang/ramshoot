@@ -250,8 +250,10 @@ The packaged Linux client runs these sequences before the Wayland playthroughs.
 
    Thirteen Linux qualify shards run every workspace law fresh in release mode
    (`--frozen` on ephemeral runners, only executed verdicts, the loopback soak required), and the
-   Linux and macOS builds run beside them on the same commit and toolchain. The
-   run takes as long as its slowest shard. The shards and builds
+   Linux and macOS builds run beside them on the same commit and toolchain.
+   The macOS job also runs the particle coverage, initial vault velocity and
+   cover plant timing tests on Apple Silicon before packaging the client.
+   The run takes as long as its slowest shard. The shards and builds
    share one fail-fast matrix, so the first failed job cancels every running and
    queued job and the run fails within minutes. Within a shard each member's
    laws run with `--fail-fast`: after the first failed law no further law of that
