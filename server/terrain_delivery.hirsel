@@ -1,7 +1,103 @@
+// A release can span many snapshots. Retain the last 256 releases once
+// for the match. At 120 Hz that's over two seconds even if something
+// breaks every tick. Older history still rebuilds terrain for a late join.
+type ReleaseRange {
+    first: u64,
+    after: u64,
+    tick: u32,
+}
+
+type ReleaseHistory {
+    ranges: List[ReleaseRange],
+    written: u64,
+    gathering: Option[(u64, u32)],
+}
+
+fn new_release_history() -> ReleaseHistory {
+    ReleaseHistory(ranges: list.with_capacity(256u64), written: 0u64, gathering: None)
+}
+
+fn schedule_release(
+    mut history: ReleaseHistory,
+    tick: u32,
+    hz: u32,
+    first: u64,
+    count: u64,
+    converged: bool,
+) -> u32 noalloc {
+    let after = first + count
+    let (begin, _) = option.unwrap_or(history.gathering, (first, tick))
+    let start = int.wrapping_add(tick, gameplay.collapse_launch_delay(hz, after - begin))
+    if after > begin {
+        if converged {
+            let item = ReleaseRange(first: begin, after, tick: start)
+            if history.written < 256u64 {
+                assert(list.push_within(mut history.ranges, item))
+            } else {
+                history.ranges[history.written % 256u64] = item
+            }
+            history.written += 1u64
+            history.gathering = None
+        } else if option.is_none(history.gathering) {
+            history.gathering = Some((first, tick))
+        }
+    }
+    start
+}
+
+// Wait for the launch tick of a split solve before sending its first
+// structural edit. Earlier direct cuts can leave immediately. Never hold
+// terrain indefinitely behind an interrupted or exhausted solve.
+fn ready_terrain(srv: MatchServer) -> u64 noalloc {
+    if let Some((first, since)) = srv.releases.gathering {
+        let age: u64 = int.widen(int.wrapping_sub(srv.server_tick, since))
+        if age * srv.tick_dt_ns < gameplay.MAX_COLLAPSE_WAIT_NS
+            && conquest_map.collapse_active(srv.destruction) {
+            return first
+        }
+    }
+    list.len(srv.carve_journal)
+}
+
+fn terrain_launch(history: ReleaseHistory, index: u64) -> Option[gameplay.TerrainLaunch] noalloc {
+    let mut lo = history.written - list.len(history.ranges)
+    let mut hi = history.written
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let span = history.ranges[mid % 256u64]
+        if index < span.first {
+            hi = mid
+        } else if index >= span.after {
+            lo = mid + 1u64
+        } else {
+            return Some(gameplay.TerrainLaunch(
+                tick: span.tick,
+                remaining: int.narrow(order.min(255u64, span.after - index - 1u64)),
+            ))
+        }
+    }
+    None
+}
+
 // Packet budget stays at one 96-byte batch per snapshot. Keep the end of
 // each submitted batch so a single reply can confirm a contiguous prefix.
 // The same block id always names the same edits, even as the journal grows.
+type GapRepair: key + cross = NoGap | RepairFirst | Repaired
+
+// A gap can also swallow the pick contact that triggered a collapse.
+// Only keep the most recent pair this listener was actually sent. No
+// identity, old life, private wear or historical cut can be recovered.
+type CutPacket {
+    id: u16,
+    tick: u32,
+    life: u32,
+    events: Inline[netcode.types.ControlEvent, 2],
+    count: u64,
+}
+
 type CarveCursor {
+    cuts: Option[CutPacket],
+    repair: GapRepair,
     applied: u64,
     block_id: u16,
     ends: Inline[u32, 16],
@@ -12,6 +108,8 @@ type CarveCursor {
 
 fn new_carve_cursor() -> CarveCursor noalloc {
     CarveCursor(
+        cuts: None,
+        repair: NoGap,
         applied: 0u64,
         block_id: 1u16,
         ends: [0u32; 16],
@@ -30,31 +128,90 @@ fn carve_endpoint(c: CarveCursor, offset: u16) -> u64 noalloc {
     }
 }
 
-fn acknowledge_carves(mut cursor: CarveCursor, revision: u32) noalloc {
-    if int.widen(revision) <= cursor.applied {
+fn acknowledge_carves(mut cursor: CarveCursor, receipt: u32) noalloc {
+    let revision: u64 = int.widen(receipt & ~gameplay.TERRAIN_GAP)
+    if revision > cursor.applied {
+        for n in 0u16 .. cursor.sent {
+            let consumed = n + 1u16
+            if carve_endpoint(cursor, consumed) == revision {
+                cursor.applied = revision
+                cursor.block_id = int.wrapping_add(cursor.block_id, consumed)
+                cursor.sent -= consumed
+                cursor.retry = order.max(cursor.retry, consumed) - consumed
+                cursor.repair = NoGap
+                break
+            }
+        }
+    }
+    // Repair only the current prefix, once, and only if a later block
+    // actually left the host. A delayed input can never rewind the cursor.
+    if receipt & gameplay.TERRAIN_GAP != 0u32
+        && revision == cursor.applied
+        && cursor.sent >= 2u16
+        && cursor.repair == NoGap {
+        cursor.repair = RepairFirst
+    }
+}
+
+fn remember_cuts(mut srv: MatchServer, pid: u64, id: u16) noalloc {
+    let n: u64 = int.widen(srv.peers[pid].ch0_count)
+    if n == 0u64 {
         return
     }
-    for n in 0u16 .. cursor.sent {
-        let consumed = n + 1u16
-        if carve_endpoint(cursor, consumed) == int.widen(revision) {
-            cursor.applied = int.widen(revision)
-            cursor.block_id = int.wrapping_add(cursor.block_id, consumed)
-            cursor.sent -= consumed
-            cursor.retry = order.max(cursor.retry, consumed) - consumed
-            return
+    let mut cuts = CutPacket(
+        id,
+        tick: srv.server_tick,
+        life: srv.rules.combatants.life_sequence[pid],
+        events: [netcode.types.empty_control_event(); 2],
+        count: 0u64,
+    )
+    for k in 0u64 .. n {
+        let ev = srv.peers[pid].ch0_queue[k]
+        if ev.kind == gameplay.CH0_EV_PICK && ev.flags == 1u8 && cuts.count < 2u64 {
+            cuts.events[cuts.count] = ev
+            cuts.count += 1u64
         }
+    }
+    if cuts.count > 0u64 {
+        srv.carve_cursors[pid].cuts = Some(cuts)
+    }
+}
+
+fn repair_cuts(mut srv: MatchServer, pid: u64, id: u16) noalloc {
+    let Some(cuts) = srv.carve_cursors[pid].cuts else {
+        return
+    }
+    if cuts.id != id
+        || cuts.life != srv.rules.combatants.life_sequence[pid]
+        || int.wrapping_sub(srv.server_tick, cuts.tick) > srv.tick_hz / 4u32 {
+        return
+    }
+    // Preserve the usual two pick slots and priority of fresh contacts.
+    let mut heard = 0u64
+    for i in 0u64 .. (int.widen(srv.peers[pid].ch0_count) : u64) {
+        if srv.peers[pid].ch0_queue[i].kind == gameplay.CH0_EV_PICK {
+            heard += 1u64
+        }
+    }
+    for i in 0u64 .. cuts.count {
+        if heard >= 2u64 || !queue_ch0_to_peer(mut srv, pid, cuts.events[i], 2u8) {
+            break
+        }
+        heard += 1u64
     }
 }
 
 fn prepare_carve_block(mut srv: MatchServer, pid: u64) -> Option[ViewerCarve] {
     let c = srv.carve_cursors[pid]
-    let total = list.len(srv.carve_journal)
-    if c.applied == total {
+    let total = ready_terrain(srv)
+    if c.applied >= total {
         return None
     }
     let frontier = carve_endpoint(c, c.sent)
-    let fresh = frontier < total && c.sent < gameplay.TERRAIN_WINDOW
-    let offset = if fresh {
+    let fresh = c.repair != RepairFirst && frontier < total && c.sent < gameplay.TERRAIN_WINDOW
+    let offset = if c.repair == RepairFirst {
+        0u16
+    } else if fresh {
         c.sent
     } else {
         c.retry
@@ -70,15 +227,24 @@ fn prepare_carve_block(mut srv: MatchServer, pid: u64) -> Option[ViewerCarve] {
     } else {
         0u32
     }
+    let id = int.wrapping_add(c.block_id, offset)
+    if fresh && first >= srv.tick_carve_start {
+        remember_cuts(mut srv, pid, id)
+    } else if c.repair == RepairFirst {
+        repair_cuts(mut srv, pid, id)
+    }
     let mut commands: Inline[Inline[u8, 12], 8] = [[0u8; 12]; 8]
     for i in first .. end {
-        commands[i - first] = gameplay.encode_voxel_carve_cmd(srv.carve_journal[i])
+        let cmd = srv.carve_journal[i]
+        if cmd.op == voxel.CMD_BRICK_CLEAR || cmd.op == voxel.CMD_BRICK_MASK_CLEAR {
+            if let Some(launch) = terrain_launch(srv.releases, i) {
+                commands[i - first] = gameplay.encode_falling_edit(cmd, launch)
+                continue
+            }
+        }
+        commands[i - first] = gameplay.encode_voxel_carve_cmd(cmd)
     }
-    Some(ViewerCarve(
-        block_id: int.wrapping_add(c.block_id, offset),
-        count: end - first,
-        commands: commands,
-    ))
+    Some(ViewerCarve(block_id: id, count: end - first, commands: commands))
 }
 
 // Only an accepted datagram can extend the window or advance retransmission.
@@ -100,6 +266,9 @@ fn accept_carve_sends(
             c.ends[id % gameplay.TERRAIN_WINDOW] = c.staged_end
             c.sent += 1u16
             c.staged_end = 0u32
+        } else if c.repair == RepairFirst {
+            c.repair = Repaired
+            c.retry = 1u16 % c.sent
         } else {
             c.retry = (c.retry + 1u16) % c.sent
         }

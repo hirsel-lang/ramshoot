@@ -223,6 +223,13 @@ At both 60 and 120 Hz, four pictures show the intact post, the cut, the
 light in motion and the remaining footing. The test checks the actual
 submitted pixels, the falling draw, the host and both players’ terrain.
 
+Run `ramshoot --headless --null-audio --capture-hero /tmp/shed:roof`
+to watch two players cut a village shed loose. The 60 Hz witness receives
+every snapshot. At 120 Hz the witness loses the first roof packet. Both
+runs check the submitted timber and snow volumes and their height as the
+terrain mesh gives way to the falling roof. The twelve pictures cover the
+standing shed, the handoff, the fall and the cleared street.
+
 Run `ramshoot --headless --null-audio --capture-hero /tmp/rescue:pull`
 to see a rescue through the eyes of the casualty. The five pictures cover
 the knockdown, draw, moving pull, return shot and release. A hit must reach
