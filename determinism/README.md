@@ -8,7 +8,7 @@ Before changing the digests, build this program from the previous pin and the
 candidate with their selected Hirsel toolchains and locked dependencies.
 
 ```sh
-"$HIRSEL" build determinism --locked --package-store .store --release -o target/determinism
+"$HIRSEL" build determinism --locked --package-store .store -o target/determinism
 target/determinism --decoded > target/canonical.txt
 ```
 

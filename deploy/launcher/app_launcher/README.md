@@ -1,6 +1,6 @@
 # Ramshoot desktop launcher
 
-This workspace copy comes from [hirsel-lang/cli at 04e33ca](https://github.com/hirsel-lang/cli/tree/04e33ca09c85a04ec937e58bcf0f099184e0ea87/app_launcher). It uses the RawPath directory operations shipped by Hirsel bootstrap-3da3a31e.
+This workspace copy comes from [hirsel-lang/cli at 04e33ca](https://github.com/hirsel-lang/cli/tree/04e33ca09c85a04ec937e58bcf0f099184e0ea87/app_launcher). It uses RawPath directory operations and targets Hirsel bootstrap-87eeccef.
 
 Use the `launcher` module in a standalone Hirsel program. It runs the packaged
 runtime, supervises the application and replaces an approved release after
@@ -22,7 +22,7 @@ installation, renaming its outer directory or adding a symlink on PATH.
 pub fn main(
     h: HostExec, c: Clock, tasks: Tasks, random: Random,
     parent: Dir, tmp: Dir, vars: Env, a: Args, n: Net, err: Stderr,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let rt = up.launcher.Runtime(temporary: tmp, clock: c, random, net: n, tasks)
     let releases = "https://github.com/example/demo/releases"
     let cfg = if target.os == target.Macos {

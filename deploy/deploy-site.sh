@@ -11,7 +11,7 @@ site=target/site
     -- --out "$site/srv"
 # Hirsel writes owner-only files; the image runs the server as nobody, so open the tree for reading.
 chmod -R a+rX,go-w "$site/srv"
-"$HIRSEL" build site_server --locked --package-store "$PACKAGE_STORE" --release --target x86_64-unknown-linux-gnu \
+"$HIRSEL" build site_server --locked --package-store "$PACKAGE_STORE" --target x86_64-unknown-linux-gnu \
     -o "$site/ramshoot-site"
 install -m644 deploy/site/Dockerfile deploy/site/fly.toml "$site/"
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then

@@ -27,7 +27,7 @@ From the Ramshoot root, set `UI_IM` to the absolute path of the pinned checkout 
 Keep the face order below because both weights share one texture.
 
 ```sh
-(cd "$UI_IM" && hirsel build font_atlas/generate --release -o "$FONT_DIR/generate")
+(cd "$UI_IM" && hirsel build font_atlas/generate -o "$FONT_DIR/generate")
 (cd "$FONT_DIR" && ./generate type_atlas.hirsel medium Inter-Medium.ttf bold Inter-Bold.ttf)
 cp "$FONT_DIR/type_atlas.hirsel" client_hud/type_atlas.hirsel
 hirsel fmt client_hud/type_atlas.hirsel
@@ -39,5 +39,5 @@ kerning pairs. The baker limits kerning to preserve a 0.03 em ink gap. The HUD l
 checks the decoded glyph tiles and the gap on every shared row, allowing for quantization.
 
 ```sh
-hirsel test --member client_hud --all --exact ramshoot.ai/client_hud@0/client_hud/law_kerned_pairs_keep_their_ink_apart --grant Stdout --release -j 4 --test-timeout 300 --frozen
+hirsel test --member client_hud --all --exact ramshoot.ai/client_hud@0/client_hud/law_kerned_pairs_keep_their_ink_apart --grant Stdout -j 4 --test-timeout 300 --frozen
 ```

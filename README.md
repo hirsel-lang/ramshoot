@@ -78,7 +78,7 @@ Run from the repository root so the game finds `assets/`. The launcher supplies 
 ```sh
 mkdir -p target
 hirsel fetch . --locked --package-store .store
-hirsel build client_app --release --frozen --package-store .store -o target/ramshoot-client
+hirsel build client_app --frozen --package-store .store -o target/ramshoot-client
 hirsel launcher run target/ramshoot-client -- --solo
 ```
 
@@ -96,7 +96,7 @@ Both release tarballs include a matching dedicated server. In the extracted dire
 If you're building from source, exit practice and start the matching server in the first terminal.
 
 ```sh
-hirsel build server_app --release --frozen --package-store .store -o target/ramshoot-server
+hirsel build server_app --frozen --package-store .store -o target/ramshoot-server
 ./target/ramshoot-server --mode last-call --tick-hz 60 \
   --bind 127.0.0.1:27015 --http-bind 127.0.0.1:8080 --room-ports 27016-27017
 ```
@@ -166,6 +166,8 @@ hirsel launcher run target/ramshoot-client -- --headless --solo --frames 150 --b
 The client writes one timing report to stdout on exit. Profiling leaves VSync, the frame cap and render settings alone. Compare runs with matching backend, output and scene sizes, scale, MSAA, shadows and presentation settings. A nonzero `target_changes` means settings or dimensions changed during measurement. Software Vulkan is useful for diagnosis only.
 
 CPU times are monotonic wall nanoseconds on the client thread. `cadence` spans consecutive frame ends after the cap wait, including retries. `unpaced` removes cap, headless and retry sleeps. `active` also excludes frame acquisition, explicit GPU idle waits and CPU submission. Acquisition and submission can block on presentation. Audio and session rows cover work on this thread only.
+
+After warmup, `camera_descriptor_bytes` counts changed block records uploaded to acquired frame slots. `camera_order_bytes` includes the chunk origins and near-first references, and `cull_uniform_bytes` tracks the frustum and eye separately. An unchanged scene settles to zero block uploads even when the camera crosses a chunk boundary. `shadow_descriptor_bytes` tracks the independent sun pass.
 
 When `gpu_execution=timestamps`, the GPU rows measure the frame and individual passes on the device. Check `gpu_samples` and `missing` before comparing them. CPU and GPU work can overlap. Adding their durations double-counts that time. The profiler cannot isolate VSync wait or display latency.
 

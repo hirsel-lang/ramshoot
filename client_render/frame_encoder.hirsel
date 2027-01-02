@@ -297,8 +297,12 @@ pub type FrameEncoderState {
     gpu_queries: GpuQueries,
     /// Resolved scene kept across frame slots while only the overlay changes.
     held_scene: Option[u32],
-    // Camera-chunk-relative 48-byte `BlockDesc` array for `cs_voxel_cull`.
-    block_desc_bytes: Bytes,
+    block_order: Bytes,
+    block_key: Option[(i32, i32, i32, u64)],
+    order_generation: u64,
+    sun_generation: u64,
+    sun_face_mask: u32,
+    sun_remeshes: u64,
     block_count: u32,
     // One 256-byte latch and its little-endian byte mirror.
     camera_ubo_f32: Inline[f32, 64],
@@ -348,11 +352,16 @@ pub fn new_frame_encoder(res: RenderResourceIds) -> FrameEncoderState {
         profile_gpu: false,
         gpu_queries: [0u32; 6],
         held_scene: None,
-        block_desc_bytes: list.with_capacity(BLOCK_DESC_CAP_BLOCKS * BLOCK_DESC_BYTES),
+        block_order: list.with_capacity(CAMERA_ORDER_CAP_BYTES),
+        block_key: None,
+        order_generation: 0u64,
+        sun_generation: 0u64,
+        sun_face_mask: 0u32,
+        sun_remeshes: 0u64,
         block_count: 0u32,
         camera_ubo_f32: [0.0f32; 64],
         frame_bytes: list.with_capacity(160u64),
-        sun_blocks: list.with_capacity(BLOCK_DESC_CAP_BLOCKS * BLOCK_DESC_BYTES),
+        sun_blocks: list.with_capacity(BLOCK_DESC_CAP_BLOCKS * SUN_BLOCK_BYTES),
         scene_time: 0.0f32,
         fx_solid_count: 0u32,
         fx_alpha_count: 0u32,
@@ -709,68 +718,38 @@ fn depth_band(mut enc: gfx_core.cmd.Encoder, w: u16, h: u16, lo: f32, hi: f32) {
     ))
 }
 
-fn encode_cull_pass(mut fe: FrameEncoderState) -> bool {
+fn encode_cull_pass(
+    mut fe: FrameEncoderState,
+) -> Result[gfx_core.cmd.CompactDraw, gfx_core.cmd.CmdError] {
     let block_count = fe.block_count
-    if block_count == 0u32 {
-        return true
-    }
     let input_blocks: u64 = int.widen(block_count)
     if input_blocks > BLOCK_DESC_CAP_BLOCKS
-        || list.len(fe.block_desc_bytes) != input_blocks * BLOCK_DESC_BYTES
+        || list.len(fe.block_order) != ORDER_ORIGINS_BYTES + input_blocks * 4u64
         || list.len(fe.cull_ubo_bytes) != CULL_UBO_BYTES {
-        return false
+        return Error(InvalidArg())
     }
     let r = fe.res
-    gfx_core.cmd.fill_zero(mut fe.commands, r.indirect_buf_id, 0u64, DRAW_INDIRECT_ARGS_BYTES)
-    gfx_core.cmd.barrier(
-        mut fe.commands,
-        gfx_core.cmd.BARRIER_TRANSFER_TO_SHADER,
-        0u32,
-        0u32,
-        0u32,
-        0u32,
-    )
-    let Some(
-        groups_x,
-    ) = groups_cs_voxel_cull(
-        block_count,
-        VISIBLE_BLOCK_CAP_BYTES,
-        r.visible_buf_id,
-        r.indirect_buf_id,
-        DRAW_INDIRECT_ARGS_BYTES,
-        true,
-    ) else {
-        return false
-    }
-    gfx_core.cmd.bind_compute(mut fe.commands, r.pso_voxel_cull)
     list.clear(mut fe.push_scratch)
-    assert(pack_cs_voxel_cull(
+    if !scene_shaders.pack_cs_voxel_cull(
         mut fe.push_scratch,
-        Args_cs_voxel_cull(
-            blocks: ReadBuffer_cs_voxel_cull(slot: r.blocks_buf_id),
-            uniforms: ReadBuffer_cs_voxel_cull(slot: r.cull_ubo_buf_id),
-            visible: WriteBuffer_cs_voxel_cull(slot: r.visible_buf_id),
-            indirect: AtomicBuffer_cs_voxel_cull(slot: r.indirect_buf_id),
+        scene_shaders.Args_cs_voxel_cull(
+            blocks: scene_shaders.ReadBuffer_cs_voxel_cull(slot: r.blocks_buf_id),
+            uniforms: scene_shaders.ReadBuffer_cs_voxel_cull(slot: r.cull_ubo_buf_id),
+            visible: scene_shaders.WriteBuffer_cs_voxel_cull(slot: r.visible_buf_id),
+            indirect: scene_shaders.AtomicBuffer_cs_voxel_cull(slot: r.indirect_buf_id),
             block_count,
         ),
-    ))
-    result
-        .unwrap(gfx_core.cmd.push_const(
+    ) {
+        return Error(InvalidArg())
+    }
+    gfx_core.cmd.compact(
         mut fe.commands,
-        gfx_core.cmd.STAGE_COMPUTE,
-        0u8,
+        r.pso_voxel_cull,
+        scene_shaders.compact_cs_voxel_cull(),
         fe.push_scratch,
-    ))
-    gfx_core.cmd.dispatch(mut fe.commands, groups_x, 1u32, 1u32)
-    gfx_core.cmd.barrier(
-        mut fe.commands,
-        gfx_core.cmd.BARRIER_COMPUTE_TO_DRAW,
-        0u32,
-        0u32,
-        0u32,
-        0u32,
+        (r.visible_buf_id, VISIBLE_BLOCK_CAP_BYTES),
+        (r.indirect_buf_id, DRAW_INDIRECT_ARGS_BYTES),
     )
-    true
 }
 
 /// Upscales the scene target over the whole output, applies the brightness gamma and the screen
@@ -808,16 +787,16 @@ fn encode_post_pass(mut fe: FrameEncoderState, source: u32, render_w: u16, rende
     depth_band(mut fe.commands, render_w, render_h, 0.0f32, 1.0f32)
     gfx_core.cmd.bind_graphics(mut fe.commands, r.pso_post)
     list.clear(mut fe.push_scratch)
-    assert(pack_fs_post(
+    assert(scene_shaders.pack_fs_post(
         mut fe.push_scratch,
-        Args_fs_post(
+        scene_shaders.Args_fs_post(
             bearing: fe.grade.bearing_rad,
             dust: fe.grade.dust,
-            texture: Texture_fs_post(slot: source),
+            texture: scene_shaders.Texture_fs_post(slot: source),
             strength: fe.grade.strength,
             pulse: fe.grade.pulse,
             live: fe.grade.live,
-            sampler: Sampler_fs_post(slot: r.linear_sampler_id),
+            sampler: scene_shaders.Sampler_fs_post(slot: r.linear_sampler_id),
             gamma: 1.0f32 / fe.video.brightness,
         ),
     ))
@@ -1074,6 +1053,29 @@ pub fn encode_frame(
     encode_prepared_frame(mut fe, pool, mut sb, cam, layout, 0u32, hud_dl, render_w, render_h)
 }
 
+fn prepare_blocks(mut fe: FrameEncoderState, pool: ChunkPagePool, light: math3d.Vec3) -> bool {
+    let eye = fe.cam_chunk
+    let key = (eye.x, eye.y, eye.z, pool.block_layout)
+    let changed = fe.block_key != Some(key)
+    if changed {
+        let Some(count) = write_camera_order(pool, eye, mut fe.block_order) else {
+            fe.block_key = None
+            return false
+        }
+        fe.block_count = count
+        fe.block_key = Some(key)
+        fe.order_generation += 1u64
+    }
+    let faces = sun_faces(light)
+    if changed || faces != fe.sun_face_mask || pool.total_remeshes != fe.sun_remeshes {
+        write_sun_blocks(pool, eye, faces, mut fe.sun_blocks)
+        fe.sun_face_mask = faces
+        fe.sun_remeshes = pool.total_remeshes
+        fe.sun_generation += 1u64
+    }
+    true
+}
+
 pub fn encode_prepared_frame(
     mut fe: FrameEncoderState,
     pool: ChunkPagePool,
@@ -1095,14 +1097,11 @@ pub fn encode_prepared_frame(
     write_camera(mut fe, cam.yaw_rad, cam.pitch_rad, cam_local)
     prepare_glass(mut fe, pool, cam_local)
     let sky = atmosphere_for(layout.spec.atmosphere)
-    let light = sky.light
-    let (
-        sun_count,
-        overflow,
-    ) = pool_emit_sun_block_descs_relative(pool, fe.cam_chunk, light, mut fe.sun_blocks)
-    if overflow {
+    if !prepare_blocks(mut fe, pool, sky.light) {
         return 0u64
     }
+    let sun_count: u32 = int.narrow(list.len(fe.sun_blocks) / SUN_BLOCK_BYTES)
+    let block_count = fe.block_count
     let wide_deg = cam.fov_y_deg + cam.cull_widen_rad * (180.0f32 / math3d.PI) * 2.0f32
     let wide_vp = compute_reverse_z_view_proj(
         cam_local,
@@ -1113,16 +1112,6 @@ pub fn encode_prepared_frame(
         cam.z_near,
         cam.z_far,
     )
-    // Stage camera-relative block descriptors and projected sign records.
-    //    `hud_dl.vertices` (24 B/vert) passes straight through to `gfx@8f09127` with zero repack.
-    let (
-        block_count,
-        camera_overflow,
-    ) = emit_block_descs(pool, fe.cam_chunk, None, mut fe.block_desc_bytes)
-    if camera_overflow {
-        return 0u64
-    }
-    fe.block_count = block_count
     write_cull_uniforms(mut fe, wide_vp, cam_local, block_count)
     write_frame(mut fe, sky, layout.meta.has_water, layout.spec, last_call_revives, sb)
     let _ = scene_pack_sdf_decals(mut sb, layout, fe.cam_chunk_origin_m)
@@ -1132,15 +1121,8 @@ pub fn encode_prepared_frame(
     if fe.profile_gpu {
         gfx_core.cmd.timestamp(mut fe.commands, 0u32)
     }
-    gfx_core.cmd.barrier(
-        mut fe.commands,
-        gfx_core.cmd.BARRIER_TRANSFER_TO_SHADER,
-        0u32,
-        0u32,
-        0u32,
-        0u32,
-    )
-    if !encode_cull_pass(mut fe) {
+    // Compaction clears the draw arguments and makes all uploads visible, even for an empty scene.
+    let Ok(culled) = encode_cull_pass(mut fe) else {
         return 0u64
     }
     end_gpu_pass(mut fe, GPU_CULL, block_count > 0u32)
@@ -1237,13 +1219,9 @@ pub fn encode_prepared_frame(
                 r.sign_masks_buf_id,
                 0u32,
             )
-            gfx_core.cmd.draw_indexed_indirect(
-                mut fe.commands,
-                r.indirect_buf_id,
-                0u64,
-                1u32,
-                20u32,
-            )
+            if result.is_err(gfx_core.cmd.draw_compacted(mut fe.commands, culled)) {
+                return 0u64
+            }
         }
         bind_game(
             mut fe,
@@ -1253,7 +1231,9 @@ pub fn encode_prepared_frame(
             r.sign_masks_buf_id,
             0u32,
         )
-        gfx_core.cmd.draw_indexed_indirect(mut fe.commands, r.indirect_buf_id, 0u64, 1u32, 20u32)
+        if result.is_err(gfx_core.cmd.draw_compacted(mut fe.commands, culled)) {
+            return 0u64
+        }
     }
     draw_actors(mut fe, sb, r.pso_instanced_mesh, 0u32)
     gfx_core.cmd.bind_index(mut fe.commands, r.quad_index_buf_id, 0u64, gfx_core.cmd.INDEX_U16)
@@ -1409,12 +1389,12 @@ fn encode_overlay(
                 (r.ui_solid_tex_id, r.linear_sampler_id)
             }
             list.clear(mut fe.push_scratch)
-            assert(pack_fs_ui_srgb(
+            assert(scene_shaders.pack_fs_ui_srgb(
                 mut fe.push_scratch,
-                Args_fs_ui_srgb(
-                    vertices: ReadBuffer_fs_ui_srgb(slot: r.ui_vertex_buf_id),
-                    texture: Texture_fs_ui_srgb(slot: tex_id),
-                    sampler: Sampler_fs_ui_srgb(slot: sampler_id),
+                scene_shaders.Args_fs_ui_srgb(
+                    vertices: scene_shaders.ReadBuffer_fs_ui_srgb(slot: r.ui_vertex_buf_id),
+                    texture: scene_shaders.Texture_fs_ui_srgb(slot: tex_id),
+                    sampler: scene_shaders.Sampler_fs_ui_srgb(slot: sampler_id),
                     inv_w,
                     inv_h,
                 ),

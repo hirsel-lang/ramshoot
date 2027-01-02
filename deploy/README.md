@@ -120,7 +120,7 @@ button briefly animates when a new release is available. Opening it reuses a
 check in progress or an offer less than 15 minutes old. Only a player action
 can start a download or restart the game.
 
-CI, site builds and both desktop bundles use `bootstrap-3da3a31e`. Its Linux
+CI, site builds and both desktop bundles use `bootstrap-87eeccef`. Its Linux
 runtime grows the Wayland event queue as needed. The release workflow copies
 the launcher, license and notices from the same verified seed archive.
 
@@ -130,9 +130,9 @@ Use `hirsel build --plan` to inspect the declared grants.
 ```sh
 cd deploy/launcher
 hirsel fetch . --locked
-hirsel build linux --release --grant Exec=host --target x86_64-unknown-linux-gnu --frozen \
+hirsel build linux --grant Exec=host --target x86_64-unknown-linux-gnu --frozen \
   -o /tmp/ramshoot-client
-hirsel build mac --release --grant Exec=host --target aarch64-apple-darwin --frozen \
+hirsel build mac --grant Exec=host --target aarch64-apple-darwin --frozen \
   -o /tmp/Ramshoot
 ```
 

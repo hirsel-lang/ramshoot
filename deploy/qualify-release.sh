@@ -194,7 +194,7 @@ run_member_laws() {
 
     local report result=0
     report=$(member_tests "$member" "${exact_args[@]}" \
-        --release --fail-fast -j "$jobs" --test-timeout "$TEST_TIMEOUT" --json) || result=$?
+        --fail-fast -j "$jobs" --test-timeout "$TEST_TIMEOUT" --json) || result=$?
     elapsed=$(( SECONDS - start_ts ))
 
     local summary_line

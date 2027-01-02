@@ -12,7 +12,7 @@ mkdir -p target/fly
 if [[ -n ${RAMSHOOT_SERVER_BINARY:-} ]]; then
     install -m755 -- "$RAMSHOOT_SERVER_BINARY" target/fly/ramshoot-server
 else
-    "$HIRSEL" build server_app --locked --package-store "$PACKAGE_STORE" --release --target x86_64-unknown-linux-gnu -o target/fly/ramshoot-server
+    "$HIRSEL" build server_app --locked --package-store "$PACKAGE_STORE" --target x86_64-unknown-linux-gnu -o target/fly/ramshoot-server
 fi
 
 apps=$(fly apps list --org "$org" --json)

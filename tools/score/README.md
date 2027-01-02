@@ -11,7 +11,7 @@ Run from the checkout root with Hirsel. This standalone package uses
 
 ```sh
 mkdir -p target
-(cd tools/score && hirsel build . --locked --release -o ../../target/score)
+(cd tools/score && hirsel build . --locked -o ../../target/score)
 target/score assets/music.rsopus 6 tools/score/Last-Ferry.wav 24 41680 24 -17 assets/music.rsopus
 ```
 

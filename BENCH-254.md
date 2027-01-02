@@ -5,8 +5,8 @@ the absolute path of the compiler. One replay checks every state and packet dige
 running timing rounds, Git, Linux counters or the profiler.
 
 ```sh
-(cd tools/replay && "$HIRSEL" build . --frozen --release --grant Exec=host -o /tmp/ramshoot-perf)
-"$HIRSEL" build bench_254 --release --locked -o /tmp/bench-254
+(cd tools/replay && "$HIRSEL" build . --frozen --grant Exec=host -o /tmp/ramshoot-perf)
+"$HIRSEL" build bench_254 --locked -o /tmp/bench-254
 /tmp/ramshoot-perf replay bench-254 --binary /tmp/bench-254
 ```
 
@@ -26,7 +26,7 @@ for subsequent noninteractive builds. Supply `--package-store DIR` if the store 
 `.store`.
 
 ```sh
-"$HIRSEL" build perf --release --locked --package-store .store -o /tmp/server-ticks
+"$HIRSEL" build perf --locked --package-store .store -o /tmp/server-ticks
 repo=$PWD
 (cd / && /tmp/ramshoot-perf check --repo "$repo" --hirsel "$HIRSEL" --out /tmp/ramshoot-check)
 ```
@@ -309,13 +309,13 @@ from the 300-tick counters and divide by 300. Time the eight-shard run separatel
 digest check and profile.
 
 ```sh
-"$HIRSEL" build bench_254 --release -o bench.rel
+"$HIRSEL" build bench_254 -o bench.rel
 for n in 0 300; do
   taskset -c 0 perf stat -e instructions:u,cycles:u -- ./bench.rel --shards 1 --ticks "$n" >/dev/null
 done
 repo=$PWD
 (cd / && /tmp/ramshoot-perf replay bench-254 --repo "$repo" --binary ./bench.rel --cpus 0-15 --rounds 3 --out wall)
-taskset -c 0-15 "$HIRSEL" prof run bench_254 --release --tasks --out bench.hprof -- --shards 8 --ticks 600
+taskset -c 0-15 "$HIRSEL" prof run bench_254 --tasks --out bench.hprof -- --shards 8 --ticks 600
 "$HIRSEL" prof top bench.hprof --limit 1024
 "$HIRSEL" prof callees bench.hprof hirsel.ai/netcode@2/priority/sort_ranked --depth 4
 "$HIRSEL" prof callers bench.hprof '{helper#70}' --depth 1
@@ -328,7 +328,7 @@ talkers every 20 ms. The game uses native Hirsel Opus at 32 kbit/s per mono stre
 10 to 25 ms after they are sent. Playout uses only packets that have arrived.
 
 ```sh
-"$HIRSEL" build voice_perf --release --locked --package-store .store -o /tmp/voice_blocks
+"$HIRSEL" build voice_perf --locked --package-store .store -o /tmp/voice_blocks
 /tmp/voice_blocks
 ```
 
@@ -384,7 +384,7 @@ Run the resulting executable on a quiet host with CPUs reserved for the measurem
 
 ```sh
 loopback='127.0.0.1/32 0-65535'
-"$HIRSEL" test server --release --frozen --package-store "${PACKAGE_STORE:-.store}" \
+"$HIRSEL" test server --frozen --package-store "${PACKAGE_STORE:-.store}" \
   --entry ramshoot.ai/server@0/server/benchmark_254_socket_soak \
   --set build.root_limit=1610612736 --grant Clock --grant Tasks --grant Stdout \
   --grant "Net=UdpBind $loopback;UdpSend $loopback" -o ./soak-254 && \
@@ -426,7 +426,7 @@ movement, shots and the allocation bound. Timing has no pass threshold.
 
 ```sh
 loopback='127.0.0.1/32 0-65535'
-"$HIRSEL" test server --release --frozen --package-store "${PACKAGE_STORE:-.store}" \
+"$HIRSEL" test server --frozen --package-store "${PACKAGE_STORE:-.store}" \
   --entry ramshoot.ai/server@0/server/benchmark_last_call \
   --set build.root_limit=1610612736 --grant Args --grant Clock --grant Tasks --grant Stdout \
   --grant "Net=UdpBind $loopback;UdpSend $loopback" -o ./last-call
