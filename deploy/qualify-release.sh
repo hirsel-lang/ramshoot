@@ -96,20 +96,6 @@ list_workflow_shards() {
     ' "$workflow"
 }
 
-[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
-
-if [[ "${1:-}" == "--list-shards" ]]; then
-    list_workflow_shards "${2:-.github/workflows/build-client-artifact.yml}"
-    exit
-fi
-
-HIRSEL=$(command -v -- "${HIRSEL:-hirsel}")
-
-if [[ "${1:-}" == "--verify-workflow" ]]; then
-    verify_workflow_matrix "${2:-.github/workflows/build-client-artifact.yml}"
-    exit 0
-fi
-
 run_member_laws() {
     local spec=$1
     local member=$spec shard_idx="" shard_total=""
@@ -236,18 +222,36 @@ run_member_laws() {
     printf '[%s] %s (%ds)\n' "$(date -u +%H:%M:%S)" "$summary_line" "$elapsed"
 }
 
-specs=("$@")
-if (( ${#specs[@]} == 0 )); then
-    members=$(workspace_members)
-    mapfile -t specs <<< "$members"
+qualify_release() {
+    if [[ "${1:-}" == "--list-shards" ]]; then
+        list_workflow_shards "${2:-.github/workflows/build-client-artifact.yml}"
+        return
+    fi
+
+    HIRSEL=$(command -v -- "${HIRSEL:-hirsel}")
+
+    if [[ "${1:-}" == "--verify-workflow" ]]; then
+        verify_workflow_matrix "${2:-.github/workflows/build-client-artifact.yml}"
+        return 0
+    fi
+
+    specs=("$@")
+    if (( ${#specs[@]} == 0 )); then
+        members=$(workspace_members)
+        mapfile -t specs <<< "$members"
+    fi
+
+    release_sha=$(git rev-parse HEAD)
+    printf 'Qualifying release source %s (%d target(s), -j %s, --test-timeout %s)\n' \
+        "$release_sha" "${#specs[@]}" "$JOBS" "$TEST_TIMEOUT"
+
+    status=0
+    for spec in "${specs[@]}"; do
+        run_member_laws "$spec" || status=1
+    done
+    return "$status"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    qualify_release "$@"
 fi
-
-release_sha=$(git rev-parse HEAD)
-printf 'Qualifying release source %s (%d target(s), -j %s, --test-timeout %s)\n' \
-    "$release_sha" "${#specs[@]}" "$JOBS" "$TEST_TIMEOUT"
-
-status=0
-for spec in "${specs[@]}"; do
-    run_member_laws "$spec" || status=1
-done
-exit "$status"

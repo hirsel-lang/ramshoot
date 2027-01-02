@@ -120,7 +120,7 @@ button briefly animates when a new release is available. Opening it reuses a
 check in progress or an offer less than 15 minutes old. Only a player action
 can start a download or restart the game.
 
-CI, site builds and both desktop bundles use `bootstrap-87eeccef`. Its Linux
+CI, site builds and both desktop bundles use `bootstrap-3900f90c`. Its Linux
 runtime grows the Wayland event queue as needed. The release workflow builds both
 launchers from source with the committed lock. It copies the Hirsel executable,
 license and notices from the verified seed archive.

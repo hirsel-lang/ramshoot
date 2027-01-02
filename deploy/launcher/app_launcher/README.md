@@ -1,6 +1,6 @@
 # Ramshoot desktop launcher
 
-This workspace copy comes from [hirsel-lang/cli at 04e33ca](https://github.com/hirsel-lang/cli/tree/04e33ca09c85a04ec937e58bcf0f099184e0ea87/app_launcher). It uses RawPath directory operations and targets Hirsel bootstrap-87eeccef.
+This workspace copy comes from [hirsel-lang/cli at 04e33ca](https://github.com/hirsel-lang/cli/tree/04e33ca09c85a04ec937e58bcf0f099184e0ea87/app_launcher). It uses RawPath directory operations and targets Hirsel bootstrap-3900f90c.
 
 Use the `launcher` module in a standalone Hirsel program. It runs the packaged
 runtime, supervises the application and replaces an approved release after
