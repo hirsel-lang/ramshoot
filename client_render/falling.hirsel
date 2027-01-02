@@ -11,10 +11,6 @@ const FALL_REACH_M: f32 = 44.0f32
 
 const FALL_QUIET_S: f32 = 0.055f32
 
-const FALL_GATHER_S: f32 = 0.16f32
-
-const FALL_WAIT_S: f32 = 0.35f32
-
 type FallPanel: cross {
     bounds: conquest_map.CellBox,
     material: u8,
@@ -58,6 +54,8 @@ type Falling {
     waiting: List[client_core.DetachedCell],
     waiting_s: f32,
     gathered: List[client_core.DetachedCell],
+    through: u64,
+    launch_s: f32,
     first_s: f32,
     last_s: f32,
     palette: List[u64],
@@ -78,6 +76,8 @@ fn new_falling() -> Falling {
         waiting: list.with_capacity(FALL_CELL_LIMIT),
         waiting_s: 0.0f32,
         gathered: list.with_capacity(FALL_CELL_LIMIT),
+        through: 0u64,
+        launch_s: 0.0f32,
         first_s: 0.0f32,
         last_s: 0.0f32,
         palette: take palette,
@@ -107,6 +107,8 @@ fn collect_falling(
     let count = lost.count
     lost.count = 0u64
     if cut {
+        fall.through = 0u64
+        fall.launch_s = 0.0f32
         fall.landing = None
         fall.next_landing_s = 0.0f32
         list.clear(mut fall.waiting)
@@ -129,6 +131,12 @@ fn collect_falling(
         let delta = math3d.vec3.sub(conquest_map.voxel_to_meters(x, y, z), eye)
         if float.lt(math3d.vec3.length_squared(delta), FALL_REACH_M * FALL_REACH_M)
             && pool_l0_is_solid(pool, x, y, z) {
+            if list.is_empty(fall.waiting) && list.is_empty(fall.gathered) {
+                fall.launch_s = lost.launch_s
+                fall.through = lost.through
+            } else {
+                fall.through = order.max(fall.through, lost.through)
+            }
             let _ = list.push_within(mut fall.waiting, c)
         }
     }
@@ -332,15 +340,6 @@ fn panel_turn(a: Option[conquest_map.Topple], p: FallPanel) -> Option[conquest_m
     Some(arc)
 }
 
-fn fall_connected(a: conquest_map.CellBox, b: conquest_map.CellBox) -> bool noalloc {
-    let x = order.min(a.x1, b.x1) - order.max(a.x0, b.x0)
-    let y = order.min(a.y1, b.y1) - order.max(a.y0, b.y0)
-    let z = order.min(a.z1, b.z1) - order.max(a.z0, b.z0)
-    (x == 0i32 && y > 0i32 && z > 0i32)
-        || (y == 0i32 && x > 0i32 && z > 0i32)
-        || (z == 0i32 && x > 0i32 && y > 0i32)
-}
-
 // A voxel higher than the falling piece, such as a gallery ceiling,
 // must not be mistaken for its landing surface.
 fn fall_floor(pool: ChunkPagePool, x: i32, from: i32, z: i32) -> i32 noalloc {
@@ -390,7 +389,7 @@ fn moving_turns(items: List[FallingPanel]) -> u64 noalloc {
 
 // Flood the merged boxes by shared face. A crown and a nearby balcony in
 // the same delivery get independent pivots and independent first contacts.
-fn release_fall(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, now: f32) noalloc {
+fn release_fall(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, started: f32) noalloc {
     let count = list.len(fall.intact)
     let mut turns = moving_turns(fall.moving)
     let mut claimed = [false; 128]
@@ -420,7 +419,7 @@ fn release_fall(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, now:
             }
             next += 1u64
             for j in 0u64 .. count {
-                if !claimed[j] && fall_connected(a.bounds, fall.intact[j].bounds) {
+                if !claimed[j] && conquest_map.joined_faces(a.bounds, fall.intact[j].bounds) {
                     claimed[j] = true
                     queue[n] = j
                     n += 1u64
@@ -438,7 +437,18 @@ fn release_fall(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, now:
             1.0f32
         }
         let arc = if turns < conquest_map.TURN_LIMIT {
-            conquest_map.start_topple(world, balance)
+            conquest_map.turn_section(
+                world,
+                balance,
+                scoped fn(mut grid: conquest_map.FallGrid) noalloc {
+                    for k in 0u64 .. n {
+                        let p = fall.intact[queue[k]]
+                        if conquest_map.falling_load(p.material) >= conquest_map.TIMBER_LOAD {
+                            conquest_map.fill_fall_grid(mut grid, p.bounds)
+                        }
+                    }
+                },
+            )
         } else {
             None
         }
@@ -452,7 +462,7 @@ fn release_fall(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, now:
                 mut fall.moving,
                 FallingPanel(
                     panel: fall.intact[queue[k]],
-                    started: now,
+                    started,
                     pivot,
                     turn,
                     arc: panel_turn(arc, fall.intact[queue[k]]),
@@ -488,8 +498,11 @@ fn turn_strike(
     a: conquest_map.Topple,
     cell: voxel.VoxelCoord,
 ) -> Option[(FallContact, math3d.Vec3)] noalloc {
-    let b = a.bounds
-    let cells = (b.x1 - b.x0) * (b.y1 - b.y0) * (b.z1 - b.z0)
+    let mut cells = 0i32
+    for i in 0u64 .. a.body.count {
+        let b = a.body.parts[i]
+        cells += (b.x1 - b.x0) * (b.y1 - b.y0) * (b.z1 - b.z0)
+    }
     if a.step < 54u32 || cells < 12i32 {
         return None
     }
@@ -499,29 +512,37 @@ fn turn_strike(
         math3d.vec3.splat(h),
     )
     let q = conquest_map.topple_rotation(a)
-    let shaft = math3d.vec3.sub(a.upright, a.hinge)
-    let local = math3d.vec3.sub(
-        math3d.quat.rotate_vec3(math3d.quat.conjugate(q), math3d.vec3.sub(centre, a.hinge)),
-        shaft,
-    )
-    let nearest = point(
-        anim_clamp(local.x, -a.half.x, a.half.x),
-        anim_clamp(local.y, -a.half.y, a.half.y),
-        anim_clamp(local.z, -a.half.z, a.half.z),
-    )
-    let arm = math3d.vec3.add(shaft, nearest)
-    let along = if a.along_x {
-        arm.x
-    } else {
-        arm.z
+    // Find the closest occupied part. The centre of a clear shaft or a
+    // missing corner can never own an impact or supply its material.
+    let target = math3d.quat.rotate_vec3(math3d.quat.conjugate(q), math3d.vec3.sub(centre, a.hinge))
+    let mut nearest = math3d.vec3.zero()
+    let mut part = a.upright
+    let mut distance = 1000000.0f32
+    for i in 0u64 .. a.body.count {
+        let (origin, half) = conquest_map.turn_part(a, i)
+        let local = math3d.vec3.sub(target, math3d.vec3.sub(origin, a.hinge))
+        let p = point(
+            anim_clamp(local.x, -half.x, half.x),
+            anim_clamp(local.y, -half.y, half.y),
+            anim_clamp(local.z, -half.z, half.z),
+        )
+        let d = math3d.vec3.length_squared(math3d.vec3.sub(local, p))
+        if float.lt(d, distance) {
+            part = origin
+            nearest = p
+            distance = d
+        }
     }
+    let arm = math3d.vec3.add(math3d.vec3.sub(part, a.hinge), nearest)
+    let along = math3d.vec3.dot(a.outward, arm)
     if float.lt((along * along + arm.y * arm.y) * a.speed * a.speed, 4.0f32)
         || conquest_map.topple_splinter(a, arm) {
         return None
     }
     let at = math3d.vec3.add(a.hinge, math3d.quat.rotate_vec3(q, arm))
     let diff = math3d.vec3.sub(at, centre)
-    let side = if a.along_x {
+    let along_x = float.ge(float.abs(diff.x), float.abs(diff.z))
+    let side = if along_x {
         diff.x
     } else {
         diff.z
@@ -539,7 +560,7 @@ fn turn_strike(
     }
     let normal = if face {
         point(0.0f32, sign, 0.0f32)
-    } else if a.along_x {
+    } else if along_x {
         point(sign, 0.0f32, 0.0f32)
     } else {
         point(0.0f32, 0.0f32, sign)
@@ -555,7 +576,7 @@ fn turn_strike(
         math3d.vec3.add(offset, math3d.vec3.scale(normal, h - math3d.vec3.dot(normal, offset))),
     )
     // Keep ownership unambiguous at material seams and the outer boundary.
-    let mut source = math3d.vec3.add(a.upright, math3d.vec3.scale(nearest, 0.9999f32))
+    let mut source = math3d.vec3.add(part, math3d.vec3.scale(nearest, 0.9999f32))
     source.y += a.drop_m
     Some((FallContact(pos, normal, material: voxel.MAT_AIR, cells: int.narrow(cells)), source))
 }
@@ -567,20 +588,23 @@ fn struck_panel(b: conquest_map.CellBox, source: math3d.Vec3) -> bool noalloc {
     x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1 && z >= b.z0 && z < b.z1
 }
 
-// Drain an edit exactly once when its old page relinquishes the cells. Until
-// launch the released section still draws at its old coordinates. A later
-// section can never pull a falling object back up to join it.
-fn advance_falling(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, now: f32) noalloc {
-    let remeshed = fall.remesh != pool.total_remeshes
-    fall.remesh = pool.total_remeshes
-    if !list.is_empty(fall.moving) {
-        let mut live = 0u64
+fn advance_panels(
+    mut fall: Falling,
+    pool: ChunkPagePool,
+    world: voxel.World,
+    now: f32,
+    remeshed: bool,
+    from: u64,
+) noalloc {
+    if from < list.len(fall.moving) {
+        let mut live = from
         // All panels in an island are adjacent. Advance its contact sweep
         // once even when colour or the ledge split the core into many parts.
         let mut prior: Option[conquest_map.Topple] = None
+        let mut released = false
         let mut strike: Option[(FallContact, math3d.Vec3)] = None
         let mut start = -1.0f32
-        for i in 0u64 .. list.len(fall.moving) {
+        for i in from .. list.len(fall.moving) {
             let mut item = fall.moving[i]
             let t = std.float.max_f32(0.0f32, now - item.started)
             let b = item.panel.bounds
@@ -590,28 +614,31 @@ fn advance_falling(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, n
             }
             if let Some(turn) = item.arc {
                 let mut a = turn
-                if a.step == 0u32
-                    && (remeshed || float.ge(t, a.contact_s))
-                    && !conquest_map.topple_bearing(world, a) {
+                let mut shared = false
+                if let Some(last) = prior {
+                    if float.eq(item.started, start) && same_turn(last, turn) {
+                        a = last
+                        shared = true
+                    }
+                }
+                if !shared {
+                    released = a.step == 0u32
+                        && (remeshed || float.ge(t, a.contact_s))
+                        && !conquest_map.topple_bearing(world, a)
+                    strike = None
+                    if !released {
+                        if let Some(cell) = conquest_map.advance_topple(mut a, world, t) {
+                            strike = turn_strike(a, cell)
+                        }
+                    }
+                    prior = Some(a)
+                    start = item.started
+                }
+                if released {
                     item.arc = None
                     item.height = fall_clearance(pool, b, b.y0)
                     item.ground_s = conquest_map.fall_duration(item.height)
                 } else {
-                    let mut shared = false
-                    if let Some(last) = prior {
-                        if float.eq(item.started, start) && same_turn(last, a) {
-                            a = last
-                            shared = true
-                        }
-                    }
-                    if !shared {
-                        strike = None
-                        if let Some(cell) = conquest_map.advance_topple(mut a, world, t) {
-                            strike = turn_strike(a, cell)
-                        }
-                        prior = Some(a)
-                        start = item.started
-                    }
                     if let Some((contact, source)) = strike {
                         if struck_panel(b, source) {
                             let mut hit = contact
@@ -634,8 +661,8 @@ fn advance_falling(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, n
             // below can catch a piece and a cut below can extend its fall.
             // Neither can rewind an impact which already happened.
             if remeshed && option.is_none(item.arc) && float.lt(t, item.ground_s) {
-                let from = b.y0 - conquest_map.meters_to_voxel_floor(drop)
-                item.height = fall_clearance(pool, b, from)
+                let level = b.y0 - conquest_map.meters_to_voxel_floor(drop)
+                item.height = fall_clearance(pool, b, level)
                 item.ground_s = conquest_map.fall_duration(item.height)
             }
             fall.moving[live] = item
@@ -643,7 +670,22 @@ fn advance_falling(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, n
         }
         list.truncate(mut fall.moving, live)
     }
-    if float.gt(now - fall.waiting_s, FALL_WAIT_S) {
+}
+
+// Drain an edit exactly once when its old page relinquishes the cells. Until
+// launch the released section still draws at its old coordinates. A later
+// section can never pull a falling object back up to join it.
+fn advance_falling(
+    mut fall: Falling,
+    pool: ChunkPagePool,
+    replica: client_core.VoxelReplica,
+    now: f32,
+) noalloc {
+    let world = view replica.map.world
+    let remeshed = fall.remesh != pool.total_remeshes
+    fall.remesh = pool.total_remeshes
+    advance_panels(mut fall, pool, world, now, remeshed, 0u64)
+    if float.gt(now - fall.waiting_s, client_core.collapse_wait_s()) {
         list.clear(mut fall.waiting)
     }
     if remeshed && (!list.is_empty(fall.waiting) || !list.is_empty(fall.gathered)) {
@@ -685,15 +727,34 @@ fn advance_falling(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, n
             }
         }
     }
+    // A masked roof can fill an entire delivery window at 60 Hz. Do not
+    // start a partial silhouette while its remaining clears are in flight
+    // or an old chunk still owns part of it. Bound the wait on a lost link.
+    let complete = replica.applied_carves >= fall.through && list.is_empty(fall.waiting)
+    let ready = if float.gt(fall.launch_s, 0.0f32) {
+        float.ge(now, fall.launch_s)
+    } else {
+        float.ge(now - fall.last_s, FALL_QUIET_S)
+    }
     if !list.is_empty(fall.intact)
-        && (
-            float.ge(now - fall.last_s, FALL_QUIET_S) || float.ge(now - fall.first_s, FALL_GATHER_S)
-        ) {
+        && ((complete && ready) || float.ge(now - fall.first_s, client_core.collapse_wait_s())) {
+        fall.through = 0u64
         if fall.compact && !pack_intact(mut fall, pool, false) {
             list.clear(mut fall.gathered)
             return
         }
-        release_fall(mut fall, pool, world, now)
+        // The display can miss the launch frame. Catch up the new panels
+        // before submitting them, including the swept turn and its impact.
+        let start = if float.gt(fall.launch_s, 0.0f32) && float.lt(fall.launch_s, now) {
+            fall.launch_s
+        } else {
+            now
+        }
+        let first = list.len(fall.moving)
+        release_fall(mut fall, pool, world, start)
+        if float.lt(start, now) {
+            advance_panels(mut fall, pool, world, now, false, first)
+        }
     }
 }
 

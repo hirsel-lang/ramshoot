@@ -14,7 +14,9 @@ At the station, look for daylight between the planks of the loading bay on eithe
 
 **Watch the supports.** Try taking the walls out from under a village shed. One post can carry a short awning. Leave a snow-covered roof balanced on it and the joint can give way while part of the wall is still standing. A second post near the free end takes some of the weight. Steel reaches farther than timber.
 
-Cut through a roadside pine and watch where the trunk lands. It can catch on the stump, tip across the road and hit someone well outside the shadow of the crown. Listen for the crack as it lets go and a second impact where the tip lands. Solid cover can catch falling pieces. A heavy enough hit can kill.
+Cut through a roadside pine and watch where the trunk lands. It can catch on the stump, tip across the road and hit someone well outside the shadow of the crown. Listen for the crack as it lets go and a second impact where the tip lands.
+
+If a roof catches on two unevenly spaced posts, the heavy corner can swing down diagonally. A wall can stop it. A heavy strike can kill. Watch for cover after the dust clears, too. A brick that settles into the road still takes two swings to break. Timber takes one.
 
 Every class carries a pickaxe. Scroll through your weapons or press **Q** to cycle. **Mouse 4** (the thumb button) selects it directly. Click **Mouse 1** to swing once or hold to keep swinging. You can step or turn into a hit during the downswing. The first thing you hit stops the strike, so you can chip a block or hit someone in reach. Press **1** to go back to your primary.
 
@@ -130,7 +132,7 @@ The lobby checks for new releases in the background. Click the **Update** notice
 
 Use `ramshoot --version` to check your version. Run `ramshoot --update` or repeat the install command to update without opening the game. Run `ramshoot` to play. Current builds use the same updater as the in-game button. The installer checks `SHA256SUMS.txt` on first install and when upgrading older builds.
 
-Online play needs a matching client and server. Update both to v0.18.0-alpha for the new terrain and support rules. To uninstall, run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall`.
+Online play needs a matching client and server. Update both to v0.18.1-alpha for matching terrain and falling hazards. To uninstall, run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall`.
 
 ## Benchmarks
 

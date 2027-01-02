@@ -37,7 +37,29 @@ pub type RubbleDrop {
     blast_victims: Inline[u64, 4],
 }
 
+pub type PendingRubble: cross {
+    epoch: u32,
+    cell: voxel.DebrisSpawnCmd,
+    loose: bool,
+    start: Option[u32],
+}
+
+// The last sample may have been refused. It still counts toward its
+// occurrence, even if a slot frees up before the next solver pass.
+pub type RubbleSampler: cross {
+    cells: u64,
+    epoch: u32,
+    last: Option[voxel.DebrisSpawnCmd],
+    used: u16,
+}
+
+fn empty_sampler() -> RubbleSampler noalloc {
+    RubbleSampler(cells: 0u64, epoch: 0u32, last: None, used: 0u16)
+}
+
 pub type RubbleRing {
+    sampler: RubbleSampler,
+    pending: List[PendingRubble],
     origin: Inline[Option[CollapseOrigin], 64],
     drop: Inline[Option[RubbleDrop], 64],
     sleeping_ticks: Inline[u32, 64],
@@ -100,6 +122,8 @@ pub fn new_rubble_ring(mut w: physics.World) -> RubbleRing {
         i += 1u32
     }
     RubbleRing(
+        sampler: empty_sampler(),
+        pending: list.with_capacity(int.widen(MAX_RUBBLE_CUBES)),
         bodies: bodies,
         origin: [None; 64],
         drop: [None; 64],
@@ -131,20 +155,6 @@ fn rubble_surface(mat: u8) -> (f32, f32) noalloc {
     }
 }
 
-// Cube offsets (map meters) of up to four cubes per collapse spawn.
-fn cube_offset_m(k: u16) -> math3d.Vec3 noalloc {
-    if k == 0u16 {
-        v3(-0.3, 0.0, -0.3)
-    } else if k == 1u16 {
-        v3(0.3, 0.05, -0.3)
-    } else if k == 2u16 {
-        v3(-0.3, 0.1, 0.3)
-    } else {
-        v3(0.3, 0.15, 0.3)
-    }
-}
-
-// Only the first representative of a collapse may fall back to the original cell.
 // The initial pose must clear the same soldier corridors as solid construction.
 pub fn spawn_rubble_cube(
     mut rr: RubbleRing,
@@ -290,8 +300,132 @@ fn rubble_spawn_clear(
     battlefield_pose_clear(w, grid, kind, xf, pos, NO_BODY)
 }
 
-// Considers collapse descriptors in solver order and admits representative cubes into eligible
-// slots. Live slots are never replaced, so a pass never recycles a slot it just filled.
+// A solver occurrence batches up to eight bricks. These can be metres
+// apart. Pick from the actual cleared cells, keeping the colour and the
+// occurrence of each sample even when a pass ends between two bricks.
+fn same_rubble_brick(a: voxel.DebrisSpawnCmd, b: voxel.DebrisSpawnCmd) -> bool noalloc {
+    a.x / 4i16 == b.x / 4i16 && a.y / 4i16 == b.y / 4i16 && a.z / 4i16 == b.z / 4i16
+}
+
+pub fn stage_collapse_rubble(
+    mut rr: RubbleRing,
+    d: conquest_map.DestructionState,
+    start: u32,
+) noalloc {
+    let mut sampler = rr.sampler
+    sampler.cells += list.len(d.out_debris)
+    for cell in d.out_debris {
+        if !conquest_map.rigid_debris(cell.material_id) {
+            continue
+        }
+        if let Some(p) = sampler.last {
+            if sampler.epoch != d.occurrence_epoch
+                || p.cluster_occurrence != cell.cluster_occurrence {
+                sampler.used = 0u16
+            } else if sampler.used == RUBBLE_CUBES_PER_SPAWN_MAX || same_rubble_brick(p, cell) {
+                continue
+            }
+        }
+        sampler.used += 1u16
+        sampler.epoch = d.occurrence_epoch
+        sampler.last = Some(cell)
+        let piece = PendingRubble(epoch: d.occurrence_epoch, cell, loose: false, start: None)
+        if !list.push_within(mut rr.pending, piece) {
+            rr.total_dropped += 1u64
+        }
+    }
+    if !d.support_converged {
+        rr.sampler = sampler
+        return
+    }
+    for i in 0u64 .. list.len(rr.pending) {
+        if option.is_none(rr.pending[i].start) {
+            rr.pending[i].start = Some(start)
+            rr.pending[i].loose = sampler.cells == 1u64
+        }
+    }
+    rr.sampler = empty_sampler()
+}
+
+pub fn rubble_due(p: PendingRubble, tick: u32) -> bool noalloc {
+    if let Some(at) = p.start {
+        return int.wrapping_sub(tick, at) <= 0x7fffffffu32
+    }
+    false
+}
+
+// A lone block can kick outwards. Pieces from a section begin at the
+// exact cell. No unrelated block inherits a cluster's position or colour.
+pub fn spawn_rubble_sample(
+    mut rr: RubbleRing,
+    mut w: physics.World,
+    grid: voxel.World,
+    corridors: List[math3d.Aabb],
+    tick: u32,
+    s: conquest_map.CollapseSpawn,
+    loose: bool,
+) -> bool noalloc {
+    let p = if loose {
+        physics.math.v3_add(s.pos_m, v3(-0.3f32, 0.0f32, -0.3f32))
+    } else {
+        s.pos_m
+    }
+    let fallback = if loose {
+        Some(s.pos_m)
+    } else {
+        None
+    }
+    let Some(
+        idx,
+    ) = spawn_rubble_cube(
+        mut rr,
+        mut w,
+        grid,
+        corridors,
+        tick,
+        p,
+        fallback,
+        s.vel_mps,
+        s.material_id,
+    ) else {
+        return false
+    }
+    rr.origin[
+        idx
+    ] = Some(CollapseOrigin(
+        epoch: s.occurrence_epoch,
+        occurrence: s.cluster_occurrence,
+        generation: rr.generation[idx],
+    ))
+    true
+}
+
+pub fn release_collapse_rubble(
+    mut rr: RubbleRing,
+    mut w: physics.World,
+    grid: voxel.World,
+    corridors: List[math3d.Aabb],
+    tick: u32,
+) -> u32 noalloc {
+    let mut kept = 0u64
+    let mut spawned = 0u32
+    for i in 0u64 .. list.len(rr.pending) {
+        let p = rr.pending[i]
+        if rubble_due(p, tick) {
+            let sample = conquest_map.collapse_sample(p.epoch, p.cell)
+            if spawn_rubble_sample(mut rr, mut w, grid, corridors, tick, sample, p.loose) {
+                spawned += 1u32
+            }
+        } else {
+            rr.pending[kept] = p
+            kept += 1u64
+        }
+    }
+    list.truncate(mut rr.pending, kept)
+    spawned
+}
+
+// Standalone physics consumers have no terrain delivery delay.
 pub fn spawn_rubble_from_collapse(
     mut rr: RubbleRing,
     mut w: physics.World,
@@ -300,57 +434,10 @@ pub fn spawn_rubble_from_collapse(
     tick: u32,
     mut d: conquest_map.DestructionState,
 ) -> u32 {
-    let n = list.len(d.collapse_spawns)
-    let remaining = MAX_RUBBLE_CUBES - d.collapse_rubble_spawned
-    let mut spawned: u32 = 0u32
-    for i in 0u64 .. n {
-        if spawned == remaining {
-            break
-        }
-        let s = d.collapse_spawns[i]
-        let mut cubes = s.approx_bricks
-        if cubes < 1u16 {
-            cubes = 1u16
-        }
-        if cubes > RUBBLE_CUBES_PER_SPAWN_MAX {
-            cubes = RUBBLE_CUBES_PER_SPAWN_MAX
-        }
-        let mut k: u16 = 0u16
-        while k < cubes && spawned < remaining {
-            let p = physics.math.v3_add(s.pos_m, cube_offset_m(k))
-            let fallback = if k == 0u16 {
-                Some(s.pos_m)
-            } else {
-                None
-            }
-            if let Some(
-                idx,
-            ) = spawn_rubble_cube(
-                mut rr,
-                mut w,
-                grid,
-                corridors,
-                tick,
-                p,
-                fallback,
-                s.vel_mps,
-                s.material_id,
-            ) {
-                rr.origin[
-                    idx
-                ] = Some(CollapseOrigin(
-                    epoch: s.occurrence_epoch,
-                    occurrence: s.cluster_occurrence,
-                    generation: rr.generation[idx],
-                ))
-                spawned += 1u32
-            }
-            k += 1u16
-        }
-    }
-    d.collapse_rubble_spawned += spawned
+    stage_collapse_rubble(mut rr, d, tick)
     list.clear(mut d.collapse_spawns)
-    spawned
+    list.clear(mut d.out_debris)
+    release_collapse_rubble(mut rr, mut w, grid, corridors, tick)
 }
 
 pub fn rubble_position_m(bf: Battlefield, idx: u32) -> math3d.Vec3 noalloc {

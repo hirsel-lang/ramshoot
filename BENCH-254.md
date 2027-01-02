@@ -92,12 +92,35 @@ The 253-bot server run ended with the same nine digest words after 2,400 ticks.
 Peak RSS fell from 243,624 to 115,724 KiB. That workload reserves viewer
 capacity but sends no snapshots. These are single runs for memory comparison.
 
-The Conquest server references come from Ramshoot `8cee99c3` built with
-Hirsel `3da3a31e` in release mode on x86-64 Linux. For both 64 and 253 bots,
-one and eight shards reproduced all nine full 64-bit words at every tick of
-the 2,400-tick capture. The tables store the upper 32 bits of each word.
+The Conquest references for wire revision 33 were recorded on x86-64 Linux
+with Hirsel `87eeccef`. With one and eight shards, all nine full 64-bit words
+agreed on every tick for both 64 and 253 bots. The tables store the upper
+32 bits of each word. The 600-tick, 254-player reference is unchanged.
 
-Five sections first differ from `4bb28efd` on tick 1. Swiss Works gained
+Compared with `204d6fec`, the first differences are in terrain on tick 331
+for 64 bots and tick 315 for 253. The terrain word now covers suspended
+debris sampling and pieces waiting for launch. An instrumented replay
+isolated the encoding change to exactly those ticks with a suspended solve
+or pending debris, eight ticks and 41 ticks respectively.
+
+The first change to live bodies is on tick 2,051 of the 253-bot match.
+A brick at (102, 10, 165) now starts falling with its section. The 120 Hz
+host admits it on tick 2,063, after the 100 ms delivery interval, and
+records the new cover on tick 2,377. Running the previous launch timing
+on the same scene reproduced the earlier admission on tick 2,051.
+
+The previous tables from `204d6fec` with Hirsel `87eeccef` agreed with
+Ramshoot `52d78209` built with the previous public compiler `3da3a31e`.
+
+The old references at `8cee99c3` first differ on tick 1 in rules, soldiers,
+weapons, bots, vehicles, projectiles, terrain and replicated state. The
+squad word still matches there. The intervening gameplay revisions include
+new match settings, mining and charges, structural loads and falling damage.
+The server digest now includes falling sections, their shared damage records
+and the state of their pivots.
+
+The `8cee99c3` tables were recorded with Hirsel `3da3a31e`. Five sections
+first differed from `4bb28efd` on tick 1. Swiss Works gained
 buildings, paving, quays and bridge hardware in `9cbaf105` and `2c2c48dc`.
 The bots use the terrain for navigation, and the snapshots reflect the
 resulting player state. Since `645e3da7` the soldier digest also includes
@@ -115,8 +138,8 @@ differ at tick 12 in `vehicles` and `replicated`. In the 64-bot run, vehicle
 slots 2 and 5 already have different velocities. The older 254-player
 simulation first differs in `state` at tick 52 and `packets` at tick 53.
 Changing from one to eight shards did not explain these differences.
-Keep the published references for diagnosis. Once the actions differ,
-the timings cannot establish a compiler speedup.
+The references for that regression remain in the history at `8cee99c3`.
+Once the actions differ, the timings cannot establish a compiler speedup.
 
 The current source and compiler must reproduce each reference exactly. These matches leave
 human input, connections and rewind, fog of war, the live server's snapshots and voice untested.

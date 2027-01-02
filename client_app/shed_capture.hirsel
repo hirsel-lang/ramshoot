@@ -1,0 +1,316 @@
+// Read the actual world rig, including both halves of a split last
+// panel. A count of instances alone cannot catch a missing roof course.
+fn shed_measure(
+    rig: client_render.RigFrame,
+    origin: math3d.Vec3,
+) -> Result[(f32, f32, f32), String] {
+    let span = option.unwrap(client_render.rig_draw_span(rig, client_render.RIG_FALLING))
+    let mut wood = 0.0f32
+    let mut snow = 0.0f32
+    let mut height = 0.0f32
+    for i in span.bucket_start .. span.bucket_start + span.bucket_count {
+        let at = (int.widen(i) : u64) * client_render.ACTOR_INSTANCE_BYTES
+        let actor = option
+            .unwrap(client_render.unpack_actor_instance(client_render.rig_instance_bytes(rig), at))
+        if actor.joint_count != 2u32
+            || actor.mesh_id != client_render.RIG_FALLING
+            || !float.eq(actor.aux3, 1.0f32) {
+            return Error("the roof lost a joint or faded before landing")
+        }
+        for j in 0u32 .. 2u32 {
+            let colour = if j == 0u32 {
+                actor.primary_rgba
+            } else {
+                actor.accent_rgba
+            }
+            let offset = (int.widen(actor.pose_base + j) : u64) * client_render.POSE_JOINT_BYTES
+            let m = option
+                .unwrap(client_render.unpack_pose_joint(client_render.rig_pose_bytes(rig), offset))
+                .rows
+            let x = math3d.vec3.new(m[0], m[4], m[8])
+            let y = math3d.vec3.new(m[1], m[5], m[9])
+            let z = math3d.vec3.new(m[2], m[6], m[10])
+            let cells = 8.0f32 * math3d.vec3.dot(x, math3d.vec3.cross(y, z))
+            if !float.gt(cells, 0.0f32) {
+                return Error("an empty or inverted roof panel reached the GPU")
+            }
+            if colour == client_render.material_gfx_rgba8(conquest_map.MAT_WOOD) {
+                wood += cells
+            } else if colour == client_render.material_gfx_rgba8(conquest_map.MAT_SNOW) {
+                snow += cells
+            } else {
+                return Error("unexpected material on the falling shed")
+            }
+            height += cells * (m[7] + origin.y)
+        }
+    }
+    Ok((wood, snow, height / float.max_f32(wood + snow, 1.0f32)))
+}
+
+// --capture-hero shed:DIR. Two live players remove the upper course.
+// The witness receives the entire collapse through ordinary snapshots.
+fn shed_swing(mut p: CapturePeer, west: bool, strike: u32, at: u64) -> Result[(), String] {
+    let _ = client_core.aim_shed_cut(p.session.replica.map.world, mut p.input, west, strike)?
+    client_core.capture_button(mut p.input, client_core.BIND_MOUSE, true, true, Some(at))
+    client_core.capture_button(mut p.input, client_core.BIND_MOUSE, false, true, None)
+    Ok(())
+}
+
+fn capture_shed(
+    root: Dir,
+    directory: String,
+    graphics: Foreign[gfx.Gfx],
+    clk: Clock,
+    hz: u32,
+) -> Result[u64, String] {
+    if directory == "" {
+        return Error("shed capture needs an output directory")
+    }
+    let spec = game_rules.knock_pass_spec(MAP_SEED)
+    let mut host = open_capture_match_at(spec, true, hz)
+    let mut west = capture_peer(
+        mut host,
+        41851u16,
+        game_rules.TEAM_A_U8,
+        "Ash",
+        math3d.vec3.new(37.25f32, 5.0f32, 15.75f32),
+        0u16,
+    )?
+    let mut east = capture_peer(
+        mut host,
+        41852u16,
+        game_rules.TEAM_B_U8,
+        "Elm",
+        math3d.vec3.new(41.75f32, 5.0f32, 15.75f32),
+        0u16,
+    )?
+    let mut witness = capture_peer(
+        mut host,
+        41853u16,
+        game_rules.TEAM_A_U8,
+        "Oak",
+        math3d.vec3.new(31.5f32, 5.0f32, 20.25f32),
+        60100u16,
+    )?
+    witness.input.look.pitch = 1980i64
+    let mut revisions = client_core.published_revisions_core(witness.session)
+    let (
+        initial,
+        pages,
+        renderer,
+        pixels,
+    ) = live_capture_scene_at(spec, WINDOW_WIDTH, WINDOW_HEIGHT, graphics, hz)?
+    let mut shown = take initial
+    let mut pool = take pages
+    let mut gpu = take renderer
+    let mut rgba = take pixels
+    let mut hud = client_hud.new_hud_renderer()
+    hud.spawn_hint_seen = true
+    let mut packet: Bytes = list.with_capacity(gameplay.SERVER_MAX_DATAGRAM_BYTES)
+    let dt = host.srv.tick_dt_ns
+    let scale: u32 = hz / 60u32
+    let mut strike = 0u32
+    let mut dropped = 0u32
+    let mut written = 0u64
+    let mut lost: List[client_core.DetachedCell] = list.with_capacity(481u64)
+    for tick in 1u32 ..= hz * 20u32 {
+        let now = (int.widen(tick) : u64) * dt
+        if tick == hz / 4u32 {
+            client_core.input_wheel(mut west.input, -65536i64)
+            client_core.input_wheel(mut east.input, -65536i64)
+        }
+        if tick >= hz && tick % (hz / 2u32) == 0u32 && strike < 33u32 {
+            shed_swing(mut west, true, strike, now - dt / 2u64)?
+            if strike < 30u32 {
+                shed_swing(mut east, false, strike, now - dt / 2u64)?
+            }
+            strike += 1u32
+        }
+        queue_capture_peer(mut host, mut west, mut packet, now, dt)?
+        queue_capture_peer(mut host, mut east, mut packet, now, dt)?
+        let replies = drive_capture_tick(
+            mut host,
+            witness.addr,
+            mut witness.session,
+            mut witness.input,
+            mut witness.prior,
+            mut witness.pending,
+            mut packet,
+            None,
+            now,
+            dt,
+        )?
+        receive_capture_tick(mut west.session, west.addr, replies, now)?
+        receive_capture_tick(mut east.session, east.addr, replies, now)?
+        if dropped == 0u32 && host.srv.destruction.total_collapsed_voxels > 0u64 {
+            dropped = tick
+        }
+        // Run the desktop at 60 fps, including a 120 Hz match.
+        if tick < hz * 16u32 || tick % scale != 0u32 {
+            continue
+        }
+        let frame = client_core.publish_client_view_core(
+            mut witness.session,
+            client_core.new_view_camera(),
+            mut revisions,
+            now,
+        )
+        if let Some(batch) = frame.detached {
+            for j in 0u64 .. batch.count {
+                list.push(mut lost, batch.cells[j])
+            }
+        }
+        adopt_live_view(mut shown, mut gpu, take frame)?
+        if !gfx_result(gpu_begin(mut gpu))? {
+            return Error("shed frame unavailable")
+        }
+        draw_match(mut shown, mut gpu, mut pool, mut hud, witness.input, clk, now)?
+        let standing = tick == hz * 17u32
+        if !standing && dropped == 0u32 {
+            continue
+        }
+        let age = if standing {
+            0u32
+        } else {
+            (tick - dropped) / scale
+        }
+        // The last pick and its 124-command wave need 16 terrain batches.
+        // Watch every handoff, even between the saved photographs.
+        if !standing && age <= 24u32 {
+            check_shed_handoff(
+                gpu.scene.rig,
+                gpu.encoder.cam_chunk_origin_m,
+                pool,
+                lost,
+                age,
+                16u32,
+                hz,
+            )?
+        }
+        let cubes = host.srv.stats.rubble_cubes_spawned
+        if (age < 16u32 && cubes > 0u64) || (age >= 24u32 && cubes == 0u64) {
+            return Error("shed \(hz) Hz frame \(age), unexpected physical debris count \(cubes)")
+        }
+        let end = age == 90u32
+        let phase = if standing {
+            "standing"
+        } else if age == 6u32 {
+            "part"
+        } else if age == 16u32 {
+            "whole"
+        } else if age == 24u32 {
+            "falling"
+        } else if age == 42u32 {
+            "landing"
+        } else if end {
+            "clear"
+        } else {
+            continue
+        }
+        let name = "shed-\(hz)-\(phase)"
+        let span = option
+            .unwrap(client_render.rig_draw_span(gpu.scene.rig, client_render.RIG_FALLING))
+        let seen = witness.session.replica.applied_carves
+        if (client_render.rig_camera_bucket_count(span) > 0u32) != (!standing && !end)
+            || (age >= 16u32 && seen != list.len(host.srv.carve_journal))
+            || (phase == "part" && (seen <= 63u64 || seen >= 187u64))
+            || shown.view.tick_hz != hz {
+            return Error("shed \(name), \(seen) commands, \(span.bucket_count) draws")
+        }
+        read_pixels(mut gpu, mut rgba)?
+        write_shot(root, directory, name, WINDOW_WIDTH, WINDOW_HEIGHT, "100", rgba)?
+        shed_pixels(rgba, phase, hz)?
+        written += 1u64
+        if end {
+            break
+        }
+    }
+    let total = list.len(host.srv.carve_journal)
+    if written != 6u64
+        || list.len(lost) != 481u64
+        || total != 187u64
+        || host.srv.destruction.total_collapsed_voxels != 481u64
+        || host.srv.destruction.total_carved_voxels != 63u64
+        || host.srv.rules.total_shots_fired != 0u64
+        || west.session.replica.applied_carves != total
+        || east.session.replica.applied_carves != total
+        || witness.session.replica.applied_carves != total
+        || west.session.stats.bound_refusals
+            + east.session.stats.bound_refusals
+            + witness.session.stats.bound_refusals
+            != 0u64 {
+        return Error(
+            "shed capture at \(hz) Hz, dropped at \(dropped), \(host.srv.destruction.total_carved_voxels) cuts, \(host.srv.destruction.total_collapsed_voxels) loose, journal \(total), frames \(written)",
+        )
+    }
+    Ok(written)
+}
+
+// Compare every submitted frame with the cells the witness actually
+// lost. During the handoff the previous terrain page may still own
+// some cells, so include only those already missing from that page.
+fn check_shed_handoff(
+    rig: client_render.RigFrame,
+    origin: math3d.Vec3,
+    pool: client_render.ChunkPagePool,
+    lost: List[client_core.DetachedCell],
+    age: u32,
+    start: u32,
+    hz: u32,
+) -> Result[(), String] {
+    let (wood, snow, cy) = shed_measure(rig, origin)?
+    let mut boards = 0u32
+    let mut powder = 0u32
+    let mut height = 0.0f32
+    for c in lost {
+        if client_render.pool_l0_is_solid(pool, int.widen(c.x), int.widen(c.y), int.widen(c.z)) {
+            continue
+        }
+        if c.material == conquest_map.MAT_WOOD {
+            boards += 1u32
+        } else if c.material == conquest_map.MAT_SNOW {
+            powder += 1u32
+        } else {
+            return Error("the witness received a foreign roof material")
+        }
+        height += (float.from_int(c.y) + 0.5f32) * conquest_map.VOXEL_SIZE_M
+    }
+    let t = float.from_int(order.max(age, start) - start) / 60.0f32
+    let centre = height / (float.from_int(order.max(1u32, boards + powder)) : f32)
+    let expected = centre - conquest_map.fall_distance(t)
+    if !float.eq(wood, float.from_int(boards))
+        || !float.eq(snow, float.from_int(powder))
+        || float.gt(float.abs(cy - expected), 0.004f32)
+        || (age >= start && (boards != 185u32 || powder != 296u32)) {
+        return Error(
+            "shed \(hz) Hz frame \(age), timber \(wood)/\(boards), snow \(snow)/\(powder), centre \(cy)/\(expected)",
+        )
+    }
+    Ok(())
+}
+
+// The shaded side of the snow cap faces the witness. It must keep its
+// cool colour while the old mesh becomes an actor, then expose the sky.
+fn shed_pixels(rgba: Bytes, phase: String, hz: u32) -> Result[(), String] {
+    let mut snow = 0u64
+    let mut sky = 0u64
+    for y in 186u64 .. 202u64 {
+        for x in 560u64 .. 594u64 {
+            let at = (1280u64 * y + x) * 4u64
+            let r: u32 = int.widen(rgba[at])
+            let g: u32 = int.widen(rgba[at + 1u64])
+            let b: u32 = int.widen(rgba[at + 2u64])
+            if r < 120u32 && g > r + 8u32 && b > g + 10u32 {
+                snow += 1u64
+            }
+            if r > 125u32 && b > 175u32 {
+                sky += 1u64
+            }
+        }
+    }
+    let covered = phase == "standing" || phase == "part" || phase == "whole"
+    if (covered && snow < 435u64) || (!covered && sky < 345u64) {
+        return Error("shed pixels \(hz) Hz \(phase), snow \(snow), sky \(sky)")
+    }
+    Ok(())
+}

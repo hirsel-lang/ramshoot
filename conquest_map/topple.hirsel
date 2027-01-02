@@ -34,6 +34,13 @@ pub type FallBalance: cross {
     core_mass: i32,
     mx: i32,
     mz: i32,
+    core_x: i32,
+    core_y: i32,
+    core_z: i32,
+    xx: i64,
+    yy: i64,
+    zz: i64,
+    xz: i64,
 }
 
 pub const EMPTY_BALANCE: FallBalance = FallBalance(
@@ -44,7 +51,25 @@ pub const EMPTY_BALANCE: FallBalance = FallBalance(
     core_mass: 0i32,
     mx: 0i32,
     mz: 0i32,
+    core_x: 0i32,
+    core_y: 0i32,
+    core_z: 0i32,
+    xx: 0i64,
+    yy: 0i64,
+    zz: 0i64,
+    xz: 0i64,
 )
+
+// Integrate a uniform rectangular volume exactly. Each second moment
+// is tripled, including the inertia inside a cell. Translating to the
+// hinge in integer space avoids subtracting two rounded world moments.
+fn mass_square(lo: i32, hi: i32, mass: i32) -> i64 noalloc {
+    (int.widen(lo * lo + lo * hi + hi * hi) : i64) * int.widen(mass)
+}
+
+fn about_rim(moment: i64, first: i32, mass: i32, rim: i32) -> i64 noalloc {
+    moment + 3i64 * (int.widen(rim) : i64) * int.widen(rim * mass - first)
+}
 
 pub fn weigh_fall(mut a: FallBalance, b: CellBox, load: u8) noalloc {
     if a.cells > 2048i32 || load == 0u8 {
@@ -61,6 +86,14 @@ pub fn weigh_fall(mut a: FallBalance, b: CellBox, load: u8) noalloc {
     a.mz += (b.z0 + b.z1) * mass
     if load >= TIMBER_LOAD {
         a.core_mass += mass
+        a.core_x += (b.x0 + b.x1) * mass
+        a.core_y += (b.y0 + b.y1) * mass
+        a.core_z += (b.z0 + b.z1) * mass
+        a.xx += mass_square(b.x0, b.x1, mass)
+        a.yy += mass_square(b.y0, b.y1, mass)
+        a.zz += mass_square(b.z0, b.z1, mass)
+        // Four times the product moment. A uniform box is separable.
+        a.xz += (int.widen((b.x0 + b.x1) * (b.z0 + b.z1)) : i64) * int.widen(mass)
         a.dense += count
         a.bounds.x0 = order.min(a.bounds.x0, b.x0)
         a.bounds.y0 = order.min(a.bounds.y0, b.y0)
@@ -72,16 +105,17 @@ pub fn weigh_fall(mut a: FallBalance, b: CellBox, load: u8) noalloc {
 }
 
 pub type Topple: cross {
+    body: TurnBody,
     bounds: CellBox,
     drop_m: f32,
     contact_s: f32,
     hinge: math3d.Vec3,
     upright: math3d.Vec3,
     half: math3d.Vec3,
-    along_x: bool,
-    sign: f32,
+    outward: math3d.Vec3,
     load: u8,
-    lever: f32,
+    mass_arm: f32,
+    mass_height: f32,
     gravity: f32,
     speed: f32,
     angle: f32,
@@ -103,7 +137,7 @@ fn underneath(w: voxel.World, b: CellBox, y: i32) -> bool noalloc {
 fn bearing_row(w: voxel.World, b: CellBox) -> Option[i32] noalloc {
     let high = b.y0 - 1i32
     if underneath(w, b, high) {
-        return None
+        return Some(high)
     }
     if underneath(w, b, high - 1i32) {
         return Some(high - 1i32)
@@ -125,140 +159,134 @@ fn bearing_row(w: voxel.World, b: CellBox) -> Option[i32] noalloc {
     }
 }
 
-// The first impact can turn a narrow post or a long overhanging beam about
-// the rim of its bearing. Loose layers supply the imbalance, then shed.
-// Never sweep an empty space as solid. Perforated and irregular structures
-// retain their exact vertical runs.
+fn turn_size_ok(a: FallBalance) -> bool noalloc {
+    let b = a.bounds
+    a.cells <= 2048i32
+        && a.dense > 0i32
+        && b.y0 >= 2i32
+        && b.x1 - b.x0 <= 24i32
+        && b.y1 - b.y0 <= 24i32
+        && b.z1 - b.z0 <= 24i32
+}
+
+// A balance alone describes a box only when every cell is accounted for.
 pub fn start_topple(w: voxel.World, a: FallBalance) -> Option[Topple] noalloc {
     let b = a.bounds
-    let x = b.x1 - b.x0
-    let y = b.y1 - b.y0
-    let z = b.z1 - b.z0
-    let width = order.max(x, z)
-    let post = y >= 6i32 && width <= 3i32 && y >= 3i32 * width
-    let beam = width >= 6i32 && y <= 3i32 && order.min(x, z) <= 3i32
-    if a.cells > 2048i32
-        || a.dense == 0i32
-        || a.dense != x * y * z
-        || b.y0 < 2i32
-        || order.max(width, y) > 24i32
-        || (!post && !beam) {
+    if !turn_size_ok(a) || a.dense != (b.x1 - b.x0) * (b.y1 - b.y0) * (b.z1 - b.z0) {
         return None
     }
-    let Some(row) = bearing_row(w, b) else {
-        return None
-    }
-    let descent = b.y0 - row - 1i32
-    let drop_m = float.from_int(descent) * VOXEL_SIZE_M
-    let mut x0 = b.x1
-    let mut x1 = b.x0
-    let mut z0 = b.z1
-    let mut z1 = b.z0
-    for vz in b.z0 .. b.z1 {
-        for vx in b.x0 .. b.x1 {
-            if voxel.world_is_solid(w, vx, row, vz) {
-                x0 = order.min(x0, vx)
-                x1 = order.max(x1, vx + 1i32)
-                z0 = order.min(z0, vz)
-                z1 = order.max(z1, vz + 1i32)
+    turn_body(w, a, prism_body(b))
+}
+
+// Find the first real bearing. Only a common horizontal contact plane at
+// the foot of the frame admits the single-axis motion integrated below.
+// A pier in a hole has no contact, even inside the bounding box.
+fn turn_body(w: voxel.World, a: FallBalance, body: TurnBody) -> Option[Topple] noalloc {
+    let b = a.bounds
+    let mut descent = MAP_SIZE_Y
+    let mut plane = b.y0
+    for i in 0u64 .. body.count {
+        let part = body.parts[i]
+        if let Some(row) = bearing_row(w, part) {
+            let drop = part.y0 - row - 1i32
+            if drop < descent {
+                descent = drop
+                plane = part.y0
+            } else if drop == descent {
+                plane = order.max(plane, part.y0)
             }
         }
     }
-    if x0 >= x1 {
+    if descent == MAP_SIZE_Y || plane != b.y0 {
         return None
     }
-    let dx = a.mx - (x0 + x1) * a.mass
-    let dz = a.mz - (z0 + z1) * a.mass
-    let along_x = if beam {
-        x > z
-    } else {
-        order.max(dx, -dx) >= order.max(dz, -dz)
-    }
-    let bias = if along_x {
-        dx
-    } else {
-        dz
-    }
-    let span = if along_x {
-        x1 - x0
-    } else {
-        z1 - z0
-    }
-    // A flat beam at rest needs its centre outside the contact patch. A
-    // tall load can also tip from an eccentric impulse as its base arrests.
-    if bias == 0i32 || (beam && order.max(bias, -bias) <= span * a.mass) {
+    let row = b.y0 - descent - 1i32
+    let drop_m = float.from_int(descent) * VOXEL_SIZE_M
+    let hull = contact_hull(w, b, body, row)
+    let Some(rim) = loaded_rim(hull, a) else {
         return None
     }
-    let sign = if bias > 0i32 {
-        1.0f32
-    } else {
-        -1.0f32
-    }
-    let lo = voxel_to_meters(b.x0, b.y0 - descent, b.z0)
+    let lo = voxel_to_meters(b.x0, row + 1i32, b.z0)
     let hi = voxel_to_meters(b.x1, b.y1 - descent, b.z1)
     let upright = math3d.vec3.lerp(lo, hi, 0.5f32)
     let half = math3d.vec3.scale(math3d.vec3.sub(hi, lo), 0.5f32)
-    let mut hinge = upright
-    hinge.y = lo.y
-    if along_x {
-        hinge.x = (
-            float.from_int(
-                if bias > 0i32 {
-                    x1
-                } else {
-                    x0
-                },
-            ) : f32
-        )
-            * VOXEL_SIZE_M
+    let p = rim.foot
+    let outward = rim.outward
+    let mass: f32 = float.from_int(a.core_mass)
+    let scale = 0.5f32 * VOXEL_SIZE_M / mass
+    let dx = a.core_x - 2i32 * p.x * a.core_mass
+    let dz = a.core_z - 2i32 * p.z * a.core_mass
+    let mass_arm = (float.from_int(dx) * outward.x + float.from_int(dz) * outward.z) * scale
+    let mass_height = float.from_int(a.core_y - 2i32 * b.y0 * a.core_mass) * scale
+    // Keep the pivot on the segment. This also lets a second edit
+    // invalidate a lost contact without treating a remote foot as a hinge.
+    let mut hinge = voxel_to_meters(p.x, row + 1i32, p.z)
+    let ex = rim.end.x - p.x
+    let ez = rim.end.z - p.z
+    let len2 = ex * ex + ez * ez
+    if len2 > 0i32 {
+        let d = 2i32 * a.core_mass * len2
+        let t = float.from_int(order.max(0i32, order.min(d, dx * ex + dz * ez)))
+            / (float.from_int(d) : f32)
+        hinge.x += float.from_int(ex) * VOXEL_SIZE_M * t
+        hinge.z += float.from_int(ez) * VOXEL_SIZE_M * t
+    }
+    // Project the exact second moment onto the tipping direction. For a
+    // diagonal swing the product of inertia matters as well as x² and z².
+    let xx = about_rim(a.xx, a.core_x, a.core_mass, p.x)
+    let yy = about_rim(a.yy, a.core_y, a.core_mass, b.y0)
+    let zz = about_rim(a.zz, a.core_z, a.core_mass, p.z)
+    let translated = a.xz - 2i64 * (int.widen(p.x) : i64) * int.widen(a.core_z)
+    let xz = translated - 2i64 * (int.widen(p.z) : i64) * int.widen(dx)
+    let sq = if float.eq(outward.z, 0.0f32) {
+        float.from_int(xx + yy)
+    } else if float.eq(outward.x, 0.0f32) {
+        float.from_int(zz + yy)
     } else {
-        hinge.z = (
-            float.from_int(
-                if bias > 0i32 {
-                    z1
-                } else {
-                    z0
-                },
-            ) : f32
-        )
-            * VOXEL_SIZE_M
+        float.from_int(yy)
+            + float.from_int(xx) * outward.x * outward.x
+            + float.from_int(zz) * outward.z * outward.z
+            + 1.5f32 * float.from_int(xz) * outward.x * outward.z
     }
-    let lever = sign
-        * (
-            if along_x {
-                upright.x - hinge.x
-            } else {
-                upright.z - hinge.z
-            }
-        )
-    if beam && float.le(lever, 0.0f32) {
-        return None
-    }
-    let arm = if along_x {
-        half.x
+    let inertia = sq * VOXEL_SIZE_M * VOXEL_SIZE_M / (3.0f32 * mass)
+
+    // A broken joint can already be resting on the bearing. Only a
+    // real descent carries impact momentum into the turn.
+    let landing = if descent == 0i32 {
+        0.0f32
     } else {
-        half.z
+        float.sqrt(FALL_INITIAL_MPS * FALL_INITIAL_MPS + 2.0f32 * FALL_GRAVITY * drop_m)
     }
-    // Rectangular physical pendulum, inertia per unit mass about the rim.
-    let inertia = (arm * arm + half.y * half.y) / 3.0f32 + lever * lever + half.y * half.y
-    let landing = float.sqrt(FALL_INITIAL_MPS * FALL_INITIAL_MPS + 2.0f32 * FALL_GRAVITY * drop_m)
-    let speed = if post {
-        float.max_f32(0.55f32, 0.65f32 * landing / half.y)
-    } else {
-        landing * lever / inertia
+    let mut speed = landing * mass_arm / inertia
+    if float.gt(rim.impulse, 0.0f32) {
+        // An eccentric loose covering can wrench a slender frame as it
+        // sheds. A small or symmetric covering cannot kick a block over.
+        // The rotational energy must clear the rise to the balance point.
+        let loose = float.from_int(a.mass - a.core_mass) / mass
+        let travel = rim.impulse * VOXEL_SIZE_M / (2.0f32 * mass)
+        let fraction = float.min_f32(
+            1.0f32,
+            float.min_f32(loose, travel * mass_height / (VOXEL_SIZE_M * VOXEL_SIZE_M)),
+        )
+        speed = 0.65f32 * fraction * landing / mass_height
+        let rise = float.sqrt(mass_arm * mass_arm + mass_height * mass_height) - mass_height
+        if float.le(inertia * speed * speed, 2.0f32 * FALL_GRAVITY * rise) {
+            return None
+        }
     }
-    let load: u8 = int.narrow(order.min(90i32, a.core_mass / (x * z)))
+    let load: u8 = int.narrow(order.min(90i32, a.core_mass / body.footprint))
     Some(Topple(
+        body,
         bounds: b,
         drop_m,
         contact_s: fall_duration(drop_m),
         hinge,
         upright,
         half,
-        along_x,
-        sign,
+        outward,
         load,
-        lever,
+        mass_arm,
+        mass_height,
         gravity: FALL_GRAVITY / inertia,
         speed,
         angle: 0.0f32,
@@ -270,110 +298,17 @@ pub fn start_topple(w: voxel.World, a: FallBalance) -> Option[Topple] noalloc {
 // The rear of a post splinters against the landing. It stays there, so
 // a rotating hit may never be attributed to this part of the box.
 pub fn topple_splinter(a: Topple, local: math3d.Vec3) -> bool noalloc {
-    let side = if a.along_x {
-        local.x
-    } else {
-        local.z
-    }
     a.bounds.y1 - a.bounds.y0 >= 6i32
+        && a.bounds.x1 - a.bounds.x0 <= 3i32
+        && a.bounds.z1 - a.bounds.z0 <= 3i32
         && float.le(local.y, VOXEL_SIZE_M)
-        && float.lt(a.sign * side, -VOXEL_SIZE_M)
+        && float.lt(math3d.vec3.dot(a.outward, local), -VOXEL_SIZE_M)
 }
 
 pub fn topple_rotation(a: Topple) -> math3d.Quat noalloc {
-    if a.along_x {
-        math3d.quat.from_rotation_z(-a.sign * a.angle)
-    } else {
-        math3d.quat.from_rotation_x(a.sign * a.angle)
-    }
-}
-
-// One cardinal turn leaves the transverse cell interval invariant. Test the
-// four separating axes of the moving rectangle and each occupied half-metre
-// square. Mere contact along the rim does not block the first increment.
-fn topple_blocked(
-    w: voxel.World,
-    a: Topple,
-    angle: f32,
-    mut stop: Option[voxel.VoxelCoord],
-) -> bool noalloc {
-    let (s, c) = float.sin_cos_f32(angle)
-    let arm = if a.along_x {
-        a.half.x
-    } else {
-        a.half.z
-    }
-    let pivot = if a.along_x {
-        a.hinge.x
-    } else {
-        a.hinge.z
-    }
-    let u = pivot + a.sign * (a.lever * c + a.half.y * s)
-    let v = a.hinge.y + a.half.y * c - a.lever * s
-    let ru = arm * float.abs(c) + a.half.y * s
-    let rv = arm * s + a.half.y * float.abs(c)
-    let eps = 0.00001f32
-    let u0 = meters_to_voxel_floor(u - ru + eps)
-    let v0 = meters_to_voxel_floor(v - rv + eps)
-    let u1 = meters_to_voxel_floor(u + ru - eps)
-    let v1 = meters_to_voxel_floor(v + rv - eps)
-    if u0 < 0i32 || v0 < 0i32 || u1 >= MAP_SIZE_X || v1 >= MAP_SIZE_Y {
-        stop = None
-        return true
-    }
-    let b = a.bounds
-    let near = if a.along_x {
-        b.z0
-    } else {
-        b.x0
-    }
-    let far = if a.along_x {
-        b.z1
-    } else {
-        b.x1
-    }
-    // Reject a clear swing using the existing chunk occupancy hierarchy.
-    let lo = if a.along_x {
-        voxel.VoxelCoord(x: u0, y: v0, z: near)
-    } else {
-        voxel.VoxelCoord(x: near, y: v0, z: u0)
-    }
-    let hi = if a.along_x {
-        voxel.VoxelCoord(x: u1 + 1i32, y: v1 + 1i32, z: far)
-    } else {
-        voxel.VoxelCoord(x: far, y: v1 + 1i32, z: u1 + 1i32)
-    }
-    if !voxel.world_box_has_solid(w, lo, hi) {
-        return false
-    }
-    let pad = 0.5f32 * VOXEL_SIZE_M * (float.abs(c) + s) - eps
-    for y in v0 ..= v1 {
-        let dv = ((float.from_int(y) : f32) + 0.5f32) * VOXEL_SIZE_M - v
-        for row in u0 ..= u1 {
-            let du = a.sign * (((float.from_int(row) : f32) + 0.5f32) * VOXEL_SIZE_M - u)
-            if float.ge(float.abs(du * c - dv * s), arm + pad)
-                || float.ge(float.abs(du * s + dv * c), a.half.y + pad) {
-                continue
-            }
-            for side in near .. far {
-                let x = if a.along_x {
-                    row
-                } else {
-                    side
-                }
-                let z = if a.along_x {
-                    side
-                } else {
-                    row
-                }
-                if voxel.world_is_solid(w, x, y, z) {
-                    stop = Some(voxel.VoxelCoord(x, y, z))
-                    return true
-                }
-            }
-        }
-    }
-    false
+    let n = a.outward
+    let (s, c) = float.sin_cos_f32(a.angle * 0.5f32)
+    math3d.quat.new(n.z * s, 0.0f32, -n.x * s, c)
 }
 
 // Server and renderer integrate the same 120 Hz samples, including across
@@ -390,7 +325,7 @@ pub fn advance_topple(mut a: Topple, w: voxel.World, t: f32) -> Option[voxel.Vox
     let target = result.unwrap_or(steps, 0u32)
     while a.step < target && !a.stopped {
         let (s, c) = float.sin_cos_f32(a.angle)
-        a.speed += a.gravity * (a.lever * c + a.half.y * s) / 120.0f32
+        a.speed += a.gravity * (a.mass_arm * c + a.mass_height * s) / 120.0f32
         let mut next = a.angle + a.speed / 120.0f32
         if topple_blocked(w, a, next, mut stop) {
             let mut clear = a.angle
@@ -412,42 +347,66 @@ pub fn advance_topple(mut a: Topple, w: voxel.World, t: f32) -> Option[voxel.Vox
     stop
 }
 
-// A second edit during the short free fall can remove the expected bearing
-// or fill the gap. In that case the regular column sweep stays in charge.
+// A projected corner, or the midpoint of the front edge when the
+// contact normal is exactly parallel to a grid axis.
+fn forward_edge(n: f32) -> f32 noalloc {
+    if float.lt(n, 0.0f32) {
+        0.0f32
+    } else if float.gt(n, 0.0f32) {
+        1.0f32
+    } else {
+        0.5f32
+    }
+}
+
+// The pivot must still lie between contacts on the original line.
+// A new foot past it or a raised course cancels the proposed turn.
 pub fn topple_bearing(w: voxel.World, a: Topple) -> bool noalloc {
     let b = a.bounds
-    let pivot = if a.along_x {
-        a.hinge.x
-    } else {
-        a.hinge.z
-    }
-    let rim = meters_to_voxel_floor(pivot) -
-        (
-            if float.gt(a.sign, 0.0f32) {
-                1i32
-            } else {
-                0i32
-            }
-        )
     let floor = meters_to_voxel_floor(a.hinge.y) - 1i32
-    if underneath(w, b, floor + 1i32) {
-        return false
+    let descent = b.y0 - floor - 1i32
+    let n = a.outward
+    let eps = 0.00002f32
+    let cardinal = float.eq(n.x, 0.0f32) || float.eq(n.z, 0.0f32)
+    let slack = if cardinal {
+        0.5f32 * VOXEL_SIZE_M + eps
+    } else {
+        eps
     }
-    let mut found = false
-    for z in b.z0 .. b.z1 {
-        for x in b.x0 .. b.x1 {
-            let row = if a.along_x {
-                x
-            } else {
-                z
+    let px = forward_edge(n.x)
+    let pz = forward_edge(n.z)
+    let mut before = false
+    let mut after = false
+    for i in 0u64 .. a.body.count {
+        let part = a.body.parts[i]
+        let foot = part.y0 - descent
+        if part.y0 != b.y0 {
+            if underneath(w, part, foot - 1i32) {
+                return false
             }
-            if voxel.world_is_solid(w, x, floor, z) {
-                if float.gt(a.sign * float.from_int(row - rim), 0.0f32) {
+            continue
+        }
+        if descent > 0i32 && underneath(w, part, foot) {
+            return false
+        }
+        for z in part.z0 .. part.z1 {
+            for x in part.x0 .. part.x1 {
+                if !voxel.world_is_solid(w, x, floor, z) {
+                    continue
+                }
+                let dx = (float.from_int(x) + px) * VOXEL_SIZE_M - a.hinge.x
+                let dz = (float.from_int(z) + pz) * VOXEL_SIZE_M - a.hinge.z
+                let distance = dx * n.x + dz * n.z
+                if float.gt(distance, eps) {
                     return false
                 }
-                found = found || row == rim
+                if float.ge(distance, -eps) {
+                    let t = dx * n.z - dz * n.x
+                    before = before || float.le(t, slack)
+                    after = after || float.ge(t, -slack)
+                }
             }
         }
     }
-    found
+    before && after
 }

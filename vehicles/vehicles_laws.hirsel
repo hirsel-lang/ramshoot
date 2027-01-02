@@ -1089,6 +1089,177 @@ fn chip_shot(
     }
 }
 
+// A solver occurrence can straddle two ticks even after the staging
+// buffer is full. The rejected samples still count once each.
+fn staged_rubble_at_budget(budget: u64, refill: bool) -> Result[List[PendingRubble], String] {
+    let mut world = voxel.world_new()
+    for i in 0i32 .. 272i32 {
+        let x = 1i32 + 4i32 * (i % 17i32)
+        let z = 1i32 + 4i32 * (i / 17i32)
+        let mat = if i % 2i32 == 0i32 {
+            conquest_map.MAT_CONCRETE
+        } else {
+            conquest_map.MAT_WOOD
+        }
+        let _ = voxel.world_set_voxel(mut world, x, 17i32, z, mat)
+    }
+    let _ = voxel.world_set_voxel(mut world, 0i32, 0i32, 0i32, conquest_map.MAT_GROUND)
+    let _ = voxel.world_set_voxel(mut world, 0i32, 1i32, 0i32, conquest_map.MAT_GROUND)
+    let before: voxel.World = clone(world)
+    let mut d = conquest_map.new_destruction_state(world, conquest_map.conquest_material_table())
+    let mut bf = new_battlefield()
+    let first = bound bytes 0 {
+        let result = conquest_map.step_destruction(mut world, mut d, budget)
+        stage_collapse_rubble(mut bf.rubble, d, 7u32)
+        let early = release_collapse_rubble(mut bf.rubble, mut bf.world, world, list.new(), 6u32)
+        (result, early)
+    }
+    let Ok((opening, early)) = first else {
+        return Error("the first rubble pass allocated")
+    }
+    require(early == 0u32 && bf.rubble.live_count == 0u32, "rubble spawned during delivery")?
+    if budget != conquest_map.DEFAULT_COLLAPSE_STEP_BUDGET {
+        require(
+            opening.suspended && int.widen(opening.cleared_voxels) == budget - 2720u64,
+            "the stress cut did not suspend inside an occurrence",
+        )?
+        let second = bound bytes 0 {
+            let premature = release_collapse_rubble(
+                mut bf.rubble,
+                mut bf.world,
+                world,
+                list.new(),
+                7u32,
+            )
+            let end = conquest_map.step_destruction(
+                mut world,
+                mut d,
+                conquest_map.DEFAULT_COLLAPSE_STEP_BUDGET,
+            )
+            stage_collapse_rubble(mut bf.rubble, d, 9u32)
+            let queued = release_collapse_rubble(
+                mut bf.rubble,
+                mut bf.world,
+                world,
+                list.new(),
+                8u32,
+            )
+            premature == 0u32 && end.converged && queued == 0u32
+        }
+        require(
+            result.unwrap_or(second, false),
+            "a partial solve published bodies or lost its tail",
+        )?
+    }
+    require(
+        d.support_converged
+            && d.total_collapsed_voxels == 272u64
+            && d.total_collapse_clusters == 34u64
+            && list.len(bf.rubble.pending) == 64u64
+            && bf.rubble.total_dropped
+                == 72u64, "budget \(budget) left \(list.len(bf.rubble.pending)) staged and \(bf.rubble.total_dropped) dropped for 34 groups of four",
+    )?
+    let samples = clone(bf.rubble.pending)
+    for i in 0u64 .. list.len(samples) {
+        let p = samples[i]
+        let c = p.cell
+        require(
+            !p.loose
+                && p.epoch == d.occurrence_epoch
+                && c.cluster_occurrence == samples[i - i % 4u64].cell.cluster_occurrence
+                && voxel.world_material(before, int.widen(c.x), int.widen(c.y), int.widen(c.z))
+                    == c.material_id,
+            "a saturated sample lost its original cell, group or material",
+        )?
+        for j in 0u64 .. i {
+            require(!same_rubble_brick(c, samples[j].cell), "two samples came from the same brick")?
+        }
+    }
+    if refill {
+        let c = samples[0u64].cell
+        let _ = voxel.world_set_voxel(
+            mut world,
+            int.widen(c.x),
+            int.widen(c.y),
+            int.widen(c.z),
+            conquest_map.MAT_STEEL,
+        )
+    }
+    let at = if opening.converged {
+        7u32
+    } else {
+        9u32
+    }
+    let released = bound bytes 0 {
+        let n = release_collapse_rubble(mut bf.rubble, mut bf.world, world, list.new(), at)
+        let again = release_collapse_rubble(
+            mut bf.rubble,
+            mut bf.world,
+            world,
+            list.new(),
+            at + 1u32,
+        )
+        (n, again)
+    }
+    let Ok((n, again)) = released else {
+        return Error("saturated rubble release allocated")
+    }
+    let skip = if refill {
+        1u32
+    } else {
+        0u32
+    }
+    require(
+        n == MAX_RUBBLE_CUBES - skip
+            && again == 0u32
+            && bf.rubble.live_count == n
+            && list.is_empty(bf.rubble.pending)
+            && bf.rubble.total_dropped == 72u64 + int.widen(skip),
+        "a late obstruction or repeated release corrupted the ring",
+    )?
+    for i in 0u32 .. n {
+        let p = samples[int.widen(i + skip)]
+        let s = conquest_map.collapse_sample(p.epoch, p.cell)
+        let Some(o) = bf.rubble.origin[i] else {
+            return Error("a released cube lost its source")
+        }
+        let pos = rubble_position_m(bf, i)
+        require(
+            o.epoch == p.epoch
+                && o.occurrence == p.cell.cluster_occurrence
+                && o.generation == 1u16
+                && bf.rubble.material[i] == p.cell.material_id
+                && bf.rubble.admitted_tick[i] == at
+                && float.eq(pos.x, s.pos_m.x)
+                && float.eq(pos.y, s.pos_m.y)
+                && float.eq(pos.z, s.pos_m.z),
+            "a released cube left the sampled cell or changed identity",
+        )?
+    }
+    Ok(take samples)
+}
+
+@test
+fn law_rubble_staging_survives_suspension_at_and_beyond_capacity() -> Result[(), String] {
+    let full = staged_rubble_at_budget(conquest_map.DEFAULT_COLLAPSE_STEP_BUDGET, false)?
+    for budget in [2723u64, 2851u64, 2855u64] {
+        let split = staged_rubble_at_budget(budget, budget == 2855u64)?
+        for i in 0u64 .. list.len(full) {
+            let a = full[i].cell
+            let b = split[i].cell
+            require(
+                a.x == b.x
+                    && a.y == b.y
+                    && a.z == b.z
+                    && a.material_id == b.material_id
+                    && a.cluster_occurrence == b.cluster_occurrence,
+                "time slicing changed the sampled cells",
+            )?
+        }
+    }
+    Ok(())
+}
+
 // The 64 representatives are generation-tagged and retire by lifetime. A request while all 64
 // are live is dropped (the client shows it as local flecks) and never replaces a live body; a
 // retired slot is reused only after the reuse delay, with its generation advanced.
@@ -1205,23 +1376,17 @@ fn law_collapse_spawn_rejects_a_voxel_that_clips_only_the_cube_edge() -> Result[
     let mut bf = new_battlefield()
     let mut world = voxel.world_new()
     let _ = voxel.world_set_voxel(mut world, 4i32, 8i32, 5i32, conquest_map.MAT_CONCRETE)
-    let mats = conquest_map.conquest_material_table()
-    let mut d = conquest_map.new_destruction_state(world, mats)
     let center = v3(3.0f32, 4.0f32, 3.0f32)
-    list.push(
-        mut d.collapse_spawns,
-        conquest_map.CollapseSpawn(
-            occurrence_epoch: 0u32,
-            cluster_occurrence: 1u64,
-            pos_m: center,
-            vel_mps: v3(0.0f32, -1.5f32, 0.0f32),
-            approx_bricks: 1u16,
-            material_id: conquest_map.MAT_CONCRETE,
-        ),
+    let sample = conquest_map.CollapseSpawn(
+        occurrence_epoch: 0u32,
+        cluster_occurrence: 1u64,
+        pos_m: center,
+        vel_mps: v3(0.0f32, -1.5f32, 0.0f32),
+        approx_bricks: 1u16,
+        material_id: conquest_map.MAT_CONCRETE,
     )
     require(
-        spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, world, list.new(), 0u32, mut d)
-            == 1u32,
+        spawn_rubble_sample(mut bf.rubble, mut bf.world, world, list.new(), 0u32, sample, true),
         "collapse should admit the clear centred representative",
     )?
     let actual = rubble_position_m(bf, 0u32)

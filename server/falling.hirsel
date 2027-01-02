@@ -74,6 +74,7 @@ type TurningSection: cross {
 // for every player, including the second capsule of a downed soldier.
 type TurnSweep: cross {
     bounds: math3d.Aabb,
+    parts: Inline[math3d.Aabb, 12],
     motion: physics.narrowphase.Sweep,
 }
 
@@ -177,29 +178,42 @@ fn retire_falling_strip(mut f: FallingTerrain, id: u32) noalloc {
     }
 }
 
-fn release_falling(mut srv: MatchServer) {
+fn column_load(col: FallColumn, bit: u64) -> u8 noalloc {
+    if col.stone & bit != 0u64 {
+        conquest_map.STONE_LOAD
+    } else if col.timber & bit != 0u64 {
+        conquest_map.TIMBER_LOAD
+    } else if col.light & bit != 0u64 {
+        conquest_map.LIGHT_LOAD
+    } else if col.snow & bit != 0u64 {
+        conquest_map.SNOW_LOAD
+    } else {
+        0u8
+    }
+}
+
+fn one_cell(c: voxel.VoxelCoord) -> conquest_map.CellBox noalloc {
+    conquest_map.CellBox(x0: c.x, y0: c.y, z0: c.z, x1: c.x + 1i32, y1: c.y + 1i32, z1: c.z + 1i32)
+}
+
+fn release_falling(mut srv: MatchServer, start: u32) {
     if list.is_empty(srv.falling.touched) {
         return
     }
     for i in 0u64 ..= list.len(srv.collapse_credit.rows) {
         srv.falling.by_root[i] = 0u32
     }
-    // Give the first terrain delivery and its mesh handoff a tenth of a second.
-    let start = int.wrapping_add(srv.server_tick, srv.tick_hz / 10u32)
-    let mut profiles = [conquest_map.EMPTY_BALANCE; 128]
     let before = srv.falling.overflow
     for k in 0u64 .. list.len(srv.falling.touched) {
         let i = srv.falling.touched[k]
         let x: i32 = int.narrow(i % 256u64)
         let z: i32 = int.narrow(i / 256u64)
         let col = srv.falling.columns[i]
-        srv.falling.columns[i] = EMPTY_FALL_COLUMN
         let mut bits = col.stone | col.timber | col.light | col.snow
         while bits != 0u64 {
             let y: i32 = int.narrow(int.trailing_zeros(bits))
             let mut bit = 1u64 << (int.narrow(y) : u64)
             let mut load = 0u8
-            let mut top = y
             let open = y > 1i32 && !voxel.world_is_solid(srv.map.world, x, y - 1i32, z)
             let group = if open && list.len(srv.falling.strips) < FALL_COLUMNS {
                 falling_group(mut srv, x, y, z)
@@ -207,27 +221,7 @@ fn release_falling(mut srv: MatchServer) {
                 0xffffffffu32
             }
             while (bits & bit) != 0u64 {
-                let weight = if (col.stone & bit) != 0u64 {
-                    conquest_map.STONE_LOAD
-                } else if (col.timber & bit) != 0u64 {
-                    conquest_map.TIMBER_LOAD
-                } else if (col.light & bit) != 0u64 {
-                    conquest_map.LIGHT_LOAD
-                } else {
-                    conquest_map.SNOW_LOAD
-                }
-                if group < 128u32 {
-                    let cell = conquest_map.CellBox(
-                        x0: x,
-                        y0: top,
-                        z0: z,
-                        x1: x + 1i32,
-                        y1: top + 1i32,
-                        z1: z + 1i32,
-                    )
-                    conquest_map.weigh_fall(mut profiles[group], cell, weight)
-                }
-                top += 1i32
+                let weight = column_load(col, bit)
                 load = order.min(90u8, load + weight)
                 bits &= ~bit
                 bit = bit << 1u64
@@ -254,26 +248,97 @@ fn release_falling(mut srv: MatchServer) {
             assert(list.push_within(mut srv.falling.strips, strip))
         }
     }
-    list.clear(mut srv.falling.touched)
-    // If even one strip was lost, never infer a complete box from it.
-    if srv.collapse_credit.overflowed || before != srv.falling.overflow {
-        return
+    if !srv.collapse_credit.overflowed
+        && before == srv.falling.overflow
+        && list.len(srv.falling.turns) < conquest_map.TURN_LIMIT {
+        release_turns(mut srv, start)
     }
+    for i in srv.falling.touched {
+        srv.falling.columns[i] = EMPTY_FALL_COLUMN
+    }
+    list.clear(mut srv.falling.touched)
+}
+
+// A strip resting on a wall cannot travel vertically but is still part
+// of the rotating frame. Include it in the moments and the contact hull.
+// Link just the dense cells for a second visit if the section has holes.
+fn release_turns(mut srv: MatchServer, start: u32) {
+    let mut profiles = [conquest_map.EMPTY_BALANCE; 128]
+    let mut heads = [0u16; 128]
+    let mut links = [0u16; 16384]
     let unknown = srv.falling.by_root[list.len(srv.collapse_credit.rows)]
+    for i in 0u64 .. list.len(srv.collapse_credit.rows) {
+        let row = view srv.collapse_credit.rows[i]
+        if row.size == 0u16 {
+            continue
+        }
+        let root = credit_root(srv.collapse_credit, int.narrow(i))
+        let entry = srv.falling.by_root[root]
+        if entry == 0u32 || entry > 128u32 || entry == unknown {
+            continue
+        }
+        let group = entry - 1u32
+        let c = row.cell
+        let col = srv.falling.columns[falling_column(c.x, c.z)]
+        let weight = column_load(col, 1u64 << (int.narrow(c.y) : u64))
+        conquest_map.weigh_fall(mut profiles[group], one_cell(c), weight)
+        if weight >= conquest_map.TIMBER_LOAD {
+            links[i] = heads[group]
+            heads[group] = int.narrow(i + 1u64)
+        }
+    }
     for id in 0u64 .. order.min(128u64, list.len(srv.falling.groups)) {
         if list.len(srv.falling.turns) == conquest_map.TURN_LIMIT {
             break
         }
-        if profiles[id].dense == 0i32 || int.widen(unknown) == id + 1u64 {
+        if profiles[id].dense == 0i32 {
             continue
         }
-        if let Some(arc) = conquest_map.start_topple(srv.map.world, profiles[id]) {
+        let arc = conquest_map.turn_section(
+            srv.map.world,
+            profiles[id],
+            scoped fn(mut grid: conquest_map.FallGrid) noalloc {
+                let mut head = heads[id]
+                while head > 0u16 {
+                    let i = head - 1u16
+                    conquest_map.fill_fall_grid(
+                        mut grid,
+                        one_cell(srv.collapse_credit.rows[i].cell),
+                    )
+                    head = links[i]
+                }
+            },
+        )
+        if let Some(arc) = arc {
             let item = TurningSection(group: int.narrow(id), start, arc, sweep: None)
             assert(list.push_within(mut srv.falling.turns, item))
             srv.falling.groups[id].turn = int.narrow(list.len(srv.falling.turns))
             srv.falling.groups[id].remaining += 1u32
         }
     }
+}
+
+// Endpoints plus a conservative bound on the deviation from their
+// chord. Only a cardinal pivot leaves a transverse interval invariant.
+fn swept_box(
+    motion: physics.narrowphase.Sweep,
+    half: math3d.Vec3,
+    centre: math3d.Vec3,
+    outward: math3d.Vec3,
+    pad: f32,
+) -> math3d.Aabb noalloc {
+    let shape: physics.shape.ShapeKind = Box(half_extents: half)
+    let start = physics.shape.shape_aabb(shape, sweep_pose(motion, 0.0f32))
+    let end = physics.shape.shape_aabb(shape, sweep_pose(motion, 1.0f32))
+    let mut bounds = physics.math.aabb_inflate(physics.math.aabb_union(start, end), pad)
+    if float.eq(outward.z, 0.0f32) {
+        bounds.min.z = centre.z - half.z
+        bounds.max.z = centre.z + half.z
+    } else if float.eq(outward.x, 0.0f32) {
+        bounds.min.x = centre.x - half.x
+        bounds.max.x = centre.x + half.x
+    }
+    bounds
 }
 
 fn turn_sweep(a: conquest_map.Topple, previous: f32) -> Option[TurnSweep] noalloc {
@@ -290,25 +355,26 @@ fn turn_sweep(a: conquest_map.Topple, previous: f32) -> Option[TurnSweep] noallo
         q0: conquest_map.topple_rotation(prior),
         q1: conquest_map.topple_rotation(a),
     )
-    let shape: physics.shape.ShapeKind = Box(half_extents: a.half)
-    let start = physics.shape.shape_aabb(shape, sweep_pose(motion, 0.0f32))
-    let end = physics.shape.shape_aabb(shape, sweep_pose(motion, 1.0f32))
     // The true arc extends beyond its end-point chord by at most
     // r (1 - cos(angle/2)) <= r angle² / 8. Keep the solver's slop too.
     let radius = math3d
         .vec3
         .length(math3d.vec3.add(physics.math.v3_abs(motion.local_center), a.half))
     let pad = physics.math.LINEAR_SLOP + radius * angle * angle * 0.125f32
-    let mut bounds = physics.math.aabb_inflate(physics.math.aabb_union(start, end), pad)
-    // The transverse slab is invariant and has no swing margin.
-    if a.along_x {
-        bounds.min.z = a.hinge.z - a.half.z
-        bounds.max.z = a.hinge.z + a.half.z
-    } else {
-        bounds.min.x = a.hinge.x - a.half.x
-        bounds.max.x = a.hinge.x + a.half.x
+    // The outer radius bounds every part. Build each swept box once,
+    // then reject a whole empty shaft before running a capsule sweep.
+    let mut moving = motion
+    let (first, size) = conquest_map.turn_part(a, 0u64)
+    moving.local_center = math3d.vec3.sub(a.hinge, first)
+    let mut bounds = swept_box(moving, size, first, a.outward, pad)
+    let mut parts = [bounds; 12]
+    for i in 1u64 .. a.body.count {
+        let (centre, half) = conquest_map.turn_part(a, i)
+        moving.local_center = math3d.vec3.sub(a.hinge, centre)
+        parts[i] = swept_box(moving, half, centre, a.outward, pad)
+        bounds = physics.math.aabb_union(bounds, parts[i])
     }
-    Some(TurnSweep(bounds, motion))
+    Some(TurnSweep(bounds, parts, motion))
 }
 
 fn sweep_turns(mut f: FallingTerrain, w: voxel.World, tick: u32, dt: f32) noalloc {
@@ -368,15 +434,9 @@ fn sweep_falling(mut f: FallingTerrain, w: voxel.World, tick: u32, dt: f32) noal
         s.below = base - conquest_map.fall_distance(t)
         let turn = f.groups[s.group].turn
         if turn != 0u8 {
-            let arc = f.turns[turn - 1u8].arc
-            let b = arc.bounds
-            if s.y == b.y0
-                && x >= b.x0
-                && x < b.x1
-                && z >= b.z0
-                && z < b.z1
-                && float.le(s.below, arc.hinge.y) {
-                s.below = arc.hinge.y
+            let arc = view f.turns[turn - 1u8].arc
+            if float.le(s.below, base - arc.drop_m) && conquest_map.turn_contains(arc, x, s.y, z) {
+                s.below = base - arc.drop_m
                 s.landed = true
             }
         }
@@ -419,41 +479,48 @@ fn swept_fall_hit(f: FallingTerrain, pid: u64, cap: math3d.Capsule, mut best: Fa
     let body = math3d.Aabb(min: lo, max: hi)
     for i in 0u64 .. list.len(f.turns) {
         let item = view f.turns[i]
-        let Some(sweep) = item.sweep else {
+        let Some(sweep) = view item.sweep else {
             continue
         }
         if !physics.math.aabb_overlaps(sweep.bounds, body)
             || (f.groups[item.group].struck[pid / 64u64] & (1u64 << (pid % 64u64))) != 0u64 {
             continue
         }
-        let a = item.arc
-        let motion = sweep.motion
-        let hit = physics.narrowphase.time_of_impact(
-            Capsule(cap),
-            physics.math.TRANSFORM_IDENTITY,
-            Box(half_extents: a.half),
-            motion,
-            1.0f32,
-        )
-        if !hit.hit || float.le(hit.fraction, 0.0f32) {
-            continue
-        }
-        // Recover the vertical travel of the actual contact point. The rim
-        // is harmless, while the far end of the same piece can be lethal.
-        let q = physics.math.q_nlerp(motion.q0, motion.q1, hit.fraction)
-        let r = math3d.vec3.sub(hit.point, a.hinge)
-        let local = math3d.quat.rotate_vec3(math3d.quat.conjugate(q), r)
-        if conquest_map.topple_splinter(a, local) {
-            continue
-        }
-        let raw = falling_damage(a.load, a.drop_m + local.y - r.y)
-        if raw > best.raw {
-            best = FallingHit(
-                raw,
-                group: item.group,
-                at: hit.point,
-                source: f.groups[item.group].source,
+        let a = view item.arc
+        for part in 0u64 .. a.body.count {
+            if a.body.count > 1u64 && !physics.math.aabb_overlaps(sweep.parts[part], body) {
+                continue
+            }
+            let (centre, half) = conquest_map.turn_part(a, part)
+            let mut motion = sweep.motion
+            motion.local_center = math3d.vec3.sub(a.hinge, centre)
+            let hit = physics.narrowphase.time_of_impact(
+                Capsule(cap),
+                physics.math.TRANSFORM_IDENTITY,
+                Box(half_extents: half),
+                motion,
+                1.0f32,
             )
+            if !hit.hit || float.le(hit.fraction, 0.0f32) {
+                continue
+            }
+            // Recover the vertical travel of the actual contact point. The rim
+            // is harmless, while the far end of the same piece can be lethal.
+            let q = physics.math.q_nlerp(motion.q0, motion.q1, hit.fraction)
+            let r = math3d.vec3.sub(hit.point, a.hinge)
+            let local = math3d.quat.rotate_vec3(math3d.quat.conjugate(q), r)
+            if conquest_map.topple_splinter(a, local) {
+                continue
+            }
+            let raw = falling_damage(a.load, a.drop_m + local.y - r.y)
+            if raw > best.raw {
+                best = FallingHit(
+                    raw,
+                    group: item.group,
+                    at: hit.point,
+                    source: f.groups[item.group].source,
+                )
+            }
         }
     }
     let x0 = order.max(0i32, conquest_map.meters_to_voxel_floor(lo.x))
@@ -546,13 +613,35 @@ fn strike_soldiers_with_terrain(mut srv: MatchServer) {
     }
 }
 
+// Neither physics slots nor movement obstacles are reserved during
+// delivery. Players, vehicles or construction may have entered the gap.
+fn release_section_rubble(mut srv: MatchServer) noalloc {
+    for i in 0u64 .. list.len(srv.battlefield.rubble.pending) {
+        if vehicles.rubble_due(srv.battlefield.rubble.pending[i], srv.server_tick) {
+            prepare_rubble_corridors(mut srv)
+            let count = vehicles.release_collapse_rubble(
+                mut srv.battlefield.rubble,
+                mut srv.battlefield.world,
+                srv.map.world,
+                srv.rubble_corridors,
+                srv.server_tick,
+            )
+            srv.stats.rubble_cubes_spawned += int.widen(count)
+            return
+        }
+    }
+}
+
 fn launch_terrain(mut srv: MatchServer, converged: bool) {
+    let delay = gameplay.collapse_launch_delay(srv.tick_hz, list.len(srv.destruction.out_carves))
+    let start = int.wrapping_add(srv.server_tick, delay)
+    vehicles.stage_collapse_rubble(mut srv.battlefield.rubble, srv.destruction, start)
     if !list.is_empty(srv.destruction.out_debris) {
         prepare_collapse_sources(mut srv)
         gather_falling(mut srv.falling, srv.destruction.out_debris)
     }
     if converged {
-        release_falling(mut srv)
+        release_falling(mut srv, start)
         spawn_collapse_dust(mut srv)
         finish_collapse_sources(mut srv)
     }

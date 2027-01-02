@@ -211,6 +211,11 @@ capture_sequence lamp 120s \
     lamp-120-standing lamp-120-cut lamp-120-falling lamp-120-clear
 echo 'Passed the cliff-side lamp drop as seen by a second player at 60 and 120 Hz'
 
+capture_sequence shed 180s \
+    shed-60-standing shed-60-part shed-60-whole shed-60-falling shed-60-landing shed-60-clear \
+    shed-120-standing shed-120-part shed-120-whole shed-120-falling shed-120-landing shed-120-clear
+echo 'Passed two players dismantling a Knock Pass shed, all 481 roof cells and the witness view at 60 and 120 Hz'
+
 capture_sequence rescue 120s 01-downed 02-draw 03-cover 04-return-fire 05-release
 echo 'Passed downing, draw, return fire and release through the eyes of the casualty'
 

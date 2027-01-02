@@ -1,0 +1,177 @@
+// The server sees individual cells. A client sees panels, often split by
+// material or packets. Recover a canonical set of solid boxes from either
+// source so openings remain open through a turn. A row is a 24-bit X mask.
+pub type FallGrid: cross {
+    bounds: CellBox,
+    rows: Inline[u32, 576],
+}
+
+pub type TurnBody: cross {
+    parts: Inline[CellBox, 12],
+    count: u64,
+    footprint: i32,
+}
+
+fn row_of(b: CellBox, y: i32, z: i32) -> u64 noalloc {
+    int.narrow(24i32 * (y - b.y0) + z - b.z0)
+}
+
+pub fn fill_fall_grid(mut grid: FallGrid, part: CellBox) noalloc {
+    let b = grid.bounds
+    let x: u32 = int.narrow(part.x0 - b.x0)
+    let w: u32 = int.narrow(part.x1 - part.x0)
+    let mask = ((1u32 << w) - 1u32) << x
+    for y in part.y0 .. part.y1 {
+        for z in part.z0 .. part.z1 {
+            grid.rows[row_of(b, y, z)] |= mask
+        }
+    }
+}
+
+pub fn joined_faces(a: CellBox, b: CellBox) -> bool noalloc {
+    let x = order.min(a.x1, b.x1) - order.max(a.x0, b.x0)
+    let y = order.min(a.y1, b.y1) - order.max(a.y0, b.y0)
+    let z = order.min(a.z1, b.z1) - order.max(a.z0, b.z0)
+    (x == 0i32 && y > 0i32 && z > 0i32)
+        || (y == 0i32 && x > 0i32 && z > 0i32)
+        || (z == 0i32 && x > 0i32 && y > 0i32)
+}
+
+// Snow on two rafters does not weld them together.
+fn connected_frame(body: TurnBody) -> bool noalloc {
+    let mut reached = 1u32
+    let mut todo = 1u32
+    while todo != 0u32 {
+        let i: u64 = int.widen(int.trailing_zeros(todo))
+        todo &= todo - 1u32
+        for j in 0u64 .. body.count {
+            let bit = 1u32 << (int.narrow(j) : u32)
+            if (reached & bit) == 0u32 && joined_faces(body.parts[i], body.parts[j]) {
+                reached |= bit
+                todo |= bit
+            }
+        }
+    }
+    int.widen(int.count_ones(reached)) == body.count
+}
+
+// Visit each layer from the bottom. Extend a free X run along Z, then
+// upwards, without crossing one missing cell. Stop before taking a
+// partial shape. The exact vertical sweeps remain available for it.
+fn pack_turn_body(mut grid: FallGrid, dense: i32) -> Option[TurnBody] noalloc {
+    let b = grid.bounds
+    let mut body = TurnBody(parts: [b; 12], count: 0u64, footprint: 0i32)
+    // A single bearing plane only describes a plate when every vertical
+    // run starts there. A frame with legs breaks into falling runs at
+    // impact instead of levering the whole deck on a detached upright.
+    // Upper layers may thin out. They must never bridge a lower gap.
+    for z in b.z0 .. b.z1 {
+        let mut below = grid.rows[row_of(b, b.y0, z)]
+        body.footprint += int.narrow(int.count_ones(below))
+        for y in b.y0 + 1i32 .. b.y1 {
+            let row = grid.rows[row_of(b, y, z)]
+            if (row & ~below) != 0u32 {
+                return None
+            }
+            below = row
+        }
+    }
+    let mut cells = 0i32
+    for y in b.y0 .. b.y1 {
+        for z in b.z0 .. b.z1 {
+            let i = row_of(b, y, z)
+            while grid.rows[i] != 0u32 {
+                if body.count == 12u64 {
+                    return None
+                }
+                let row = grid.rows[i]
+                let first = int.trailing_zeros(row)
+                let n = int.trailing_zeros(~(row >> first))
+                let mask = ((1u32 << n) - 1u32) << first
+                let mut end = z + 1i32
+                while end < b.z1 && (grid.rows[row_of(b, y, end)] & mask) == mask {
+                    end += 1i32
+                }
+                let mut top = y + 1i32
+                while top < b.y1 {
+                    let mut full = true
+                    for k in z .. end {
+                        if (grid.rows[row_of(b, top, k)] & mask) != mask {
+                            full = false
+                            break
+                        }
+                    }
+                    if !full {
+                        break
+                    }
+                    top += 1i32
+                }
+                for k in z .. end {
+                    for h in y .. top {
+                        grid.rows[row_of(b, h, k)] &= ~mask
+                    }
+                }
+                let x = b.x0 + (int.narrow(first) : i32)
+                let width: i32 = int.narrow(n)
+                body.parts[
+                    body.count
+                ] = CellBox(x0: x, y0: y, z0: z, x1: x + width, y1: top, z1: end)
+                body.count += 1u64
+                cells += width * (end - z) * (top - y)
+            }
+        }
+    }
+    if cells != dense || body.count == 0u64 || !connected_frame(body) {
+        return None
+    }
+    Some(body)
+}
+
+fn prism_body(b: CellBox) -> TurnBody noalloc {
+    TurnBody(parts: [b; 12], count: 1u64, footprint: (b.x1 - b.x0) * (b.z1 - b.z0))
+}
+
+// Dense sections need no scratch grid. Only ask the caller to describe
+// the core when the mass totals prove it contains a gap.
+pub fn turn_section(
+    w: voxel.World,
+    a: FallBalance,
+    fill: scoped fn(mut FallGrid) -> () noalloc,
+) -> Option[Topple] noalloc {
+    if !turn_size_ok(a) {
+        return None
+    }
+    let b = a.bounds
+    if a.dense == (b.x1 - b.x0) * (b.y1 - b.y0) * (b.z1 - b.z0) {
+        return turn_body(w, a, prism_body(b))
+    }
+    let mut grid = FallGrid(bounds: b, rows: [0u32; 576])
+    fill(mut grid)
+    let Some(body) = pack_turn_body(mut grid, a.dense) else {
+        return None
+    }
+    turn_body(w, a, body)
+}
+
+// Resting centre and half extents at first contact, before rotation.
+pub fn turn_part(a: Topple, i: u64) -> (math3d.Vec3, math3d.Vec3) noalloc {
+    if a.body.count == 1u64 {
+        return (a.upright, a.half)
+    }
+    let b = a.body.parts[i]
+    let lo = voxel_to_meters(b.x0, b.y0, b.z0)
+    let hi = voxel_to_meters(b.x1, b.y1, b.z1)
+    let mut centre = math3d.vec3.lerp(lo, hi, 0.5f32)
+    centre.y -= a.drop_m
+    (centre, math3d.vec3.scale(math3d.vec3.sub(hi, lo), 0.5f32))
+}
+
+pub fn turn_contains(a: Topple, x: i32, y: i32, z: i32) -> bool noalloc {
+    for i in 0u64 .. a.body.count {
+        let b = a.body.parts[i]
+        if x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1 && z >= b.z0 && z < b.z1 {
+            return true
+        }
+    }
+    false
+}
