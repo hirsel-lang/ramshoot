@@ -1,26 +1,8 @@
 // The underside of each solid column can strike someone. A half-metre
 // of travel is free, so chips and the final settle never chew through HP.
 // Load is damage per metre. Stacks add weight up to a crushing slab.
-const STONE_LOAD: u8 = 36u8
-
-const TIMBER_LOAD: u8 = 18u8
-
-const LIGHT_LOAD: u8 = 6u8
-
-const SNOW_LOAD: u8 = 3u8
-
 fn falling_load(material: u8) -> u8 noalloc {
-    if material == conquest_map.MAT_GLASS {
-        0u8
-    } else if material == conquest_map.MAT_SNOW {
-        SNOW_LOAD
-    } else if material == conquest_map.MAT_PINE_BOUGH {
-        LIGHT_LOAD
-    } else if material == conquest_map.MAT_WOOD || material == conquest_map.MAT_SANDBAG {
-        TIMBER_LOAD
-    } else {
-        STONE_LOAD
-    }
+    conquest_map.falling_load(material)
 }
 
 const CRUSH_DAMAGE: i32 = 130i32
@@ -54,6 +36,7 @@ type FallingGroup: cross {
     struck: Inline[u64, 4],
     source: Option[CollapseSource],
     remaining: u32,
+    turn: u8,
 }
 
 type FallColumn: cross {
@@ -77,7 +60,25 @@ type FallingStrip: cross {
     next: u64,
 }
 
+// Retain the same group through the first descent and the entire turn.
+// The short list is separate from the per-column index so a long beam
+// costs one capsule sweep, not one sweep per occupied voxel.
+type TurningSection: cross {
+    group: u32,
+    start: u32,
+    arc: conquest_map.Topple,
+    sweep: Option[TurnSweep],
+}
+
+// Derived for a single tick. Reuse the two poses and their swept bounds
+// for every player, including the second capsule of a downed soldier.
+type TurnSweep: cross {
+    bounds: math3d.Aabb,
+    motion: physics.narrowphase.Sweep,
+}
+
 type FallingTerrain {
+    turns: List[TurningSection],
     columns: List[FallColumn],
     touched: List[u64],
     strips: List[FallingStrip],
@@ -98,6 +99,7 @@ fn new_falling_terrain() -> FallingTerrain {
     let mut by_root: List[u32] = list.with_capacity(COLLAPSE_CREDIT_LIMIT + 1u64)
     list.fill(mut by_root, COLLAPSE_CREDIT_LIMIT + 1u64, 0u32)
     FallingTerrain(
+        turns: list.with_capacity(conquest_map.TURN_LIMIT),
         columns: take columns,
         touched: list.with_capacity(FALL_COLUMNS),
         strips: list.with_capacity(FALL_COLUMNS),
@@ -125,11 +127,11 @@ fn gather_falling(mut f: FallingTerrain, cells: List[voxel.DebrisSpawnCmd]) noal
             assert(list.push_within(mut f.touched, i))
         }
         let bit = 1u64 << (int.narrow(cell.y) : u64)
-        if load == STONE_LOAD {
+        if load == conquest_map.STONE_LOAD {
             col.stone |= bit
-        } else if load == TIMBER_LOAD {
+        } else if load == conquest_map.TIMBER_LOAD {
             col.timber |= bit
-        } else if load == LIGHT_LOAD {
+        } else if load == conquest_map.LIGHT_LOAD {
             col.light |= bit
         } else {
             col.snow |= bit
@@ -151,6 +153,7 @@ fn falling_group(mut srv: MatchServer, x: i32, y: i32, z: i32) -> u32 {
             struck: [0u64; 4],
             source: collapse_source(srv, x, y, z),
             remaining: 0u32,
+            turn: 0u8,
         )
         let id = if let Some(reuse) = list.pop(mut srv.falling.free) {
             srv.falling.groups[reuse] = group
@@ -183,6 +186,8 @@ fn release_falling(mut srv: MatchServer) {
     }
     // Give the first terrain delivery and its mesh handoff a tenth of a second.
     let start = int.wrapping_add(srv.server_tick, srv.tick_hz / 10u32)
+    let mut profiles = [conquest_map.EMPTY_BALANCE; 128]
+    let before = srv.falling.overflow
     for k in 0u64 .. list.len(srv.falling.touched) {
         let i = srv.falling.touched[k]
         let x: i32 = int.narrow(i % 256u64)
@@ -194,28 +199,46 @@ fn release_falling(mut srv: MatchServer) {
             let y: i32 = int.narrow(int.trailing_zeros(bits))
             let mut bit = 1u64 << (int.narrow(y) : u64)
             let mut load = 0u8
+            let mut top = y
+            let open = y > 1i32 && !voxel.world_is_solid(srv.map.world, x, y - 1i32, z)
+            let group = if open && list.len(srv.falling.strips) < FALL_COLUMNS {
+                falling_group(mut srv, x, y, z)
+            } else {
+                0xffffffffu32
+            }
             while (bits & bit) != 0u64 {
                 let weight = if (col.stone & bit) != 0u64 {
-                    STONE_LOAD
+                    conquest_map.STONE_LOAD
                 } else if (col.timber & bit) != 0u64 {
-                    TIMBER_LOAD
+                    conquest_map.TIMBER_LOAD
                 } else if (col.light & bit) != 0u64 {
-                    LIGHT_LOAD
+                    conquest_map.LIGHT_LOAD
                 } else {
-                    SNOW_LOAD
+                    conquest_map.SNOW_LOAD
                 }
+                if group < 128u32 {
+                    let cell = conquest_map.CellBox(
+                        x0: x,
+                        y0: top,
+                        z0: z,
+                        x1: x + 1i32,
+                        y1: top + 1i32,
+                        z1: z + 1i32,
+                    )
+                    conquest_map.weigh_fall(mut profiles[group], cell, weight)
+                }
+                top += 1i32
                 load = order.min(90u8, load + weight)
                 bits &= ~bit
                 bit = bit << 1u64
             }
-            if y <= 1i32 || voxel.world_is_solid(srv.map.world, x, y - 1i32, z) {
+            if !open {
                 continue
             }
             if list.len(srv.falling.strips) == FALL_COLUMNS {
                 srv.falling.overflow += 1u64
                 continue
             }
-            let group = falling_group(mut srv, x, y, z)
             let h = float.from_int(y) * conquest_map.VOXEL_SIZE_M
             let strip = FallingStrip(
                 column: i,
@@ -232,11 +255,95 @@ fn release_falling(mut srv: MatchServer) {
         }
     }
     list.clear(mut srv.falling.touched)
+    // If even one strip was lost, never infer a complete box from it.
+    if srv.collapse_credit.overflowed || before != srv.falling.overflow {
+        return
+    }
+    let unknown = srv.falling.by_root[list.len(srv.collapse_credit.rows)]
+    for id in 0u64 .. order.min(128u64, list.len(srv.falling.groups)) {
+        if list.len(srv.falling.turns) == conquest_map.TURN_LIMIT {
+            break
+        }
+        if profiles[id].dense == 0i32 || int.widen(unknown) == id + 1u64 {
+            continue
+        }
+        if let Some(arc) = conquest_map.start_topple(srv.map.world, profiles[id]) {
+            let item = TurningSection(group: int.narrow(id), start, arc, sweep: None)
+            assert(list.push_within(mut srv.falling.turns, item))
+            srv.falling.groups[id].turn = int.narrow(list.len(srv.falling.turns))
+            srv.falling.groups[id].remaining += 1u32
+        }
+    }
+}
+
+fn turn_sweep(a: conquest_map.Topple, previous: f32) -> Option[TurnSweep] noalloc {
+    let angle = a.angle - previous
+    if float.le(angle, 0.0f32) {
+        return None
+    }
+    let mut prior = a
+    prior.angle = previous
+    let motion = physics.narrowphase.Sweep(
+        local_center: math3d.vec3.sub(a.hinge, a.upright),
+        c0: a.hinge,
+        c1: a.hinge,
+        q0: conquest_map.topple_rotation(prior),
+        q1: conquest_map.topple_rotation(a),
+    )
+    let shape: physics.shape.ShapeKind = Box(half_extents: a.half)
+    let start = physics.shape.shape_aabb(shape, sweep_pose(motion, 0.0f32))
+    let end = physics.shape.shape_aabb(shape, sweep_pose(motion, 1.0f32))
+    // The true arc extends beyond its end-point chord by at most
+    // r (1 - cos(angle/2)) <= r angle² / 8. Keep the solver's slop too.
+    let radius = math3d
+        .vec3
+        .length(math3d.vec3.add(physics.math.v3_abs(motion.local_center), a.half))
+    let pad = physics.math.LINEAR_SLOP + radius * angle * angle * 0.125f32
+    let mut bounds = physics.math.aabb_inflate(physics.math.aabb_union(start, end), pad)
+    // The transverse slab is invariant and has no swing margin.
+    if a.along_x {
+        bounds.min.z = a.hinge.z - a.half.z
+        bounds.max.z = a.hinge.z + a.half.z
+    } else {
+        bounds.min.x = a.hinge.x - a.half.x
+        bounds.max.x = a.hinge.x + a.half.x
+    }
+    Some(TurnSweep(bounds, motion))
+}
+
+fn sweep_turns(mut f: FallingTerrain, w: voxel.World, tick: u32, dt: f32) noalloc {
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(f.turns) {
+        let mut item = f.turns[i]
+        let age = int.wrapping_sub(tick, item.start)
+        let previous = item.arc.angle
+        item.sweep = None
+        if age <= 0x7fffffffu32 {
+            let t = (float.from_int(age + 1u32) : f32) * dt
+            if item.arc.stopped
+                || (
+                    item.arc.step == 0u32
+                        && float.ge(t, item.arc.contact_s)
+                        && !conquest_map.topple_bearing(w, item.arc)
+                ) {
+                f.groups[item.group].turn = 0u8
+                retire_falling_strip(mut f, item.group)
+                continue
+            }
+            let _ = conquest_map.advance_topple(mut item.arc, w, t)
+            item.sweep = turn_sweep(item.arc, previous)
+        }
+        f.turns[kept] = item
+        kept += 1u64
+        f.groups[item.group].turn = int.narrow(kept)
+    }
+    list.truncate(mut f.turns, kept)
 }
 
 // Keep the sweep above the first solid cell crossed, including new cover.
 // An already arrested piece never starts again if that cover is later cut.
 fn sweep_falling(mut f: FallingTerrain, w: voxel.World, tick: u32, dt: f32) noalloc {
+    sweep_turns(mut f, w, tick, dt)
     for strip in f.strips {
         f.head[strip.column] = 0u64
     }
@@ -259,6 +366,20 @@ fn sweep_falling(mut f: FallingTerrain, w: voxel.World, tick: u32, dt: f32) noal
         let t = (float.from_int(age + 1u32) : f32) * dt
         let base = (float.from_int(s.y) : f32) * conquest_map.VOXEL_SIZE_M
         s.below = base - conquest_map.fall_distance(t)
+        let turn = f.groups[s.group].turn
+        if turn != 0u8 {
+            let arc = f.turns[turn - 1u8].arc
+            let b = arc.bounds
+            if s.y == b.y0
+                && x >= b.x0
+                && x < b.x1
+                && z >= b.z0
+                && z < b.z1
+                && float.le(s.below, arc.hinge.y) {
+                s.below = arc.hinge.y
+                s.landed = true
+            }
+        }
         let lo = conquest_map.meters_to_voxel_floor(s.below)
         let hi = conquest_map.meters_to_voxel_floor(s.above)
         let mut row = hi
@@ -295,6 +416,46 @@ fn swept_fall_hit(f: FallingTerrain, pid: u64, cap: math3d.Capsule, mut best: Fa
     let pad = math3d.vec3.splat(cap.radius)
     let lo = math3d.vec3.sub(physics.math.v3_min(cap.a, cap.b), pad)
     let hi = math3d.vec3.add(physics.math.v3_max(cap.a, cap.b), pad)
+    let body = math3d.Aabb(min: lo, max: hi)
+    for i in 0u64 .. list.len(f.turns) {
+        let item = view f.turns[i]
+        let Some(sweep) = item.sweep else {
+            continue
+        }
+        if !physics.math.aabb_overlaps(sweep.bounds, body)
+            || (f.groups[item.group].struck[pid / 64u64] & (1u64 << (pid % 64u64))) != 0u64 {
+            continue
+        }
+        let a = item.arc
+        let motion = sweep.motion
+        let hit = physics.narrowphase.time_of_impact(
+            Capsule(cap),
+            physics.math.TRANSFORM_IDENTITY,
+            Box(half_extents: a.half),
+            motion,
+            1.0f32,
+        )
+        if !hit.hit || float.le(hit.fraction, 0.0f32) {
+            continue
+        }
+        // Recover the vertical travel of the actual contact point. The rim
+        // is harmless, while the far end of the same piece can be lethal.
+        let q = physics.math.q_nlerp(motion.q0, motion.q1, hit.fraction)
+        let r = math3d.vec3.sub(hit.point, a.hinge)
+        let local = math3d.quat.rotate_vec3(math3d.quat.conjugate(q), r)
+        if conquest_map.topple_splinter(a, local) {
+            continue
+        }
+        let raw = falling_damage(a.load, a.drop_m + local.y - r.y)
+        if raw > best.raw {
+            best = FallingHit(
+                raw,
+                group: item.group,
+                at: hit.point,
+                source: f.groups[item.group].source,
+            )
+        }
+    }
     let x0 = order.max(0i32, conquest_map.meters_to_voxel_floor(lo.x))
     let z0 = order.max(0i32, conquest_map.meters_to_voxel_floor(lo.z))
     let x1 = order.min(255i32, conquest_map.meters_to_voxel_floor(hi.x))
@@ -351,7 +512,7 @@ fn swept_fall_hit(f: FallingTerrain, pid: u64, cap: math3d.Capsule, mut best: Fa
 }
 
 fn strike_soldiers_with_terrain(mut srv: MatchServer) {
-    if list.is_empty(srv.falling.strips) {
+    if list.is_empty(srv.falling.strips) && list.is_empty(srv.falling.turns) {
         return
     }
     sweep_falling(mut srv.falling, srv.map.world, srv.server_tick, srv.rules.dt)
@@ -392,6 +553,7 @@ fn launch_terrain(mut srv: MatchServer, converged: bool) {
     }
     if converged {
         release_falling(mut srv)
+        spawn_collapse_dust(mut srv)
         finish_collapse_sources(mut srv)
     }
 }

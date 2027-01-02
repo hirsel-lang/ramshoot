@@ -22,15 +22,23 @@ type FallPanel: cross {
     size: math3d.Vec3,
 }
 
+pub type FallContact: cross {
+    pos: math3d.Vec3,
+    normal: math3d.Vec3,
+    material: u8,
+    cells: u32,
+}
+
 type FallingPanel: cross {
     panel: FallPanel,
     started: f32,
     pivot: math3d.Vec3,
     turn: f32,
-    contact_s: f32,
+    arc: Option[conquest_map.Topple],
+    strike: Option[FallContact],
     ground_s: f32,
     height: f32,
-    sounds: bool,
+    sound_cells: u32,
 }
 
 type FallDraw: cross {
@@ -58,7 +66,7 @@ type Falling {
     visible: List[FallDraw],
     pairs: List[FallPair],
     remesh: u64,
-    landing: Option[(math3d.Vec3, u8)],
+    landing: Option[FallContact],
     next_landing_s: f32,
 }
 
@@ -82,7 +90,7 @@ fn new_falling() -> Falling {
     )
 }
 
-pub fn terrain_fall_contact(scene: SceneBuffers) -> Option[(math3d.Vec3, u8)] noalloc {
+pub fn terrain_fall_contact(scene: SceneBuffers) -> Option[FallContact] noalloc {
     scene.falling.landing
 }
 
@@ -238,19 +246,68 @@ fn pack_fall_panels(
                 }
             }
         }
-        let lo = conquest_map.voxel_to_meters(b.x0, b.y0, b.z0)
-        let hi = conquest_map.voxel_to_meters(b.x1, b.y1, b.z1)
-        let panel = FallPanel(
-            bounds: b,
-            material: int.truncate(mat),
-            center: math3d.vec3.lerp(lo, hi, 0.5f32),
-            size: math3d.vec3.scale(math3d.vec3.sub(hi, lo), conquest_map.INV_VOXEL_SIZE_M),
-        )
-        if !list.push_within(mut panels, panel) {
+        if !list.push_within(mut panels, fall_panel(b, int.truncate(mat))) {
             return false
         }
     }
+    // Split just the striking layer of narrow posts. This leaves real cells
+    // to shear away from the back at impact, without inventing particles or
+    // making the swinging shaft transparent. All cells still pack at rest.
+    let count = list.len(panels)
+    for i in 0u64 .. count {
+        let p = panels[i]
+        let mut b = p.bounds
+        let n = (b.x1 - b.x0) * (b.z1 - b.z0)
+        if b.y1 - b.y0 < 6i32
+            || b.x1 - b.x0 > 3i32
+            || b.z1 - b.z0 > 3i32
+            || n == 1i32
+            || list.len(panels) + (int.narrow(n) : u64) > FALL_BOX_LIMIT
+            || conquest_map.falling_load(p.material) < conquest_map.TIMBER_LOAD
+            || fall_floor(pool, b.x0, b.y0, b.z0) >= b.y0 {
+            continue
+        }
+        for z in b.z0 .. b.z1 {
+            for x in b.x0 .. b.x1 {
+                let cell = conquest_map.CellBox(
+                    x0: x,
+                    y0: b.y0,
+                    z0: z,
+                    x1: x + 1i32,
+                    y1: b.y0 + 1i32,
+                    z1: z + 1i32,
+                )
+                let _ = list.push_within(mut panels, fall_panel(cell, p.material))
+            }
+        }
+        b.y0 += 1i32
+        panels[i] = fall_panel(b, p.material)
+    }
     true
+}
+
+fn fall_panel(b: conquest_map.CellBox, material: u8) -> FallPanel noalloc {
+    let lo = conquest_map.voxel_to_meters(b.x0, b.y0, b.z0)
+    let hi = conquest_map.voxel_to_meters(b.x1, b.y1, b.z1)
+    FallPanel(
+        bounds: b,
+        material,
+        center: math3d.vec3.lerp(lo, hi, 0.5f32),
+        size: math3d.vec3.scale(math3d.vec3.sub(hi, lo), conquest_map.INV_VOXEL_SIZE_M),
+    )
+}
+
+fn panel_turn(a: Option[conquest_map.Topple], p: FallPanel) -> Option[conquest_map.Topple] noalloc {
+    let Some(arc) = a else {
+        return None
+    }
+    let mut local = math3d.vec3.sub(p.center, arc.hinge)
+    local.y -= arc.drop_m
+    if conquest_map.falling_load(p.material) < conquest_map.TIMBER_LOAD
+        || conquest_map.topple_splinter(arc, local) {
+        return None
+    }
+    Some(arc)
 }
 
 fn fall_connected(a: conquest_map.CellBox, b: conquest_map.CellBox) -> bool noalloc {
@@ -282,10 +339,38 @@ fn fall_clearance(pool: ChunkPagePool, b: conquest_map.CellBox, from: i32) -> f3
     (float.from_int(b.y0 - top) : f32) * conquest_map.VOXEL_SIZE_M
 }
 
+// Within one launch, two solid cores cannot share the same lower corner.
+fn same_turn(a: conquest_map.Topple, b: conquest_map.Topple) -> bool noalloc {
+    a.bounds.x0 == b.bounds.x0 && a.bounds.y0 == b.bounds.y0 && a.bounds.z0 == b.bounds.z0
+}
+
+fn moving_turns(items: List[FallingPanel]) -> u64 noalloc {
+    let mut previous: Option[conquest_map.Topple] = None
+    let mut started = -1.0f32
+    let mut count = 0u64
+    for item in items {
+        if let Some(a) = item.arc {
+            if a.stopped {
+                continue
+            }
+            if let Some(last) = previous {
+                if float.eq(started, item.started) && same_turn(a, last) {
+                    continue
+                }
+            }
+            count += 1u64
+            started = item.started
+            previous = Some(a)
+        }
+    }
+    count
+}
+
 // Flood the merged boxes by shared face. A crown and a nearby balcony in
 // the same delivery get independent pivots and independent first contacts.
-fn release_fall(mut fall: Falling, pool: ChunkPagePool, now: f32) noalloc {
+fn release_fall(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, now: f32) noalloc {
     let count = list.len(fall.intact)
+    let mut turns = moving_turns(fall.moving)
     let mut claimed = [false; 128]
     let mut queue = [0u64; 128]
     for i in 0u64 .. count {
@@ -294,6 +379,7 @@ fn release_fall(mut fall: Falling, pool: ChunkPagePool, now: f32) noalloc {
         }
         let mut pivot = math3d.vec3.zero()
         let mut weight = 0.0f32
+        let mut balance = conquest_map.EMPTY_BALANCE
         let mut first = 0u64
         queue[0] = i
         claimed[i] = true
@@ -302,6 +388,7 @@ fn release_fall(mut fall: Falling, pool: ChunkPagePool, now: f32) noalloc {
         let mut clearance = [0.0f32; 128]
         while next < n {
             let a = fall.intact[queue[next]]
+            conquest_map.weigh_fall(mut balance, a.bounds, conquest_map.falling_load(a.material))
             let mass = a.size.x * a.size.y * a.size.z
             pivot = math3d.vec3.add(pivot, math3d.vec3.scale(a.center, mass))
             weight += mass
@@ -328,9 +415,16 @@ fn release_fall(mut fall: Falling, pool: ChunkPagePool, now: f32) noalloc {
         } else {
             1.0f32
         }
-        let hit = conquest_map.fall_duration(clearance[first])
+        let arc = if turns < conquest_map.TURN_LIMIT {
+            conquest_map.start_topple(world, balance)
+        } else {
+            None
+        }
+        if option.is_some(arc) {
+            turns += 1u64
+        }
         // One impact for a substantial connected section, never one per panel.
-        let heavy = float.ge(weight, 32.0f32)
+        let cells = result.unwrap_or(float.to_int(weight), 0u32)
         for k in 0u64 .. n {
             let _ = list.push_within(
                 mut fall.moving,
@@ -339,10 +433,15 @@ fn release_fall(mut fall: Falling, pool: ChunkPagePool, now: f32) noalloc {
                     started: now,
                     pivot,
                     turn,
-                    contact_s: hit,
+                    arc: panel_turn(arc, fall.intact[queue[k]]),
+                    strike: None,
                     ground_s: conquest_map.fall_duration(clearance[k]),
                     height: clearance[k],
-                    sounds: heavy && k == first,
+                    sound_cells: if cells >= 32u32 && k == first {
+                        cells
+                    } else {
+                        0u32
+                    },
                 ),
             )
         }
@@ -359,30 +458,163 @@ fn source_refilled(world: voxel.World, b: conquest_map.CellBox) -> bool noalloc 
     )
 }
 
+// The foot hitting its bearing and the far end striking the street are
+// different sounds. Locate the latter on the actual stopping voxel. Project
+// its centre onto the shaft at the last clear pose, then onto the face of
+// the voxel. Inset the tangential coordinate just inside the struck cell.
+fn turn_strike(
+    a: conquest_map.Topple,
+    cell: voxel.VoxelCoord,
+) -> Option[(FallContact, math3d.Vec3)] noalloc {
+    let b = a.bounds
+    let cells = (b.x1 - b.x0) * (b.y1 - b.y0) * (b.z1 - b.z0)
+    if a.step < 54u32 || cells < 12i32 {
+        return None
+    }
+    let h = 0.5f32 * conquest_map.VOXEL_SIZE_M
+    let centre = math3d.vec3.add(
+        conquest_map.voxel_to_meters(cell.x, cell.y, cell.z),
+        math3d.vec3.splat(h),
+    )
+    let q = conquest_map.topple_rotation(a)
+    let shaft = math3d.vec3.sub(a.upright, a.hinge)
+    let local = math3d.vec3.sub(
+        math3d.quat.rotate_vec3(math3d.quat.conjugate(q), math3d.vec3.sub(centre, a.hinge)),
+        shaft,
+    )
+    let nearest = point(
+        anim_clamp(local.x, -a.half.x, a.half.x),
+        anim_clamp(local.y, -a.half.y, a.half.y),
+        anim_clamp(local.z, -a.half.z, a.half.z),
+    )
+    let arm = math3d.vec3.add(shaft, nearest)
+    let along = if a.along_x {
+        arm.x
+    } else {
+        arm.z
+    }
+    if float.lt((along * along + arm.y * arm.y) * a.speed * a.speed, 4.0f32)
+        || conquest_map.topple_splinter(a, arm) {
+        return None
+    }
+    let at = math3d.vec3.add(a.hinge, math3d.quat.rotate_vec3(q, arm))
+    let diff = math3d.vec3.sub(at, centre)
+    let side = if a.along_x {
+        diff.x
+    } else {
+        diff.z
+    }
+    let face = float.ge(float.abs(diff.y), float.abs(side))
+    let toward = if face {
+        diff.y
+    } else {
+        side
+    }
+    let sign = if float.lt(toward, 0.0f32) {
+        -1.0f32
+    } else {
+        1.0f32
+    }
+    let normal = if face {
+        point(0.0f32, sign, 0.0f32)
+    } else if a.along_x {
+        point(sign, 0.0f32, 0.0f32)
+    } else {
+        point(0.0f32, 0.0f32, sign)
+    }
+    let edge = h - 0.001f32
+    let offset = point(
+        anim_clamp(diff.x, -edge, edge),
+        anim_clamp(diff.y, -edge, edge),
+        anim_clamp(diff.z, -edge, edge),
+    )
+    let pos = math3d.vec3.add(
+        centre,
+        math3d.vec3.add(offset, math3d.vec3.scale(normal, h - math3d.vec3.dot(normal, offset))),
+    )
+    // Keep ownership unambiguous at material seams and the outer boundary.
+    let mut source = math3d.vec3.add(a.upright, math3d.vec3.scale(nearest, 0.9999f32))
+    source.y += a.drop_m
+    Some((FallContact(pos, normal, material: voxel.MAT_AIR, cells: int.narrow(cells)), source))
+}
+
+fn struck_panel(b: conquest_map.CellBox, source: math3d.Vec3) -> bool noalloc {
+    let x = conquest_map.meters_to_voxel_floor(source.x)
+    let y = conquest_map.meters_to_voxel_floor(source.y)
+    let z = conquest_map.meters_to_voxel_floor(source.z)
+    x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1 && z >= b.z0 && z < b.z1
+}
+
 // Drain an edit exactly once when its old page relinquishes the cells. Until
 // launch the released section still draws at its old coordinates. A later
 // section can never pull a falling object back up to join it.
 fn advance_falling(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, now: f32) noalloc {
     let remeshed = fall.remesh != pool.total_remeshes
     fall.remesh = pool.total_remeshes
-    if remeshed {
+    if !list.is_empty(fall.moving) {
         let mut live = 0u64
+        // All panels in an island are adjacent. Advance its contact sweep
+        // once even when colour or the ledge split the core into many parts.
+        let mut prior: Option[conquest_map.Topple] = None
+        let mut strike: Option[(FallContact, math3d.Vec3)] = None
+        let mut start = -1.0f32
         for i in 0u64 .. list.len(fall.moving) {
             let mut item = fall.moving[i]
             let t = std.float.max_f32(0.0f32, now - item.started)
             let b = item.panel.bounds
             let drop = conquest_map.fall_distance(t)
-            if float.lt(drop, conquest_map.VOXEL_SIZE_M) && source_refilled(world, b) {
+            if remeshed && float.lt(drop, conquest_map.VOXEL_SIZE_M) && source_refilled(world, b) {
                 continue
+            }
+            if let Some(turn) = item.arc {
+                let mut a = turn
+                if a.step == 0u32
+                    && (remeshed || float.ge(t, a.contact_s))
+                    && !conquest_map.topple_bearing(world, a) {
+                    item.arc = None
+                    item.height = fall_clearance(pool, b, b.y0)
+                    item.ground_s = conquest_map.fall_duration(item.height)
+                } else {
+                    let mut shared = false
+                    if let Some(last) = prior {
+                        if float.eq(item.started, start) && same_turn(last, a) {
+                            a = last
+                            shared = true
+                        }
+                    }
+                    if !shared {
+                        strike = None
+                        if let Some(cell) = conquest_map.advance_topple(mut a, world, t) {
+                            strike = turn_strike(a, cell)
+                        }
+                        prior = Some(a)
+                        start = item.started
+                    }
+                    if let Some((contact, source)) = strike {
+                        if struck_panel(b, source) {
+                            let mut hit = contact
+                            hit.material = item.panel.material
+                            item.strike = Some(hit)
+                        }
+                    }
+                    item.arc = Some(a)
+                    item.ground_s = a.contact_s
+                        + (
+                            if a.stopped {
+                                (float.from_int(a.step) : f32) / 120.0f32
+                            } else {
+                                2.0f32
+                            }
+                        )
+                }
             }
             // Recheck the remaining sweep on a mesh change. Construction
             // below can catch a piece and a cut below can extend its fall.
             // Neither can rewind an impact which already happened.
-            if float.lt(t, item.ground_s) {
+            if remeshed && option.is_none(item.arc) && float.lt(t, item.ground_s) {
                 let from = b.y0 - conquest_map.meters_to_voxel_floor(drop)
                 item.height = fall_clearance(pool, b, from)
                 item.ground_s = conquest_map.fall_duration(item.height)
-                item.contact_s = std.float.min_f32(item.contact_s, item.ground_s)
             }
             fall.moving[live] = item
             live += 1u64
@@ -436,7 +668,7 @@ fn advance_falling(mut fall: Falling, pool: ChunkPagePool, world: voxel.World, n
         && (
             float.ge(now - fall.last_s, FALL_QUIET_S) || float.ge(now - fall.first_s, FALL_GATHER_S)
         ) {
-        release_fall(mut fall, pool, now)
+        release_fall(mut fall, pool, world, now)
     }
 }
 
@@ -451,16 +683,23 @@ fn falling_pose(item: FallingPanel, now: f32, origin: math3d.Vec3) -> Option[Fal
         return None
     }
     let piece = item.panel
+    if let Some(a) = item.arc {
+        let q = conquest_map.topple_rotation(a)
+        let mut rest = piece.center
+        rest.y -= std.float.min_f32(a.drop_m, conquest_map.fall_distance(t))
+        let offset = math3d.quat.rotate_vec3(q, math3d.vec3.sub(rest, a.hinge))
+        return Some(fall_pose(piece, math3d.vec3.add(a.hinge, offset), q, opacity, origin))
+    }
     let b = piece.bounds
     let side = if (b.y0 ^ b.x1 ^ b.z1) & 1i32 == 0i32 {
         -1.0f32
     } else {
         1.0f32
     }
-    let since_hit = t - item.contact_s
-    let break_up = anim_ramp(since_hit, 0.0f32, 0.32f32)
+    // Keep every live underside over its actual damage footprint.
+    let break_up = anim_ramp(t - item.ground_s, 0.0f32, 0.32f32)
     let bounce_s = std.float.max_f32(0.0f32, t - item.ground_s)
-    let velocity = if piece.material == conquest_map.MAT_SNOW {
+    let velocity = if conquest_map.is_snow(piece.material) {
         0.52f32
     } else {
         0.96f32
@@ -469,9 +708,7 @@ fn falling_pose(item: FallingPanel, now: f32, origin: math3d.Vec3) -> Option[Fal
         0.0f32,
         bounce_s * (velocity - 0.5f32 * conquest_map.FALL_GRAVITY * bounce_s),
     )
-    let together = std.float.min_f32(t, item.contact_s)
-    let spin = anim_rot_y(item.turn * 0.14f32 * together)
-    let offset = math3d.quat.rotate_vec3(spin, math3d.vec3.sub(piece.center, item.pivot))
+    let offset = math3d.vec3.sub(piece.center, item.pivot)
     let drift = math3d.vec3.scale(
         point(
             anim_clamp(offset.x, -1.0f32, 1.0f32) + 0.42f32 * side,
@@ -487,10 +724,7 @@ fn falling_pose(item: FallingPanel, now: f32, origin: math3d.Vec3) -> Option[Fal
         * break_up
         * (1.0f32 - settle)
         / std.float.max_f32(1.0f32, piece.size.x)
-    let rotation = math3d.quat.mul(
-        spin,
-        math3d.quat.mul(anim_rot_y(side * 0.38f32 * break_up), anim_rot_z(tilt)),
-    )
+    let rotation = math3d.quat.mul(anim_rot_y(side * 0.38f32 * break_up), anim_rot_z(tilt))
     let drop = conquest_map.fall_distance(t)
     let (s, c) = std.float.sin_cos_f32(tilt)
     let foot = 0.5f32
@@ -581,31 +815,49 @@ fn append_falling(
     let eye = math3d.vec3.sub(camera, origin)
     list.clear(mut fall.visible)
     let mut live = 0u64
-    let mut landing: Option[(math3d.Vec3, u8)] = None
+    let mut landing: Option[FallContact] = None
     let mut nearest = client_core.REMOTE_STEP_RANGE_M * client_core.REMOTE_STEP_RANGE_M
     for i in 0u64 .. list.len(fall.moving) {
         let mut item = fall.moving[i]
         if let Some(draw) = falling_pose(item, now, origin) {
             let before = list.len(fall.visible)
             fall_visible(mut fall.visible, draw, eye)
-            let age = now - item.started - item.ground_s
-            if item.sounds && float.ge(age, 0.0f32) {
-                // Consume even a clipped, distant or skipped contact. Never
-                // play it later when the camera or the frame rate recovers.
-                item.sounds = false
-                if list.len(fall.visible) > before
-                    && float.ge(item.height, conquest_map.VOXEL_SIZE_M)
-                    && float.le(age, 0.08f32)
-                    && float.ge(now, fall.next_landing_s) {
+            let cue = if let Some(arc) = item.arc {
+                arc.contact_s
+            } else {
+                item.ground_s
+            }
+            // Consume even a clipped, distant or skipped contact. Never
+            // replay it when the camera or the frame rate recovers.
+            let mut candidate = replace(mut item.strike, None)
+            let mut age = now - item.started - item.ground_s
+            let first = now - item.started - cue
+            if item.sound_cells != 0u32 && float.ge(first, 0.0f32) {
+                let cells = item.sound_cells
+                item.sound_cells = 0u32
+                if float.ge(item.height, conquest_map.VOXEL_SIZE_M) && float.le(first, 0.08f32) {
                     let m = draw.pose.rows
                     let floor = (float.from_int(item.panel.bounds.y0) : f32)
                         * conquest_map.VOXEL_SIZE_M -
                         item.height
-                    let at = point(m[3] + origin.x, floor, m[11] + origin.z)
-                    let d2 = math3d.vec3.length_squared(math3d.vec3.sub(camera, at))
+                    let pos = point(m[3] + origin.x, floor, m[11] + origin.z)
+                    candidate = Some(FallContact(
+                        pos,
+                        normal: point(0.0f32, 1.0f32, 0.0f32),
+                        material: item.panel.material,
+                        cells,
+                    ))
+                    age = first
+                }
+            }
+            if let Some(hit) = candidate {
+                if list.len(fall.visible) > before
+                    && float.le(age, 0.08f32)
+                    && float.ge(now, fall.next_landing_s) {
+                    let d2 = math3d.vec3.length_squared(math3d.vec3.sub(camera, hit.pos))
                     if float.lt(d2, nearest) {
                         nearest = d2
-                        landing = Some((at, item.panel.material))
+                        landing = Some(hit)
                     }
                 }
             }

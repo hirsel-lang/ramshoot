@@ -210,16 +210,23 @@ keep the images under `/tmp/falls` on Vulkan or Metal. The Linux release job
 runs these checks before uploading the archive.
 
 Run `ramshoot --headless --null-audio --capture-hero /tmp/collapse:pine` to
-follow the four cuts through a Knock Pass pine. Five pictures show the
+follow the four cuts through a Knock Pass pine. Eight pictures show the
 tree from the road. Two show the opposing player's view. The test checks
-the moving crown, the stump left in the mesh, the wound on the host and
+the moving crown, timber crossing three height bands over the road,
+the stump left in the mesh, the wound on the host and
 the lost health on the rendered bar. All three clients receive the edits.
+
+Run `ramshoot --headless --null-audio --capture-hero /tmp/lamp:cliff`
+to watch a second player mine the Knock Pass lamp beside the rock face.
+At both 60 and 120 Hz, four pictures show the intact post, the cut, the
+light in motion and the remaining footing. The test checks the actual
+submitted pixels, the falling draw, the host and both players’ terrain.
 
 Run `ramshoot --headless --null-audio --capture-hero /tmp/rescue:pull`
 to see a rescue through the eyes of the casualty. The five pictures cover
 the knockdown, draw, moving pull, return shot and release. A hit must reach
 the opponent and light the reticle. A click after release must spend no ammo.
-The packaged Linux client runs both sequences before the Wayland playthroughs.
+The packaged Linux client runs these sequences before the Wayland playthroughs.
 
 ## Releases
 

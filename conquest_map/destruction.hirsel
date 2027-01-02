@@ -2,7 +2,9 @@
 // Preallocated Dirty-Chunk Tracking (`bound bytes 0`), and Zero-Adapter Binary Greedy Meshing.
 pub const MAX_DIRTY_CHUNKS: u64 = 128u64
 
-pub const DEFAULT_COLLAPSE_MAX_DEPTH: u16 = 24u16
+// Sixteen bricks cover the full height of the map. Allow that much
+// horizontal travel again before abandoning an orphaned search.
+pub const DEFAULT_COLLAPSE_MAX_DEPTH: u16 = 32u16
 
 pub const DEFAULT_COLLAPSE_MAX_NODES: u64 = 32768u64
 
@@ -93,6 +95,7 @@ pub type TerrainEditOutcome: cross {
 // `step_destruction`, `pop_dirty_chunk`, `remesh_dirty_chunk`) run under `bound bytes 0`.
 pub type DestructionState: send {
     solver: voxel.CollapseSolver,
+    support: MaterialSupport,
     // The table the solver was built with; a rebuild reuses it.
     solver_mats: voxel.MaterialTable,
     solver_nodes: u64,
@@ -137,9 +140,7 @@ fn zero_chunk_coord() -> voxel.ChunkCoord {
 }
 
 pub fn new_destruction_state(w: voxel.World, mats: voxel.MaterialTable) -> DestructionState {
-    let live = world_nodes(w)
-    let nodes = order.max(DEFAULT_COLLAPSE_MAX_NODES, live + ADDITION_LIMIT)
-    init_destruction_state(w, mats, nodes, live)
+    init_destruction_state(w, mats, None)
 }
 
 const CHIP_CELLS: u64 = 256u64 * 64u64 * 256u64
@@ -150,17 +151,22 @@ pub fn new_destruction_state_with_nodes(
     mats: voxel.MaterialTable,
     max_nodes: u64,
 ) -> DestructionState {
-    init_destruction_state(w, mats, order.max(1u64, max_nodes), world_nodes(w))
+    init_destruction_state(w, mats, Some(order.max(1u64, max_nodes)))
 }
 
 fn init_destruction_state(
     w: voxel.World,
     mats: voxel.MaterialTable,
-    nodes: u64,
-    live: u64,
+    requested: Option[u64],
 ) -> DestructionState {
+    let support = material_support(w)
+    let live = world_nodes(support.frame)
+    let nodes = option.unwrap_or(
+        requested,
+        order.max(DEFAULT_COLLAPSE_MAX_NODES, live + ADDITION_LIMIT),
+    )
     let solver = voxel.collapse_solver_new(
-        w,
+        support.frame,
         BEDROCK_Y,
         DEFAULT_COLLAPSE_MAX_DEPTH,
         nodes,
@@ -171,6 +177,7 @@ fn init_destruction_state(
     list.fill(mut chip_counts, CHIP_CELLS / 4u64, 0u8)
     DestructionState(
         solver: solver,
+        support: take support,
         solver_mats: clone(mats),
         solver_nodes: nodes,
         node_bound: live,
@@ -183,8 +190,9 @@ fn init_destruction_state(
         last_collapse_occurrence: 0u64,
         collapse_rubble_spawned: 0u32,
         dirty: new_dirty_chunks(),
-        // A step can start partway through a cluster and emit its first cleared brick.
-        collapse_spawns: list.with_capacity(collapse_spawn_capacity(nodes) + 1u64),
+        // A step can finish an open cluster, clear the frame and then clear
+        // detached finishes. Both waves share the same journal and spawn list.
+        collapse_spawns: list.with_capacity(3u64 * collapse_spawn_capacity(nodes) + 1u64),
         out_carves: collapse_carve_list(nodes),
         out_debris: collapse_debris_list(nodes),
         glass_carves: list.with_capacity(GLASS_SHATTER_MAX_VOXELS),
@@ -349,7 +357,7 @@ pub fn chip_progress(mut d: DestructionState, x: i32, y: i32, z: i32, needed: u8
 
 // Every terrain change (direct edit or collapse clear) passes through here: removed cells lose
 // their chip counts, and the rigid-body world learns the bounds before its next step.
-fn terrain_changed(w: voxel.World, mut d: DestructionState, b: CellBox) noalloc {
+fn terrain_changed(w: voxel.World, mut d: DestructionState, b: CellBox, direct_cut: bool) noalloc {
     if b.x0 >= b.x1 || b.y0 >= b.y1 || b.z0 >= b.z1 {
         return
     }
@@ -363,8 +371,17 @@ fn terrain_changed(w: voxel.World, mut d: DestructionState, b: CellBox) noalloc 
             let mut x = order.max(b.x0, 0i32)
             while x < order.min(b.x1, MAP_SIZE_X) {
                 if let Some(i) = chip_index(x, y, z) {
-                    if d.chip_counts[i >> 2u64] != 0u8 && !voxel.world_is_solid(w, x, y, z) {
-                        set_chip_count(mut d, i, 0u8)
+                    // A2 already reported its exact lost cells. Only a direct cut
+                    // needs to discover lost attachment faces in these bounds.
+                    let damaged = d.chip_counts[i >> 2u64] != 0u8
+                    let check = direct_cut && tracks_cell(d.support, i)
+                    if (damaged || check) && !voxel.world_is_solid(w, x, y, z) {
+                        if damaged {
+                            set_chip_count(mut d, i, 0u8)
+                        }
+                        if check {
+                            lose_face(mut d.support, i)
+                        }
                     }
                 }
                 x += 1i32
@@ -920,7 +937,6 @@ fn apply_single_carve(
     if b.x0 >= b.x1 || b.y0 >= b.y1 || b.z0 >= b.z1 {
         return (0u32, 0u8)
     }
-    let before = box_nodes(w, b)
     let changed = apply_map_carve(mut w, cmd)
     if changed == 0u32 {
         return (0u32, 0u8)
@@ -930,16 +946,34 @@ fn apply_single_carve(
     } else {
         changed
     }
-    d.node_bound = d.node_bound - before + box_nodes(w, b)
+    let before = box_nodes(d.support.frame, b)
+    if apply_map_carve(mut d.support.frame, cmd) != 0u32 {
+        d.node_bound = d.node_bound - before + box_nodes(d.support.frame, b)
+        d.support.checking = false
+        voxel.collapse_notify_box_carved(
+            mut d.solver,
+            d.support.frame,
+            b.x0,
+            b.y0,
+            b.z0,
+            b.x1,
+            b.y1,
+            b.z1,
+            mats,
+        )
+    }
     d.support_converged = false
     if removed > 0u32 && list.len(d.low_additions) > 0u64 {
         d.check_low_support = true
     }
     let dirty_added = mark_box_chunks_dirty_and_refresh_air(mut w, mut d, b)
-    voxel.collapse_notify_box_carved(mut d.solver, w, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1, mats)
-    terrain_changed(w, mut d, b)
+    terrain_changed(w, mut d, b, !fill)
     d.total_carved_voxels += int.widen(removed)
     (changed, dirty_added)
+}
+
+pub fn terrain_finalizing(d: DestructionState) -> bool noalloc {
+    d.support.breaking || voxel.collapse_edit_status(d.solver) == voxel.Finalizing
 }
 
 // The one admission path for direct terrain edits (explosions, shells, bullet chips and window
@@ -973,7 +1007,7 @@ pub fn apply_terrain_edit(
                         )
                 )
         )
-    let deferred = !refused && voxel.collapse_edit_status(d.solver) == voxel.Finalizing
+    let deferred = !refused && terrain_finalizing(d)
     if refused || deferred {
         return TerrainEditOutcome(
             deferred: deferred,
@@ -1184,12 +1218,18 @@ pub fn recover_destruction_capacity(w: voxel.World, mut d: DestructionState) {
     if !d.support_capacity_exhausted {
         return
     }
-    let live = world_nodes(w)
+    if d.support.loads.exhausted {
+        recover_load_capacity(w, mut d.support.loads)
+        d.support_capacity_exhausted = false
+        return
+    }
+    assert(voxel.world_chunk_count(d.support.frame) == voxel.world_chunk_count(w))
+    let live = world_nodes(d.support.frame)
     // Stamps reserve a node per cell before committing. An exact fit would block every build.
     let nodes = order.max(d.solver_nodes * 2u64, live + (ADDITION_LIMIT - d.total_added_voxels))
     d
         .solver = voxel.collapse_solver_new(
-        w,
+        d.support.frame,
         BEDROCK_Y,
         DEFAULT_COLLAPSE_MAX_DEPTH,
         nodes,
@@ -1201,18 +1241,19 @@ pub fn recover_destruction_capacity(w: voxel.World, mut d: DestructionState) {
     d.support_capacity_exhausted = false
     d.occurrence_epoch += 1u32
     d.last_collapse_occurrence = 0u64
+    d.support.fractures = 0u64
     d.collapse_occurrence_exhausted = false
     d.collapse_rubble_spawned = 0u32
     d.out_carves = collapse_carve_list(nodes)
     d.out_debris = collapse_debris_list(nodes)
-    d.collapse_spawns = list.with_capacity(collapse_spawn_capacity(nodes) + 1u64)
+    d.collapse_spawns = list.with_capacity(3u64 * collapse_spawn_capacity(nodes) + 1u64)
 }
 
 pub fn clear_collapse_output(mut d: DestructionState) noalloc {
     list.clear(mut d.out_carves)
     list.clear(mut d.out_debris)
     list.clear(mut d.collapse_spawns)
-    if voxel.collapse_edit_status(d.solver) == voxel.EditsAllowed {
+    if !d.support.checking && voxel.collapse_edit_status(d.solver) == voxel.EditsAllowed {
         d.collapse_rubble_spawned = 0u32
     }
 }
@@ -1229,6 +1270,7 @@ pub fn step_destruction(
 ) -> voxel.CollapseTickResult {
     clear_collapse_output(mut d)
     if d.check_low_support
+        && !d.support.breaking
         && !d.collapse_occurrence_exhausted
         && voxel.collapse_edit_status(d.solver) == voxel.EditsAllowed {
         let mats = d.solver_mats
@@ -1236,14 +1278,7 @@ pub fn step_destruction(
         // of the other components in the very same brick.
         recheck_low_additions(mut w, mut d, mats)
     }
-    let res = voxel.collapse_step(
-        mut d.solver,
-        mut w,
-        step_budget,
-        int.narrow(COLLAPSE_CLUSTER_BRICKS),
-        mut d.out_carves,
-        mut d.out_debris,
-    )
+    let res = step_support(mut w, mut d, step_budget)
     finish_destruction_step(mut w, mut d, res)
 }
 
@@ -1261,7 +1296,7 @@ fn finish_destruction_step(
         let ccmd = d.out_carves[i]
         // Both CMD_BRICK_CLEAR (op 2) and CMD_BRICK_MASK_CLEAR (op 5) address a chunk in (x, y, z).
         if ccmd.op == voxel.CMD_BRICK_CLEAR || ccmd.op == voxel.CMD_BRICK_MASK_CLEAR {
-            terrain_changed(w, mut d, brick_clear_bounds(ccmd))
+            terrain_changed(w, mut d, brick_clear_bounds(ccmd), false)
             let cc = voxel.ChunkCoord(
                 x: int.widen(ccmd.x),
                 y: int.widen(ccmd.y),
@@ -1279,7 +1314,6 @@ fn finish_destruction_step(
             }
         }
     }
-    d.node_bound -= int.widen(res.detached_components)
     drain_collapse_spawns(mut d)
     assert(list.len(d.collapse_spawns) == (int.widen(res.debris_clusters) : u64))
     d.total_collapsed_voxels += int.widen(res.cleared_voxels)

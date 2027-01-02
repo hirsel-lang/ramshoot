@@ -203,8 +203,13 @@ capture_sequence bodies 120s \
 echo 'Passed hit, collapse, ground contact, scoped kill, two seconds at rest, fade and nearby grenade in the packaged client'
 
 capture_sequence collapse 180s \
-    01-standing 02-last-strip 03-descending 04-breakup 05-stump 06-sheltered 07-wounded
-echo 'Passed the four-cut Knock Pass pine, witnessed fall, surviving stump and visible impact damage'
+    01-standing 02-last-strip 03-descending 04-breakup 05-lean 06-sweep 07-contact 08-stump 09-sheltered 10-wounded
+echo 'Passed the four-cut Knock Pass pine, sweeping trunk, surviving stump and visible impact damage'
+
+capture_sequence lamp 120s \
+    lamp-60-standing lamp-60-cut lamp-60-falling lamp-60-clear \
+    lamp-120-standing lamp-120-cut lamp-120-falling lamp-120-clear
+echo 'Passed the cliff-side lamp drop as seen by a second player at 60 and 120 Hz'
 
 capture_sequence rescue 120s 01-downed 02-draw 03-cover 04-return-fire 05-release
 echo 'Passed downing, draw, return fire and release through the eyes of the casualty'

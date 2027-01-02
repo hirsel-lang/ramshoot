@@ -12,13 +12,15 @@ Climb over the saddle, take a longer trail around either shoulder of the ridge, 
 
 At the station, look for daylight between the planks of the loading bay on either approach. Cut the top plank for a shot at the bell. Cut the one below it to pull a teammate through. Anyone on the far side can shoot back.
 
-**Watch what you stand under.** Cut all the way through a trunk and its snow-covered crown comes down. A beam can hang from the other end. Sever the last support and anyone underneath has a moment to move. A light branch can hurt. A slab falling from a roof can kill. You can catch a falling piece on solid cover or stand in a gap in its path.
+**Watch the supports.** Try taking the walls out from under a village shed. One post can carry a short awning. Leave a snow-covered roof balanced on it and the joint can give way while part of the wall is still standing. A second post near the free end takes some of the weight. Steel reaches farther than timber.
+
+Cut through a roadside pine and watch where the trunk lands. It can catch on the stump, tip across the road and hit someone well outside the shadow of the crown. Listen for the crack as it lets go and a second impact where the tip lands. Solid cover can catch falling pieces. A heavy enough hit can kill.
 
 Every class carries a pickaxe. Scroll through your weapons or press **Q** to cycle. **Mouse 4** (the thumb button) selects it directly. Click **Mouse 1** to swing once or hold to keep swinging. You can step or turn into a hit during the downswing. The first thing you hit stops the strike, so you can chip a block or hit someone in reach. Press **1** to go back to your primary.
 
 **Take the wall with you.** Break a block to collect one piece. You can carry six per life. Press **Q** once from the pickaxe or **6** from any weapon to draw the stack. Aim at a face within 3.25 m. A green outline shows the exact spot. Click **Mouse 1** to place one half-metre block. Your newest piece goes first. When your hands are empty, the pickaxe comes back.
 
-Chip a firing slit and close it after the shot. Stack two blocks for cover, build steps up a cliff or hang a patch from a wall or ceiling, even underground. Anyone can break and reuse what you place. If someone knocks out the supports, the rest can come down too. Barricade a doorway, stairway or the bell itself. Only the space needed to spawn or already occupied by a player or vehicle has to stay clear.
+Chip a firing slit and close it after the shot. Stack two blocks for cover, build steps from the ground up or hang a patch from a beam, even underground. Rock and soil will hold a block on top. To hang one from the side or underneath, aim at a solid part of the frame. Glass, lamps and branches give you nothing to fasten to. Anyone can break and reuse what you place. If someone knocks out the supports, the rest can come down too. Barricade a doorway, stairway or the bell itself. Only the space needed to spawn or already occupied by a player or vehicle has to stay clear.
 
 Aim within **3.25 m** to bring up the pick ring. Small nicks on the ring show your progress. Dirt, snow, shale, sandbags, wood, glass and lamps break in **one hit**. Brick and asphalt take **two**, concrete takes **three**, and steel and painted metal take **four**. You can finish a block someone else started. A bar across the ring marks bedrock or the footing under a spawn.
 
@@ -128,7 +130,7 @@ The lobby checks for new releases in the background. Click the **Update** notice
 
 Use `ramshoot --version` to check your version. Run `ramshoot --update` or repeat the install command to update without opening the game. Run `ramshoot` to play. Current builds use the same updater as the in-game button. The installer checks `SHA256SUMS.txt` on first install and when upgrading older builds.
 
-Online play needs a matching client and server. Update both to v0.17.0-alpha for the new terrain and match rules. To uninstall, run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall`.
+Online play needs a matching client and server. Update both to v0.18.0-alpha for the new terrain and support rules. To uninstall, run `curl -fsSL https://ramshoot.hirsel.ai/install.sh | sh -s -- --uninstall`.
 
 ## Benchmarks
 

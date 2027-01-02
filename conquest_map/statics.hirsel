@@ -1,0 +1,882 @@
+// Gravity acts down columns. Condense each uninterrupted vertical run to a
+// single free body. A column touching bedrock is a support. Other runs can
+// transfer load across shared faces, with finite shear and bending strength.
+// Both the initial solve and edits use this graph. The only persistent index
+// is a set of height masks per (x,z), never a heap object per voxel.
+const LOAD_COLUMNS: u64 = 65536u64
+
+const NO_RUN: u64 = 0xffffffffffffffffu64
+
+type LoadColumn: cross {
+    solid: u64,
+    earth: u64,
+    cover: u64,
+    head: u64,
+    queue_slot: u64,
+    pending: u64,
+    visit: u64,
+}
+
+type LoadRun: cross {
+    column: u64,
+    coating: bool,
+    queued: bool,
+    held: u64,
+    bits: u64,
+    next: u64,
+    depth: u64,
+    parent: u64,
+    size: u64,
+    layer: u64,
+    crack: u64,
+    weight: i64,
+    lever: i64,
+    shear: i64,
+    bending: i64,
+    seat: u64,
+    broken: u64,
+}
+
+type LoadPhase: key + cross =
+    Collect
+    | Connect
+    | Pressure
+    | Bearings
+    | Route
+    | Gather
+    | Balance
+    | Unwind
+    | Fracture
+
+type LoadField: send {
+    columns: List[LoadColumn],
+    slots: Inline[u64, 128],
+    limits: Inline[Section, 256],
+    masses: Inline[i64, 256],
+    dirty: List[u64],
+    nodes: List[LoadRun],
+    wave: List[u64],
+    phase: LoadPhase,
+    remaining_cost: u64,
+    visit: u64,
+    cursor: u64,
+    end: u64,
+    check: u64,
+    dry: bool,
+    exhausted: bool,
+    invalid: bool,
+}
+
+fn new_load_field(capacity: u64) -> LoadField {
+    let mut columns: List[LoadColumn] = list.with_capacity(LOAD_COLUMNS)
+    list.fill(
+        mut columns,
+        LOAD_COLUMNS,
+        LoadColumn(
+            solid: 0u64,
+            earth: 0u64,
+            cover: 0u64,
+            head: NO_RUN,
+            queue_slot: NO_RUN,
+            pending: 0u64,
+            visit: 0u64,
+        ),
+    )
+    let mut limits = [Section(bearing: 0i64, shear: 0i64, bending: 0i64); 256]
+    let mut masses = [0i64; 256]
+    for i in 0u64 .. 256u64 {
+        limits[i] = strength(int.narrow(i))
+        masses[i] = int.widen(order.max(SNOW_LOAD, falling_load(int.narrow(i))))
+    }
+    LoadField(
+        columns: take columns,
+        slots: [NO_RUN; 128],
+        limits,
+        masses,
+        dirty: list.with_capacity(LOAD_COLUMNS),
+        nodes: list.with_capacity(capacity),
+        wave: list.with_capacity(capacity),
+        phase: Collect,
+        remaining_cost: 0u64,
+        visit: 1u64,
+        cursor: 0u64,
+        end: 0u64,
+        check: 0u64,
+        dry: false,
+        exhausted: false,
+        invalid: false,
+    )
+}
+
+fn earth_material(m: u8) -> bool noalloc {
+    m == MAT_SHALE || m == MAT_GROUND || m == MAT_PACKED_SNOW
+}
+
+fn column_face(c: u64, dir: u64) -> u64 noalloc {
+    if dir == 0u64 {
+        if (c & 255u64) == 0u64 {
+            c
+        } else {
+            c - 1u64
+        }
+    } else if dir == 1u64 {
+        if (c & 255u64) == 255u64 {
+            c
+        } else {
+            c + 1u64
+        }
+    } else if dir == 2u64 {
+        if c < 256u64 {
+            c
+        } else {
+            c - 256u64
+        }
+    } else if c >= LOAD_COLUMNS - 256u64 {
+        c
+    } else {
+        c + 256u64
+    }
+}
+
+// Trailing ones are precisely the vertical paths to the floor, including a
+// completely filled 64-cell column. No shift by 64 at either map boundary.
+fn foundation(solid: u64) -> u64 noalloc {
+    solid & ~int.wrapping_add(solid, 1u64)
+}
+
+fn run_at(solid: u64, bit: u64) -> u64 noalloc {
+    let gaps = ~solid & (bit - 1u64)
+    let low = 64u64 - int.widen(int.leading_zeros(gaps))
+    foundation(solid >> low) << low
+}
+
+fn dirty_column(mut field: LoadField, c: u64, mask: u64) noalloc {
+    let col = field.columns[c]
+    let pending = (col.pending | mask) & ((col.solid & ~foundation(col.solid)) | col.cover)
+    field.columns[c].pending = pending
+    if pending != 0u64 {
+        if col.queue_slot == NO_RUN {
+            field.columns[c].queue_slot = list.len(field.dirty)
+            assert(list.push_within(mut field.dirty, c))
+        }
+    } else if col.queue_slot != NO_RUN {
+        // The connectivity pass can take the entire load before we get to
+        // it. Retire that column in constant time, including on tiny budgets.
+        let other = option.unwrap(list.pop(mut field.dirty))
+        if other != c {
+            field.dirty[col.queue_slot] = other
+            field.columns[other].queue_slot = col.queue_slot
+        }
+        field.columns[c].queue_slot = NO_RUN
+    }
+}
+
+fn index_load(mut f: LoadField, i: u64, m: u8) noalloc {
+    let c = i & 65535u64
+    let bit = 1u64 << (i >> 16u64)
+    if m == voxel.MAT_AIR {
+        f.columns[c].solid &= ~bit
+        f.columns[c].earth &= ~bit
+        f.columns[c].cover &= ~bit
+    } else if !finish_material(m) || i < LOAD_COLUMNS {
+        f.columns[c].solid |= bit
+        if earth_material(m) {
+            f.columns[c].earth |= bit
+        }
+    } else {
+        f.columns[c].cover |= bit
+    }
+}
+
+// Pressure can spread at a section with at least two grounded neighbours.
+// Crossing that threshold changes reactions on the other faces of the post,
+// even when the edited buttress is well below the span.
+fn brace_changed(mut f: LoadField, c: u64, neighbour: u64, changed: u64) noalloc {
+    let post = foundation(f.columns[c].solid)
+    let affected = changed & post & ~1u64
+    if affected == 0u64 {
+        return
+    }
+    let mut one = 0u64
+    let mut two = 0u64
+    for side in 0u64 .. 4u64 {
+        let other = column_face(c, side)
+        if other != c && other != neighbour {
+            let contact = foundation(f.columns[other].solid)
+            two |= one & contact
+            one |= contact
+        }
+    }
+    let crossing = affected & one & ~two
+    if crossing != 0u64 {
+        let above = post & (crossing | ~(crossing - 1u64))
+        for side in 0u64 .. 4u64 {
+            let other = column_face(c, side)
+            if other != c && other != neighbour {
+                dirty_column(mut f, other, above & f.columns[other].solid)
+            }
+        }
+    }
+}
+
+fn change_load(mut f: LoadField, i: u64, m: u8, committing: bool) noalloc {
+    let c = i & 65535u64
+    // A cut splits at most one vertical stack. Revisit both halves and
+    // the faces along its previous extent. An air gap isolates the bridge
+    // overhead from the work light below, even at the same map address.
+    let bit = 1u64 << (i >> 16u64)
+    let before = f.columns[c]
+    let stack = run_at(before.solid | before.cover | bit, bit)
+    index_load(mut f, i, m)
+    let changed = foundation(before.solid) ^ foundation(f.columns[c].solid)
+    let mut intersects = before.visit == f.visit
+    dirty_column(mut f, c, stack)
+    for k in 0u64 .. 4u64 {
+        let other = column_face(c, k)
+        if other != c {
+            intersects = intersects || f.columns[other].visit == f.visit
+            dirty_column(mut f, other, stack)
+            if changed != 0u64 {
+                brace_changed(mut f, other, c, changed)
+            }
+        }
+    }
+    // Keep an unrelated cut queued without discarding a suspended solve.
+    // The visit stamp outlives the linked lists through the entire unwind.
+    if !committing && intersects && !f.invalid {
+        f.invalid = true
+        f.phase = Unwind
+        f.cursor = 0u64
+        list.clear(mut f.wave)
+    }
+}
+
+// A loose contact with a bank can carry normal compression, but a vertical
+// face has no clamping load to give it friction. Timber/metal against soil
+// or bare rock is not a fastener. Through vertical stacks this interface is
+// still load-bearing. Same-family neighbours share a bonded section.
+fn bonded(f: LoadField, node: LoadRun, other: u64) -> u64 noalloc {
+    let col = f.columns[other]
+    if node.coating {
+        node.bits & col.cover
+    } else {
+        node.bits & col.solid & ~(f.columns[node.column].earth ^ col.earth)
+    }
+}
+
+// A surface can sit on any solid foundation. A wall or ceiling can
+// fasten it only where there is a bonded face. These contacts terminate
+// load paths. There is never a route from a post through a pane to a post.
+fn seated(f: LoadField, c: u64, bits: u64) -> bool noalloc {
+    let col = f.columns[c]
+    if ((bits >> 1u64) & col.solid) != 0u64 || ((bits << 1u64) & col.solid & ~col.earth) != 0u64 {
+        return true
+    }
+    for k in 0u64 .. 4u64 {
+        let other = f.columns[column_face(c, k)]
+        if (other.solid & ~other.earth & bits) != 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+fn add_run(mut f: LoadField, c: u64, bits: u64, coating: bool, base: bool) noalloc {
+    let mut id = f.columns[c].head
+    while id != NO_RUN {
+        if f.nodes[id].bits == bits {
+            return
+        }
+        id = f.nodes[id].next
+    }
+    let next = list.len(f.nodes)
+    if !coating && !base {
+        let earth = bits & f.columns[c].earth
+        f.dry = f.dry || (earth != 0u64 && earth != bits)
+    }
+    let n = LoadRun(
+        column: c,
+        coating,
+        queued: base,
+        held: if base {
+            bits
+        } else {
+            0u64
+        },
+        bits,
+        next: f.columns[c].head,
+        depth: if base {
+            0u64
+        } else {
+            NO_RUN
+        },
+        parent: next,
+        size: 1u64,
+        layer: NO_RUN,
+        crack: NO_RUN,
+        weight: 0i64,
+        lever: 0i64,
+        shear: 0i64,
+        bending: 0i64,
+        seat: 0u64,
+        broken: 0u64,
+    )
+    if !list.push_within(mut f.nodes, n) {
+        f.exhausted = true
+        return
+    }
+    f.columns[c].head = next
+    f.columns[c].visit = f.visit
+    if base {
+        assert(list.push_within(mut f.wave, next))
+    }
+}
+
+fn collect_runs(mut f: LoadField, c: u64, mask: u64, coating: bool, free_only: bool) noalloc {
+    let solid = if coating {
+        f.columns[c].cover
+    } else {
+        f.columns[c].solid
+    }
+    let mut bits = mask
+    while bits != 0u64 {
+        let run = run_at(solid, bits & int.wrapping_sub(0u64, bits))
+        let base = if coating {
+            seated(f, c, run)
+        } else {
+            (run & 1u64) != 0u64
+        }
+        if !free_only || !base {
+            add_run(mut f, c, run, coating, base)
+        }
+        bits &= ~run
+    }
+}
+
+fn connect_run(mut f: LoadField, i: u64) noalloc {
+    let n = f.nodes[i]
+    for k in 0u64 .. 4u64 {
+        let c = column_face(n.column, k)
+        if c == n.column {
+            continue
+        }
+        let mut hits = bonded(f, n, c)
+        if n.depth == 0u64 && !n.coating {
+            // Include other loads sharing this post. Never flood laterally
+            // from footing to footing through the solid map.
+            hits &= ~foundation(f.columns[c].solid)
+        }
+        collect_runs(mut f, c, hits, n.coating, n.depth == 0u64)
+    }
+}
+
+// A dry horizontal joint can push up but cannot pull up. Starting from
+// grounded faces, extend each contact down through bonded material only,
+// and up through all the material resting on it. A lower contact can
+// expand a previous reaction, so visit again until the masks stop growing.
+// Skip this pass entirely when no free stack crosses a dry joint.
+fn pressure_run(mut f: LoadField, i: u64) noalloc {
+    let n = f.nodes[i]
+    f.nodes[i].queued = false
+    for k in 0u64 .. 4u64 {
+        let c = column_face(n.column, k)
+        if c == n.column {
+            continue
+        }
+        let face = bonded(f, n, c) & n.held
+        let mut j = f.columns[c].head
+        while j != NO_RUN && face != 0u64 {
+            let p = f.nodes[j]
+            let new = face & p.bits & ~p.held
+            if new != 0u64 {
+                let low = new & int.wrapping_sub(0u64, new)
+                let earth = f.columns[c].earth & p.bits
+                let family = if (earth & low) != 0u64 {
+                    earth
+                } else {
+                    p.bits & ~earth
+                }
+                let held = run_at(family, low) | (p.bits & ~(low - 1u64))
+                f.nodes[j].held = held
+                if !p.queued {
+                    f.nodes[j].queued = true
+                    assert(list.push_within(mut f.wave, j))
+                }
+            }
+            j = p.next
+        }
+    }
+}
+
+// The wave travels from all bearings at once. Equal depth means a shared
+// section only where the material beyond those contacts is connected.
+fn route_run(mut f: LoadField, i: u64) noalloc {
+    let n = f.nodes[i]
+    for k in 0u64 .. 4u64 {
+        let c = column_face(n.column, k)
+        if c == n.column {
+            continue
+        }
+        let face = bonded(f, n, c)
+        let mut j = f.columns[c].head
+        while j != NO_RUN && face != 0u64 {
+            let other = f.nodes[j]
+            let overlap = other.bits & face
+            if overlap != 0u64 && other.depth > n.depth {
+                if other.depth == NO_RUN {
+                    f.nodes[j].depth = n.depth + 1u64
+                    assert(list.push_within(mut f.wave, j))
+                }
+            }
+            j = other.next
+        }
+    }
+}
+
+// Use the same relative masses as the falling bodies. Gravity and voxel
+// size are common factors, so forces are in cell weights and bending
+// moments in cell weights times half-metres. These are effective strengths
+// of built assemblies (including fasteners), not laboratory material data.
+type Section: cross {
+    bearing: i64,
+    shear: i64,
+    bending: i64,
+}
+
+fn strength(m: u8) -> Section noalloc {
+    if m == MAT_SNOW {
+        Section(bearing: 96i64, shear: 48i64, bending: 18i64)
+    } else if m == MAT_PINE_BOUGH {
+        Section(bearing: 900i64, shear: 480i64, bending: 432i64)
+    } else if m == MAT_GLASS || m == MAT_LAMP_WARM || m == MAT_LAMP_COOL {
+        Section(bearing: 576i64, shear: 288i64, bending: 216i64)
+    } else if m == MAT_WOOD {
+        Section(bearing: 2520i64, shear: 1080i64, bending: 900i64)
+    } else if m == MAT_SANDBAG || m == MAT_PACKED_SNOW {
+        Section(bearing: 2016i64, shear: 288i64, bending: 144i64)
+    } else if m == MAT_BRICK || m == MAT_GROUND || m == MAT_ASPHALT {
+        Section(bearing: 4608i64, shear: 1152i64, bending: 1152i64)
+    } else if m == MAT_CONCRETE || m == MAT_SHALE {
+        Section(bearing: 6912i64, shear: 2304i64, bending: 2592i64)
+    } else {
+        Section(bearing: 9216i64, shear: 3456i64, bending: 5832i64)
+    }
+}
+
+// Chunks never move during a match. Keep their 8 x 8 x 2 slot table
+// alongside the masks so a contact reads the actual voxel directly.
+fn column_material(w: voxel.World, f: LoadField, c: u64, y: u64) -> u8 noalloc {
+    let slot = f.slots[((y >> 5u64) << 6u64) | ((c >> 13u64) << 3u64) | ((c >> 5u64) & 7u64)]
+    if slot == NO_RUN {
+        return voxel.MAT_AIR
+    }
+    w.chunks[slot].materials[((y & 31u64) << 10u64) | ((c & 31u64) << 5u64) | ((c >> 8u64) & 31u64)]
+}
+
+// Include the finish resting on the top face, both on a free section
+// and on the post taking its load.
+fn loaded_top(f: LoadField, n: LoadRun) -> u64 noalloc {
+    let mut top = 64u64 - int.widen(int.leading_zeros(n.bits))
+    let cover = f.columns[n.column].cover
+    if !n.coating && top < 64u64 && (cover & (1u64 << top)) != 0u64 {
+        top = 64u64 - int.widen(int.leading_zeros(run_at(cover, 1u64 << top)))
+    }
+    top
+}
+
+fn run_weight(w: voxel.World, f: LoadField, n: LoadRun) -> (i64, u64) noalloc {
+    let bottom: u64 = int.widen(int.trailing_zeros(n.bits))
+    let top = loaded_top(f, n)
+    let mut weight = 0i64
+    for y in bottom .. top {
+        let m = column_material(w, f, n.column, y)
+        weight += f.masses[m]
+    }
+    (weight, top - bottom)
+}
+
+// Section modulus of a rectangular bond is proportional to breadth times
+// depth squared. Separated contact patches have no imaginary web between
+// them. The weaker side of the joint limits each layer.
+fn joint_section(w: voxel.World, f: LoadField, a: u64, b: u64, bits: u64) -> (i64, i64) noalloc {
+    let mut shear = 0i64
+    let mut bending = 0i64
+    let mut mask = bits
+    while mask != 0u64 {
+        let patch = run_at(mask, mask & int.wrapping_sub(0u64, mask))
+        let height: i64 = int.widen(int.count_ones(patch))
+        let mut row = patch
+        while row != 0u64 {
+            let y: u64 = int.widen(int.trailing_zeros(row))
+            let left = f.limits[column_material(w, f, a, y)]
+            let right = f.limits[column_material(w, f, b, y)]
+            shear += order.min(left.shear, right.shear)
+            bending += order.min(left.bending, right.bending) * height
+            row &= row - 1u64
+        }
+        mask &= ~patch
+    }
+    (shear, bending)
+}
+
+fn body_root(f: LoadField, i: u64) -> u64 noalloc {
+    let mut at = i
+    while f.nodes[at].parent != at {
+        at = f.nodes[at].parent
+    }
+    at
+}
+
+// Join pieces beyond a section before testing it. A diaphragm distributes
+// reaction over its whole connected width. Never charge an entire roof to
+// the single shortest path that was encountered first.
+fn join_body(mut f: LoadField, a: u64, b: u64, layer: u64) noalloc {
+    let mut left = body_root(f, a)
+    let mut right = body_root(f, b)
+    if left == right {
+        return
+    }
+    if f.nodes[left].size < f.nodes[right].size {
+        let tmp = left
+        left = right
+        right = tmp
+    }
+    let body = f.nodes[right]
+    f.nodes[right].parent = left
+    f.nodes[left].size += body.size
+    f.nodes[left].weight += body.weight
+    f.nodes[left].lever += body.lever
+    let crack = order.min(f.nodes[left].crack, body.crack)
+    f.nodes[left].crack = crack
+    if f.nodes[left].layer != layer {
+        f.nodes[left].layer = layer
+        f.nodes[left].shear = 0i64
+        f.nodes[left].bending = 0i64
+    }
+    if body.layer == layer {
+        f.nodes[left].shear += body.shear
+        f.nodes[left].bending += body.bending
+    }
+}
+
+// Check the weakest unbraced cross-section of a bearing. At the footing a
+// load can spread into the surrounding material. The mass above each face
+// is already consuming part of its compressive capacity.
+fn bearing_limit(w: voxel.World, f: LoadField, n: LoadRun) -> (i64, u64, u64) noalloc {
+    assert(n.seat != 0u64)
+    if n.coating {
+        let mut capacity = 0i64
+        let mut row = n.bits
+        while row != 0u64 {
+            let y: u64 = int.widen(int.trailing_zeros(row))
+            capacity += f.limits[column_material(w, f, n.column, y)].bearing
+            row &= row - 1u64
+        }
+        return (capacity, n.bits, int.widen(int.count_ones(n.bits)))
+    }
+    let bottom: u64 = int.widen(int.trailing_zeros(n.seat))
+    let top = loaded_top(f, n)
+    let mut y = top
+    // Compute confinement at all heights in four face reads.
+    let mut one = 0u64
+    let mut two = 0u64
+    for k in 0u64 .. 4u64 {
+        let c = column_face(n.column, k)
+        if c != n.column {
+            let contact = foundation(f.columns[c].solid)
+            two |= one & contact
+            one |= contact
+        }
+    }
+    let mut weight = 0i64
+    let mut capacity = 1000000000i64
+    let mut weak = 0u64
+    while y > 1u64 {
+        y -= 1u64
+        let mat = column_material(w, f, n.column, y)
+        weight += f.masses[mat]
+        if y > bottom {
+            continue
+        }
+        let bit = 1u64 << y
+        let residual = f.limits[mat].bearing - weight
+        if residual < capacity {
+            capacity = residual
+            weak = bit
+        }
+        if (two & bit) != 0u64 {
+            break
+        }
+    }
+    (order.max(0i64, capacity), weak, top - y)
+}
+
+fn gather_run(w: voxel.World, mut f: LoadField, i: u64) -> u64 noalloc {
+    let n = f.nodes[i]
+    let mut shear = 0i64
+    let mut bending = 0i64
+    let mut seat = 0u64
+    let mut weight = 0i64
+    let mut layers = 0u64
+    if n.depth == 0u64 {
+        let pressure = bearing_limit(w, f, n)
+        shear = pressure.0
+        seat = pressure.1
+        layers = pressure.2
+        if !n.coating {
+            layers += 4u64
+        }
+    } else {
+        let load = run_weight(w, f, n)
+        weight = load.0
+        layers = load.1
+    }
+    for k in 0u64 .. 4u64 {
+        let c = column_face(n.column, k)
+        if c == n.column {
+            continue
+        }
+        let face = bonded(f, n, c)
+        let mut j = f.columns[c].head
+        while j != NO_RUN && face != 0u64 {
+            let p = f.nodes[j]
+            let overlap = p.bits & face
+            if overlap != 0u64 {
+                if p.depth < n.depth {
+                    let s = joint_section(w, f, n.column, c, overlap)
+                    shear += s.0
+                    bending += s.1
+                    seat |= overlap
+                    if p.depth == 0u64 {
+                        f.nodes[j].seat |= overlap
+                    }
+                } else if p.depth > n.depth || (n.depth > 0u64 && j < i) {
+                    join_body(mut f, i, j, n.depth)
+                }
+            }
+            j = p.next
+        }
+    }
+    f.nodes[i].seat = seat
+    let root = body_root(f, i)
+    if f.nodes[root].layer != n.depth {
+        f.nodes[root].layer = n.depth
+        f.nodes[root].shear = 0i64
+        f.nodes[root].bending = 0i64
+    }
+    f.nodes[root].shear += shear
+    f.nodes[root].bending += bending
+    f.nodes[root].weight += weight
+    f.nodes[root].lever += weight * (int.narrow(n.depth) : i64)
+    layers
+}
+
+// The moment arm ends at the joint face, half a cell from the first
+// centre. Summing weight times distance gives w L² / 2 for a cantilever
+// and w L² / 8 per end for a simply supported uniform span. On a plate
+// use the shortest bonded path to the support line as the lever arm.
+fn test_section(mut f: LoadField, i: u64) noalloc {
+    let n = f.nodes[i]
+    let root = body_root(f, i)
+    let a = f.nodes[root]
+    let distance: i64 = int.narrow(n.depth)
+    let moment = 2i64 * (a.lever - a.weight * distance) + a.weight
+    if a.weight > a.shear || (distance != 0i64 && moment > 2i64 * a.bending) {
+        f.nodes[root].crack = n.depth
+        f.nodes[i].broken |= n.seat
+    }
+}
+
+// Charge one unit per column, face inspected, or layer weighed. The
+// largest indivisible visit is a 64-cell stack. Carry any unpaid work to
+// the next tick, so budgets as small as one still make forward progress.
+// Invalidated passes wind back under the same limit.
+fn step_loads(w: voxel.World, mut f: LoadField, limit: u64, mut used: u64) -> bool noalloc {
+    loop {
+        if f.exhausted {
+            return false
+        }
+        if f.remaining_cost != 0u64 {
+            let paid = order.min(f.remaining_cost, limit - used)
+            f.remaining_cost -= paid
+            used += paid
+            if f.remaining_cost != 0u64 {
+                return false
+            }
+        }
+        if f.phase == Collect {
+            if list.is_empty(f.dirty) {
+                if list.is_empty(f.nodes) {
+                    return true
+                }
+                f.phase = Connect
+                f.cursor = 0u64
+                continue
+            }
+            if used == limit {
+                return false
+            }
+            let c = option.unwrap(list.pop(mut f.dirty))
+            f.columns[c].queue_slot = NO_RUN
+            let pending = f.columns[c].pending
+            f.columns[c].pending = 0u64
+            let solid = pending & f.columns[c].solid
+            let cover = pending & f.columns[c].cover
+            collect_runs(mut f, c, solid, false, true)
+            collect_runs(mut f, c, cover, true, true)
+        } else if f.phase == Connect {
+            if f.cursor == list.len(f.nodes) {
+                f.phase = if f.dry {
+                    Pressure
+                } else {
+                    Route
+                }
+                f.cursor = 0u64
+                continue
+            }
+            if used == limit {
+                return false
+            }
+            let i = f.cursor
+            connect_run(mut f, i)
+            f.remaining_cost = 3u64
+            f.cursor += 1u64
+        } else if f.phase == Pressure {
+            if list.is_empty(f.wave) {
+                f.phase = Bearings
+                continue
+            }
+            if used == limit {
+                return false
+            }
+            let i = option.unwrap(list.pop(mut f.wave))
+            pressure_run(mut f, i)
+            f.remaining_cost = 3u64
+        } else if f.phase == Bearings {
+            if f.cursor == list.len(f.nodes) {
+                f.phase = Route
+                f.cursor = 0u64
+                continue
+            }
+            if used == limit {
+                return false
+            }
+            let i = f.cursor
+            let n = f.nodes[i]
+            if n.depth == 0u64 {
+                assert(list.push_within(mut f.wave, i))
+            } else if n.held != 0u64 {
+                // Exclude the hanging end from both the load and all
+                // subsequent joint areas. Release it with the other cuts.
+                f.nodes[i].broken = n.bits & ~n.held
+                f.nodes[i].bits = n.held
+            }
+            f.cursor += 1u64
+        } else if f.phase == Route {
+            if f.cursor == list.len(f.wave) {
+                f.phase = Gather
+                f.end = f.cursor
+                continue
+            }
+            if used == limit {
+                return false
+            }
+            let i = f.wave[f.cursor]
+            route_run(mut f, i)
+            f.remaining_cost = 3u64
+            f.cursor += 1u64
+        } else if f.phase == Gather {
+            if f.cursor == 0u64 {
+                f.phase = Unwind
+                list.clear(mut f.wave)
+                continue
+            }
+            if used == limit {
+                return false
+            }
+            f.cursor -= 1u64
+            let i = f.wave[f.cursor]
+            let layers = gather_run(w, mut f, i)
+            f.remaining_cost = 3u64 + layers
+            if f.cursor == 0u64 || f.nodes[f.wave[f.cursor - 1u64]].depth != f.nodes[i].depth {
+                f.phase = Balance
+                f.check = f.cursor
+            }
+        } else if f.phase == Balance {
+            if used == limit {
+                return false
+            }
+            let i = f.wave[f.check]
+            test_section(mut f, i)
+            f.check += 1u64
+            if f.check == f.end {
+                f.phase = Gather
+                f.end = f.cursor
+            }
+        } else if f.phase == Unwind {
+            if f.cursor == list.len(f.nodes) {
+                if !list.is_empty(f.wave) && !f.invalid {
+                    f.phase = Fracture
+                    return true
+                }
+                end_load_pass(mut f)
+                continue
+            }
+            if used == limit {
+                return false
+            }
+            let i = f.cursor
+            let n = f.nodes[i]
+            f.columns[n.column].head = NO_RUN
+            if f.invalid {
+                dirty_column(mut f, n.column, n.bits | n.broken)
+            } else {
+                if n.depth == NO_RUN {
+                    f.nodes[i].broken = n.bits
+                }
+                if f.nodes[i].broken != 0u64 {
+                    let crack = f.nodes[body_root(f, i)].crack
+                    if crack == n.depth || crack == NO_RUN {
+                        assert(list.push_within(mut f.wave, i))
+                    } else {
+                        // A more central failure takes precedence. A different
+                        // branch on the same pier may still be overloaded once
+                        // that weight has been shed.
+                        dirty_column(mut f, n.column, n.bits | n.broken)
+                    }
+                }
+            }
+            f.cursor += 1u64
+        } else {
+            return true
+        }
+        used += 1u64
+    }
+}
+
+fn end_load_pass(mut f: LoadField) noalloc {
+    list.clear(mut f.nodes)
+    list.clear(mut f.wave)
+    f.invalid = false
+    f.dry = false
+    f.phase = Collect
+    f.visit += 1u64
+}
+
+fn seed_loads(w: voxel.World, mut f: LoadField) {
+    for c in 0u64 .. LOAD_COLUMNS {
+        f.columns[c].head = NO_RUN
+        dirty_column(mut f, c, NO_RUN)
+    }
+    let mut used = 0u64
+    let _ = step_loads(w, mut f, NO_RUN, mut used)
+}
+
+fn recover_load_capacity(w: voxel.World, mut f: LoadField) {
+    let count = list.capacity(f.nodes) * 2u64
+    f.nodes = list.with_capacity(count)
+    f.wave = list.with_capacity(count)
+    end_load_pass(mut f)
+    f.exhausted = false
+    seed_loads(w, mut f)
+}

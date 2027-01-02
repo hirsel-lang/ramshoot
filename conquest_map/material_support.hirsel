@@ -1,0 +1,361 @@
+// Occupancy and structural contact are distinct. A pane may hang from a beam,
+// but another beam cannot hang from the pane. A2 sees only the frame while
+// finding load paths. It still emits clears and debris against the real world.
+fn finish_material(m: u8) -> bool noalloc {
+    m == MAT_SNOW
+        || m == MAT_PINE_BOUGH
+        || m == MAT_GLASS
+        || m == MAT_LAMP_WARM
+        || m == MAT_LAMP_COOL
+}
+
+fn bearing_face(w: voxel.World, x: i32, y: i32, z: i32) -> bool noalloc {
+    let m = voxel.world_material(w, x, y, z)
+    m != voxel.MAT_AIR && (y == BEDROCK_Y || !finish_material(m))
+}
+
+type MaterialSupport: send {
+    loads: LoadField,
+    fractures: u64,
+    group_left: u64,
+    group_size: u16,
+    breaking: bool,
+    frame: voxel.World,
+    // Coalesce a failed section into the same masked clears as A2.
+    masks: List[u64],
+    bricks: List[u32],
+    checking: bool,
+}
+
+fn material_support(w: voxel.World) -> MaterialSupport {
+    let mut frame = clone(w)
+    let mut loads = new_load_field(order.max(1024u64, voxel.world_chunk_count(w) * 512u64))
+    let mut nonbearing = [false; 256]
+    for k in 0u64 .. 256u64 {
+        nonbearing[k] = finish_material(int.narrow(k))
+    }
+    for slot in 0u64 .. voxel.world_chunk_count(w) {
+        let c = w.coords[slot]
+        let tile: u64 = int.narrow(c.y * 64i32 + c.z * 8i32 + c.x)
+        loads.slots[tile] = slot
+        let chunk = view w.chunks[slot]
+        if chunk.homogeneous_mat != voxel.HOMO_MIXED {
+            continue
+        }
+        let x0: u64 = int.narrow(c.x * 32i32)
+        let y0: u64 = int.narrow(c.y * 32i32)
+        let z0: u64 = int.narrow(c.z * 32i32)
+        let mut hidden = false
+        for col in 0u64 .. 1024u64 {
+            let y = y0 + (col >> 5u64)
+            let base = (y << 16u64) | (z0 << 8u64) | (x0 + (col & 31u64))
+            let mut row = chunk.occ_l0[col]
+            while row != 0u32 {
+                let j: u64 = int.widen(int.trailing_zeros(row))
+                row = row & (row - 1u32)
+                let i = base | (j << 8u64)
+                let idx = (col << 5u64) | j
+                index_load(mut loads, i, chunk.materials[idx])
+                if y != 0u64 && nonbearing[int.widen(chunk.materials[idx])] {
+                    frame.chunks[slot].occ_l0[col] &= ~(1u32 << int.narrow(j))
+                    frame.chunks[slot].materials[idx] = voxel.MAT_AIR
+                    hidden = true
+                }
+            }
+        }
+        if hidden {
+            voxel.recompute_chunk_mips(mut frame.chunks[slot])
+        }
+    }
+
+    let mut masks: List[u64] = list.with_capacity(CHIP_CELLS / 64u64)
+    list.fill(mut masks, CHIP_CELLS / 64u64, 0u64)
+    seed_loads(w, mut loads)
+    MaterialSupport(
+        loads: take loads,
+        fractures: 0u64,
+        group_left: 0u64,
+        group_size: 0u16,
+        breaking: false,
+        frame: take frame,
+        masks: take masks,
+        bricks: list.with_capacity(CHIP_CELLS / 64u64),
+        checking: false,
+    )
+}
+
+fn tracks_cell(s: MaterialSupport, i: u64) -> bool noalloc {
+    let col = s.loads.columns[i & 65535u64]
+    ((col.solid | col.cover) & (1u64 << (i >> 16u64))) != 0u64
+}
+
+fn lose_face(mut s: MaterialSupport, i: u64) noalloc {
+    let committing = s.breaking
+    change_load(mut s.loads, i, voxel.MAT_AIR, committing)
+}
+
+fn support_add(mut s: MaterialSupport, c: StampCell, cmd: voxel.VoxelCarveCmd) {
+    let i = option.unwrap(chip_index(c.x, c.y, c.z))
+    change_load(mut s.loads, i, c.material, false)
+    if !finish_material(c.material) {
+        assert(apply_map_carve(mut s.frame, cmd) == 1u32)
+    }
+}
+
+fn queue_mask(mut s: MaterialSupport, i: u64) noalloc {
+    // World brick index, then the voxel library's (y,x,z) bit inside a brick.
+    let x = i & 255u64
+    let z = (i >> 8u64) & 255u64
+    let y = i >> 16u64
+    let b = ((y >> 2u64) << 12u64) | ((z >> 2u64) << 6u64) | (x >> 2u64)
+    if s.masks[b] == 0u64 {
+        assert(list.push_within(mut s.bricks, int.narrow(b)))
+    }
+    let bit = ((y & 3u64) << 4u64) | ((x & 3u64) << 2u64) | (z & 3u64)
+    s.masks[b] |= 1u64 << bit
+}
+
+// A joint that has yielded is still face-connected. Remove only its
+// failed cross-section. Keep the same brick masks, journal, debris and
+// support notifications as a detached piece, then let A2 release the rest.
+fn fracture_brick(
+    mut w: voxel.World,
+    mut d: DestructionState,
+    mut r: voxel.CollapseTickResult,
+) -> bool {
+    let count = list.len(d.support.bricks)
+    let b: u64 = int.widen(d.support.bricks[count - 1u64])
+    let bits = d.support.masks[b]
+    let cells: u64 = int.widen(int.count_ones(bits))
+    let x = (b & 63u64) << 2u64
+    let z = ((b >> 6u64) & 63u64) << 2u64
+    let y = (b >> 12u64) << 2u64
+    let cc = voxel.voxel_to_chunk(int.narrow(x), int.narrow(y), int.narrow(z))
+    let slot = option.unwrap(voxel.world_chunk_slot(w, cc))
+    let bx = (x >> 2u64) & 7u64
+    let by = (y >> 2u64) & 7u64
+    let bz = (z >> 2u64) & 7u64
+    let bi: u16 = int.narrow((bz << 6u64) | (by << 3u64) | bx)
+    let before = voxel.chunk_brick_bits(d.support.frame.chunks[slot], bx, by, bz)
+    let actual = voxel.chunk_brick_bits(w.chunks[slot], bx, by, bz)
+    let whole = bits == actual
+    assert(bits != 0u64 && (actual & bits) == bits)
+    let mut needed = 0u64
+    for byte in 0u64 .. 8u64 {
+        if ((bits >> (byte << 3u64)) & 255u64) != 0u64 {
+            needed += 1u64
+        }
+    }
+    if whole {
+        needed = 1u64
+    }
+    if cells > list.capacity(d.out_debris) - list.len(d.out_debris)
+        || needed > list.capacity(d.out_carves) - list.len(d.out_carves) {
+        r.output_full = true
+        return false
+    }
+    // A2's occurrence counter is private. Interleave the extra groups by
+    // shifting all later A2 occurrences, also across tiny step budgets.
+    let len = list.len(d.out_debris)
+    let mut occurrence = if len == 0u64 {
+        d.last_collapse_occurrence
+    } else {
+        d.out_debris[len - 1u64].cluster_occurrence
+    }
+    if d.support.group_left == 0u64 {
+        if occurrence == NO_RUN {
+            r.occurrence_exhausted = true
+            return false
+        }
+        if int.widen(r.debris_clusters) == list.capacity(d.collapse_spawns) {
+            r.output_full = true
+            return false
+        }
+        d.support.group_left = order.min(COLLAPSE_CLUSTER_BRICKS, count)
+        d.support.group_size = int.narrow(d.support.group_left)
+        d.support.fractures += 1u64
+        r.debris_clusters += 1u32
+        occurrence += 1u64
+    }
+    let _ = list.pop(mut d.support.bricks)
+    d.support.masks[b] = 0u64
+    let mut row = bits
+    while row != 0u64 {
+        let j: u64 = int.widen(int.trailing_zeros(row))
+        row &= row - 1u64
+        let cx = x + ((j >> 2u64) & 3u64)
+        let cy = y + (j >> 4u64)
+        let cz = z + (j & 3u64)
+        let material = voxel.chunk_material(w.chunks[slot], cx & 31u64, cy & 31u64, cz & 31u64)
+        let debris = voxel.DebrisSpawnCmd(
+            cluster_occurrence: occurrence,
+            x: int.narrow(cx),
+            y: int.narrow(cy),
+            z: int.narrow(cz),
+            vel_packed: d.support.group_size,
+            material_id: material,
+        )
+        assert(list.push_within(mut d.out_debris, debris))
+        lose_face(mut d.support, (cy << 16u64) | (cz << 8u64) | cx)
+    }
+    d.support.group_left -= 1u64
+    let seq = d.next_seq
+    d.next_seq = int.wrapping_add(d.next_seq, 1u16)
+    if whole {
+        let cmd = voxel.make_brick_clear_cmd(
+            int.narrow(cc.x),
+            int.narrow(cc.y),
+            int.narrow(cc.z),
+            bi,
+            seq,
+        )
+        assert(list.push_within(mut d.out_carves, cmd))
+    } else {
+        for byte in 0u64 .. 8u64 {
+            let mask: u8 = int.truncate(bits >> (byte << 3u64))
+            if mask == 0u8 {
+                continue
+            }
+            let cmd = voxel.make_brick_mask_clear_cmd(
+                int.narrow(cc.x),
+                int.narrow(cc.y),
+                int.narrow(cc.z),
+                bi,
+                int.narrow(byte),
+                mask,
+                seq,
+            )
+            assert(list.push_within(mut d.out_carves, cmd))
+        }
+    }
+    let mut scratch: Inline[u64, 32] = [0u64; 32]
+    assert(voxel.clear_brick_mask_chunk(mut w.chunks[slot], bi, bits) == int.narrow(cells))
+    if (before & bits) != 0u64 {
+        d.node_bound -= voxel.extract_brick_components(before, mut scratch)
+        d.node_bound += voxel.extract_brick_components(before & ~bits, mut scratch)
+        let changed = voxel.clear_brick_mask_chunk(mut d.support.frame.chunks[slot], bi, bits)
+        assert(changed == int.count_ones(before & bits))
+        let _ = voxel.collapse_notify_brick_carved(
+            mut d.solver,
+            d.support.frame,
+            cc,
+            bx,
+            by,
+            bz,
+            d.solver_mats,
+        )
+    }
+    r.cleared_voxels += int.narrow(cells)
+    r.detached_components += int.narrow(voxel.extract_brick_components(bits, mut scratch))
+    true
+}
+
+fn step_fracture(
+    mut w: voxel.World,
+    mut d: DestructionState,
+    budget: u64,
+    mut r: voxel.CollapseTickResult,
+) -> bool {
+    while !list.is_empty(d.support.loads.wave) {
+        if r.work_used == budget {
+            return false
+        }
+        let i = option.unwrap(list.pop(mut d.support.loads.wave))
+        let n = d.support.loads.nodes[i]
+        let mut row = n.broken
+        while row != 0u64 {
+            let y: u64 = int.widen(int.trailing_zeros(row))
+            assert(y != 0u64)
+            queue_mask(mut d.support, (y << 16u64) | n.column)
+            row &= row - 1u64
+        }
+        r.work_used += 1u64
+    }
+    while !list.is_empty(d.support.bricks) {
+        if r.work_used == budget || !fracture_brick(mut w, mut d, mut r) {
+            return false
+        }
+        r.work_used += 1u64
+    }
+    end_load_pass(mut d.support.loads)
+    d.support.breaking = false
+    d.support.checking = false
+    true
+}
+
+fn step_support(
+    mut w: voxel.World,
+    mut d: DestructionState,
+    budget: u64,
+) -> voxel.CollapseTickResult {
+    let mut total = voxel.CollapseTickResult(
+        converged: false,
+        suspended: true,
+        detached_components: 0u32,
+        cleared_voxels: 0u32,
+        debris_clusters: 0u32,
+        work_used: 0u64,
+        output_full: false,
+        occurrence_exhausted: false,
+        support_capacity_exhausted: false,
+    )
+    loop {
+        if d.support.breaking {
+            if !step_fracture(mut w, mut d, budget, mut total) {
+                return total
+            }
+        }
+        if !d.support.checking {
+            // Reserve room for every group A2 could still open. One call
+            // may alternate several times between cuts and free pieces.
+            if list.capacity(d.collapse_spawns) - (int.widen(total.debris_clusters) : u64)
+                < collapse_spawn_capacity(d.solver_nodes) {
+                total.output_full = true
+                return total
+            }
+            let carves = list.len(d.out_carves)
+            let debris = list.len(d.out_debris)
+            let result = voxel.collapse_step(
+                mut d.solver,
+                mut w,
+                budget - total.work_used,
+                int.narrow(COLLAPSE_CLUSTER_BRICKS),
+                mut d.out_carves,
+                mut d.out_debris,
+            )
+            total.work_used += result.work_used
+            total.detached_components += result.detached_components
+            total.cleared_voxels += result.cleared_voxels
+            total.debris_clusters += result.debris_clusters
+            d.node_bound -= int.widen(result.detached_components)
+            for k in carves .. list.len(d.out_carves) {
+                let _ = voxel.apply_carve_cmd(mut d.support.frame, d.out_carves[k])
+            }
+            for k in debris .. list.len(d.out_debris) {
+                d.out_debris[k].cluster_occurrence += d.support.fractures
+                let c = d.out_debris[k]
+                let i = option.unwrap(chip_index(int.widen(c.x), int.widen(c.y), int.widen(c.z)))
+                lose_face(mut d.support, i)
+            }
+            if !result.converged {
+                total.output_full = result.output_full
+                total.occurrence_exhausted = result.occurrence_exhausted
+                total.support_capacity_exhausted = result.support_capacity_exhausted
+                return total
+            }
+            d.support.checking = true
+        }
+        if !step_loads(w, mut d.support.loads, budget, mut total.work_used) {
+            total.support_capacity_exhausted = d.support.loads.exhausted
+            return total
+        }
+        if d.support.loads.phase == Fracture {
+            d.support.breaking = true
+            continue
+        }
+        d.support.checking = false
+        total.converged = true
+        total.suspended = false
+        return total
+    }
+}
